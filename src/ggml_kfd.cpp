@@ -17,6 +17,7 @@
 #include <mutex>
 #include <new>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 #if defined(__x86_64__) && defined(__AVX2__)
@@ -25,7 +26,7 @@
 
 static void nt_memcpy_to_gtt(void* dst_p, const void* src_p, size_t n) {
 #if defined(__x86_64__) && defined(__AVX2__)
-    if (n >= 4096u) {
+    if (n >= 256u) {
         uint8_t* d = static_cast<uint8_t*>(dst_p);
         const uint8_t* s = static_cast<const uint8_t*>(src_p);
         size_t head = (32u - (reinterpret_cast<uintptr_t>(d) & 31u)) & 31u;
@@ -179,7 +180,355 @@ struct KfdRegistry {
         }
         return runtime.address(sl.buf);
     }
+
+    // --- Lossless Bit-Exact ZipWeightCache (ZipBF16-4) ---
+    struct ZipEntry {
+        const void* src_ptr = nullptr;
+        uintptr_t src_lo = 0, src_hi = 0;
+        uint32_t n = 0, k = 0;
+        uint64_t nb1 = 0;
+        int type = 0;
+        int fmt = 0; // 0 = incompressible, 1 = zip_bf16_4
+        KfdAllocation alloc{};
+        void* ptr = nullptr;
+        uint64_t row_stride = 0;
+        uint64_t esc_off_byte = 0;
+        uint64_t esc_dat_byte = 0;
+        size_t orig_bytes = 0;
+        size_t zip_bytes = 0;
+    };
+    std::mutex zip_mutex;
+    std::vector<ZipEntry> zip_entries;
+    std::unordered_map<const void*, size_t> zip_by_ptr;
+    uintptr_t zip_min_lo = UINTPTR_MAX;
+    uintptr_t zip_max_hi = 0;
+    uint64_t zip_epoch = 1;
+    size_t zip_total_bytes = 0;
+
+    ~KfdRegistry() {
+        for (auto& e : zip_entries) {
+            if (e.alloc.va) runtime.release(e.alloc);
+        }
+        zip_entries.clear();
+        zip_by_ptr.clear();
+    }
+
+    void rebuild_zip_index_locked() {
+        zip_by_ptr.clear();
+        zip_min_lo = UINTPTR_MAX;
+        zip_max_hi = 0;
+        for (size_t i = 0; i < zip_entries.size(); ++i) {
+            const auto& e = zip_entries[i];
+            zip_by_ptr[e.src_ptr] = i;
+            if (e.src_lo < zip_min_lo) zip_min_lo = e.src_lo;
+            if (e.src_hi > zip_max_hi) zip_max_hi = e.src_hi;
+        }
+    }
+
+    void invalidate_zip_range(uintptr_t lo, uintptr_t hi) {
+        if (lo >= hi) return;
+        std::lock_guard<std::mutex> lk(zip_mutex);
+        if (zip_entries.empty() || hi <= zip_min_lo || lo >= zip_max_hi) return;
+        bool changed = false;
+        size_t w = 0;
+        for (size_t i = 0; i < zip_entries.size(); ++i) {
+            auto& e = zip_entries[i];
+            if (lo < e.src_hi && e.src_lo < hi) {
+                if (e.alloc.va) {
+                    runtime.release(e.alloc);
+                    if (zip_total_bytes >= e.zip_bytes) zip_total_bytes -= e.zip_bytes;
+                    else zip_total_bytes = 0;
+                }
+                changed = true;
+            } else {
+                if (w != i) zip_entries[w] = e;
+                ++w;
+            }
+        }
+        if (changed) {
+            zip_entries.resize(w);
+            rebuild_zip_index_locked();
+            ++zip_epoch;
+        }
+    }
+
+    const ZipEntry* find_zip(const ggml_tensor* a) {
+        if (!a || !a->data) return nullptr;
+        std::lock_guard<std::mutex> lk(zip_mutex);
+        auto it = zip_by_ptr.find(a->data);
+        if (it == zip_by_ptr.end()) return nullptr;
+        const ZipEntry& e = zip_entries[it->second];
+        if (e.fmt == 0) return nullptr;
+        if (e.n != static_cast<uint32_t>(a->ne[1]) ||
+            e.k != static_cast<uint32_t>(a->ne[0]) ||
+            e.nb1 != a->nb[1] ||
+            e.type != static_cast<int>(a->type)) return nullptr;
+        return &e;
+    }
+
+    bool ensure_zip_bf16(const ggml_tensor* a, bool& created_any) {
+        if (!a || !a->data || a->type != GGML_TYPE_BF16) return false;
+        const uint32_t k = static_cast<uint32_t>(a->ne[0]);
+        const uint32_t n = static_cast<uint32_t>(a->ne[1]);
+        const uint64_t ne = static_cast<uint64_t>(n) * k;
+        if (ne < 2097152ULL || (k & 255u) != 0u || a->nb[0] != 2u || (a->nb[1] & 15u) != 0u) return false;
+        const uintptr_t lo = reinterpret_cast<uintptr_t>(a->data);
+        if ((lo & 15u) != 0u) return false;
+        const size_t orig_bytes = static_cast<size_t>(ne) * 2u;
+        const uintptr_t hi = lo + (n > 0 ? (static_cast<size_t>(n - 1u) * a->nb[1] + static_cast<size_t>(k) * 2u) : 0u);
+
+        {
+            std::lock_guard<std::mutex> lk(zip_mutex);
+            auto it = zip_by_ptr.find(a->data);
+            if (it != zip_by_ptr.end()) {
+                const auto& e = zip_entries[it->second];
+                if (e.n == n && e.k == k && e.nb1 == a->nb[1] && e.type == static_cast<int>(a->type)) {
+                    return e.fmt != 0;
+                }
+                return false; // different view at same address: skip safely
+            }
+            static const size_t max_zip_bytes = []() -> size_t {
+                const char* e = std::getenv("GGML_KFD_ZIP_MAX_MB");
+                if (e && e[0]) return static_cast<size_t>(std::strtoull(e, nullptr, 10)) << 20;
+                return size_t(8192) << 20; // 8 GiB safety cap
+            }();
+            if (zip_total_bytes + (orig_bytes * 3u) / 4u > max_zip_bytes) return false;
+        }
+
+        const uint8_t* src_base = static_cast<const uint8_t*>(a->data);
+        const uint64_t nb1 = a->nb[1];
+
+        // Pass 1: Fast exponent histogram (sample rows if very large)
+        uint64_t hist[256] = {};
+        const uint32_t row_step = (ne >= 4194304ULL && n >= 64u) ? 8u : 1u;
+        uint64_t sampled = 0;
+        for (uint32_t r = 0; r < n; r += row_step) {
+            const uint16_t* row = reinterpret_cast<const uint16_t*>(src_base + static_cast<size_t>(r) * nb1);
+            for (uint32_t c = 0; c < k; ++c) {
+                ++hist[(row[c] >> 7) & 0xffu];
+            }
+            sampled += k;
+        }
+        uint32_t order[256];
+        for (uint32_t i = 0; i < 256u; ++i) order[i] = i;
+        std::partial_sort(order, order + 15, order + 256,
+                          [&](uint32_t x, uint32_t y) { return hist[x] > hist[y]; });
+        uint64_t top15_cnt = 0;
+        for (uint32_t i = 0; i < 15u; ++i) top15_cnt += hist[order[i]];
+
+        auto cache_incompressible = [&]() {
+            std::lock_guard<std::mutex> lk(zip_mutex);
+            if (zip_by_ptr.find(a->data) == zip_by_ptr.end()) {
+                ZipEntry e{};
+                e.src_ptr = a->data; e.src_lo = lo; e.src_hi = hi;
+                e.n = n; e.k = k; e.nb1 = nb1; e.type = static_cast<int>(a->type);
+                e.fmt = 0; e.orig_bytes = orig_bytes;
+                zip_entries.push_back(e);
+                rebuild_zip_index_locked();
+            }
+        };
+
+        // Require >= 97% in top-15 on sample (even 98.5% -> 12 + 0.015*64 = 12.96 bits = 81% of 16 bits)
+        if (top15_cnt * 100ULL < sampled * 97ULL) {
+            cache_incompressible();
+            return false;
+        }
+
+        uint8_t exp2code[256];
+        std::memset(exp2code, 15, sizeof(exp2code));
+        uint32_t pal_bits[16] = {};
+        for (uint32_t i = 0; i < 15u; ++i) {
+            exp2code[order[i]] = static_cast<uint8_t>(i);
+            pal_bits[i] = order[i] << 23;
+        }
+        pal_bits[15] = 0u;
+
+        const uint64_t row_stride = static_cast<uint64_t>(k) + static_cast<uint64_t>(k >> 1);
+        const size_t data_bytes = static_cast<size_t>(n) * static_cast<size_t>(row_stride);
+        const size_t max_allowed = (orig_bytes * 82ULL) / 100ULL;
+        const size_t esc_off_byte_cand = (256u + data_bytes + 63u) & ~size_t(63u);
+        const size_t esc_dat_byte_cand = (esc_off_byte_cand + static_cast<size_t>(n + 1u) * 4u + 63u) & ~size_t(63u);
+        if (esc_dat_byte_cand >= max_allowed) {
+            cache_incompressible();
+            return false;
+        }
+
+        // Estimate escapes with generous headroom (still bounded by max_allowed)
+        const uint64_t est_esc = ((sampled - top15_cnt) * ne) / std::max<uint64_t>(sampled, 1ULL);
+        size_t alloc_bytes = esc_dat_byte_cand + static_cast<size_t>(est_esc * 2ULL + 8192ULL) * 8u;
+        if (alloc_bytes > max_allowed) alloc_bytes = max_allowed;
+        alloc_bytes = (alloc_bytes + 4095u) & ~size_t(4095u);
+
+        KfdAllocation alloc = runtime.alloc(alloc_bytes, false);
+        if (!alloc.va) return false;
+        uint8_t* dst_base = static_cast<uint8_t*>(runtime.address(alloc));
+        uint8_t hdr_tmp[256] = {};
+        std::memcpy(hdr_tmp, pal_bits, sizeof(pal_bits));
+        nt_memcpy_to_gtt(dst_base, hdr_tmp, 256);
+#if defined(__x86_64__) && defined(__AVX2__)
+        for (size_t off_c = 0; off_c < 256; off_c += 64) _mm_clflush(dst_base + off_c);
+#endif
+
+        // Pass 2: Parallel row encoding into dst_base + 256
+        struct EscItem { uint32_t col; uint32_t fbits; };
+        const uint32_t n_threads = (ne >= 1048576ULL)
+            ? std::min<uint32_t>(8u, std::max<uint32_t>(1u, std::thread::hardware_concurrency() / 2u))
+            : 1u;
+        std::vector<uint32_t> row_esc_cnt(n, 0u);
+        std::vector<std::vector<EscItem>> thr_escs(n_threads);
+
+        auto encode_range = [&](uint32_t tid, uint32_t r_beg, uint32_t r_end) {
+            auto& my_escs = thr_escs[tid];
+            std::vector<uint8_t> row_buf(static_cast<size_t>(row_stride));
+            for (uint32_t r = r_beg; r < r_end; ++r) {
+                const uint16_t* srow = reinterpret_cast<const uint16_t*>(src_base + static_cast<size_t>(r) * nb1);
+                uint8_t* drow = dst_base + 256u + static_cast<size_t>(r) * static_cast<size_t>(row_stride);
+                uint32_t rcnt = 0;
+                const uint32_t ntiles = k >> 8;
+                for (uint32_t t = 0; t < ntiles; ++t) {
+                    const uint16_t* st = srow + (t << 8);
+                    uint8_t* sm_out = row_buf.data() + static_cast<size_t>(t) * 384u;
+                    uint8_t* ex_out = sm_out + 256u;
+                    const uint32_t col_base = t << 8;
+                    for (uint32_t j = 0; j < 256u; j += 2u) {
+                        const uint16_t w0 = st[j];
+                        const uint16_t w1 = st[j + 1u];
+                        const uint8_t c0 = exp2code[(w0 >> 7) & 0xffu];
+                        const uint8_t c1 = exp2code[(w1 >> 7) & 0xffu];
+                        ex_out[j >> 1] = static_cast<uint8_t>(c0 | (c1 << 4));
+                        if (__builtin_expect(c0 != 15u, 1)) {
+                            sm_out[j] = static_cast<uint8_t>((w0 & 0x7fu) | ((w0 >> 8) & 0x80u));
+                        } else {
+                            sm_out[j] = 0u;
+                            my_escs.push_back({col_base + j, static_cast<uint32_t>(w0) << 16});
+                            ++rcnt;
+                        }
+                        if (__builtin_expect(c1 != 15u, 1)) {
+                            sm_out[j + 1u] = static_cast<uint8_t>((w1 & 0x7fu) | ((w1 >> 8) & 0x80u));
+                        } else {
+                            sm_out[j + 1u] = 0u;
+                            my_escs.push_back({col_base + j + 1u, static_cast<uint32_t>(w1) << 16});
+                            ++rcnt;
+                        }
+                    }
+                }
+                nt_memcpy_to_gtt(drow, row_buf.data(), static_cast<size_t>(row_stride));
+                row_esc_cnt[r] = rcnt;
+            }
+        };
+
+        if (n_threads <= 1u) {
+            encode_range(0, 0, n);
+        } else {
+            std::vector<std::thread> workers;
+            workers.reserve(n_threads - 1u);
+            const uint32_t chunk = (n + n_threads - 1u) / n_threads;
+            for (uint32_t t = 1u; t < n_threads; ++t) {
+                const uint32_t rb = std::min(n, t * chunk);
+                const uint32_t re = std::min(n, rb + chunk);
+                workers.emplace_back(encode_range, t, rb, re);
+            }
+            encode_range(0, 0, std::min(n, chunk));
+            for (auto& w : workers) w.join();
+        }
+
+        uint64_t total_esc = 0;
+        for (uint32_t t = 0; t < n_threads; ++t) total_esc += thr_escs[t].size();
+
+        uint64_t esc_off_byte = 0;
+        uint64_t esc_dat_byte = 0;
+        size_t final_bytes = 256u + data_bytes;
+        if (total_esc > 0) {
+            esc_off_byte = esc_off_byte_cand;
+            esc_dat_byte = esc_dat_byte_cand;
+            final_bytes = esc_dat_byte + static_cast<size_t>(total_esc) * 8u;
+            if (final_bytes > max_allowed) {
+                runtime.release(alloc);
+                cache_incompressible();
+                return false;
+            }
+            if (final_bytes > alloc.size) {
+                const size_t exact_sz = (final_bytes + 4095u) & ~size_t(4095u);
+                KfdAllocation alloc2 = runtime.alloc(exact_sz, false);
+                if (!alloc2.va) {
+                    runtime.release(alloc);
+                    return false;
+                }
+                uint8_t* dst2 = static_cast<uint8_t*>(runtime.address(alloc2));
+                nt_memcpy_to_gtt(dst2, dst_base, 256u + data_bytes);
+                runtime.release(alloc);
+                alloc = alloc2;
+                dst_base = dst2;
+            }
+            uint32_t* eoff = reinterpret_cast<uint32_t*>(dst_base + esc_off_byte);
+            uint32_t acc = 0;
+            for (uint32_t r = 0; r < n; ++r) {
+                eoff[r] = acc;
+                acc += row_esc_cnt[r];
+            }
+            eoff[n] = acc;
+            EscItem* edat = reinterpret_cast<EscItem*>(dst_base + esc_dat_byte);
+            size_t pos = 0;
+            for (uint32_t t = 0; t < n_threads; ++t) {
+                if (!thr_escs[t].empty()) {
+                    nt_memcpy_to_gtt(edat + pos, thr_escs[t].data(), thr_escs[t].size() * sizeof(EscItem));
+                    pos += thr_escs[t].size();
+                }
+            }
+#if defined(__x86_64__) && defined(__AVX2__)
+            for (size_t off_c = 0; off_c < static_cast<size_t>(n + 1u) * 4u; off_c += 64) {
+                _mm_clflush(dst_base + esc_off_byte + off_c);
+            }
+            for (size_t off_c = 0; off_c < static_cast<size_t>(total_esc) * sizeof(EscItem); off_c += 64) {
+                _mm_clflush(dst_base + esc_dat_byte + off_c);
+            }
+            _mm_sfence();
+#endif
+        }
+
+        static const bool zip_log = std::getenv("GGML_KFD_ZIP_LOG") != nullptr;
+        if (zip_log) {
+            std::fprintf(stderr, "[kfd-zip] BF16 %ux%u: %.2f MB -> %.2f MB (%.2f%%, esc=%llu = %.4f%%)\n",
+                         k, n, orig_bytes / 1e6, final_bytes / 1e6,
+                         100.0 * double(final_bytes) / double(orig_bytes),
+                         static_cast<unsigned long long>(total_esc),
+                         100.0 * double(total_esc) / double(ne));
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(zip_mutex);
+            if (zip_by_ptr.find(a->data) != zip_by_ptr.end()) {
+                runtime.release(alloc);
+                return false;
+            }
+            ZipEntry e{};
+            e.src_ptr = a->data; e.src_lo = lo; e.src_hi = hi;
+            e.n = n; e.k = k; e.nb1 = nb1; e.type = static_cast<int>(a->type);
+            e.fmt = 1;
+            e.alloc = alloc;
+            e.ptr = dst_base;
+            e.row_stride = row_stride;
+            e.esc_off_byte = esc_off_byte;
+            e.esc_dat_byte = esc_dat_byte;
+            e.orig_bytes = orig_bytes;
+            e.zip_bytes = alloc.size;
+            zip_total_bytes += alloc.size;
+            zip_entries.push_back(e);
+            rebuild_zip_index_locked();
+            ++zip_epoch;
+        }
+        created_any = true;
+        return true;
+    }
 };
+
+static inline bool kfd_zip_disabled() {
+    static const bool disabled = []() {
+        const char* e = std::getenv("GGML_KFD_NO_ZIP");
+        return e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0;
+    }();
+    return disabled;
+}
 
 std::string dirname_of(const std::string& path) {
     const size_t slash = path.find_last_of('/');
@@ -274,7 +623,11 @@ bool buffer_range_valid(KfdBuffer* ctx, const ggml_tensor* tensor, size_t offset
 void buffer_free(ggml_backend_buffer_t buffer) {
     KfdBuffer* ctx = buffer_from(buffer);
     if (!ctx) return;
-    if (ctx->allocation.va) ctx->registry->runtime.release(ctx->allocation);
+    if (ctx->allocation.va) {
+        const uintptr_t base = reinterpret_cast<uintptr_t>(ctx->registry->runtime.address(ctx->allocation));
+        ctx->registry->invalidate_zip_range(base, base + ctx->size);
+        ctx->registry->runtime.release(ctx->allocation);
+    }
     delete ctx;
 }
 void* buffer_get_base(ggml_backend_buffer_t buffer) {
@@ -289,6 +642,8 @@ void buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tensor, uin
         return;
     }
     if (size != 0) {
+        const uintptr_t lo = reinterpret_cast<uintptr_t>(tensor->data) + offset;
+        ctx->registry->invalidate_zip_range(lo, lo + size);
         std::memset(static_cast<uint8_t*>(tensor->data) + offset, value, size);
         ctx->registry->runtime.mark_host_written();
     }
@@ -300,6 +655,8 @@ void buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tensor, const 
         return;
     }
     if (size != 0) {
+        const uintptr_t lo = reinterpret_cast<uintptr_t>(tensor->data) + offset;
+        ctx->registry->invalidate_zip_range(lo, lo + size);
         nt_memcpy_to_gtt(static_cast<uint8_t*>(tensor->data) + offset, data, size);
         ctx->registry->runtime.mark_host_written();
     }
@@ -318,6 +675,8 @@ bool buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor* src, ggm
     const size_t nbytes = ggml_nbytes(src);
     if (nbytes != ggml_nbytes(dst)) return false;
     if (nbytes != 0) {
+        const uintptr_t lo = reinterpret_cast<uintptr_t>(dst->data);
+        ctx->registry->invalidate_zip_range(lo, lo + nbytes);
         std::memcpy(dst->data, src->data, nbytes);
         if (!ctx->registry->runtime.mark_host_written()) return false;
     }
@@ -328,6 +687,8 @@ void buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     if (!ctx || !ctx->allocation.va) return;
     void* base = ctx->registry->runtime.address(ctx->allocation);
     if (ctx->size != 0) {
+        const uintptr_t lo = reinterpret_cast<uintptr_t>(base);
+        ctx->registry->invalidate_zip_range(lo, lo + ctx->size);
         std::memset(base, value, ctx->size);
         ctx->registry->runtime.mark_host_written();
     }
@@ -1969,7 +2330,7 @@ bool dispatch_conv3d_wmma_direct(KfdRuntime& runtime, KfdRegistry* registry,
                        n_oc_t * n_ow_t * n_oh_t * n_od_t, 1, nbatch, 256, 1, 1, wa);
 }
 
-bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* node) {
+bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* node, bool src0_readonly = false) {
     const ggml_tensor* src0 = node->src[0];
     const ggml_tensor* src1 = node->src[1];
     const uint32_t ne0 = static_cast<uint32_t>(node->ne[0]);
@@ -2507,6 +2868,25 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                     default: break;
                 }
                 if (mv_sfx && mv_ok) {
+                    if (src0_readonly && a->type == GGML_TYPE_BF16 && !kfd_zip_disabled()) {
+                        if (const auto* ze = registry->find_zip(a)) {
+                            ArgBuf zargs;
+                            zargs.ptr(ze->ptr); zargs.ptr(b->data); zargs.ptr(node->data); zargs.ptr(nullptr);
+                            zargs.u32(n); zargs.u32(k);
+                            zargs.u64(ze->row_stride); zargs.u64(ze->esc_off_byte); zargs.u64(ze->esc_dat_byte);
+                            zargs.u64(node->nb[0]);
+                            if (k == 256u && n >= 4096u) {
+                                return launch_args(runtime, "k_mv8_zip_bf16", (n + 15u) / 16u, 1, 1, 128, 1, 1, zargs);
+                            }
+                            if (k == 512u && n >= 1024u) {
+                                return launch_args(runtime, "k_mv_sk2_zip_bf16", (n + 1u) / 2u, 1, 1, 128, 1, 1, zargs);
+                            }
+                            const bool use_sk_z = (k >= 1024u) && (n <= 16384u || k >= 8192u);
+                            const char* zk = use_sk_z ? "k_mv_sk_zip_bf16" : "k_mv1_zip_bf16";
+                            const uint32_t zgx = use_sk_z ? n : ((n + 3u) / 4u);
+                            return launch_args_static(runtime, zk, zgx, 1, 1, 128, 1, 1, zargs);
+                        }
+                    }
                     ArgBuf fargs;
                     fargs.ptr(a->data); fargs.ptr(b->data); fargs.ptr(node->data); fargs.ptr(nullptr);
                     fargs.u32(n); fargs.u32(k);
@@ -5622,6 +6002,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
         uint64_t scratch_va = 0;
         uint64_t moe_va = 0;
         uint64_t pack_va[KfdRegistry::kPackSlots] = {};
+        uint64_t zip_epoch = 0;
         uint64_t karg_gen = 0;
         uint32_t stat_bars = 0;
         uint32_t stat_fbars = 0;
@@ -5640,6 +6021,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
         for (int s = 0; s < KfdRegistry::kPackSlots; ++s) {
             if (cg.pack_va[s] != ctx->registry->pack_slots[s].buf.va) return false;
         }
+        if (cg.zip_epoch != ctx->registry->zip_epoch) return false;
         const MetaSnap* ms = cg.meta.data();
         const ComputeSnap* cs = cg.comp.data();
         const SrcSnap* ss = cg.srcs.data();
@@ -5850,6 +6232,59 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
         if (prev_r >= 0) next_real_arr[prev_r] = -1;
     }
 
+    // Build exact written byte-ranges for safe read-only weight detection (works even in single-buffer graphs!)
+    static thread_local std::vector<MemRange> graph_written_ranges;
+    graph_written_ranges.clear();
+    auto is_tensor_written = [&](const ggml_tensor* a) -> bool {
+        if (!a || !a->data) return true;
+        if (a->op != GGML_OP_NONE) return true;
+        const MemRange ar = tensor_range(a);
+        if (ar.lo >= ar.hi) return true;
+        for (const auto& wr : graph_written_ranges) {
+            if (ar.lo < wr.hi && wr.lo < ar.hi) return true;
+        }
+        return false;
+    };
+    if (!kfd_zip_disabled()) {
+        graph_written_ranges.reserve(real_nodes.size());
+        for (int idx_r : real_nodes) {
+            const ggml_tensor* t = cgraph->nodes[idx_r];
+            if (!t) continue;
+            const MemRange wr = tensor_range(t);
+            if (wr.lo < wr.hi) graph_written_ranges.push_back(wr);
+            if (t->op == GGML_OP_SET_ROWS && t->src[2]) {
+                const MemRange wr2 = tensor_range(t->src[2]);
+                if (wr2.lo < wr2.hi) graph_written_ranges.push_back(wr2);
+            } else if (t->op == GGML_OP_SET || t->op == GGML_OP_ACC ||
+                       t->op == GGML_OP_OPT_STEP_ADAMW || t->op == GGML_OP_OPT_STEP_SGD) {
+                for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                    if (t->src[s]) {
+                        const MemRange wr2 = tensor_range(t->src[s]);
+                        if (wr2.lo < wr2.hi) graph_written_ranges.push_back(wr2);
+                    }
+                }
+            }
+        }
+        bool zip_created = false;
+        for (int idx_r : real_nodes) {
+            const ggml_tensor* t = cgraph->nodes[idx_r];
+            if (!t || t->op != GGML_OP_MUL_MAT) continue;
+            const ggml_tensor* a = t->src[0];
+            const ggml_tensor* b = t->src[1];
+            if (!a || !b || t->src[2] || t->src[3]) continue;
+            if (a->type != GGML_TYPE_BF16 || b->type != GGML_TYPE_F32 || t->type != GGML_TYPE_F32) continue;
+            if (b->ne[1] != 1 || a->ne[2] != 1 || a->ne[3] != 1 || b->ne[2] != 1 || b->ne[3] != 1) continue;
+            if (is_tensor_written(a)) continue;
+            ctx->registry->ensure_zip_bf16(a, zip_created);
+        }
+        if (zip_created) {
+#if defined(__x86_64__) && defined(__AVX2__)
+            _mm_sfence();
+#endif
+            runtime.mark_host_written();
+        }
+    }
+
     auto get_use_cnt = [&](const ggml_tensor* prod) -> uint32_t {
         if (!prod || use_mask == 0u) return 0u;
         uint32_t h = static_cast<uint32_t>((reinterpret_cast<uintptr_t>(prod) >> 5) * 2654435761u) & use_mask;
@@ -5981,6 +6416,25 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             default: break;
         }
         if (!mv_sfx || !mv_ok) return false;
+        if (a->type == GGML_TYPE_BF16 && !kfd_zip_disabled() && !is_tensor_written(a)) {
+            if (const auto* ze = ctx->registry->find_zip(a)) {
+                ArgBuf zargs;
+                zargs.ptr(ze->ptr); zargs.ptr(b->data); zargs.ptr(add_node->data); zargs.ptr(other->data);
+                zargs.u32(n); zargs.u32(k);
+                zargs.u64(ze->row_stride); zargs.u64(ze->esc_off_byte); zargs.u64(ze->esc_dat_byte);
+                zargs.u64(add_node->nb[0]);
+                if (k == 256u && n >= 4096u) {
+                    return launch_args(runtime, "k_mv8_zip_bf16", (n + 15u) / 16u, 1, 1, 128, 1, 1, zargs);
+                }
+                if (k == 512u && n >= 1024u) {
+                    return launch_args(runtime, "k_mv_sk2_zip_bf16", (n + 1u) / 2u, 1, 1, 128, 1, 1, zargs);
+                }
+                const bool use_sk_z = (k >= 1024u) && (n <= 16384u || k >= 8192u);
+                const char* zk = use_sk_z ? "k_mv_sk_zip_bf16" : "k_mv1_zip_bf16";
+                const uint32_t zgx = use_sk_z ? n : ((n + 3u) / 4u);
+                return launch_args_static(runtime, zk, zgx, 1, 1, 128, 1, 1, zargs);
+            }
+        }
         ArgBuf fargs;
         fargs.ptr(a->data); fargs.ptr(b->data); fargs.ptr(add_node->data); fargs.ptr(other->data);
         fargs.u32(n); fargs.u32(k);
@@ -7358,17 +7812,35 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             const uint32_t n = static_cast<uint32_t>(sw_ag->ne[1]);
             const uint32_t k = static_cast<uint32_t>(sw_ag->ne[0]);
             const bool use_sw_sk = (k >= 1024u) && (n <= 4096u);
-            const char* ksfx = (sw_ag->type == GGML_TYPE_BF16) ? "bf16" :
-                               (sw_ag->type == GGML_TYPE_F16  ? "f16"  :
-                               (sw_ag->type == GGML_TYPE_Q8_0 ? "q8_0" : "q4_k"));
-            const bool nt8 = kfd_use_nt_for(static_cast<size_t>(n) * (sw_ag->nb[1] + sw_au->nb[1])) &&
-                             (use_sw_sk ? (sw_ag->type != GGML_TYPE_Q4_K) : (sw_ag->type == GGML_TYPE_F16));
-            char kname[40];
-            std::snprintf(kname, sizeof(kname), use_sw_sk ? (nt8 ? "k_mv_sk_swiglu_%s_nt" : "k_mv_sk_swiglu_%s") : (nt8 ? "k_mv_swiglu_%s_nt" : "k_mv_swiglu_%s"), ksfx);
-            ArgBuf args;
-            args.ptr(sw_ag->data); args.ptr(sw_au->data); args.ptr(node->src[1]->data); args.ptr(fuse_out->data);
-            args.u32(n); args.u32(k); args.u64(sw_ag->nb[1]); args.u64(sw_au->nb[1]); args.u64(fuse_out->nb[0]);
-            fused_ok = launch_args(runtime, kname, use_sw_sk ? n : ((n + 3u) / 4u), 1, 1, 128, 1, 1, args);
+            const KfdRegistry::ZipEntry* zg = nullptr;
+            const KfdRegistry::ZipEntry* zu = nullptr;
+            if (sw_ag->type == GGML_TYPE_BF16 && !kfd_zip_disabled() &&
+                !is_tensor_written(sw_ag) && !is_tensor_written(sw_au)) {
+                zg = ctx->registry->find_zip(sw_ag);
+                zu = ctx->registry->find_zip(sw_au);
+            }
+            if (zg && zu) {
+                ArgBuf zargs;
+                zargs.ptr(zg->ptr); zargs.ptr(zu->ptr); zargs.ptr(node->src[1]->data); zargs.ptr(fuse_out->data);
+                zargs.u32(n); zargs.u32(k); zargs.u64(zg->row_stride);
+                zargs.u64(zg->esc_off_byte); zargs.u64(zg->esc_dat_byte);
+                zargs.u64(zu->esc_off_byte); zargs.u64(zu->esc_dat_byte);
+                zargs.u64(fuse_out->nb[0]);
+                const char* zk = use_sw_sk ? "k_mv_sk_swiglu_zip_bf16" : "k_mv_swiglu_zip_bf16";
+                fused_ok = launch_args_static(runtime, zk, use_sw_sk ? n : ((n + 3u) / 4u), 1, 1, 128, 1, 1, zargs);
+            } else {
+                const char* ksfx = (sw_ag->type == GGML_TYPE_BF16) ? "bf16" :
+                                   (sw_ag->type == GGML_TYPE_F16  ? "f16"  :
+                                   (sw_ag->type == GGML_TYPE_Q8_0 ? "q8_0" : "q4_k"));
+                const bool nt8 = kfd_use_nt_for(static_cast<size_t>(n) * (sw_ag->nb[1] + sw_au->nb[1])) &&
+                                 (use_sw_sk ? (sw_ag->type != GGML_TYPE_Q4_K) : (sw_ag->type == GGML_TYPE_F16));
+                char kname[40];
+                std::snprintf(kname, sizeof(kname), use_sw_sk ? (nt8 ? "k_mv_sk_swiglu_%s_nt" : "k_mv_sk_swiglu_%s") : (nt8 ? "k_mv_swiglu_%s_nt" : "k_mv_swiglu_%s"), ksfx);
+                ArgBuf args;
+                args.ptr(sw_ag->data); args.ptr(sw_au->data); args.ptr(node->src[1]->data); args.ptr(fuse_out->data);
+                args.u32(n); args.u32(k); args.u64(sw_ag->nb[1]); args.u64(sw_au->nb[1]); args.u64(fuse_out->nb[0]);
+                fused_ok = launch_args(runtime, kname, use_sw_sk ? n : ((n + 3u) / 4u), 1, 1, 128, 1, 1, args);
+            }
         } else if (fuse_kind == 9) {
             const ggml_tensor* b = node->src[1];
             const ggml_tensor* ids = node->src[2];
@@ -7488,12 +7960,25 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
         } else if (fuse_kind == 17) {
             const uint32_t n_embd = static_cast<uint32_t>(fuse_out->ne[0]);
             const uint32_t k_in = static_cast<uint32_t>(node->src[0]->ne[0]);
-            ArgBuf fa;
-            fa.ptr(node->src[0]->data); fa.ptr(node->src[1]->data); fa.ptr(extra_srcs[0]->data); fa.ptr(fuse_out->data);
-            fa.u32(n_embd); fa.u32(k_in); fa.f32(op_f32(fuse_out, 0));
-            fa.u64(node->src[0]->nb[1]); fa.u64(extra_srcs[0]->nb[1]);
-            const bool nt17 = (node->src[0]->type != GGML_TYPE_Q8_0) && kfd_use_nt_for(static_cast<size_t>(n_embd) * 4u * node->src[0]->nb[1]);
-            fused_ok = launch_args(runtime, node->src[0]->type == GGML_TYPE_Q8_0 ? "k_mv_hc_pre_q8_0" : (nt17 ? "k_mv_hc_pre_bf16_nt" : "k_mv_hc_pre_bf16"), grid_for(n_embd, 4), 1, 1, 128, 1, 1, fa);
+            const KfdRegistry::ZipEntry* ze = nullptr;
+            if (node->src[0]->type == GGML_TYPE_BF16 && !kfd_zip_disabled() && !is_tensor_written(node->src[0])) {
+                ze = ctx->registry->find_zip(node->src[0]);
+            }
+            if (ze) {
+                ArgBuf fa;
+                fa.ptr(ze->ptr); fa.ptr(node->src[1]->data); fa.ptr(extra_srcs[0]->data); fa.ptr(fuse_out->data);
+                fa.u32(n_embd); fa.u32(k_in); fa.f32(op_f32(fuse_out, 0));
+                fa.u64(ze->row_stride); fa.u64(ze->esc_off_byte); fa.u64(ze->esc_dat_byte);
+                fa.u64(extra_srcs[0]->nb[1]);
+                fused_ok = launch_args_static(runtime, "k_mv_hc_pre_zip_bf16", grid_for(n_embd, 4), 1, 1, 128, 1, 1, fa);
+            } else {
+                ArgBuf fa;
+                fa.ptr(node->src[0]->data); fa.ptr(node->src[1]->data); fa.ptr(extra_srcs[0]->data); fa.ptr(fuse_out->data);
+                fa.u32(n_embd); fa.u32(k_in); fa.f32(op_f32(fuse_out, 0));
+                fa.u64(node->src[0]->nb[1]); fa.u64(extra_srcs[0]->nb[1]);
+                const bool nt17 = (node->src[0]->type != GGML_TYPE_Q8_0) && kfd_use_nt_for(static_cast<size_t>(n_embd) * 4u * node->src[0]->nb[1]);
+                fused_ok = launch_args(runtime, node->src[0]->type == GGML_TYPE_Q8_0 ? "k_mv_hc_pre_q8_0" : (nt17 ? "k_mv_hc_pre_bf16_nt" : "k_mv_hc_pre_bf16"), grid_for(n_embd, 4), 1, 1, 128, 1, 1, fa);
+            }
         } else if (fuse_kind == 22) {
             const uint32_t n_embd = static_cast<uint32_t>(fuse_out2->ne[0]);
             const uint32_t hc = static_cast<uint32_t>(fuse_out2->ne[1]);
@@ -7840,7 +8325,8 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             while (ri + 1 < real_nodes.size() && real_nodes[ri + 1] <= fuse_end_idx) ++ri;
         } else {
             if (kfd_timing && static_cast<int>(node->op) < 128) ++stat_op[static_cast<int>(node->op)];
-            if (!dispatch_op(runtime, ctx->registry, node)) {
+            const bool src0_ro = (node->op == GGML_OP_MUL_MAT && node->src[0] && !is_tensor_written(node->src[0]));
+            if (!dispatch_op(runtime, ctx->registry, node, src0_ro)) {
             if (do_capture) runtime.abort_capture();
             std::fprintf(stderr, "ggml-kfd: launch failed for op %d (%s): %s\n",
                          static_cast<int>(node->op), ggml_op_name(node->op),
@@ -7859,6 +8345,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 }
                 auto& mc = ctx->registry->moe_cache;
                 if (mc.valid && (ranges_overlap(wr, {mc.ids_lo, mc.ids_hi}) || ranges_overlap(wr, {mc.b_lo, mc.b_hi}))) mc.valid = false;
+                if (wr.lo < wr.hi) ctx->registry->invalidate_zip_range(wr.lo, wr.hi);
             }
             for (uint32_t r_ = 0; r_ < n_op_reads; ++r_) {
                 dirty_reads.push_back(op_reads[r_]);
@@ -7873,6 +8360,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 }
                 auto& mc = ctx->registry->moe_cache;
                 if (mc.valid && (ranges_overlap(wr, {mc.ids_lo, mc.ids_hi}) || ranges_overlap(wr, {mc.b_lo, mc.b_hi}))) mc.valid = false;
+                if (wr.lo < wr.hi) ctx->registry->invalidate_zip_range(wr.lo, wr.hi);
             }
             if (node->op == GGML_OP_SET_ROWS && node->src[2]) {
                 const MemRange wr2 = tensor_range(node->src[2]);
@@ -7907,6 +8395,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             cg.scratch_va = ctx->registry->scratch.va;
             cg.moe_va = ctx->registry->moe_buf.va;
             for (int s = 0; s < KfdRegistry::kPackSlots; ++s) cg.pack_va[s] = ctx->registry->pack_slots[s].buf.va;
+            cg.zip_epoch = ctx->registry->zip_epoch;
             cg.karg_gen = kg_tmp;
             cg.stat_bars = stat_barriers;
             cg.stat_fbars = stat_flush_barriers;
