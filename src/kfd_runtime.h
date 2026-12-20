@@ -44,6 +44,7 @@ public:
                 uint32_t bx, uint32_t by, uint32_t bz,
                 const std::vector<uint8_t>& args);
     bool barrier();
+    bool barrier_flush_only();
     void flush();
     void record_timestamp(uint64_t gpu_va);
     bool finish();
@@ -51,6 +52,15 @@ public:
     // Call after the host writes to mapped GPU memory so the next stream
     // invalidates GPU read caches before consuming the new contents.
     bool mark_host_written();
+
+    // PM4 ring-image graph capture & replay (zero-overhead repeated decode graphs).
+    bool begin_capture();
+    bool end_capture(std::vector<uint32_t>& out_pm4, std::vector<uint8_t>& out_karg, uint64_t& out_karg_gen);
+    void abort_capture();
+    bool replay(const std::vector<uint32_t>& pm4_words,
+                const std::vector<uint8_t>& karg_backup,
+                uint64_t expected_karg_gen,
+                uint64_t& out_karg_gen);
 
     const std::string& last_error() const { return last_error_; }
 

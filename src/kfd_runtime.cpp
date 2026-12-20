@@ -204,6 +204,11 @@ struct KfdRuntime::Impl {
     size_t koff = 0;
     bool stream_is_open = false;
     bool code_dirty = false;
+    bool capturing = false;
+    bool capture_overflow = false;
+    uint64_t karg_gen = 0;
+    uint64_t next_karg_gen = 1;
+    std::vector<uint32_t> capture_words;
     QueueState state;
     std::deque<std::string> kernel_names;
     std::unordered_map<std::string_view, KfdKernelInfo> kernels;
@@ -493,10 +498,15 @@ struct KfdRuntime::Impl {
         }
 
         const size_t index = put & mask;
-        for (size_t i = 0; i < count; ++i) {
-            ring[(index + i) & mask] = words[i];
+        const size_t first = std::min(count, capacity - index);
+        std::memcpy(ring + index, words, first * sizeof(uint32_t));
+        if (first < count) {
+            std::memcpy(ring, words + first, (count - first) * sizeof(uint32_t));
         }
         put += count;
+        if (capturing && !capture_overflow) {
+            capture_words.insert(capture_words.end(), words, words + count);
+        }
     }
 
     void emit(std::initializer_list<uint32_t> words) {
@@ -527,6 +537,14 @@ struct KfdRuntime::Impl {
               EV_CS_PARTIAL_FLUSH | (EV_INDEX_PARTIAL_FLUSH << 8),
               pkt3(PKT3_ACQUIRE_MEM, 6), 0, 0xffffffff, 0xffffff,
               0, 0, 0, AM_BARRIER_INV});
+        return error.empty();
+    }
+
+    bool barrier_flush_only() {
+        error.clear();
+        open_stream();
+        emit({pkt3(PKT3_EVENT_WRITE, 0),
+              EV_CS_PARTIAL_FLUSH | (EV_INDEX_PARTIAL_FLUSH << 8)});
         return error.empty();
     }
 
@@ -709,6 +727,7 @@ struct KfdRuntime::Impl {
         }
 
         code_dirty = true;
+        karg_gen = 0;
         return true;
     }
 
@@ -728,11 +747,15 @@ struct KfdRuntime::Impl {
         const size_t kernel_args_size = std::max<size_t>(kernel.kernarg_size, args_size);
         const size_t allocation_size = rup(rup(kernel_args_size, 64) + (dispatch_ptr ? 64 : 0), 128);
         if (koff + allocation_size > karg_size) {
+            if (capturing) capture_overflow = true;
             if (!wait(submit())) {
                 return false;
             }
             koff = 0;
             open_stream();
+        }
+        if (!capturing) {
+            karg_gen = 0; // non-captured launch mutated karg_va
         }
 
         const uint64_t kernel_args = karg_va + koff;
@@ -1012,6 +1035,19 @@ bool KfdRuntime::barrier() {
     return result;
 }
 
+bool KfdRuntime::barrier_flush_only() {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (!impl_) {
+        last_error_ = "KFD runtime is not initialized";
+        return false;
+    }
+    const bool result = impl_->barrier_flush_only();
+    if (!result) {
+        last_error_ = impl_->error;
+    }
+    return result;
+}
+
 void KfdRuntime::flush() {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (impl_ && impl_->committed != impl_->put) {
@@ -1058,5 +1094,89 @@ bool KfdRuntime::mark_host_written() {
     }
     // Force open_stream() to emit ACQUIRE_MEM/AM_READ_INV before the next launch.
     impl_->stream_is_open = false;
+    return true;
+}
+
+
+bool KfdRuntime::begin_capture() {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (!impl_) return false;
+    if (impl_->put != impl_->fence_put || impl_->stream_is_open || impl_->koff != 0 || impl_->code_dirty) {
+        return false;
+    }
+    impl_->capturing = true;
+    impl_->capture_overflow = false;
+    impl_->capture_words.clear();
+    impl_->capture_words.reserve(16384);
+    return true;
+}
+
+bool KfdRuntime::end_capture(std::vector<uint32_t>& out_pm4,
+                             std::vector<uint8_t>& out_karg,
+                             uint64_t& out_karg_gen) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (!impl_ || !impl_->capturing) return false;
+    impl_->capturing = false;
+    const size_t max_ring_words = (RING_BYTES / sizeof(uint32_t)) - 128u;
+    if (impl_->capture_overflow || impl_->capture_words.empty() ||
+        impl_->capture_words.size() > max_ring_words || impl_->koff > impl_->karg_size) {
+        impl_->capture_words.clear();
+        return false;
+    }
+    out_pm4 = std::move(impl_->capture_words);
+    out_karg.resize(impl_->koff);
+    if (impl_->koff > 0) {
+        std::memcpy(out_karg.data(), reinterpret_cast<const void*>(impl_->karg_va), impl_->koff);
+    }
+    impl_->karg_gen = ++impl_->next_karg_gen;
+    out_karg_gen = impl_->karg_gen;
+    return true;
+}
+
+void KfdRuntime::abort_capture() {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (!impl_) return;
+    impl_->capturing = false;
+    impl_->capture_overflow = false;
+    impl_->capture_words.clear();
+    impl_->karg_gen = 0;
+}
+
+bool KfdRuntime::replay(const std::vector<uint32_t>& pm4_words,
+                        const std::vector<uint8_t>& karg_backup,
+                        uint64_t expected_karg_gen,
+                        uint64_t& out_karg_gen) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (!impl_) {
+        last_error_ = "KFD runtime is not initialized";
+        return false;
+    }
+    if (impl_->code_dirty || pm4_words.empty() || karg_backup.size() > impl_->karg_size) {
+        return false;
+    }
+    if (impl_->put != impl_->fence_put) {
+        if (!impl_->wait(impl_->submit())) {
+            last_error_ = impl_->error;
+            return false;
+        }
+    }
+    if (impl_->karg_gen != expected_karg_gen || impl_->koff != 0) {
+        if (!karg_backup.empty()) {
+            std::memcpy(reinterpret_cast<void*>(impl_->karg_va), karg_backup.data(), karg_backup.size());
+        }
+        impl_->karg_gen = ++impl_->next_karg_gen;
+    }
+    out_karg_gen = impl_->karg_gen;
+    impl_->koff = karg_backup.size();
+    impl_->stream_is_open = true;
+    impl_->state.valid = false;
+    impl_->error.clear();
+
+    // Single-shot packet-boundary-safe WC memcpy of entire cached PM4 stream (fits in 1 MiB ring).
+    impl_->emit_raw(pm4_words.data(), pm4_words.size());
+    if (!impl_->error.empty()) {
+        last_error_ = impl_->error;
+        return false;
+    }
     return true;
 }
