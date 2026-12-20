@@ -86,6 +86,19 @@ struct KfdRegistry {
     KfdAllocation scratch{};
     size_t scratch_bytes = 0;
     std::vector<KfdAllocation> retired_scratch;
+    KfdAllocation zipf_buf{};
+    static constexpr size_t kZipfMaxLayers = 128;
+    static constexpr size_t kZipfStrideBytes = 1280; // u64 mask[4] + u32 ctr + u32 pad[7] + u32 cnt[256]
+    void* ensure_zipf_slot(size_t layer_idx) {
+        if (layer_idx >= kZipfMaxLayers) return nullptr;
+        if (!zipf_buf.va) {
+            zipf_buf = runtime.alloc(kZipfMaxLayers * kZipfStrideBytes);
+            if (!zipf_buf.va) return nullptr;
+            std::memset(runtime.address(zipf_buf), 0, zipf_buf.size);
+            runtime.mark_host_written();
+        }
+        return static_cast<uint8_t*>(runtime.address(zipf_buf)) + layer_idx * kZipfStrideBytes;
+    }
 
     bool ensure_ready();
     void* ensure_scratch(size_t bytes) {
@@ -1044,12 +1057,45 @@ bool kfd_profile_enabled() { static bool on = std::getenv("GGML_KFD_PROFILE") !=
 
 static thread_local bool g_nt_graph_large = false;
 static thread_local bool g_nt_gdn_large = false;
+static thread_local std::vector<const void*> g_mall_pinned_ptrs;
+static thread_local uint32_t g_zipf_hot_k = 0;
+
 static inline bool kfd_nt_enabled() {
     static const bool enabled = (std::getenv("GGML_KFD_NO_NT") == nullptr);
     return enabled;
 }
-static inline bool kfd_use_nt_for(size_t wbytes) {
-    return kfd_nt_enabled() && g_nt_graph_large && wbytes >= (256ULL << 10);
+static inline bool kfd_mall_pin_enabled() {
+    static const bool enabled = (std::getenv("GGML_KFD_NO_MALL_PIN") == nullptr);
+    return enabled;
+}
+static inline size_t kfd_mall_budget_cap() {
+    static const size_t cap = []() -> size_t {
+        if (const char* e = std::getenv("GGML_KFD_MALL_BUDGET_MB")) {
+            long mb = std::strtol(e, nullptr, 10);
+            if (mb >= 0 && mb <= 32) return static_cast<size_t>(mb) << 20;
+        }
+        return 26ULL << 20; // Empirically verified on 32 MiB Strix Halo MALL
+    }();
+    return cap;
+}
+static inline uint32_t kfd_zipf_hot_k_override() {
+    static const int32_t v = []() -> int32_t {
+        if (const char* e = std::getenv("GGML_KFD_ZIPF_HOT_K")) {
+            long k = std::strtol(e, nullptr, 10);
+            if (k >= 0 && k <= 64) return static_cast<int32_t>(k);
+        }
+        return -1;
+    }();
+    return (v >= 0) ? static_cast<uint32_t>(v) : UINT32_MAX;
+}
+static inline bool kfd_is_mall_pinned(const void* wptr) {
+    return wptr && !g_mall_pinned_ptrs.empty() &&
+           std::binary_search(g_mall_pinned_ptrs.begin(), g_mall_pinned_ptrs.end(), wptr);
+}
+static inline bool kfd_use_nt_for(size_t wbytes, const void* wptr = nullptr) {
+    if (!kfd_nt_enabled() || !g_nt_graph_large || wbytes < (256ULL << 10)) return false;
+    if (kfd_is_mall_pinned(wptr)) return false;
+    return true;
 }
 
 static const char* mv_kernel_name(ggml_type t, bool use_sk, bool use_2l, bool use_nt = false) {
@@ -2894,7 +2940,7 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                     if (a->type == GGML_TYPE_BF16 && k == 256u && n >= 4096u) {
                         return launch_args(runtime, "k_mv8_bf16", (n + 15u) / 16u, 1, 1, 128, 1, 1, fargs);
                     }
-                    const bool use_nt = kfd_use_nt_for(static_cast<size_t>(n) * a->nb[1]);
+                    const bool use_nt = kfd_use_nt_for(static_cast<size_t>(n) * a->nb[1], a->data);
                     if (a->type == GGML_TYPE_BF16 && k == 512u && n >= 1024u && aligned16(a->data) && (a->nb[1] & 15u) == 0 && aligned16(b->data)) {
                         return launch_args(runtime, use_nt ? "k_mv_sk2_bf16_nt" : "k_mv_sk2_bf16", (n + 1u) / 2u, 1, 1, 128, 1, 1, fargs);
                     }
@@ -6204,24 +6250,86 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
     }
     {
         size_t decode_wbytes = 0;
+        size_t small_cached_wbytes = 0;
+        size_t gdn_state_bytes = 0;
+        size_t kv_active_bytes = 0;
+        size_t moe_layer_count = 0;
+        size_t moe_one_expert_bytes = 0;
+        struct MallCand { const void* ptr; size_t bytes; };
+        static thread_local std::vector<MallCand> mall_cands;
+        mall_cands.clear();
         for (int idx_r : real_nodes) {
             const ggml_tensor* t = cgraph->nodes[idx_r];
             if (t->op == GGML_OP_MUL_MAT && t->src[0] && t->src[1] &&
                 t->src[1]->ne[1] == 1 && t->src[1]->ne[2] == 1 && t->src[1]->ne[3] == 1) {
-                decode_wbytes += static_cast<size_t>(t->src[0]->ne[1]) * t->src[0]->nb[1];
+                const size_t wb = static_cast<size_t>(t->src[0]->ne[1]) * t->src[0]->nb[1];
+                decode_wbytes += wb;
+                if (wb < (256ULL << 10)) {
+                    small_cached_wbytes += wb;
+                } else if (t->src[0]->data && t->src[0]->op == GGML_OP_NONE) {
+                    mall_cands.push_back({t->src[0]->data, wb});
+                }
             } else if (t->op == GGML_OP_MUL_MAT_ID && t->src[0] && t->src[2] && t->src[2]->ne[1] == 1) {
-                decode_wbytes += static_cast<size_t>(t->src[0]->ne[1]) * t->src[2]->ne[0] * t->src[0]->nb[1];
-            }
-        }
-        size_t gdn_state_bytes = 0;
-        for (int idx_r : real_nodes) {
-            const ggml_tensor* t = cgraph->nodes[idx_r];
-            if (t->op == GGML_OP_GATED_DELTA_NET && t->src[5]) {
+                const size_t per_exp = static_cast<size_t>(t->src[0]->ne[1]) * t->src[0]->nb[1];
+                decode_wbytes += per_exp * static_cast<size_t>(t->src[2]->ne[0]);
+                if (t->src[0]->ne[2] > 1) {
+                    moe_one_expert_bytes += per_exp;
+                    ++moe_layer_count;
+                }
+            } else if (t->op == GGML_OP_GATED_DELTA_NET && t->src[5]) {
                 gdn_state_bytes += ggml_nbytes(t->src[5]);
+            } else if (t->op == GGML_OP_FLASH_ATTN_EXT && t->src[1] && t->src[2]) {
+                const ggml_tensor* fk = t->src[1];
+                const ggml_tensor* fv = t->src[2];
+                const ggml_tensor* kv_rows = t->src[5];
+                const size_t n_cols = static_cast<size_t>(kv_rows ? kv_rows->ne[0] : fk->ne[1]);
+                kv_active_bytes += n_cols * fk->nb[1] * static_cast<size_t>(fk->ne[2] * fk->ne[3])
+                                 + n_cols * fv->nb[1] * static_cast<size_t>(fv->ne[2] * fv->ne[3]);
             }
         }
         g_nt_graph_large = (decode_wbytes > (32ULL << 20));
-        g_nt_gdn_large = (gdn_state_bytes > (24ULL << 20));
+        static const bool no_gdn_nt = std::getenv("GGML_KFD_NO_GDN_NT") != nullptr;
+        g_nt_gdn_large = !no_gdn_nt && (gdn_state_bytes > (24ULL << 20));
+        g_mall_pinned_ptrs.clear();
+        g_zipf_hot_k = 0;
+
+        if (kfd_nt_enabled() && kfd_mall_pin_enabled() && g_nt_graph_large) {
+            const size_t mall_cap = kfd_mall_budget_cap();
+            const size_t gdn_res  = g_nt_gdn_large ? 0 : gdn_state_bytes;
+            const size_t act_res  = (2ULL << 20);
+            size_t avail_mall = 0;
+            if (kv_active_bytes <= (24ULL << 20)) {
+                const size_t used_ws = gdn_res + kv_active_bytes + act_res + small_cached_wbytes;
+                if (mall_cap > used_ws) avail_mall = mall_cap - used_ws;
+            }
+            // Deduplicate candidates by weight pointer, then Tier-1 greedy knapsack by smallest 100%-hit tensors
+            std::sort(mall_cands.begin(), mall_cands.end(),
+                      [](const MallCand& a, const MallCand& b) { return a.ptr < b.ptr; });
+            mall_cands.erase(std::unique(mall_cands.begin(), mall_cands.end(),
+                      [](const MallCand& a, const MallCand& b) { return a.ptr == b.ptr; }), mall_cands.end());
+            std::sort(mall_cands.begin(), mall_cands.end(),
+                      [](const MallCand& a, const MallCand& b) {
+                          return (a.bytes != b.bytes) ? (a.bytes < b.bytes) : (a.ptr < b.ptr);
+                      });
+            size_t pinned_bytes = 0;
+            for (const auto& c : mall_cands) {
+                if (pinned_bytes + c.bytes <= avail_mall) {
+                    g_mall_pinned_ptrs.push_back(c.ptr);
+                    pinned_bytes += c.bytes;
+                }
+            }
+            std::sort(g_mall_pinned_ptrs.begin(), g_mall_pinned_ptrs.end());
+
+            // Tier-2: Zipf Hot-Expert Selective _nt if leftover MALL budget fits >= 1 hot expert per MoE layer
+            const uint32_t zipf_ov = kfd_zipf_hot_k_override();
+            if (zipf_ov != UINT32_MAX) {
+                g_zipf_hot_k = zipf_ov;
+            } else if (avail_mall > pinned_bytes && moe_one_expert_bytes > 0) {
+                const size_t rem = avail_mall - pinned_bytes;
+                const size_t kh = rem / moe_one_expert_bytes;
+                if (kh >= 1) g_zipf_hot_k = static_cast<uint32_t>(std::min<size_t>(kh, 32));
+            }
+        }
     }
     {
         int prev_r = -1;
@@ -6442,7 +6550,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
         if (a->type == GGML_TYPE_BF16 && k == 256u && n >= 4096u) {
             return launch_args(runtime, "k_mv8_bf16", (n + 15u) / 16u, 1, 1, 128, 1, 1, fargs);
         }
-        const bool use_nt = kfd_use_nt_for(static_cast<size_t>(n) * a->nb[1]);
+        const bool use_nt = kfd_use_nt_for(static_cast<size_t>(n) * a->nb[1], a->data);
         if (a->type == GGML_TYPE_BF16 && k == 512u && n >= 1024u && aligned16(a->data) && (a->nb[1] & 15u) == 0 && aligned16(b->data)) {
             return launch_args(runtime, use_nt ? "k_mv_sk2_bf16_nt" : "k_mv_sk2_bf16", (n + 1u) / 2u, 1, 1, 128, 1, 1, fargs);
         }
@@ -6459,6 +6567,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
         return launch_args_static(runtime, kname, gx, 1, 1, 128, 1, 1, fargs);
     };
 
+    uint32_t cur_moe_swiglu_idx = 0, cur_moe_down_idx = 0;
     static thread_local std::vector<MemRange> dirty_writes;
     static thread_local std::vector<MemRange> dirty_reads;
     dirty_writes.clear();
@@ -7832,8 +7941,9 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 const char* ksfx = (sw_ag->type == GGML_TYPE_BF16) ? "bf16" :
                                    (sw_ag->type == GGML_TYPE_F16  ? "f16"  :
                                    (sw_ag->type == GGML_TYPE_Q8_0 ? "q8_0" : "q4_k"));
-                const bool nt8 = kfd_use_nt_for(static_cast<size_t>(n) * (sw_ag->nb[1] + sw_au->nb[1])) &&
-                                 (use_sw_sk ? (sw_ag->type != GGML_TYPE_Q4_K) : (sw_ag->type == GGML_TYPE_F16));
+                const bool nt8 = (kfd_use_nt_for(static_cast<size_t>(n) * sw_ag->nb[1], sw_ag->data) ||
+                                  kfd_use_nt_for(static_cast<size_t>(n) * sw_au->nb[1], sw_au->data)) &&
+                                 (use_sw_sk || sw_ag->type == GGML_TYPE_F16 || sw_ag->type == GGML_TYPE_Q8_0 || sw_ag->type == GGML_TYPE_Q4_K);
                 char kname[40];
                 std::snprintf(kname, sizeof(kname), use_sw_sk ? (nt8 ? "k_mv_sk_swiglu_%s_nt" : "k_mv_sk_swiglu_%s") : (nt8 ? "k_mv_swiglu_%s_nt" : "k_mv_swiglu_%s"), ksfx);
                 ArgBuf args;
@@ -7857,9 +7967,28 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             args.u64(sw_au->nb[1]); args.u64(sw_au->nb[2]);
             args.u64(b->nb[1]); args.u64(b->nb[2]);
             args.u64(fuse_out->nb[0]); args.u64(fuse_out->nb[1]); args.u64(fuse_out->nb[2]);
-            char kname9[32];
-            std::snprintf(kname9, sizeof(kname9), "k_mm_id_swiglu_%s", type_suffix(sw_ag->type));
-            fused_ok = launch_args(runtime, kname9, grid_for(tw, 4), 1, 1, 128, 1, 1, args);
+            const bool is_kquant9 = (sw_ag->type == GGML_TYPE_Q4_K || sw_ag->type == GGML_TYPE_Q5_K || sw_ag->type == GGML_TYPE_Q6_K);
+            const size_t wbytes9 = static_cast<size_t>(n) * n_slots * (sw_ag->nb[1] + sw_au->nb[1]);
+            const bool nt9 = (sw_ag->type == GGML_TYPE_Q8_0) && (n_tokens == 1u) && kfd_use_nt_for(wbytes9);
+            void* zslot9 = (is_kquant9 && (n_tokens == 1u) && g_zipf_hot_k > 0 && kfd_use_nt_for(wbytes9) && sw_ag->ne[2] <= 256)
+                           ? ctx->registry->ensure_zipf_slot(cur_moe_swiglu_idx) : nullptr;
+            ++cur_moe_swiglu_idx;
+            if (zslot9) {
+                // Zero-sync GPU Zipf hot-expert tracker (1 WG of 32 threads, <0.5 us)
+                ArgBuf za;
+                za.ptr(ids->data); za.ptr(zslot9);
+                za.u32(static_cast<uint32_t>(sw_ag->ne[2])); za.u32(n_slots); za.u32(g_zipf_hot_k);
+                za.u64(ids->nb[0]);
+                launch_args(runtime, "k_moe_zipf_update", 1, 1, 1, 32, 1, 1, za);
+                args.ptr(zslot9);
+                char kname9[40];
+                std::snprintf(kname9, sizeof(kname9), "k_mm_id_swiglu_%s_sel", type_suffix(sw_ag->type));
+                fused_ok = launch_args(runtime, kname9, grid_for(tw, 4), 1, 1, 128, 1, 1, args);
+            } else {
+                char kname9[40];
+                std::snprintf(kname9, sizeof(kname9), nt9 ? "k_mm_id_swiglu_%s_nt" : "k_mm_id_swiglu_%s", type_suffix(sw_ag->type));
+                fused_ok = launch_args(runtime, kname9, grid_for(tw, 4), 1, 1, 128, 1, 1, args);
+            }
         } else if (fuse_kind == 11) {
             const ggml_tensor* q = node->src[0];
             const ggml_tensor* k = node->src[1];
@@ -7939,11 +8068,25 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             fa.ptr(fuse_out->data); fa.ptr(ids->data);
             fa.u32(n); fa.u32(k); fa.u32(ns); fa.u32(static_cast<uint32_t>(b->ne[1]));
             fa.u64(ids->nb[0]); fa.u64(as->nb[1]); fa.u64(as->nb[2]); fa.u64(b->nb[1]); fa.u64(fuse_out->nb[0]);
-            const bool nt15 = (as->type == GGML_TYPE_Q8_0) && kfd_use_nt_for(static_cast<size_t>(n) * ns * as->nb[1]);
+            const bool is_kquant15 = (as->type == GGML_TYPE_Q4_K || as->type == GGML_TYPE_Q5_K || as->type == GGML_TYPE_Q6_K);
+            const bool can_nt15 = (as->type == GGML_TYPE_Q8_0) || (as->type == GGML_TYPE_Q6_K && k == 512u && n >= 256u);
+            const bool nt15 = can_nt15 && kfd_use_nt_for(static_cast<size_t>(n) * ns * as->nb[1]);
+            void* zslot15 = (is_kquant15 && g_zipf_hot_k > 0 && kfd_use_nt_for(static_cast<size_t>(n) * ns * as->nb[1]) && as->ne[2] <= 256)
+                            ? ctx->registry->ensure_zipf_slot(cur_moe_down_idx) : nullptr;
+            ++cur_moe_down_idx;
             if (as->type == GGML_TYPE_Q8_0 && k == 512u && n >= 256u) {
                 fused_ok = launch_args(runtime, nt15 ? "k_mm_id_down_wsum_r2_q8_0_nt" : "k_mm_id_down_wsum_r2_q8_0", grid_for(n, 16), 1, 1, 256, 1, 1, fa);
+            } else if (is_kquant15 && k == 512u && n >= 256u) {
+                char kname15[48];
+                if (zslot15) {
+                    fa.ptr(zslot15);
+                    std::snprintf(kname15, sizeof(kname15), "k_mm_id_down_wsum_r2_%s_sel", type_suffix(as->type));
+                } else {
+                    std::snprintf(kname15, sizeof(kname15), nt15 ? "k_mm_id_down_wsum_r2_%s_nt" : "k_mm_id_down_wsum_r2_%s", type_suffix(as->type));
+                }
+                fused_ok = launch_args(runtime, kname15, grid_for(n, 16), 1, 1, 256, 1, 1, fa);
             } else {
-                char kname15[40];
+                char kname15[48];
                 std::snprintf(kname15, sizeof(kname15), nt15 ? "k_mm_id_down_wsum_%s_nt" : "k_mm_id_down_wsum_%s", type_suffix(as->type));
                 fused_ok = launch_args(runtime, kname15, grid_for(n, 4), 1, 1, 128, 1, 1, fa);
             }
@@ -7957,6 +8100,16 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             fa.f32(op_f32(node, 0)); fa.f32(fuse_f0); fa.f32(fuse_f1);
             fa.u64(node->src[0]->nb[1]); fa.u64(fuse_out2->nb[1]); fa.u64(fuse_out->nb[1]);
             fused_ok = launch_args(runtime, "k_moe_router_topk_f32", n_rows, 1, 1, 32, 1, 1, fa);
+            if (static const char* zfp = std::getenv("GGML_KFD_ZIPF_DUMP"); zfp && fused_ok && n_rows == 1u) {
+                runtime.finish();
+                static FILE* zf = std::fopen(zfp, "w");
+                if (zf) {
+                    const int32_t* ip = static_cast<const int32_t*>(fuse_out2->data);
+                    std::fprintf(zf, "%p", (const void*)node->src[0]->data);
+                    for (uint32_t kk = 0; kk < k_top; ++kk) std::fprintf(zf, " %d", ip[kk]);
+                    std::fprintf(zf, "\n");
+                }
+            }
         } else if (fuse_kind == 17) {
             const uint32_t n_embd = static_cast<uint32_t>(fuse_out->ne[0]);
             const uint32_t k_in = static_cast<uint32_t>(node->src[0]->ne[0]);
@@ -7976,8 +8129,8 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 fa.ptr(node->src[0]->data); fa.ptr(node->src[1]->data); fa.ptr(extra_srcs[0]->data); fa.ptr(fuse_out->data);
                 fa.u32(n_embd); fa.u32(k_in); fa.f32(op_f32(fuse_out, 0));
                 fa.u64(node->src[0]->nb[1]); fa.u64(extra_srcs[0]->nb[1]);
-                const bool nt17 = (node->src[0]->type != GGML_TYPE_Q8_0) && kfd_use_nt_for(static_cast<size_t>(n_embd) * 4u * node->src[0]->nb[1]);
-                fused_ok = launch_args(runtime, node->src[0]->type == GGML_TYPE_Q8_0 ? "k_mv_hc_pre_q8_0" : (nt17 ? "k_mv_hc_pre_bf16_nt" : "k_mv_hc_pre_bf16"), grid_for(n_embd, 4), 1, 1, 128, 1, 1, fa);
+                const bool nt17 = kfd_use_nt_for(static_cast<size_t>(n_embd) * 4u * node->src[0]->nb[1], node->src[0]->data);
+                fused_ok = launch_args(runtime, node->src[0]->type == GGML_TYPE_Q8_0 ? (nt17 ? "k_mv_hc_pre_q8_0_nt" : "k_mv_hc_pre_q8_0") : (nt17 ? "k_mv_hc_pre_bf16_nt" : "k_mv_hc_pre_bf16"), grid_for(n_embd, 4), 1, 1, 128, 1, 1, fa);
             }
         } else if (fuse_kind == 22) {
             const uint32_t n_embd = static_cast<uint32_t>(fuse_out2->ne[0]);
@@ -8060,7 +8213,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             fa.ptr(fuse_out2->data); fa.ptr(fuse_out->data);
             fa.u32(n_); fa.u32(k_); fa.u32(sn_); fa.f32(fuse_f0); fa.f32(fuse_f1);
             fa.u64(node->src[0]->nb[1]);
-            const bool nt21 = kfd_use_nt_for(static_cast<size_t>(n_) * node->src[0]->nb[1]);
+            const bool nt21 = kfd_use_nt_for(static_cast<size_t>(n_) * node->src[0]->nb[1], node->src[0]->data);
             fused_ok = launch_args(runtime, nt21 ? "k_mv_sk8_hc_down_q8_0_nt" : "k_mv_sk8_hc_down_q8_0", n_, 1, 1, 128, 1, 1, fa);
         } else if (fuse_kind == 25) {
             const uint32_t n_ = static_cast<uint32_t>(node->src[0]->ne[1]);
