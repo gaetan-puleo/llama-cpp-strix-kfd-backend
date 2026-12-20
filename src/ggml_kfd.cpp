@@ -7372,18 +7372,25 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             } else if (fuse_kind == 0 && node->op == GGML_OP_MUL_MAT_ID && next_node->op == GGML_OP_MUL &&
                        next_node->src[0] == node && next_node->src[1] &&
                        node->src[0] && node->src[1] && node->src[2] && !node->src[3] && !node->src[4] &&
-                       node->src[0]->type == GGML_TYPE_Q8_0 &&
+                       ((node->src[0]->type == GGML_TYPE_Q8_0 &&
+                         (static_cast<uint32_t>(node->src[0]->ne[0]) & 31u) == 0 &&
+                         ((reinterpret_cast<uintptr_t>(node->src[0]->data) | node->src[0]->nb[1] | node->src[0]->nb[2]) & 1u) == 0) ||
+                        ((node->src[0]->type == GGML_TYPE_Q4_K || node->src[0]->type == GGML_TYPE_Q5_K || node->src[0]->type == GGML_TYPE_Q6_K) &&
+                         (static_cast<uint32_t>(node->src[0]->ne[0]) & 255u) == 0 &&
+                         ((reinterpret_cast<uintptr_t>(node->src[0]->data) | node->src[0]->nb[1] | node->src[0]->nb[2]) & 1u) == 0) ||
+                        (node->src[0]->type == GGML_TYPE_BF16 &&
+                         (static_cast<uint32_t>(node->src[0]->ne[0]) & 31u) == 0 &&
+                         ((reinterpret_cast<uintptr_t>(node->src[0]->data) | node->src[0]->nb[1] | node->src[0]->nb[2]) & 15u) == 0)) &&
                        (node->src[1]->type == GGML_TYPE_F32 || node->src[1]->type == GGML_TYPE_F16 || node->src[1]->type == GGML_TYPE_BF16) &&
                        next_node->type == GGML_TYPE_F32 && next_node->src[1]->type == GGML_TYPE_F32 &&
                        node->src[2]->ne[1] >= 8 && node->src[2]->ne[1] < 65536 &&
                        node->src[2]->ne[0] >= 2 && node->src[2]->ne[0] <= 16 &&
                        node->src[0]->ne[2] > 0 && node->src[0]->ne[2] <= 512 &&
                        node->src[0]->ne[1] >= 32 && (node->src[0]->ne[1] & 3) == 0 &&
-                       node->src[0]->ne[0] >= 32 && (static_cast<uint32_t>(node->src[0]->ne[0]) & 31u) == 0 &&
+                       node->src[0]->ne[0] >= 32 &&
                        next_node->src[1]->ne[0] == 1 && next_node->src[1]->ne[1] == node->src[2]->ne[0] &&
                        next_node->src[1]->ne[2] == node->src[2]->ne[1] && ggml_is_contiguous(next_node->src[1]) &&
                        node->src[1]->nb[0] == ggml_type_size(node->src[1]->type) &&
-                       ((reinterpret_cast<uintptr_t>(node->src[0]->data) | node->src[0]->nb[1] | node->src[0]->nb[2]) & 1u) == 0 &&
                        ggml_is_contiguous(next_node) && !(next_node->flags & GGML_TENSOR_FLAG_OUTPUT) &&
                        !no_wmma_f29) {
                 const uint32_t ns_ = static_cast<uint32_t>(node->src[2]->ne[0]);
@@ -8333,13 +8340,13 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             fa.u32(n); fa.u32(k); fa.u32(ns); fa.u32(static_cast<uint32_t>(b->ne[1]));
             fa.u64(ids->nb[0]); fa.u64(as->nb[1]); fa.u64(as->nb[2]); fa.u64(b->nb[1]); fa.u64(fuse_out->nb[0]);
             const bool is_kquant15 = (as->type == GGML_TYPE_Q4_K || as->type == GGML_TYPE_Q5_K || as->type == GGML_TYPE_Q6_K);
-            const bool can_nt15 = (as->type == GGML_TYPE_Q8_0) || (as->type == GGML_TYPE_Q6_K && k == 512u && n >= 256u);
+            const bool can_nt15 = (as->type == GGML_TYPE_Q8_0) || (is_kquant15 && k == 512u && n >= 256u);
             const bool nt15 = can_nt15 && kfd_use_nt_for(static_cast<size_t>(n) * ns * as->nb[1]);
             void* zslot15 = (is_kquant15 && g_zipf_hot_k > 0 && kfd_use_nt_for(static_cast<size_t>(n) * ns * as->nb[1]) && as->ne[2] <= 256)
                             ? ctx->registry->ensure_zipf_slot(cur_moe_down_idx) : nullptr;
             ++cur_moe_down_idx;
             if (as->type == GGML_TYPE_Q8_0 && k == 512u && n >= 256u) {
-                fused_ok = launch_args(runtime, nt15 ? "k_mm_id_down_wsum_r2_q8_0_nt" : "k_mm_id_down_wsum_r2_q8_0", grid_for(n, 16), 1, 1, 256, 1, 1, fa);
+                fused_ok = launch_args(runtime, nt15 ? "k_mm_id_down_wsum_r2_q8_0_nt" : "k_mm_id_down_wsum_r2_q8_0", grid_for(n, 4), 1, 1, 64, 1, 1, fa);
             } else if (is_kquant15 && k == 512u && n >= 256u) {
                 char kname15[48];
                 if (zslot15) {
@@ -8348,7 +8355,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 } else {
                     std::snprintf(kname15, sizeof(kname15), nt15 ? "k_mm_id_down_wsum_r2_%s_nt" : "k_mm_id_down_wsum_r2_%s", type_suffix(as->type));
                 }
-                fused_ok = launch_args(runtime, kname15, grid_for(n, 16), 1, 1, 256, 1, 1, fa);
+                fused_ok = launch_args(runtime, kname15, grid_for(n, 8), 1, 1, 128, 1, 1, fa);
             } else {
                 char kname15[48];
                 std::snprintf(kname15, sizeof(kname15), nt15 ? "k_mm_id_down_wsum_%s_nt" : "k_mm_id_down_wsum_%s", type_suffix(as->type));
@@ -8482,7 +8489,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             fa.u32(n_); fa.u32(k_); fa.u32(sn_); fa.f32(fuse_f0); fa.f32(fuse_f1);
             fa.u64(node->src[0]->nb[1]);
             const bool nt21 = kfd_use_nt_for(static_cast<size_t>(n_) * node->src[0]->nb[1], node->src[0]->data);
-            fused_ok = launch_args(runtime, nt21 ? "k_mv_sk8_hc_down_q8_0_nt" : "k_mv_sk8_hc_down_q8_0", n_, 1, 1, 128, 1, 1, fa);
+            fused_ok = launch_args(runtime, nt21 ? "k_mv_sk8_hc_down_q8_0_nt" : "k_mv_sk8_hc_down_q8_0", n_, 1, 1, 256, 1, 1, fa);
         } else if (fuse_kind == 25) {
             const uint32_t n_ = static_cast<uint32_t>(node->src[0]->ne[1]);
             const uint32_t k_ = static_cast<uint32_t>(node->src[0]->ne[0]);
@@ -8661,6 +8668,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             const uint64_t bpad_sz  = static_cast<uint64_t>(P_tot) * d_nb1;
             const uint64_t total_moe_sz = meta_sz + pairs_sz + desc_sz + bpad_sz;
             if (total_moe_sz <= (256ULL << 20)) {
+                const bool moe_bf16 = (as->type == GGML_TYPE_BF16);
                 auto& mc = ctx->registry->moe_cache;
                 const uint32_t b_ne1_u = static_cast<uint32_t>(b->ne[1]);
                 const bool ids_hit = mc.valid &&
@@ -8669,7 +8677,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                                      mc.n_tokens == n_tokens && mc.tile_bn == tile_bn &&
                                      mc.ids_nb0 == ids->nb[0] && mc.ids_nb1 == ids->nb[1] &&
                                      total_moe_sz <= ctx->registry->moe_buf_bytes;
-                const bool mhit = ids_hit && !mc.is_bf16 &&
+                const bool mhit = ids_hit && mc.is_bf16 == moe_bf16 &&
                                   mc.b_ptr == b->data &&
                                   mc.b_type == static_cast<int>(b->type) &&
                                   mc.k == k && mc.b_ne1 == b_ne1_u &&
@@ -8700,13 +8708,13 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                             bargs.u32(k); bargs.u32(k_pad); bargs.u32(b_ne1_u);
                             bargs.u32(static_cast<uint32_t>(type_code(b->type)));
                             bargs.u64(b->nb[1]); bargs.u64(b->nb[2]); bargs.u64(d_nb1);
-                            ok_p = launch_args(runtime, "k_moe_gather_b_f16_pad",
+                            ok_p = launch_args(runtime, moe_bf16 ? "k_moe_gather_b_bf16_pad" : "k_moe_gather_b_f16_pad",
                                                grid_for(k_pad / 8u, 32), grid_for(P_tot, 8), 1, 256, 1, 1, bargs);
                         }
                         if (ok_p) {
                             const uintptr_t ilo = reinterpret_cast<uintptr_t>(ids->data);
                             const uintptr_t blo = reinterpret_cast<uintptr_t>(b->data);
-                            mc = {true, false, ids->data, ilo, ilo + ggml_nbytes(ids),
+                            mc = {true, moe_bf16, ids->data, ilo, ilo + ggml_nbytes(ids),
                                   b->data, blo, blo + ggml_nbytes(b), static_cast<int>(b->type),
                                   n_experts, n_slots, n_tokens, tile_bn, k, b_ne1_u,
                                   ids->nb[0], ids->nb[1], b->nb[1], b->nb[2],
@@ -8732,7 +8740,9 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                         wargs.u64(as->nb[1]); wargs.u64(as->nb[2]); wargs.u64(d_nb1);
                         wargs.u64(probs->nb[1]); wargs.u64(probs->nb[2]);
                         wargs.u64(fuse_out->nb[0]); wargs.u64(fuse_out->nb[1]);
-                        fused_ok = launch_args(runtime, "k_wmma_moe_32_down_wsum_q8_0", m_tiles * T_max, 1, 1, 128, 1, 1, wargs);
+                        char f29_name[48];
+                        std::snprintf(f29_name, sizeof(f29_name), "k_wmma_moe_32_down_wsum_%s", type_suffix(as->type));
+                        fused_ok = launch_args(runtime, f29_name, m_tiles * T_max, 1, 1, 128, 1, 1, wargs);
                         if (fused_ok) ctx->registry->moe_buf_in_use = true;
                     }
                 }
