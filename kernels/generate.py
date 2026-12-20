@@ -6847,18 +6847,14 @@ def emit_fast_mm_kernels():
     const u32 nsteps = k >> 8;
     for (u32 s = 0u; s < nsteps; ++s) {
         u64 toff = (u64) s * 384u;
+        u32x2 sm0 = *(const u32x2 *)(p0 + toff + sm_off), sm1 = *(const u32x2 *)(p1 + toff + sm_off);
+        u32x2 sm2 = *(const u32x2 *)(p2 + toff + sm_off), sm3 = *(const u32x2 *)(p3 + toff + sm_off);
+        u32   ex0 = *(const u32   *)(p0 + toff + ex_off), ex1 = *(const u32   *)(p1 + toff + ex_off);
+        u32   ex2 = *(const u32   *)(p2 + toff + ex_off), ex3 = *(const u32   *)(p3 + toff + ex_off);
         u32 bi = (s * 32u + lane) * 2u;
         f32x4 ba = bv[bi], bb = bv[bi + 1u];
-        u32x2 sm0 = *(const u32x2 *)(p0 + toff + sm_off);
-        u32   ex0 = *(const u32   *)(p0 + toff + ex_off);
-        u32x2 sm1 = *(const u32x2 *)(p1 + toff + sm_off);
-        u32   ex1 = *(const u32   *)(p1 + toff + ex_off);
         a0 += zip_bf16_dot8_(sm0, ex0, pal_v, ba, bb);
-        u32x2 sm2 = *(const u32x2 *)(p2 + toff + sm_off);
-        u32   ex2 = *(const u32   *)(p2 + toff + ex_off);
         a1 += zip_bf16_dot8_(sm1, ex1, pal_v, ba, bb);
-        u32x2 sm3 = *(const u32x2 *)(p3 + toff + sm_off);
-        u32   ex3 = *(const u32   *)(p3 + toff + ex_off);
         a2 += zip_bf16_dot8_(sm2, ex2, pal_v, ba, bb);
         a3 += zip_bf16_dot8_(sm3, ex3, pal_v, ba, bb);
     }
