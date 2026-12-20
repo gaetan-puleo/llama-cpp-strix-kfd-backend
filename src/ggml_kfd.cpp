@@ -3402,7 +3402,7 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                                 if (k == 512u && n >= 1024u) {
                                     return launch_args(runtime, use_nt_z ? "k_mv_sk2_zip3_bf16_nt" : "k_mv_sk2_zip3_bf16", (n + 1u) / 2u, 1, 1, 128, 1, 1, zargs);
                                 }
-                                const bool use_sk_z = (k >= 1024u) && (n <= 4096u || k >= 8192u);
+                                const bool use_sk_z = (k >= 1024u) && ((n <= 16384u && n != 8192u) || k >= 8192u);
                                 const char* zk = use_sk_z
                                     ? (use_nt_z ? "k_mv_sk_zip3_bf16_nt" : "k_mv_sk_zip3_bf16")
                                     : (use_nt_z ? "k_mv1_zip3_bf16_nt" : "k_mv1_zip3_bf16");
@@ -3415,7 +3415,7 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                             if (k == 512u && n >= 1024u) {
                                 return launch_args(runtime, use_nt_z ? "k_mv_sk2_zip_bf16_nt" : "k_mv_sk2_zip_bf16", (n + 1u) / 2u, 1, 1, 128, 1, 1, zargs);
                             }
-                            const bool use_sk_z = (k >= 1024u) && (n <= 4096u || k >= 8192u);
+                            const bool use_sk_z = (k >= 1024u) && ((n <= 16384u && n != 8192u) || k >= 8192u);
                             const char* zk = use_sk_z
                                 ? (use_nt_z ? "k_mv_sk_zip_bf16_nt" : "k_mv_sk_zip_bf16")
                                 : (use_nt_z ? "k_mv1_zip_bf16_nt" : "k_mv1_zip_bf16");
@@ -7093,7 +7093,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                     if (k == 512u && n >= 1024u) {
                         return launch_args(runtime, use_nt_z ? "k_mv_sk2_zip3_bf16_nt" : "k_mv_sk2_zip3_bf16", (n + 1u) / 2u, 1, 1, 128, 1, 1, zargs);
                     }
-                    const bool use_sk_z = (k >= 1024u) && (n <= 4096u || k >= 8192u);
+                    const bool use_sk_z = (k >= 1024u) && ((n <= 16384u && n != 8192u) || k >= 8192u);
                     const char* zk = use_sk_z
                         ? (use_nt_z ? "k_mv_sk_zip3_bf16_nt" : "k_mv_sk_zip3_bf16")
                         : (use_nt_z ? "k_mv1_zip3_bf16_nt" : "k_mv1_zip3_bf16");
@@ -7106,7 +7106,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 if (k == 512u && n >= 1024u) {
                     return launch_args(runtime, use_nt_z ? "k_mv_sk2_zip_bf16_nt" : "k_mv_sk2_zip_bf16", (n + 1u) / 2u, 1, 1, 128, 1, 1, zargs);
                 }
-                const bool use_sk_z = (k >= 1024u) && (n <= 4096u || k >= 8192u);
+                const bool use_sk_z = (k >= 1024u) && ((n <= 16384u && n != 8192u) || k >= 8192u);
                 const char* zk = use_sk_z
                     ? (use_nt_z ? "k_mv_sk_zip_bf16_nt" : "k_mv_sk_zip_bf16")
                     : (use_nt_z ? "k_mv1_zip_bf16_nt" : "k_mv1_zip_bf16");
@@ -7299,7 +7299,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
     uint32_t cur_mega_router_idx = 0, cur_mega_ffn_idx = 0;
     static const bool no_mega_moe = std::getenv("GGML_KFD_NO_MEGA_MOE") != nullptr;
     static const bool no_mega_moe_router = std::getenv("GGML_KFD_MEGA_MOE_ROUTER_OFF") != nullptr;
-    static const bool no_mega_moe_ffn = std::getenv("GGML_KFD_MEGA_MOE_FFN_OFF") != nullptr;
+    static const bool no_mega_moe_ffn = std::getenv("GGML_KFD_MEGA_MOE_FFN") == nullptr;
 
     auto next_real_idx = [&](int from) -> int {
         int cur = (from >= 0 && from < n_nodes_g) ? next_real_arr[from] : -1;
