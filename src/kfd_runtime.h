@@ -31,6 +31,8 @@ public:
     // Allocates CPU/GPU-shared GTT memory (the default on Strix Halo).
     // `uncached` selects coherent uncached GTT for ring/fence buffers.
     KfdAllocation alloc(size_t size, bool uncached = false);
+    // Allocates cached host-visible VRAM carveout (L2 write-back), falling back to cached GTT.
+    KfdAllocation alloc_vram(size_t size);
     void release(const KfdAllocation& allocation);
     void* address(const KfdAllocation& allocation) const;
 
