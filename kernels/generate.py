@@ -166,7 +166,7 @@ static inline i16x16 lds_ld2_i16_(const __attribute__((address_space(3))) f16 * 
     return res.v;
 }
 
-static inline u32 pack_f16_fma_u4_(f16 dl, f16 ml, u32 q0, u32 q1) {
+static inline u32 pack_f16_fma_u4_sc_(f16 dl, f16 ml, u32 q0, u32 q1) {
     f16x2 dv = {dl, dl};
     f16x2 mv = {ml, ml};
     f16x2 qv = {(f16) q0, (f16) q1};
@@ -325,17 +325,6 @@ static inline void lds_store_f16x16_bk32_s_(__attribute__((address_space(3))) f1
     *(__attribute__((address_space(3))) u32x4 *)(base + r * 32u + c1 * 8u) = u.v[1];
 }
 
-static inline f16x16 lds_load_f16x16_bk128_(const __attribute__((address_space(3))) f16 * base, u32 r, u32 ks) {
-    const u32 sw = r & 15u;
-    const u32 g0 = (ks >> 3) ^ sw;
-    const u32 g1 = ((ks >> 3) + 1u) ^ sw;
-    u32x4 v0 = *(const __attribute__((address_space(3))) u32x4 *)(base + r * 128u + g0 * 8u);
-    u32x4 v1 = *(const __attribute__((address_space(3))) u32x4 *)(base + r * 128u + g1 * 8u);
-    union { u32 u[8]; f16x16 f; } res;
-    res.u[0] = v0[0]; res.u[1] = v0[1]; res.u[2] = v0[2]; res.u[3] = v0[3];
-    res.u[4] = v1[0]; res.u[5] = v1[1]; res.u[6] = v1[2]; res.u[7] = v1[3];
-    return res.f;
-}
 
 static inline f16x16 lds_load_f16x16_bk256_(const __attribute__((address_space(3))) f16 * base, u32 r, u32 ks) {
     const u32 sw = r & 7u;
@@ -9002,25 +8991,25 @@ def emit_wmma_gemm_kernels():
         union {{ u16 u; f16 f; }} hd_; hd_.u = (D_); \\
         f16 dl_ = hd_.f; f16 ml_ = (f16)(-8.0f * (float)dl_); \\
         (LO0_) = (u32x4){{ \\
-            pack_f16_fma_u4_(dl_, ml_, (Q_)[0]&15u, ((Q_)[0]>>8)&15u), \\
-            pack_f16_fma_u4_(dl_, ml_, ((Q_)[0]>>16)&15u, ((Q_)[0]>>24)&15u), \\
-            pack_f16_fma_u4_(dl_, ml_, (Q_)[1]&15u, ((Q_)[1]>>8)&15u), \\
-            pack_f16_fma_u4_(dl_, ml_, ((Q_)[1]>>16)&15u, ((Q_)[1]>>24)&15u)}}; \\
+            pack_f16_fma_u4_sc_(dl_, ml_, (Q_)[0]&15u, ((Q_)[0]>>8)&15u), \\
+            pack_f16_fma_u4_sc_(dl_, ml_, ((Q_)[0]>>16)&15u, ((Q_)[0]>>24)&15u), \\
+            pack_f16_fma_u4_sc_(dl_, ml_, (Q_)[1]&15u, ((Q_)[1]>>8)&15u), \\
+            pack_f16_fma_u4_sc_(dl_, ml_, ((Q_)[1]>>16)&15u, ((Q_)[1]>>24)&15u)}}; \\
         (LO1_) = (u32x4){{ \\
-            pack_f16_fma_u4_(dl_, ml_, (Q_)[2]&15u, ((Q_)[2]>>8)&15u), \\
-            pack_f16_fma_u4_(dl_, ml_, ((Q_)[2]>>16)&15u, ((Q_)[2]>>24)&15u), \\
-            pack_f16_fma_u4_(dl_, ml_, (Q_)[3]&15u, ((Q_)[3]>>8)&15u), \\
-            pack_f16_fma_u4_(dl_, ml_, ((Q_)[3]>>16)&15u, ((Q_)[3]>>24)&15u)}}; \\
+            pack_f16_fma_u4_sc_(dl_, ml_, (Q_)[2]&15u, ((Q_)[2]>>8)&15u), \\
+            pack_f16_fma_u4_sc_(dl_, ml_, ((Q_)[2]>>16)&15u, ((Q_)[2]>>24)&15u), \\
+            pack_f16_fma_u4_sc_(dl_, ml_, (Q_)[3]&15u, ((Q_)[3]>>8)&15u), \\
+            pack_f16_fma_u4_sc_(dl_, ml_, ((Q_)[3]>>16)&15u, ((Q_)[3]>>24)&15u)}}; \\
         (HI0_) = (u32x4){{ \\
-            pack_f16_fma_u4_(dl_, ml_, ((Q_)[0]>>4)&15u, ((Q_)[0]>>12)&15u), \\
-            pack_f16_fma_u4_(dl_, ml_, ((Q_)[0]>>20)&15u, ((Q_)[0]>>28)&15u), \\
-            pack_f16_fma_u4_(dl_, ml_, ((Q_)[1]>>4)&15u, ((Q_)[1]>>12)&15u), \\
-            pack_f16_fma_u4_(dl_, ml_, ((Q_)[1]>>20)&15u, ((Q_)[1]>>28)&15u)}}; \\
+            pack_f16_fma_u4_sc_(dl_, ml_, ((Q_)[0]>>4)&15u, ((Q_)[0]>>12)&15u), \\
+            pack_f16_fma_u4_sc_(dl_, ml_, ((Q_)[0]>>20)&15u, ((Q_)[0]>>28)&15u), \\
+            pack_f16_fma_u4_sc_(dl_, ml_, ((Q_)[1]>>4)&15u, ((Q_)[1]>>12)&15u), \\
+            pack_f16_fma_u4_sc_(dl_, ml_, ((Q_)[1]>>20)&15u, ((Q_)[1]>>28)&15u)}}; \\
         (HI1_) = (u32x4){{ \\
-            pack_f16_fma_u4_(dl_, ml_, ((Q_)[2]>>4)&15u, ((Q_)[2]>>12)&15u), \\
-            pack_f16_fma_u4_(dl_, ml_, ((Q_)[2]>>20)&15u, ((Q_)[2]>>28)&15u), \\
-            pack_f16_fma_u4_(dl_, ml_, ((Q_)[3]>>4)&15u, ((Q_)[3]>>12)&15u), \\
-            pack_f16_fma_u4_(dl_, ml_, ((Q_)[3]>>20)&15u, ((Q_)[3]>>28)&15u)}}; \\
+            pack_f16_fma_u4_sc_(dl_, ml_, ((Q_)[2]>>4)&15u, ((Q_)[2]>>12)&15u), \\
+            pack_f16_fma_u4_sc_(dl_, ml_, ((Q_)[2]>>20)&15u, ((Q_)[2]>>28)&15u), \\
+            pack_f16_fma_u4_sc_(dl_, ml_, ((Q_)[3]>>4)&15u, ((Q_)[3]>>12)&15u), \\
+            pack_f16_fma_u4_sc_(dl_, ml_, ((Q_)[3]>>20)&15u, ((Q_)[3]>>28)&15u)}}; \\
     }} while (0)
     if (nk > 0u) {{
         const bool fast_k = m_full && ((k & 63u) == 0u);
@@ -9097,25 +9086,25 @@ def emit_wmma_gemm_kernels():
     const u32 sb_off = (nsb >= 8u) ? ((m_tile * 3u + exp_id * 5u) & 7u) : 0u;
     #define UNPACK_Q4K_64_(DL0_, ML0_, DL1_, ML1_, Q_, LO0_, LO1_, HI0_, HI1_) do {{ \\
         (LO0_) = (u32x4){{ \\
-            pack_f16_fma_u4_((DL0_), (ML0_), (Q_)[0]&15u, ((Q_)[0]>>8)&15u), \\
-            pack_f16_fma_u4_((DL0_), (ML0_), ((Q_)[0]>>16)&15u, ((Q_)[0]>>24)&15u), \\
-            pack_f16_fma_u4_((DL0_), (ML0_), (Q_)[1]&15u, ((Q_)[1]>>8)&15u), \\
-            pack_f16_fma_u4_((DL0_), (ML0_), ((Q_)[1]>>16)&15u, ((Q_)[1]>>24)&15u)}}; \\
+            pack_f16_fma_u4_sc_((DL0_), (ML0_), (Q_)[0]&15u, ((Q_)[0]>>8)&15u), \\
+            pack_f16_fma_u4_sc_((DL0_), (ML0_), ((Q_)[0]>>16)&15u, ((Q_)[0]>>24)&15u), \\
+            pack_f16_fma_u4_sc_((DL0_), (ML0_), (Q_)[1]&15u, ((Q_)[1]>>8)&15u), \\
+            pack_f16_fma_u4_sc_((DL0_), (ML0_), ((Q_)[1]>>16)&15u, ((Q_)[1]>>24)&15u)}}; \\
         (LO1_) = (u32x4){{ \\
-            pack_f16_fma_u4_((DL0_), (ML0_), (Q_)[2]&15u, ((Q_)[2]>>8)&15u), \\
-            pack_f16_fma_u4_((DL0_), (ML0_), ((Q_)[2]>>16)&15u, ((Q_)[2]>>24)&15u), \\
-            pack_f16_fma_u4_((DL0_), (ML0_), (Q_)[3]&15u, ((Q_)[3]>>8)&15u), \\
-            pack_f16_fma_u4_((DL0_), (ML0_), ((Q_)[3]>>16)&15u, ((Q_)[3]>>24)&15u)}}; \\
+            pack_f16_fma_u4_sc_((DL0_), (ML0_), (Q_)[2]&15u, ((Q_)[2]>>8)&15u), \\
+            pack_f16_fma_u4_sc_((DL0_), (ML0_), ((Q_)[2]>>16)&15u, ((Q_)[2]>>24)&15u), \\
+            pack_f16_fma_u4_sc_((DL0_), (ML0_), (Q_)[3]&15u, ((Q_)[3]>>8)&15u), \\
+            pack_f16_fma_u4_sc_((DL0_), (ML0_), ((Q_)[3]>>16)&15u, ((Q_)[3]>>24)&15u)}}; \\
         (HI0_) = (u32x4){{ \\
-            pack_f16_fma_u4_((DL1_), (ML1_), ((Q_)[0]>>4)&15u, ((Q_)[0]>>12)&15u), \\
-            pack_f16_fma_u4_((DL1_), (ML1_), ((Q_)[0]>>20)&15u, ((Q_)[0]>>28)&15u), \\
-            pack_f16_fma_u4_((DL1_), (ML1_), ((Q_)[1]>>4)&15u, ((Q_)[1]>>12)&15u), \\
-            pack_f16_fma_u4_((DL1_), (ML1_), ((Q_)[1]>>20)&15u, ((Q_)[1]>>28)&15u)}}; \\
+            pack_f16_fma_u4_sc_((DL1_), (ML1_), ((Q_)[0]>>4)&15u, ((Q_)[0]>>12)&15u), \\
+            pack_f16_fma_u4_sc_((DL1_), (ML1_), ((Q_)[0]>>20)&15u, ((Q_)[0]>>28)&15u), \\
+            pack_f16_fma_u4_sc_((DL1_), (ML1_), ((Q_)[1]>>4)&15u, ((Q_)[1]>>12)&15u), \\
+            pack_f16_fma_u4_sc_((DL1_), (ML1_), ((Q_)[1]>>20)&15u, ((Q_)[1]>>28)&15u)}}; \\
         (HI1_) = (u32x4){{ \\
-            pack_f16_fma_u4_((DL1_), (ML1_), ((Q_)[2]>>4)&15u, ((Q_)[2]>>12)&15u), \\
-            pack_f16_fma_u4_((DL1_), (ML1_), ((Q_)[2]>>20)&15u, ((Q_)[2]>>28)&15u), \\
-            pack_f16_fma_u4_((DL1_), (ML1_), ((Q_)[3]>>4)&15u, ((Q_)[3]>>12)&15u), \\
-            pack_f16_fma_u4_((DL1_), (ML1_), ((Q_)[3]>>20)&15u, ((Q_)[3]>>28)&15u)}}; \\
+            pack_f16_fma_u4_sc_((DL1_), (ML1_), ((Q_)[2]>>4)&15u, ((Q_)[2]>>12)&15u), \\
+            pack_f16_fma_u4_sc_((DL1_), (ML1_), ((Q_)[2]>>20)&15u, ((Q_)[2]>>28)&15u), \\
+            pack_f16_fma_u4_sc_((DL1_), (ML1_), ((Q_)[3]>>4)&15u, ((Q_)[3]>>12)&15u), \\
+            pack_f16_fma_u4_sc_((DL1_), (ML1_), ((Q_)[3]>>20)&15u, ((Q_)[3]>>28)&15u)}}; \\
     }} while (0)
     #define DECODE_Q4K_SC_(HDR_, CH_, DL0_, ML0_, DL1_, ML1_) do {{ \\
         float d_ = fp16_to_f32((u16)(HDR_)[0]); \\
