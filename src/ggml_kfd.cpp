@@ -292,7 +292,7 @@ struct KfdRegistry {
         const uint32_t k = static_cast<uint32_t>(a->ne[0]);
         const uint32_t n = static_cast<uint32_t>(a->ne[1]);
         const uint64_t ne = static_cast<uint64_t>(n) * k;
-        if (ne < 2097152ULL || (k & 255u) != 0u || a->nb[0] != 2u || (a->nb[1] & 15u) != 0u) return false;
+        if (ne < 1048576ULL || (k & 255u) != 0u || a->nb[0] != 2u || (a->nb[1] & 15u) != 0u) return false;
         const uintptr_t lo = reinterpret_cast<uintptr_t>(a->data);
         if ((lo & 15u) != 0u) return false;
         const size_t orig_bytes = static_cast<size_t>(ne) * 2u;
