@@ -1,6 +1,10 @@
 cmake_minimum_required(VERSION 3.20)
 project(ggml_kfd LANGUAGES CXX)
 
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
 set(GGML_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../llama.cpp" CACHE PATH
     "Path to the llama.cpp/GGML source tree")
 set(GGML_LIBRARY_DIR "" CACHE PATH

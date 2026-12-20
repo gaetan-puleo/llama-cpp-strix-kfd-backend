@@ -35,10 +35,20 @@ public:
     void* address(const KfdAllocation& allocation) const;
 
     bool load_hsaco(const std::string& path);
+    using KernelHandle = const void*;
+    KernelHandle find_kernel(const char* name) const;
     bool launch(const char* name,
                 uint32_t gx, uint32_t gy, uint32_t gz,
                 uint32_t bx, uint32_t by, uint32_t bz,
                 const void* args, size_t args_size);
+    bool launch_static(const char* static_name,
+                       uint32_t gx, uint32_t gy, uint32_t gz,
+                       uint32_t bx, uint32_t by, uint32_t bz,
+                       const void* args, size_t args_size);
+    bool launch_handle(KernelHandle handle,
+                       uint32_t gx, uint32_t gy, uint32_t gz,
+                       uint32_t bx, uint32_t by, uint32_t bz,
+                       const void* args, size_t args_size);
     bool launch(const std::string& name,
                 uint32_t gx, uint32_t gy, uint32_t gz,
                 uint32_t bx, uint32_t by, uint32_t bz,
@@ -47,6 +57,19 @@ public:
     void flush();
     void record_timestamp(uint64_t gpu_va);
     bool finish();
+
+    // Holds the runtime mutex across a batch of launch/barrier/flush calls on
+    // the current thread to avoid per-kernel mutex lock/unlock overhead.
+    class BatchGuard {
+    public:
+        explicit BatchGuard(KfdRuntime& rt);
+        ~BatchGuard();
+        BatchGuard(const BatchGuard&) = delete;
+        BatchGuard& operator=(const BatchGuard&) = delete;
+    private:
+        KfdRuntime& rt_;
+        KfdRuntime* prev_;
+    };
 
     // Call after the host writes to mapped GPU memory so the next stream
     // invalidates GPU read caches before consuming the new contents.
