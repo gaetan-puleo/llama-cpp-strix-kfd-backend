@@ -100,7 +100,7 @@ struct KfdRegistry {
         return runtime.address(scratch);
     }
 
-    static constexpr int kPackSlots = 4;
+    static constexpr int kPackSlots = 6;
     struct PackedBCache {
         bool valid = false;
         bool is_bf16 = false;
@@ -169,7 +169,7 @@ struct KfdRegistry {
         auto& sl = pack_slots[slot_idx];
         if (bytes > sl.bytes) {
             const size_t aligned = (bytes + 4095u) & ~size_t(4095u);
-            KfdAllocation next = runtime.alloc(aligned, true);
+            KfdAllocation next = runtime.alloc(aligned, false);
             if (!next.va) return nullptr;
             if (sl.buf.va) retired_scratch.push_back(sl.buf);
             sl.buf = next;
@@ -2390,8 +2390,8 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                     const uint32_t mt128 = (n + 127u) / 128u;
                     const uint64_t wgs_256 = static_cast<uint64_t>(nt256) * mt128 * bz;
                     const bool pow2_fp_alias = (a->type == GGML_TYPE_F16 || a->type == GGML_TYPE_BF16) &&
-                                               ((a->nb[1] & 2047u) == 0u) && !(k >= 4096u && n <= 2048u);
-                    if (has_128x256 && !no_256 && !pow2_fp_alias && m >= 256u && n >= 128u && k >= 128u &&
+                                               ((a->nb[1] & 2047u) == 0u);
+                    if (has_128x256 && !no_256 && m >= 256u && n >= 128u && k >= 128u &&
                         (wgs_256 >= 20u || (wgs_256 >= 16u && k >= 1024u))) {
                         cfg = "128x256"; bx = 256u; nt = nt256; mt = mt128;
                     } else if (m >= 96u && n >= 128u) {
@@ -2406,17 +2406,37 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                     }
                     const uint64_t gx = static_cast<uint64_t>(nt) * mt;
                     if (gx > 0 && gx <= 0xffffffffULL) {
+                        const void* a_ptr = a->data;
+                        uint64_t a_nb1_eff = a->nb[1], a_nb2_eff = a->nb[2], a_nb3_eff = a->nb[3];
+                        const char* wsfx_eff = wsfx;
+                        int used_pack_a_slot = -1;
                         const void* b_ptr = b->data;
                         int used_pack_slot = -1;
                         uint64_t b_nb1_eff = b->nb[1], b_nb2_eff = b->nb[2], b_nb3_eff = b->nb[3];
+                        bool need_pack_barrier = false;
                         if (cfg[0] != 's') {
                             const uint32_t k_pad = ((k + 63u) & ~63u);
-                            const uint32_t k_stride = k_pad + 64u;
+                            uint32_t k_stride = (k_pad + 127u) & ~127u;
+                            if ((k_stride & 128u) == 0u) k_stride += 128u;
                             const uint64_t d_nb1 = static_cast<uint64_t>(k_stride) * 2u;
                             const uint64_t d_nb2 = d_nb1 * m;
                             const uint64_t d_nb3 = d_nb2 * batch2;
                             const uint64_t pbytes = d_nb3 * batch3;
                             const bool need_bf16 = (a->type == GGML_TYPE_BF16);
+                            auto pick_pack_victim = [&](int exclude_slot) {
+                                int victim = -1;
+                                for (int s = 0; s < KfdRegistry::kPackSlots; ++s) {
+                                    if (s == exclude_slot) continue;
+                                    if (!registry->pack_slots[s].in_use && !registry->pack_slots[s].cache.valid) return s;
+                                    if (victim < 0) { victim = s; continue; }
+                                    if (!registry->pack_slots[s].in_use && registry->pack_slots[victim].in_use) { victim = s; continue; }
+                                    if (registry->pack_slots[s].in_use == registry->pack_slots[victim].in_use &&
+                                        registry->pack_slots[s].cache.lru < registry->pack_slots[victim].cache.lru) {
+                                        victim = s;
+                                    }
+                                }
+                                return victim < 0 ? 0 : victim;
+                            };
                             int hit_slot = -1;
                             for (int s = 0; s < KfdRegistry::kPackSlots; ++s) {
                                 const auto& pc = registry->pack_slots[s].cache;
@@ -2435,15 +2455,7 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                                 b_nb1_eff = sl.cache.d_nb1; b_nb2_eff = sl.cache.d_nb2; b_nb3_eff = sl.cache.d_nb3;
                                 used_pack_slot = hit_slot;
                             } else {
-                                int victim = 0;
-                                for (int s = 0; s < KfdRegistry::kPackSlots; ++s) {
-                                    if (!registry->pack_slots[s].in_use && !registry->pack_slots[s].cache.valid) { victim = s; break; }
-                                    if (!registry->pack_slots[s].in_use && registry->pack_slots[victim].in_use) { victim = s; continue; }
-                                    if (registry->pack_slots[s].in_use == registry->pack_slots[victim].in_use &&
-                                        registry->pack_slots[s].cache.lru < registry->pack_slots[victim].cache.lru) {
-                                        victim = s;
-                                    }
-                                }
+                                const int victim = pick_pack_victim(-1);
                                 void* b_pad = (pbytes <= (128ULL << 20)) ? registry->ensure_pack_slot(victim, static_cast<size_t>(pbytes)) : nullptr;
                                 if (!b_pad) {
                                     cfg = "sm"; bx = 128u; nt = (m + 15u) / 16u; mt = (n + 63u) / 64u;
@@ -2470,8 +2482,7 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                                         if (!launch_args(runtime, need_bf16 ? "k_pack_b_any_to_bf16_pad" : "k_pack_b_any_to_f16_pad",
                                                          grid_for(k_pad / 8u, 32), grid_for(m, 8), bz, 256, 1, 1, pargs)) return false;
                                     }
-                                    if (!runtime.barrier()) return false;
-                                    registry->clear_in_use();
+                                    need_pack_barrier = true;
                                     const uintptr_t slo = reinterpret_cast<uintptr_t>(b->data);
                                     registry->pack_slots[victim].cache = {
                                         true, need_bf16, b->data, slo, slo + ggml_nbytes(b), m, k, k_pad, batch2, batch3,
@@ -2481,20 +2492,126 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                                     used_pack_slot = victim;
                                 }
                             }
+                            // For large-M (m >= 1024) 128x256 GEMMs, pre-pack pow2 F16/BF16, F32, or heavy-dequant A once into odd-256B padded FP16/BF16!
+                            const char* pack_a_qname = nullptr;
+                            switch (a->type) {
+                                case GGML_TYPE_F8_E4M3: pack_a_qname = "k_pack_a_f8_e4m3_to_f16_pad"; break;
+                                case GGML_TYPE_Q5_0:    pack_a_qname = "k_pack_a_q5_0_to_f16_pad"; break;
+                                case GGML_TYPE_Q5_1:    pack_a_qname = "k_pack_a_q5_1_to_f16_pad"; break;
+                                case GGML_TYPE_Q3_K:    pack_a_qname = "k_pack_a_q3_k_to_f16_pad"; break;
+                                case GGML_TYPE_Q4_K:    pack_a_qname = "k_pack_a_q4_k_to_f16_pad"; break;
+                                case GGML_TYPE_Q5_K:    pack_a_qname = "k_pack_a_q5_k_to_f16_pad"; break;
+                                case GGML_TYPE_Q6_K:    pack_a_qname = "k_pack_a_q6_k_to_f16_pad"; break;
+                                case GGML_TYPE_MXFP4:   pack_a_qname = "k_pack_a_mxfp4_to_f16_pad"; break;
+                                case GGML_TYPE_IQ4_NL:  pack_a_qname = "k_pack_a_iq4_nl_to_f16_pad"; break;
+                                case GGML_TYPE_IQ4_XS:  pack_a_qname = "k_pack_a_iq4_xs_to_f16_pad"; break;
+                                case GGML_TYPE_NVFP4:   pack_a_qname = "k_pack_a_nvfp4_to_f16_pad"; break;
+                                case GGML_TYPE_TQ1_0:   pack_a_qname = "k_pack_a_tq1_0_to_f16_pad"; break;
+                                case GGML_TYPE_IQ3_S:   pack_a_qname = "k_pack_a_iq3_s_to_f16_pad"; break;
+                                case GGML_TYPE_IQ2_XXS: pack_a_qname = "k_pack_a_iq2_xxs_to_f16_pad"; break;
+                                case GGML_TYPE_IQ1_S:   pack_a_qname = "k_pack_a_iq1_s_to_f16_pad"; break;
+                                default: break;
+                            }
+                            const bool want_pack_a = (std::strcmp(cfg, "128x256") == 0) &&
+                                                     batch2 == 1u && batch3 == 1u && m >= 1024u &&
+                                                     (pow2_fp_alias || a->type == GGML_TYPE_F32 || pack_a_qname != nullptr);
+                            if (want_pack_a) {
+                                const uint64_t a_pbytes = d_nb1 * n;
+                                if (a_pbytes <= (64ULL << 20)) {
+                                    int ahit = -1;
+                                    for (int s = 0; s < KfdRegistry::kPackSlots; ++s) {
+                                        if (s == used_pack_slot) continue;
+                                        const auto& pc = registry->pack_slots[s].cache;
+                                        if (pc.valid && pc.is_bf16 == need_bf16 && pc.src_ptr == a->data &&
+                                            pc.m == n && pc.k == k && pc.k_pad == k_pad &&
+                                            pc.batch2 == 1u && pc.batch3 == 1u &&
+                                            pc.s_nb1 == a->nb[1] && pc.s_nb2 == a->nb[2] && pc.s_nb3 == a->nb[3]) {
+                                            ahit = s;
+                                            break;
+                                        }
+                                    }
+                                    if (ahit >= 0) {
+                                        auto& sl = registry->pack_slots[ahit];
+                                        sl.cache.lru = ++registry->pack_lru_clock;
+                                        a_ptr = sl.cache.dst_ptr;
+                                        a_nb1_eff = sl.cache.d_nb1; a_nb2_eff = sl.cache.d_nb2; a_nb3_eff = sl.cache.d_nb3;
+                                        wsfx_eff = need_bf16 ? "bf16" : "f16";
+                                        used_pack_a_slot = ahit;
+                                    } else {
+                                        const int avic = pick_pack_victim(used_pack_slot);
+                                        void* a_pad = registry->ensure_pack_slot(avic, static_cast<size_t>(a_pbytes));
+                                        if (a_pad) {
+                                            if (registry->pack_slots[avic].in_use) {
+                                                if (!runtime.barrier()) return false;
+                                                registry->clear_in_use();
+                                            }
+                                            bool pok = false;
+                                            if (pack_a_qname) {
+                                                ArgBuf pargs;
+                                                pargs.ptr(a->data); pargs.ptr(a_pad);
+                                                pargs.u32(n); pargs.u32(k); pargs.u32(k_pad);
+                                                pargs.u64(a->nb[1]); pargs.u64(d_nb1);
+                                                pok = launch_args(runtime, pack_a_qname,
+                                                                  grid_for(k_pad / 8u, 32), grid_for(n, 8), 1, 256, 1, 1, pargs);
+                                            } else if (a->type == GGML_TYPE_F32) {
+                                                ArgBuf pargs;
+                                                pargs.ptr(a->data); pargs.ptr(a_pad);
+                                                pargs.u32(n); pargs.u32(k); pargs.u32(k_pad); pargs.u32(1u); pargs.u32(1u);
+                                                pargs.u64(a->nb[1]); pargs.u64(a->nb[2]); pargs.u64(a->nb[3]);
+                                                pargs.u64(d_nb1); pargs.u64(a_pbytes); pargs.u64(a_pbytes);
+                                                pok = launch_args(runtime, "k_pack_b_f32_to_f16_pad",
+                                                                  grid_for(k_pad / 8u, 32), grid_for(n, 8), 1, 256, 1, 1, pargs);
+                                            } else {
+                                                ArgBuf pargs;
+                                                pargs.ptr(a->data); pargs.ptr(a_pad);
+                                                pargs.u32(static_cast<uint32_t>(type_code(a->type)));
+                                                pargs.u32(n); pargs.u32(k); pargs.u32(k_pad); pargs.u32(1u); pargs.u32(1u);
+                                                pargs.u64(a->nb[1]); pargs.u64(a->nb[2]); pargs.u64(a->nb[3]);
+                                                pargs.u64(d_nb1); pargs.u64(a_pbytes); pargs.u64(a_pbytes);
+                                                pok = launch_args(runtime, need_bf16 ? "k_pack_b_any_to_bf16_pad" : "k_pack_b_any_to_f16_pad",
+                                                                  grid_for(k_pad / 8u, 32), grid_for(n, 8), 1, 256, 1, 1, pargs);
+                                            }
+                                            if (!pok) return false;
+                                            need_pack_barrier = true;
+                                            const uintptr_t slo = reinterpret_cast<uintptr_t>(a->data);
+                                            registry->pack_slots[avic].cache = {
+                                                true, need_bf16, a->data, slo, slo + ggml_nbytes(a), n, k, k_pad, 1u, 1u,
+                                                a->nb[1], a->nb[2], a->nb[3], d_nb1, a_pbytes, a_pbytes, a_pad, ++registry->pack_lru_clock};
+                                            a_ptr = a_pad;
+                                            a_nb1_eff = d_nb1; a_nb2_eff = a_pbytes; a_nb3_eff = a_pbytes;
+                                            wsfx_eff = need_bf16 ? "bf16" : "f16";
+                                            used_pack_a_slot = avic;
+                                        }
+                                    }
+                                }
+                            }
+                            if (need_pack_barrier) {
+                                if (!runtime.barrier()) return false;
+                                registry->clear_in_use();
+                            }
                         }
                         const uint64_t gx_eff = static_cast<uint64_t>(nt) * mt;
-                        char wname[40];
-                        std::snprintf(wname, sizeof(wname), "k_wmma_%s_%s", cfg, wsfx);
+                        const bool is_256 = (std::strcmp(cfg, "128x256") == 0);
+                        const bool use_dbA64 = is_256 && (used_pack_a_slot < 0) && pow2_fp_alias && (k & 63u) == 0u && k >= 128u;
+                        const bool fold_sa = is_256 && sa && sa->type == GGML_TYPE_F32 && ggml_nelements(sa) == 1;
+                        char wname[48];
+                        if (use_dbA64) {
+                            std::snprintf(wname, sizeof(wname), "k_wmma_128x256_dbA64_%s", wsfx_eff);
+                        } else {
+                            std::snprintf(wname, sizeof(wname), "k_wmma_%s_%s", cfg, wsfx_eff);
+                        }
                         ArgBuf wargs;
-                        wargs.ptr(a->data); wargs.ptr(b_ptr); wargs.ptr(node->data);
+                        wargs.ptr(a_ptr); wargs.ptr(b_ptr); wargs.ptr(node->data);
                         wargs.u32(n); wargs.u32(m); wargs.u32(k);
                         wargs.u32(batch2); wargs.u32(batch2 / a_ne2); wargs.u32(batch3 / a_ne3); wargs.u32(nt);
-                        wargs.u64(a->nb[1]); wargs.u64(a->nb[2]); wargs.u64(a->nb[3]);
+                        wargs.u64(a_nb1_eff); wargs.u64(a_nb2_eff); wargs.u64(a_nb3_eff);
                         wargs.u64(b_nb1_eff); wargs.u64(b_nb2_eff); wargs.u64(b_nb3_eff);
                         wargs.u64(node->nb[0]); wargs.u64(node->nb[1]); wargs.u64(node->nb[2]); wargs.u64(node->nb[3]);
+                        if (is_256) wargs.ptr(fold_sa ? sa->data : nullptr);
                         if (!launch_args(runtime, wname, static_cast<uint32_t>(gx_eff), 1, bz, bx, 1, 1, wargs)) return false;
                         if (used_pack_slot >= 0) registry->pack_slots[used_pack_slot].in_use = true;
-                        if (sa) {
+                        if (used_pack_a_slot >= 0) registry->pack_slots[used_pack_a_slot].in_use = true;
+                        if (sa && !fold_sa) {
                             if (!runtime.barrier()) return false;
                             const uint64_t c_tot = static_cast<uint64_t>(n) * m * batch2 * batch3;
                             ArgBuf sargs;
@@ -3794,6 +3911,7 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                             wa.u64(d_nb1); wa.u64(0u); wa.u64(0u);
                             wa.u64(d_nb1); wa.u64(0u); wa.u64(0u);
                             wa.u64(4u); wa.u64(static_cast<uint64_t>(n_dir) * 4u); wa.u64(0u); wa.u64(0u);
+                            if (use256) wa.ptr(nullptr);
                             if (!launch_args(runtime, wname, nt * mt, 1, 1, bx, 1, 1, wa)) return false;
                             if (!runtime.barrier()) return false;
                             uint8_t* dst_nb = static_cast<uint8_t*>(node->data) + static_cast<uint64_t>(nb) * node->nb[3];
@@ -3871,6 +3989,7 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                                 wa.u64(d_nb1); wa.u64(0u); wa.u64(0u);
                                 wa.u64(d_nb1); wa.u64(0u); wa.u64(0u);
                                 wa.u64(static_cast<uint64_t>(m_dir) * 4u); wa.u64(4u); wa.u64(0u); wa.u64(0u);
+                                if (use256) wa.ptr(nullptr);
                                 if (!launch_args(runtime, wname, nt * mt, 1, 1, bx, 1, 1, wa)) return false;
                                 if (!runtime.barrier()) return false;
                                 ArgBuf ga;
@@ -4127,6 +4246,7 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                             wargs.u64(src0->nb[3]); wargs.u64(0u); wargs.u64(0u);
                             wargs.u64(d_nb1); wargs.u64(0u); wargs.u64(0u);
                             wargs.u64(node->nb[2]); wargs.u64(node->nb[0]); wargs.u64(0u); wargs.u64(0u);
+                            if (use256) wargs.ptr(nullptr);
                             if (!launch_args(runtime, wname, nt * mt, 1, 1, bx, 1, 1, wargs)) return false;
                         }
                     }
@@ -4268,6 +4388,7 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                             wargs.u64(a_row_bytes); wargs.u64(0u); wargs.u64(0u);
                             wargs.u64(d_nb1); wargs.u64(0u); wargs.u64(0u);
                             wargs.u64(node->nb[3]); wargs.u64(4u); wargs.u64(0u); wargs.u64(0u);
+                            if (use256) wargs.ptr(nullptr);
                             if (!launch_args(runtime, wname, nt * mt, 1, 1, bx, 1, 1, wargs)) return false;
                         }
                     }
