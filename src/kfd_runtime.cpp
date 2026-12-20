@@ -207,6 +207,8 @@ struct KfdRuntime::Impl {
     QueueState state;
     std::deque<std::string> kernel_names;
     std::unordered_map<std::string_view, KfdKernelInfo> kernels;
+    std::string_view last_kname_sv;
+    const KfdKernelInfo* last_kinfo = nullptr;
 
     bool fail(const std::string& message) {
         error = message;
@@ -302,7 +304,7 @@ struct KfdRuntime::Impl {
         return true;
     }
 
-    uint64_t alloc_raw(size_t size, bool uncached) {
+    uint64_t alloc_raw(size_t size, bool uncached, bool prefer_vram = false) {
         size = rup(std::max<size_t>(size, 64), PAGE_SIZE);
         const size_t alignment = size >= HUGE_PAGE_SIZE ? HUGE_PAGE_SIZE : PAGE_SIZE;
         void* reserved = ::mmap(nullptr, size + alignment, PROT_NONE,
@@ -326,8 +328,8 @@ struct KfdRuntime::Impl {
         // Strix Halo exposes a small VRAM carveout (~1 GiB) and a large GTT
         // window (~124 GiB) over unified memory. Model/tensor buffers must use
         // GTT; `uncached` selects coherent uncached GTT for ring/fence pages.
-        uint32_t flags = FLAG_GTT | FLAG_WRITABLE |
-                         FLAG_EXECUTABLE | FLAG_NO_SUBSTITUTE | FLAG_PUBLIC;
+        uint32_t base_flags = FLAG_WRITABLE | FLAG_EXECUTABLE | FLAG_NO_SUBSTITUTE | FLAG_PUBLIC;
+        uint32_t flags = (prefer_vram && !uncached ? FLAG_VRAM : FLAG_GTT) | base_flags;
         if (uncached) {
             flags |= FLAG_COHERENT | FLAG_UNCACHED;
         }
@@ -338,9 +340,22 @@ struct KfdRuntime::Impl {
         args.gpu_id = gpu_id;
         args.flags = flags;
         if (xioctl(IOC_ALLOC_MEMORY_OF_GPU, &args) < 0) {
-            fail(std::string("IOC_ALLOC_MEMORY_OF_GPU failed: ") + std::strerror(errno));
-            ::munmap(reinterpret_cast<void*>(va), size);
-            return 0;
+            if (prefer_vram && !uncached) {
+                args = AllocMemoryArgs{};
+                args.va = va;
+                args.size = size;
+                args.gpu_id = gpu_id;
+                args.flags = FLAG_GTT | base_flags;
+                if (xioctl(IOC_ALLOC_MEMORY_OF_GPU, &args) < 0) {
+                    fail(std::string("IOC_ALLOC_MEMORY_OF_GPU failed: ") + std::strerror(errno));
+                    ::munmap(reinterpret_cast<void*>(va), size);
+                    return 0;
+                }
+            } else {
+                fail(std::string("IOC_ALLOC_MEMORY_OF_GPU failed: ") + std::strerror(errno));
+                ::munmap(reinterpret_cast<void*>(va), size);
+                return 0;
+            }
         }
 
         void* mapped = ::mmap(reinterpret_cast<void*>(va), size,
@@ -493,8 +508,10 @@ struct KfdRuntime::Impl {
         }
 
         const size_t index = put & mask;
-        for (size_t i = 0; i < count; ++i) {
-            ring[(index + i) & mask] = words[i];
+        const size_t first = std::min(count, capacity - index);
+        std::memcpy(ring + index, words, first * sizeof(uint32_t));
+        if (first < count) {
+            std::memcpy(ring, words + first, (count - first) * sizeof(uint32_t));
         }
         put += count;
     }
@@ -708,6 +725,7 @@ struct KfdRuntime::Impl {
             kernels[std::string_view(kernel_names.back())] = info;
         }
 
+        last_kinfo = nullptr;
         code_dirty = true;
         return true;
     }
@@ -717,11 +735,20 @@ struct KfdRuntime::Impl {
                 uint32_t bx, uint32_t by, uint32_t bz,
                 const void* args_ptr, size_t args_size) {
         error.clear();
-        auto it = kernels.find(std::string_view(name));
-        if (it == kernels.end()) {
-            return fail(std::string("kernel not found in HSACO: ") + name);
+        const std::string_view sv(name);
+        const KfdKernelInfo* kptr = nullptr;
+        if (last_kinfo && sv == last_kname_sv) {
+            kptr = last_kinfo;
+        } else {
+            auto it = kernels.find(sv);
+            if (it == kernels.end()) {
+                return fail(std::string("kernel not found in HSACO: ") + name);
+            }
+            kptr = &it->second;
+            last_kname_sv = it->first;
+            last_kinfo = kptr;
         }
-        const KfdKernelInfo& kernel = it->second;
+        const KfdKernelInfo& kernel = *kptr;
         open_stream();
 
         const bool dispatch_ptr = (kernel.kcp & KCP_DISPATCH_PTR) != 0;
@@ -944,6 +971,21 @@ KfdAllocation KfdRuntime::alloc(size_t size, bool uncached) {
         return {};
     }
     const uint64_t va = impl_->alloc_raw(size, uncached);
+    if (!va) {
+        last_error_ = impl_->error;
+        return {};
+    }
+    const auto& allocation = impl_->allocations.back();
+    return {allocation.va, allocation.handle, allocation.size, allocation.uncached};
+}
+
+KfdAllocation KfdRuntime::alloc_vram(size_t size) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (!impl_) {
+        last_error_ = "KFD runtime is not initialized";
+        return {};
+    }
+    const uint64_t va = impl_->alloc_raw(size, false, true);
     if (!va) {
         last_error_ = impl_->error;
         return {};

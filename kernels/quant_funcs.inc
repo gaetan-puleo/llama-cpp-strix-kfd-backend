@@ -1,5 +1,6 @@
 /* Quantization helpers matching the ggml CPU reference kernels. */
 #pragma clang fp contract(off)
+#pragma clang fp reciprocal(off)
 
 #define QEPS 1e-15f
 #define QFLT_MAX 3.402823466e+38f
@@ -24,6 +25,11 @@ static inline int q_round_even_(float x) {
 }
 
 static inline void q_st16_(u8 * p, float v) {
+    u16 h = f32_to_fp16(v);
+    p[0] = (u8) h;
+    p[1] = (u8) (h >> 8);
+}
+static inline void q_st16_g_(__attribute__((address_space(1))) u8 * p, float v) {
     u16 h = f32_to_fp16(v);
     p[0] = (u8) h;
     p[1] = (u8) (h >> 8);
@@ -216,17 +222,17 @@ static float q_make_qkx2_(int n, int nmax, const float * x, const float * weight
     return scale;
 }
 
-static inline void q_q1_0_(const float * x, u8 * out) {
+static inline void q_q1_0_(const float * x, __attribute__((address_space(1))) u8 * out) {
     float sum_abs = 0.0f;
     for (int j = 0; j < 128; ++j) sum_abs += fabsf(x[j]);
-    q_st16_(out, sum_abs / 128.0f);
+    q_st16_g_(out, sum_abs / 128.0f);
     for (int j = 0; j < 16; ++j) out[2 + j] = 0;
     for (int j = 0; j < 128; ++j) {
         if (x[j] >= 0.0f) out[2 + (j >> 3)] |= (u8) (1u << (j & 7));
     }
 }
 
-static inline void q_q2_0_(const float * x, u8 * out) {
+static inline void q_q2_0_(const float * x, __attribute__((address_space(1))) u8 * out) {
     float amax = 0.0f;
     for (int j = 0; j < 64; ++j) {
         float a = fabsf(x[j]);
@@ -234,7 +240,7 @@ static inline void q_q2_0_(const float * x, u8 * out) {
     }
     float d = amax;
     float id = d > 0.0f ? 1.0f / d : 0.0f;
-    q_st16_(out, d);
+    q_st16_g_(out, d);
     for (int j = 0; j < 16; ++j) out[2 + j] = 0;
     for (int j = 0; j < 64; ++j) {
         int q = (int) roundf(x[j] * id) + 1;
@@ -244,7 +250,7 @@ static inline void q_q2_0_(const float * x, u8 * out) {
     }
 }
 
-static inline void q_q4_0_(const float * x, u8 * out) {
+static inline void q_q4_0_(const float * x, __attribute__((address_space(1))) u8 * out) {
     float amax = 0.0f, maxv = 0.0f;
     for (int j = 0; j < 32; ++j) {
         float v = x[j];
@@ -253,7 +259,7 @@ static inline void q_q4_0_(const float * x, u8 * out) {
     }
     float d = maxv / -8.0f;
     float id = d ? 1.0f / d : 0.0f;
-    q_st16_(out, d);
+    q_st16_g_(out, d);
     for (int j = 0; j < 16; ++j) {
         float x0 = x[j] * id;
         float x1 = x[j + 16] * id;
@@ -265,7 +271,7 @@ static inline void q_q4_0_(const float * x, u8 * out) {
     }
 }
 
-static inline void q_q4_1_(const float * x, u8 * out) {
+static inline void q_q4_1_(const float * x, __attribute__((address_space(1))) u8 * out) {
     float mn = QFLT_MAX, mx = -QFLT_MAX;
     for (int j = 0; j < 32; ++j) {
         float v = x[j];
@@ -274,8 +280,8 @@ static inline void q_q4_1_(const float * x, u8 * out) {
     }
     float d = (mx - mn) / 15.0f;
     float id = d ? 1.0f / d : 0.0f;
-    q_st16_(out, d);
-    q_st16_(out + 2, mn);
+    q_st16_g_(out, d);
+    q_st16_g_(out + 2, mn);
     for (int j = 0; j < 16; ++j) {
         float x0 = (x[j] - mn) * id;
         float x1 = (x[j + 16] - mn) * id;
@@ -287,7 +293,7 @@ static inline void q_q4_1_(const float * x, u8 * out) {
     }
 }
 
-static inline void q_q5_0_(const float * x, u8 * out) {
+static inline void q_q5_0_(const float * x, __attribute__((address_space(1))) u8 * out) {
     float amax = 0.0f, maxv = 0.0f;
     for (int j = 0; j < 32; ++j) {
         float v = x[j];
@@ -296,7 +302,7 @@ static inline void q_q5_0_(const float * x, u8 * out) {
     }
     float d = maxv / -16.0f;
     float id = d ? 1.0f / d : 0.0f;
-    q_st16_(out, d);
+    q_st16_g_(out, d);
     u32 qh = 0;
     for (int j = 0; j < 16; ++j) {
         float x0 = x[j] * id;
@@ -312,7 +318,7 @@ static inline void q_q5_0_(const float * x, u8 * out) {
     out[2] = (u8) qh; out[3] = (u8) (qh >> 8); out[4] = (u8) (qh >> 16); out[5] = (u8) (qh >> 24);
 }
 
-static inline void q_q5_1_(const float * x, u8 * out) {
+static inline void q_q5_1_(const float * x, __attribute__((address_space(1))) u8 * out) {
     float mn = QFLT_MAX, mx = -QFLT_MAX;
     for (int j = 0; j < 32; ++j) {
         float v = x[j];
@@ -321,8 +327,8 @@ static inline void q_q5_1_(const float * x, u8 * out) {
     }
     float d = (mx - mn) / 31.0f;
     float id = d ? 1.0f / d : 0.0f;
-    q_st16_(out, d);
-    q_st16_(out + 2, mn);
+    q_st16_g_(out, d);
+    q_st16_g_(out + 2, mn);
     u32 qh = 0;
     for (int j = 0; j < 16; ++j) {
         float x0 = (x[j] - mn) * id;
@@ -336,7 +342,7 @@ static inline void q_q5_1_(const float * x, u8 * out) {
     out[4] = (u8) qh; out[5] = (u8) (qh >> 8); out[6] = (u8) (qh >> 16); out[7] = (u8) (qh >> 24);
 }
 
-static inline void q_q8_0_(const float * x, u8 * out) {
+static inline void q_q8_0_(const float * x, __attribute__((address_space(1))) u8 * out) {
     float amax = 0.0f;
     for (int j = 0; j < 32; ++j) {
         float a = fabsf(x[j]);
@@ -344,7 +350,7 @@ static inline void q_q8_0_(const float * x, u8 * out) {
     }
     float d = amax / 127.0f;
     float id = amax != 0.0f ? 127.0f / amax : 0.0f;
-    q_st16_(out, d);
+    q_st16_g_(out, d);
     for (int j = 0; j < 32; ++j) {
         int q = q_round_even_(x[j] * id);
         if (q > 127) q = 127;
@@ -353,7 +359,7 @@ static inline void q_q8_0_(const float * x, u8 * out) {
     }
 }
 
-static inline void q_mxfp4_(const float * x, u8 * out) {
+static inline void q_mxfp4_(const float * x, __attribute__((address_space(1))) u8 * out) {
     float amax = 0.0f;
     for (int j = 0; j < 32; ++j) {
         float a = fabsf(x[j]);
@@ -369,7 +375,7 @@ static inline void q_mxfp4_(const float * x, u8 * out) {
     }
 }
 
-static inline void q_nvfp4_(const float * x, u8 * out) {
+static inline void q_nvfp4_(const float * x, __attribute__((address_space(1))) u8 * out) {
     for (int s = 0; s < 4; ++s) {
         const float * xb = x + s * 16;
         float amax = 0.0f;
@@ -504,7 +510,7 @@ static inline void q_q3_k_(const float * x, u8 * out) {
     }
 }
 
-static inline void q_q4_k_(const float * x, u8 * out) {
+static inline void q_q4_k_(const float * x, __attribute__((address_space(1))) u8 * out) {
     float * W = lds_mm + 256;
     u8 * L = (u8 *) (lds_mm + 512);
     u8 * Laux = L + 256;
@@ -539,8 +545,8 @@ static inline void q_q4_k_(const float * x, u8 * out) {
             out[4 + j] |= (u8) ((lm >> 4) << 6);
         }
     }
-    q_st16_(out, max_scale / 63.0f);
-    q_st16_(out + 2, max_min / 63.0f);
+    q_st16_g_(out, max_scale / 63.0f);
+    q_st16_g_(out + 2, max_min / 63.0f);
     float dv = fp16_to_f32((u16) out[0] | ((u16) out[1] << 8));
     float dmv = fp16_to_f32((u16) out[2] | ((u16) out[3] << 8));
     for (int j = 0; j < 8; ++j) {
@@ -565,7 +571,7 @@ static inline void q_q4_k_(const float * x, u8 * out) {
     }
 }
 
-static inline void q_q5_k_(const float * x, u8 * out) {
+static inline void q_q5_k_(const float * x, __attribute__((address_space(1))) u8 * out) {
     float * W = lds_mm + 256;
     u8 * L = (u8 *) (lds_mm + 512);
     u8 * Laux = L + 256;
@@ -600,8 +606,8 @@ static inline void q_q5_k_(const float * x, u8 * out) {
             out[4 + j] |= (u8) ((lm >> 4) << 6);
         }
     }
-    q_st16_(out, max_scale / 63.0f);
-    q_st16_(out + 2, max_min / 63.0f);
+    q_st16_g_(out, max_scale / 63.0f);
+    q_st16_g_(out + 2, max_min / 63.0f);
     float dv = fp16_to_f32((u16) out[0] | ((u16) out[1] << 8));
     float dmv = fp16_to_f32((u16) out[2] | ((u16) out[3] << 8));
     for (int j = 0; j < 8; ++j) {
@@ -637,7 +643,7 @@ static inline void q_q5_k_(const float * x, u8 * out) {
     }
 }
 
-static inline void q_q6_k_(const float * x, u8 * out) {
+static inline void q_q6_k_(const float * x, __attribute__((address_space(1))) u8 * out) {
     u8 * L = (u8 *) (lds_mm + 512);
     float * SC = lds_mm + 1024;
     float max_scale = 0.0f, max_abs_scale = 0.0f;
@@ -655,7 +661,7 @@ static inline void q_q6_k_(const float * x, u8 * out) {
         return;
     }
     float iscale = -128.0f / max_scale;
-    q_st16_(out + 208, 1.0f / iscale);
+    q_st16_g_(out + 208, 1.0f / iscale);
     for (int ib = 0; ib < 16; ++ib) {
         int l = q_nearest_(iscale * SC[ib]);
         if (l > 127) l = 127;
@@ -692,7 +698,7 @@ static inline void q_q6_k_(const float * x, u8 * out) {
     }
 }
 
-static inline void q_tq1_0_(const float * x, u8 * out) {
+static inline void q_tq1_0_(const float * x, __attribute__((address_space(1))) u8 * out) {
     float amax = 0.0f;
     for (int j = 0; j < 256; ++j) {
         float a = fabsf(x[j]);
@@ -700,7 +706,7 @@ static inline void q_tq1_0_(const float * x, u8 * out) {
     }
     float d = amax;
     float id = d ? 1.0f / d : 0.0f;
-    q_st16_(out + 52, d);
+    q_st16_g_(out + 52, d);
     for (int m = 0; m < 32; ++m) {
         u32 q = 0;
         for (int n = 0; n < 5; ++n) {
@@ -728,7 +734,7 @@ static inline void q_tq1_0_(const float * x, u8 * out) {
     }
 }
 
-static inline void q_tq2_0_(const float * x, u8 * out) {
+static inline void q_tq2_0_(const float * x, __attribute__((address_space(1))) u8 * out) {
     float amax = 0.0f;
     for (int j = 0; j < 256; ++j) {
         float a = fabsf(x[j]);
@@ -736,7 +742,7 @@ static inline void q_tq2_0_(const float * x, u8 * out) {
     }
     float d = amax;
     float id = d ? 1.0f / d : 0.0f;
-    q_st16_(out + 64, d);
+    q_st16_g_(out + 64, d);
     for (int ch = 0; ch < 2; ++ch) {
         for (int m = 0; m < 32; ++m) {
             u32 q = 0;
@@ -749,7 +755,7 @@ static inline void q_tq2_0_(const float * x, u8 * out) {
     }
 }
 
-static inline void q_ptq1_0_(const float * x, u8 * out) {
+static inline void q_ptq1_0_(const float * x, __attribute__((address_space(1))) u8 * out) {
     float amax = 0.0f;
     for (int j = 0; j < 128; ++j) {
         float a = fabsf(x[j]);
@@ -757,7 +763,7 @@ static inline void q_ptq1_0_(const float * x, u8 * out) {
     }
     float d = amax;
     float id = d ? 1.0f / d : 0.0f;
-    q_st16_(out + 26, d);
+    q_st16_g_(out + 26, d);
     for (int m = 0; m < 16; ++m) {
         u32 q = 0;
         for (int n = 0; n < 5; ++n) {
@@ -785,7 +791,7 @@ static inline void q_ptq1_0_(const float * x, u8 * out) {
     }
 }
 
-static inline void q_iq4_nl_(const float * x, u8 * out) {
+static inline void q_iq4_nl_(const float * x, __attribute__((address_space(1))) u8 * out) {
     u8 * L = (u8 *) (lds_mm + 512);
     float * W = lds_mm + 256;
     float amax = 0.0f, maxv = 0.0f;
@@ -808,11 +814,11 @@ static inline void q_iq4_nl_(const float * x, u8 * out) {
         sq2 += W[j] * q * q;
     }
     float sc = sq2 > 0.0f ? sqx / sq2 : 0.0f;
-    q_st16_(out, sc);
+    q_st16_g_(out, sc);
     for (int j = 0; j < 16; ++j) out[2 + j] = (u8) (L[j] | (L[j + 16] << 4));
 }
 
-static inline void q_iq4_xs_(const float * x, u8 * out) {
+static inline void q_iq4_xs_(const float * x, __attribute__((address_space(1))) u8 * out) {
     float * W = lds_mm + 256;
     u8 * L = (u8 *) (lds_mm + 512);
     float * SC = lds_mm + 1024;
@@ -869,7 +875,7 @@ static inline void q_iq4_xs_(const float * x, u8 * out) {
         }
     }
     float dscale = -max_scale / 32.0f;
-    q_st16_(out, dscale);
+    q_st16_g_(out, dscale);
     float id = dscale ? 1.0f / dscale : 0.0f;
     u32 sh = 0;
     for (int ib = 0; ib < 8; ++ib) {

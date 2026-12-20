@@ -25,7 +25,7 @@ set(KFD_KERNELS_HSACO "${CMAKE_CURRENT_BINARY_DIR}/kfd_kernels.hsaco")
 add_custom_command(
     OUTPUT "${KFD_KERNELS_C}" "${KFD_KERNELS_HSACO}"
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/kernels/generate.py" "${KFD_KERNELS_C}"
-    COMMAND "${GPU_CLANG}" -target amdgcn-amd-amdhsa -mcpu=gfx1151 -nostdlib -O3 -x c "${KFD_KERNELS_C}" -o "${KFD_KERNELS_HSACO}"
+    COMMAND "${GPU_CLANG}" -target amdgcn-amd-amdhsa -mcpu=gfx1151 -nostdlib -O3 -fno-math-errno -fno-trapping-math -fno-signed-zeros -freciprocal-math -ffp-contract=fast -x c "${KFD_KERNELS_C}" -o "${KFD_KERNELS_HSACO}"
     DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/generate.py"
             "${CMAKE_CURRENT_SOURCE_DIR}/kernels/iq_tables.inc"
             "${CMAKE_CURRENT_SOURCE_DIR}/kernels/quant_funcs.inc"

@@ -1176,10 +1176,19 @@ QTYPE_META = [
 ]
 
 
+OCC16_KERNELS_128 = {
+    "k_mm_id_fast8_q8_0",
+    "k_fa_decode256_g4_f16",
+}
+
 def emit_kernel(name, params, body):
     sig = ", ".join(params)
+    if name in OCC16_KERNELS_128:
+        attr = "amdgpu_kernel, amdgpu_flat_work_group_size(128, 128), amdgpu_waves_per_eu(13, 16)"
+    else:
+        attr = "amdgpu_kernel"
     return f"""
-__attribute__((amdgpu_kernel)) void {name}({sig}) {{
+__attribute__(({attr})) void {name}({sig}) {{
 {body}
 }}
 """
@@ -11982,7 +11991,7 @@ def emit_copy_quant_kernels():
             lbuf[j] = load_float_type(src, soff + (u64) j * s_esize, stype);
         }}
     }}
-    q_{tname}_(lbuf, dst + doff);
+    q_{tname}_(lbuf, {("dst + doff" if tname in ("q2_k", "q3_k") else "(__attribute__((address_space(1))) u8 *)(dst + doff)")});
 """
         out.append(emit_kernel(f"k_copy_quant_{tname}",
             ["const u8 * src", "u8 * dst", "u32 s_esize", "u32 stype",
@@ -11991,7 +12000,7 @@ def emit_copy_quant_kernels():
              "u64 s_nb0", "u64 s_nb1", "u64 s_nb2", "u64 s_nb3",
              "u64 d_nb0", "u64 d_nb1", "u64 d_nb2", "u64 d_nb3"], body))
     # 32-lane warp-parallel GPU quantizers (F32 contiguous dim0 -> q8_0, q4_0, q4_k, q5_k, q6_k, iq4_xs)
-    out.append("#pragma clang fp contract(off)\n")
+    out.append("#pragma clang fp contract(off)\n#pragma clang fp reciprocal(off)\n")
     wq_params = ["const u8 * src", "u8 * dst",
                  "u32 d_ne0", "u32 d_ne1", "u32 d_ne2", "u32 d_ne3",
                  "u32 total_blocks",
@@ -12240,11 +12249,11 @@ def emit_copy_quant_kernels():
     if (jb_w0 >= total_blocks) return;
     __attribute__((address_space(3))) float * lds_w = lds_x + wid * 512u;
     __attribute__((address_space(3))) u8 * L_w = lds_L + wid * 512u;
-    u8 * dp_sb[2];
+    u8 * dp_sb0 = dst;
+    u8 * dp_sb1 = dst;
     #pragma unroll
     for (u32 sbi = 0u; sbi < 2u; ++sbi) {
         u32 jb_ = jb_w0 + sbi;
-        dp_sb[sbi] = (u8 *)0;
         if (jb_ < total_blocks) {
             u32 t = jb_;
             u32 i0 = t % d_ne0; t /= d_ne0;
@@ -12252,7 +12261,8 @@ def emit_copy_quant_kernels():
             u32 i2 = t % d_ne2;
             u32 i3 = t / d_ne2;
             const float * sf_ = (const float *)(src + (u64)(i0 * 256u) * 4u + (u64)i1 * s_nb1 + (u64)i2 * s_nb2 + (u64)i3 * s_nb3);
-            dp_sb[sbi] = dst + (u64)i0 * d_nb0 + (u64)i1 * d_nb1 + (u64)i2 * d_nb2 + (u64)i3 * d_nb3;
+            u8 * dp_cur = dst + (u64)i0 * d_nb0 + (u64)i1 * d_nb1 + (u64)i2 * d_nb2 + (u64)i3 * d_nb3;
+            if (sbi == 0u) dp_sb0 = dp_cur; else dp_sb1 = dp_cur;
             #pragma unroll
             for (u32 r = 0u; r < 8u; ++r) lds_w[sbi * 256u + r * 32u + lane] = sf_[r * 32u + lane];
         }
@@ -12317,7 +12327,7 @@ def emit_copy_quant_kernels():
         if (a1 > a0 || (a1 == a0 && oib < gib)) { gmax = b.f; gib = oib; }
     }
     if (valid) {
-        u8 * dp = dp_sb[sb];
+        u8 * dp = sb ? dp_sb1 : dp_sb0;
         if (fabsf(gmax) < 1e-15f) {
             for (u32 i = 0u; i < 16u; ++i) L_w[sb * 256u + ib * 16u + i] = 0u;
             dp[192u + ib] = 0u;
@@ -12343,7 +12353,7 @@ def emit_copy_quant_kernels():
     #pragma unroll
     for (u32 sbi = 0u; sbi < 2u; ++sbi) {
         if (jb_w0 + sbi < total_blocks) {
-            u8 * dp = dp_sb[sbi];
+            u8 * dp = sbi ? dp_sb1 : dp_sb0;
             const __attribute__((address_space(3))) u8 * L = L_w + sbi * 256u;
             #pragma unroll
             for (u32 ch = 0u; ch < 2u; ++ch) {
@@ -12414,7 +12424,7 @@ def emit_copy_quant_kernels():
         *(u32_u *)(dp + 4u) = sl_bytes;
     }
 """))
-    out.append("#pragma clang fp contract(fast)\n")
+    out.append("#pragma clang fp contract(fast)\n#pragma clang fp reciprocal(on)\n")
     # Set rows quantized: 32-lane parallel for scratch-free quantizers; lane0 for lds_mm-scratch
     for tname in QCOPY_QUANT:
         _, _, blk, nbytes = qmeta(tname)
@@ -12458,7 +12468,7 @@ def emit_copy_quant_kernels():
                 lbuf[j] = load_float_type(srow, (u64) (b * {blk}u + j) * se, stype);
             }}
         }}
-        q_{tname}_(lbuf, drow + (u64) b * {nbytes}u);
+        q_{tname}_(lbuf, {("drow + (u64) b * " + str(nbytes) + "u" if tname in ("q2_k", "q3_k") else "(__attribute__((address_space(1))) u8 *)(drow + (u64) b * " + str(nbytes) + "u)")});
     }}
 """
         out.append(emit_kernel(f"k_set_rows_{tname}",
@@ -15129,8 +15139,8 @@ def emit_flash_attn_wmma_and_decode_kernels():
         out.append(emit_kernel(f"k_fa_decode256_{kvname}", params, body_dec256))
     # Ultra-lean low-VGPR (<=68 VGPRs, 0 SGPR spills, 3 waves/SIMD!) br=4 F16 Decode FA for dk/dv <= 256!
     out.append(emit_kernel("k_fa_decode256_g4_f16", params, r"""
-    __attribute__((address_space(3), aligned(16))) static float lds_q4[4 * 256];
     __attribute__((address_space(3), aligned(16))) static float lds_merge[4 * 260];
+    __attribute__((address_space(3))) float * lds_q4 = lds_merge;
     const u32 tid  = LID_X();
     const u32 wid  = tid >> 5;
     const u32 lane = tid & 31u;
@@ -15233,6 +15243,7 @@ def emit_flash_attn_wmma_and_decode_kernels():
         UPDG4_(0u, d0); UPDG4_(1u, d1); UPDG4_(2u, d2); UPDG4_(3u, d3);
         #undef UPDG4_
     }
+    BARRIER();
 
     #pragma unroll
     for (u32 g = 0u; g < 4u; ++g) {
@@ -15299,7 +15310,7 @@ def generate(path):
     qpath = Path(__file__).with_name("quant_funcs.inc")
     if qpath.exists():
         parts.append(qpath.read_text())
-    parts.append("#pragma clang fp contract(fast)\n")
+    parts.append("#pragma clang fp contract(fast)\n#pragma clang fp reciprocal(on)\n")
     parts.extend(emit_basic_kernels())
     parts.extend(emit_unary_ops())
     parts.extend(emit_strided_generic_kernels())

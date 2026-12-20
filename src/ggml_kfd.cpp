@@ -91,7 +91,7 @@ struct KfdRegistry {
         if (bytes == 0) return nullptr;
         if (bytes > scratch_bytes) {
             const size_t aligned = (bytes + 4095u) & ~size_t(4095u);
-            KfdAllocation next = runtime.alloc(aligned, true);
+            KfdAllocation next = runtime.alloc_vram(aligned);
             if (!next.va) return nullptr;
             if (scratch.va) retired_scratch.push_back(scratch);
             scratch = next;
@@ -153,7 +153,7 @@ struct KfdRegistry {
         if (bytes == 0) return nullptr;
         if (bytes > moe_buf_bytes) {
             const size_t aligned = (bytes + 4095u) & ~size_t(4095u);
-            KfdAllocation next = runtime.alloc(aligned, true);
+            KfdAllocation next = runtime.alloc_vram(aligned);
             if (!next.va) return nullptr;
             if (moe_buf.va) retired_scratch.push_back(moe_buf);
             moe_buf = next;
@@ -169,7 +169,7 @@ struct KfdRegistry {
         auto& sl = pack_slots[slot_idx];
         if (bytes > sl.bytes) {
             const size_t aligned = (bytes + 4095u) & ~size_t(4095u);
-            KfdAllocation next = runtime.alloc(aligned, true);
+            KfdAllocation next = runtime.alloc_vram(aligned);
             if (!next.va) return nullptr;
             if (sl.buf.va) retired_scratch.push_back(sl.buf);
             sl.buf = next;
