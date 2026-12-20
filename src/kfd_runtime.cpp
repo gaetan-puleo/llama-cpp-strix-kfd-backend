@@ -671,8 +671,10 @@ struct KfdRuntime::Impl {
 
     bool wait(uint64_t target) {
         const auto start = std::chrono::steady_clock::now();
+        uint32_t spins = 0u;
         while (*fence_mem < target) {
-            if (std::chrono::steady_clock::now() - start > std::chrono::seconds(30)) {
+            if ((++spins & 1023u) == 0u &&
+                std::chrono::steady_clock::now() - start > std::chrono::seconds(30)) {
                 return fail("GPU hang while waiting for fence");
             }
 #if defined(__x86_64__) || defined(_M_X64)
@@ -809,6 +811,9 @@ struct KfdRuntime::Impl {
             const uint64_t pgm = kd_address + entry_offset;
             if (priv || (kcp & KCP_BAD) || !(kcp & KCP_WAVE32) ||
                 lds > GFX1151_LDS_BYTES || (pgm & 0xff)) {
+                std::fprintf(stderr, "kfd-runtime: WARNING skipped kernel %s (priv=%u lds=%u kcp=0x%x pgm=0x%llx)\n",
+                             kernel_name.c_str(), priv, lds, static_cast<unsigned>(kcp),
+                             static_cast<unsigned long long>(pgm));
                 continue;
             }
 
@@ -1262,6 +1267,13 @@ bool KfdRuntime::barrier() {
 }
 
 bool KfdRuntime::barrier_flush_only() {
+    if (__builtin_expect(g_tl_batch_rt == this, 1)) {
+        const bool result = impl_->barrier_flush_only();
+        if (__builtin_expect(!result, 0)) {
+            last_error_ = impl_->error;
+        }
+        return result;
+    }
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (!impl_) {
         last_error_ = "KFD runtime is not initialized";

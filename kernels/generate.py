@@ -5271,7 +5271,17 @@ def emit_fast_mm_kernels():
     }
     #undef Q5K_8L_COMP_
 """, q5k_8l_macro + r"""
-    for (u32 s = step_start; s < nsteps; s += step_inc) {
+    u32 s = step_start;
+    for (; s + step_inc < nsteps; s += 2u * step_inc) {
+        u32 i0 = s * 4u + sb, i1 = (s + step_inc) * 4u + sb;
+        const u8 * p0 = arow + (u64)i0 * 176u, * p1 = arow + (u64)i1 * 176u;
+        u32x4 h0 = *(const u32x4_u *)p0, h1 = *(const u32x4_u *)p1;
+        u32x4 q0 = *(const u32x4_u *)(p0 + q_off), q1 = *(const u32x4_u *)(p1 + q_off);
+        u32x4 u0 = *(const u32x4_u *)(p0 + qh_off), u1 = *(const u32x4_u *)(p1 + qh_off);
+        Q5K_8L_COMP_(h0, q0, u0, bf + i0 * 256u + b_off);
+        Q5K_8L_COMP_(h1, q1, u1, bf + i1 * 256u + b_off);
+    }
+    for (; s < nsteps; s += step_inc) {
         u32 i0 = s * 4u + sb;
         const u8 * p0 = arow + (u64)i0 * 176u;
         u32x4 h0 = *(const u32x4_u *)p0;
@@ -17454,13 +17464,13 @@ def emit_copy_quant_kernels():
             *(u32_u *)(dp_my + 16u + j * 4u) = qh4;
         }"""
         out.append(emit_kernel(f"k_quant_warp_{qname}", wq_params, f"""
-    __attribute__((address_space(3), aligned(16))) static float lds_x[4 * 4 * 264];
+    __attribute__((address_space(3), aligned(16))) static float lds_x[4 * 4 * 288];
     const u32 tid = LID_X();
     const u32 lane = tid & 31u;
     const u32 wid = tid >> 5;
     const u32 jb_w0 = WG_X() * 16u + wid * 4u;
     if (jb_w0 >= total_blocks) return;
-    __attribute__((address_space(3))) float * lds_w = lds_x + wid * 1024u;
+    __attribute__((address_space(3))) float * lds_w = lds_x + wid * (4u * 288u);
     u8 * dp_sb[4];
     #pragma unroll
     for (u32 sbi = 0u; sbi < 4u; ++sbi) {{
@@ -17474,8 +17484,10 @@ def emit_copy_quant_kernels():
             u32 i3 = t / d_ne2;
             const float * sf_ = (const float *)(src + (u64)(i0 * 256u) * 4u + (u64)i1 * s_nb1 + (u64)i2 * s_nb2 + (u64)i3 * s_nb3);
             dp_sb[sbi] = dst + (u64)i0 * d_nb0 + (u64)i1 * d_nb1 + (u64)i2 * d_nb2 + (u64)i3 * d_nb3;
-            *(__attribute__((address_space(3))) f32x4 *)(lds_w + sbi * 256u + lane * 4u) = *(const f32x4_u *)(sf_ + lane * 4u);
-            *(__attribute__((address_space(3))) f32x4 *)(lds_w + sbi * 256u + 128u + lane * 4u) = *(const f32x4_u *)(sf_ + 128u + lane * 4u);
+            u32 j0_ = lane >> 3, o0_ = (lane & 7u) * 4u;
+            u32 j1_ = j0_ + 4u;
+            *(__attribute__((address_space(3))) f32x4 *)(lds_w + sbi * 288u + j0_ * 36u + o0_) = *(const f32x4_u *)(sf_ + lane * 4u);
+            *(__attribute__((address_space(3))) f32x4 *)(lds_w + sbi * 288u + j1_ * 36u + o0_) = *(const f32x4_u *)(sf_ + 128u + lane * 4u);
         }}
     }}
     __builtin_amdgcn_wave_barrier();
@@ -17487,7 +17499,7 @@ def emit_copy_quant_kernels():
     float xv[32];
     float sc_my = 0.0f, mn_my = 0.0f;
     if (valid) {{
-        const __attribute__((address_space(3))) f32x4 * lp = (const __attribute__((address_space(3))) f32x4 *)(lds_w + sb * 256u + j * 32u);
+        const __attribute__((address_space(3))) f32x4 * lp = (const __attribute__((address_space(3))) f32x4 *)(lds_w + sb * 288u + j * 36u);
         #pragma unroll
         for (u32 q = 0u; q < 8u; ++q) {{
             f32x4 v = lp[q];
@@ -17528,16 +17540,18 @@ def emit_copy_quant_kernels():
             for (int is = 0; is <= {nstep}; ++is) {{
                 float isc = ({rmin} + 0.1f * (float)is + (float){nmax}) / (mx - best_mn);
                 float sum_l = 0.0f, sum_l2 = 0.0f, sum_xl = 0.0f;
-                u32 flp0 = 0u, flp1 = 0u, flp2 = 0u, flp3 = 0u;
+                u32 flp0 = 0u, flp1 = 0u, flp2 = 0u, flp3 = 0u, fhi = 0u;
                 #pragma unroll
                 for (u32 i = 0u; i < 32u; ++i) {{
                     float x = xv[i];
                     float fl = __builtin_fminf((float){nmax}, __builtin_fmaxf(0.0f, __builtin_rintf(isc * (x - best_mn))));
                     u32 li = (u32)(int)fl;
-                    if      (i < 8u)  flp0 |= (li << (i * 4u));
-                    else if (i < 16u) flp1 |= (li << ((i - 8u) * 4u));
-                    else if (i < 24u) flp2 |= (li << ((i - 16u) * 4u));
-                    else              flp3 |= (li << ((i - 24u) * 4u));
+                    u32 lo4 = li & 15u;
+                    if ({nmax} > 15) fhi |= ((li >> 4) << i);
+                    if      (i < 8u)  flp0 |= (lo4 << (i * 4u));
+                    else if (i < 16u) flp1 |= (lo4 << ((i - 8u) * 4u));
+                    else if (i < 24u) flp2 |= (lo4 << ((i - 16u) * 4u));
+                    else              flp3 |= (lo4 << ((i - 24u) * 4u));
                     float wl = (rms + fabsf(x)) * fl;
                     sum_l  += wl;
                     sum_l2 += wl * fl;
@@ -17556,6 +17570,7 @@ def emit_copy_quant_kernels():
                                : (i < 16u) ? ((flp1 >> ((i - 8u) * 4u)) & 15u)
                                : (i < 24u) ? ((flp2 >> ((i - 16u) * 4u)) & 15u)
                                            : ((flp3 >> ((i - 24u) * 4u)) & 15u);
+                        if ({nmax} > 15) li |= (((fhi >> i) & 1u) << 4);
                         float df = ts * (float)li + tm - x;
                         err += (rms + fabsf(x)) * df * df;
                     }}
@@ -17605,7 +17620,7 @@ def emit_copy_quant_kernels():
 """))
     # q6_k: 1 lane/subblock (16 floats/lane), 2 SBs/warp (8 SBs/WG, bx=128) -> ZERO reductions/barriers in loop, precomputed inv_maxv, pure-float rintf, coalesced u32 stores!
     out.append(emit_kernel("k_quant_warp_q6_k", wq_params, r"""
-    __attribute__((address_space(3), aligned(16))) static float lds_x[4 * 512];
+    __attribute__((address_space(3), aligned(16))) static float lds_x[4 * 544];
     __attribute__((address_space(3), aligned(16))) static u8    lds_L[4 * 512];
     __attribute__((address_space(3), aligned(16))) static u8    lds_sq[4 * 32];
     const u32 tid = LID_X();
