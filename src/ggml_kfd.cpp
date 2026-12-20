@@ -681,7 +681,37 @@ uint32_t g_ts_idx = 0;
 KfdProfileData& kfd_profile_data() { static KfdProfileData d; return d; }
 bool kfd_profile_enabled() { static bool on = std::getenv("GGML_KFD_PROFILE") != nullptr; return on; }
 
-static const char* mv_kernel_name(ggml_type t, bool use_sk, bool use_2l) {
+static thread_local bool g_nt_graph_large = false;
+static thread_local bool g_nt_gdn_large = false;
+static inline bool kfd_nt_enabled() {
+    static const bool enabled = (std::getenv("GGML_KFD_NO_NT") == nullptr);
+    return enabled;
+}
+static inline bool kfd_use_nt_for(size_t wbytes) {
+    return kfd_nt_enabled() && g_nt_graph_large && wbytes >= (256ULL << 10);
+}
+
+static const char* mv_kernel_name(ggml_type t, bool use_sk, bool use_2l, bool use_nt = false) {
+    if (use_nt) {
+        if (use_sk) {
+            switch (t) {
+                case GGML_TYPE_F32:  return "k_mv_sk_f32_nt";
+                case GGML_TYPE_F16:  return "k_mv_sk_f16_nt";
+                case GGML_TYPE_BF16: return "k_mv_sk_bf16_nt";
+                case GGML_TYPE_Q8_0: return "k_mv_sk_q8_0_nt";
+                default: break;
+            }
+        } else {
+            if (use_2l && t == GGML_TYPE_Q8_0) return "k_mv1_2l_q8_0";
+            switch (t) {
+                case GGML_TYPE_F32:  return "k_mv1_f32_nt";
+                case GGML_TYPE_F16:  return "k_mv1_f16_nt";
+                case GGML_TYPE_BF16: return "k_mv1_bf16_nt";
+                case GGML_TYPE_Q8_0: return "k_mv1_q8_0_nt";
+                default: break;
+            }
+        }
+    }
     if (use_sk) {
         switch (t) {
             case GGML_TYPE_F32:    return "k_mv_sk_f32";
@@ -2484,18 +2514,19 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                     if (a->type == GGML_TYPE_BF16 && k == 256u && n >= 4096u) {
                         return launch_args(runtime, "k_mv8_bf16", (n + 15u) / 16u, 1, 1, 128, 1, 1, fargs);
                     }
+                    const bool use_nt = kfd_use_nt_for(static_cast<size_t>(n) * a->nb[1]);
                     if (a->type == GGML_TYPE_BF16 && k == 512u && n >= 1024u && aligned16(a->data) && (a->nb[1] & 15u) == 0 && aligned16(b->data)) {
-            return launch_args(runtime, "k_mv_sk2_bf16", (n + 1u) / 2u, 1, 1, 128, 1, 1, fargs);
-        }
-        if (a->type == GGML_TYPE_F32 && n <= 512u && k >= 1024u && (k & 255u) == 0 && aligned16(a->data) && (a->nb[1] & 15u) == 0 && aligned16(b->data)) {
-            return launch_args(runtime, "k_mv_sk8_f32", n, 1, 1, 256, 1, 1, fargs);
-        }
+                        return launch_args(runtime, use_nt ? "k_mv_sk2_bf16_nt" : "k_mv_sk2_bf16", (n + 1u) / 2u, 1, 1, 128, 1, 1, fargs);
+                    }
+                    if (a->type == GGML_TYPE_F32 && n <= 512u && k >= 1024u && (k & 255u) == 0 && aligned16(a->data) && (a->nb[1] & 15u) == 0 && aligned16(b->data)) {
+                        return launch_args(runtime, use_nt ? "k_mv_sk8_f32_nt" : "k_mv_sk8_f32", n, 1, 1, 256, 1, 1, fargs);
+                    }
                     if (a->type == GGML_TYPE_Q8_0 && k >= 2048u && (k & 511u) == 0 && n <= 16384u) {
-                        return launch_args(runtime, "k_mv_sk_2l_q8_0", n, 1, 1, 128, 1, 1, fargs);
+                        return launch_args(runtime, use_nt ? "k_mv_sk_2l_q8_0_nt" : "k_mv_sk_2l_q8_0", n, 1, 1, 128, 1, 1, fargs);
                     }
                     const bool use_sk = (k >= 1024u) && (n <= 4096u || k >= 8192u || ((a->type == GGML_TYPE_BF16 || a->type == GGML_TYPE_F16 || a->type == GGML_TYPE_F32 || a->type == GGML_TYPE_Q4_K || a->type == GGML_TYPE_Q5_K || a->type == GGML_TYPE_Q6_K) && n <= 16384u) || (a->type == GGML_TYPE_Q8_0 && n <= 8192u));
                     const bool use_2l = !use_sk && a->type == GGML_TYPE_Q8_0 && k >= 1024u;
-                    const char* kname = mv_kernel_name(a->type, use_sk, use_2l);
+                    const char* kname = mv_kernel_name(a->type, use_sk, use_2l, use_nt);
                     const uint32_t gx = use_sk ? n : ((n + 3u) / 4u);
                     return launch_args_static(runtime, kname, gx, 1, 1, 128, 1, 1, fargs);
                 }
@@ -5790,6 +5821,27 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
         }
     }
     {
+        size_t decode_wbytes = 0;
+        for (int idx_r : real_nodes) {
+            const ggml_tensor* t = cgraph->nodes[idx_r];
+            if (t->op == GGML_OP_MUL_MAT && t->src[0] && t->src[1] &&
+                t->src[1]->ne[1] == 1 && t->src[1]->ne[2] == 1 && t->src[1]->ne[3] == 1) {
+                decode_wbytes += static_cast<size_t>(t->src[0]->ne[1]) * t->src[0]->nb[1];
+            } else if (t->op == GGML_OP_MUL_MAT_ID && t->src[0] && t->src[2] && t->src[2]->ne[1] == 1) {
+                decode_wbytes += static_cast<size_t>(t->src[0]->ne[1]) * t->src[2]->ne[0] * t->src[0]->nb[1];
+            }
+        }
+        size_t gdn_state_bytes = 0;
+        for (int idx_r : real_nodes) {
+            const ggml_tensor* t = cgraph->nodes[idx_r];
+            if (t->op == GGML_OP_GATED_DELTA_NET && t->src[5]) {
+                gdn_state_bytes += ggml_nbytes(t->src[5]);
+            }
+        }
+        g_nt_graph_large = (decode_wbytes > (32ULL << 20));
+        g_nt_gdn_large = (gdn_state_bytes > (24ULL << 20));
+    }
+    {
         int prev_r = -1;
         for (int idx_r : real_nodes) {
             if (prev_r >= 0) next_real_arr[prev_r] = idx_r;
@@ -5936,18 +5988,19 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
         if (a->type == GGML_TYPE_BF16 && k == 256u && n >= 4096u) {
             return launch_args(runtime, "k_mv8_bf16", (n + 15u) / 16u, 1, 1, 128, 1, 1, fargs);
         }
+        const bool use_nt = kfd_use_nt_for(static_cast<size_t>(n) * a->nb[1]);
         if (a->type == GGML_TYPE_BF16 && k == 512u && n >= 1024u && aligned16(a->data) && (a->nb[1] & 15u) == 0 && aligned16(b->data)) {
-            return launch_args(runtime, "k_mv_sk2_bf16", (n + 1u) / 2u, 1, 1, 128, 1, 1, fargs);
+            return launch_args(runtime, use_nt ? "k_mv_sk2_bf16_nt" : "k_mv_sk2_bf16", (n + 1u) / 2u, 1, 1, 128, 1, 1, fargs);
         }
         if (a->type == GGML_TYPE_F32 && n <= 512u && k >= 1024u && (k & 255u) == 0 && aligned16(a->data) && (a->nb[1] & 15u) == 0 && aligned16(b->data)) {
-            return launch_args(runtime, "k_mv_sk8_f32", n, 1, 1, 256, 1, 1, fargs);
+            return launch_args(runtime, use_nt ? "k_mv_sk8_f32_nt" : "k_mv_sk8_f32", n, 1, 1, 256, 1, 1, fargs);
         }
         if (a->type == GGML_TYPE_Q8_0 && k >= 2048u && (k & 511u) == 0 && n <= 16384u) {
-            return launch_args(runtime, "k_mv_sk_2l_q8_0", n, 1, 1, 128, 1, 1, fargs);
+            return launch_args(runtime, use_nt ? "k_mv_sk_2l_q8_0_nt" : "k_mv_sk_2l_q8_0", n, 1, 1, 128, 1, 1, fargs);
         }
         const bool use_sk = (k >= 1024u) && (n <= 4096u || k >= 8192u || ((a->type == GGML_TYPE_BF16 || a->type == GGML_TYPE_F16 || a->type == GGML_TYPE_F32 || a->type == GGML_TYPE_Q4_K || a->type == GGML_TYPE_Q5_K || a->type == GGML_TYPE_Q6_K) && n <= 16384u) || (a->type == GGML_TYPE_Q8_0 && n <= 8192u));
         const bool use_2l = !use_sk && a->type == GGML_TYPE_Q8_0 && k >= 1024u;
-        const char* kname = mv_kernel_name(a->type, use_sk, use_2l);
+        const char* kname = mv_kernel_name(a->type, use_sk, use_2l, use_nt);
         const uint32_t gx = use_sk ? n : ((n + 3u) / 4u);
         return launch_args_static(runtime, kname, gx, 1, 1, 128, 1, 1, fargs);
     };
@@ -7308,8 +7361,10 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             const char* ksfx = (sw_ag->type == GGML_TYPE_BF16) ? "bf16" :
                                (sw_ag->type == GGML_TYPE_F16  ? "f16"  :
                                (sw_ag->type == GGML_TYPE_Q8_0 ? "q8_0" : "q4_k"));
-            char kname[32];
-            std::snprintf(kname, sizeof(kname), use_sw_sk ? "k_mv_sk_swiglu_%s" : "k_mv_swiglu_%s", ksfx);
+            const bool nt8 = kfd_use_nt_for(static_cast<size_t>(n) * (sw_ag->nb[1] + sw_au->nb[1])) &&
+                             (use_sw_sk ? (sw_ag->type != GGML_TYPE_Q4_K) : (sw_ag->type == GGML_TYPE_F16));
+            char kname[40];
+            std::snprintf(kname, sizeof(kname), use_sw_sk ? (nt8 ? "k_mv_sk_swiglu_%s_nt" : "k_mv_sk_swiglu_%s") : (nt8 ? "k_mv_swiglu_%s_nt" : "k_mv_swiglu_%s"), ksfx);
             ArgBuf args;
             args.ptr(sw_ag->data); args.ptr(sw_au->data); args.ptr(node->src[1]->data); args.ptr(fuse_out->data);
             args.u32(n); args.u32(k); args.u64(sw_ag->nb[1]); args.u64(sw_au->nb[1]); args.u64(fuse_out->nb[0]);
@@ -7360,8 +7415,9 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             fa.u64(v->nb[1]); fa.u64(v->nb[2]); fa.u64(v->nb[3]);
             fa.u64(node->src[3]->nb[1]); fa.u64(node->src[3]->nb[2]); fa.u64(node->src[3]->nb[3]);
             fa.u64(node->src[4]->nb[1]); fa.u64(node->src[4]->nb[2]); fa.u64(node->src[4]->nb[3]);
+            const bool use_gdn_nt = (S == 128u) && !kda && (nt == 1u) && kfd_nt_enabled() && g_nt_gdn_large;
             const char* gname = (S == 128u)
-                ? (kda ? "k_gated_delta_net_fast_s128_kda" : "k_gated_delta_net_fast_s128")
+                ? (kda ? "k_gated_delta_net_fast_s128_kda" : (use_gdn_nt ? "k_gated_delta_net_fast_s128_nt" : "k_gated_delta_net_fast_s128"))
                 : (kda ? "k_gated_delta_net_fast_s64_kda" : "k_gated_delta_net_fast_s64");
             fused_ok = launch_args(runtime, gname, ns * H * wgs_per_head, 1, 1, 128, 1, 1, fa);
         } else if (fuse_kind == 12) {
@@ -7411,11 +7467,12 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             fa.ptr(fuse_out->data); fa.ptr(ids->data);
             fa.u32(n); fa.u32(k); fa.u32(ns); fa.u32(static_cast<uint32_t>(b->ne[1]));
             fa.u64(ids->nb[0]); fa.u64(as->nb[1]); fa.u64(as->nb[2]); fa.u64(b->nb[1]); fa.u64(fuse_out->nb[0]);
+            const bool nt15 = (as->type == GGML_TYPE_Q8_0) && kfd_use_nt_for(static_cast<size_t>(n) * ns * as->nb[1]);
             if (as->type == GGML_TYPE_Q8_0 && k == 512u && n >= 256u) {
-                fused_ok = launch_args(runtime, "k_mm_id_down_wsum_r2_q8_0", grid_for(n, 16), 1, 1, 256, 1, 1, fa);
+                fused_ok = launch_args(runtime, nt15 ? "k_mm_id_down_wsum_r2_q8_0_nt" : "k_mm_id_down_wsum_r2_q8_0", grid_for(n, 16), 1, 1, 256, 1, 1, fa);
             } else {
-                char kname15[32];
-                std::snprintf(kname15, sizeof(kname15), "k_mm_id_down_wsum_%s", type_suffix(as->type));
+                char kname15[40];
+                std::snprintf(kname15, sizeof(kname15), nt15 ? "k_mm_id_down_wsum_%s_nt" : "k_mm_id_down_wsum_%s", type_suffix(as->type));
                 fused_ok = launch_args(runtime, kname15, grid_for(n, 4), 1, 1, 128, 1, 1, fa);
             }
         } else if (fuse_kind == 16) {
@@ -7435,7 +7492,8 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             fa.ptr(node->src[0]->data); fa.ptr(node->src[1]->data); fa.ptr(extra_srcs[0]->data); fa.ptr(fuse_out->data);
             fa.u32(n_embd); fa.u32(k_in); fa.f32(op_f32(fuse_out, 0));
             fa.u64(node->src[0]->nb[1]); fa.u64(extra_srcs[0]->nb[1]);
-            fused_ok = launch_args(runtime, node->src[0]->type == GGML_TYPE_Q8_0 ? "k_mv_hc_pre_q8_0" : "k_mv_hc_pre_bf16", grid_for(n_embd, 4), 1, 1, 128, 1, 1, fa);
+            const bool nt17 = (node->src[0]->type != GGML_TYPE_Q8_0) && kfd_use_nt_for(static_cast<size_t>(n_embd) * 4u * node->src[0]->nb[1]);
+            fused_ok = launch_args(runtime, node->src[0]->type == GGML_TYPE_Q8_0 ? "k_mv_hc_pre_q8_0" : (nt17 ? "k_mv_hc_pre_bf16_nt" : "k_mv_hc_pre_bf16"), grid_for(n_embd, 4), 1, 1, 128, 1, 1, fa);
         } else if (fuse_kind == 22) {
             const uint32_t n_embd = static_cast<uint32_t>(fuse_out2->ne[0]);
             const uint32_t hc = static_cast<uint32_t>(fuse_out2->ne[1]);
@@ -7517,7 +7575,8 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             fa.ptr(fuse_out2->data); fa.ptr(fuse_out->data);
             fa.u32(n_); fa.u32(k_); fa.u32(sn_); fa.f32(fuse_f0); fa.f32(fuse_f1);
             fa.u64(node->src[0]->nb[1]);
-            fused_ok = launch_args(runtime, "k_mv_sk8_hc_down_q8_0", n_, 1, 1, 128, 1, 1, fa);
+            const bool nt21 = kfd_use_nt_for(static_cast<size_t>(n_) * node->src[0]->nb[1]);
+            fused_ok = launch_args(runtime, nt21 ? "k_mv_sk8_hc_down_q8_0_nt" : "k_mv_sk8_hc_down_q8_0", n_, 1, 1, 128, 1, 1, fa);
         } else if (fuse_kind == 25) {
             const uint32_t n_ = static_cast<uint32_t>(node->src[0]->ne[1]);
             const uint32_t k_ = static_cast<uint32_t>(node->src[0]->ne[0]);
