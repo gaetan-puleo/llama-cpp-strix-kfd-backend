@@ -99,6 +99,18 @@ struct KfdRegistry {
         }
         return static_cast<uint8_t*>(runtime.address(zipf_buf)) + layer_idx * kZipfStrideBytes;
     }
+    KfdAllocation mega_sync_buf{};
+    static constexpr size_t kMegaSyncMaxSlots = 128;
+    static constexpr size_t kMegaSyncStrideBytes = 1024; // 256 u32 counters/slot, self-cleaned to 0 before kernel exit
+    void* ensure_mega_sync_slot(size_t slot_idx) {
+        if (!mega_sync_buf.va) {
+            mega_sync_buf = runtime.alloc_vram(kMegaSyncMaxSlots * kMegaSyncStrideBytes);
+            if (!mega_sync_buf.va) return nullptr;
+            std::memset(runtime.address(mega_sync_buf), 0, mega_sync_buf.size);
+            runtime.mark_host_written();
+        }
+        return static_cast<uint8_t*>(runtime.address(mega_sync_buf)) + (slot_idx % kMegaSyncMaxSlots) * kMegaSyncStrideBytes;
+    }
 
     KfdAllocation mega_moe_sync_buf{};
     static constexpr size_t kMegaMoeMaxSlots = 256;
@@ -6672,6 +6684,10 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             }
         }
     }
+    static const bool no_mega_gdn_pre = (std::getenv("GGML_KFD_NO_MEGA") != nullptr);
+    if (!no_mega_gdn_pre && !is_prefill_graph) {
+        ctx->registry->ensure_mega_sync_slot(0);
+    }
     const bool do_capture = allow_replay && !is_prefill_graph && cgraph->n_nodes >= 4 && runtime.begin_capture();
 
     // Build exact consumer counts for safe universal 2-op fusion (RMS_NORM+MUL, SILU+MUL, MUL_MAT(m=1)+ADD)
@@ -7256,6 +7272,18 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
         bool uses_scratch;
         bool mutates_opt_srcs;
         bool is_anchor;
+        // Wave-6A Mega-GDN (f34) fields
+        int mega_aux_idx = -1;
+        const ggml_tensor* mega_t0 = nullptr;
+        const ggml_tensor* mega_t1 = nullptr;
+        const ggml_tensor* mega_t2 = nullptr;
+        const ggml_tensor* mega_t3 = nullptr;
+        ggml_tensor* mega_t4 = nullptr;
+        uint32_t mega_u0 = 0, mega_u1 = 0, mega_u2 = 0;
+        uint32_t mega_slot_idx = 0;
+        float mega_f0 = 0.0f;
+        bool mega_has_ng = false;
+        bool mega_dead = false;
     };
     static thread_local std::vector<OpUnit> op_units;
     static thread_local std::vector<MemRange> unit_reads;
@@ -8893,6 +8921,226 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
         }
     }
 
+    // Phase 1.5: Wave-6A Intra-WG Zero-Barrier Mega-GDN Fusion (f20 CONV_STATE_SSM_SILU + f11 GDN_S128_L2 [+ f28 RMS_NORM_MUL_GATE] -> f34)
+    static const bool no_mega = (std::getenv("GGML_KFD_NO_MEGA") != nullptr);
+    if (!no_mega && !no_fuse && !is_prefill_graph && op_units.size() >= 2u) {
+        auto unit_ranges_overlap = [](uint32_t a_off, uint32_t a_cnt, uintptr_t a_min, uintptr_t a_max,
+                                      const std::vector<MemRange>& av,
+                                      uint32_t b_off, uint32_t b_cnt, uintptr_t b_min, uintptr_t b_max,
+                                      const std::vector<MemRange>& bv) -> bool {
+            if (!a_cnt || !b_cnt || a_max <= b_min || b_max <= a_min) return false;
+            for (uint32_t i_ = 0u; i_ < a_cnt; ++i_) {
+                const MemRange& ra = av[a_off + i_];
+                if (ra.hi <= b_min || ra.lo >= b_max) continue;
+                for (uint32_t j_ = 0u; j_ < b_cnt; ++j_) {
+                    const MemRange& rb = bv[b_off + j_];
+                    if (ra.lo < rb.hi && rb.lo < ra.hi) return true;
+                }
+            }
+            return false;
+        };
+        auto unit_touches_range = [&](const OpUnit& u, const MemRange& r, bool chk_r, bool chk_w) -> bool {
+            if (chk_r && u.read_cnt && u.r_min < r.hi && r.lo < u.r_max) {
+                for (uint32_t k_ = 0u; k_ < u.read_cnt; ++k_) {
+                    const MemRange& ur = unit_reads[u.read_off + k_];
+                    if (ur.lo < r.hi && r.lo < ur.hi) return true;
+                }
+            }
+            if (chk_w && u.write_cnt && u.w_min < r.hi && r.lo < u.w_max) {
+                for (uint32_t k_ = 0u; k_ < u.write_cnt; ++k_) {
+                    const MemRange& uw = unit_writes[u.write_off + k_];
+                    if (uw.lo < r.hi && r.lo < uw.hi) return true;
+                }
+            }
+            return false;
+        };
+        auto units_conflict = [&](const OpUnit& a, const OpUnit& b) -> bool {
+            return unit_ranges_overlap(a.write_off, a.write_cnt, a.w_min, a.w_max, unit_writes,
+                                       b.read_off,  b.read_cnt,  b.r_min, b.r_max, unit_reads) ||
+                   unit_ranges_overlap(a.read_off,  a.read_cnt,  a.r_min, a.r_max, unit_reads,
+                                       b.write_off, b.write_cnt, b.w_min, b.w_max, unit_writes) ||
+                   unit_ranges_overlap(a.write_off, a.write_cnt, a.w_min, a.w_max, unit_writes,
+                                       b.write_off, b.write_cnt, b.w_min, b.w_max, unit_writes);
+        };
+        auto is_range_dead_after = [&](size_t start_u, const MemRange& r, int skip_u) -> bool {
+            for (size_t k_ = start_u; k_ < op_units.size(); ++k_) {
+                if (static_cast<int>(k_) == skip_u || op_units[k_].mega_dead) continue;
+                const OpUnit& uk = op_units[k_];
+                if (unit_touches_range(uk, r, true, false)) return false;
+                if (unit_touches_range(uk, r, false, true)) {
+                    for (uint32_t w_ = 0u; w_ < uk.write_cnt; ++w_) {
+                        const MemRange& uw = unit_writes[uk.write_off + w_];
+                        if (uw.lo <= r.lo && uw.hi >= r.hi) return true;
+                    }
+                }
+            }
+            return true;
+        };
+
+        uint32_t next_mega_slot = 0u;
+        bool any_merged = false;
+        for (size_t ui = 0; ui < op_units.size(); ++ui) {
+            OpUnit& uc = op_units[ui];
+            if (uc.mega_dead || uc.fuse_kind != 20) continue;
+            const ggml_tensor* cnode = cgraph->nodes[uc.node_idx];
+            const uint32_t nr = static_cast<uint32_t>(cnode->ne[1]);
+            const uint32_t ns_c = static_cast<uint32_t>(cnode->ne[2]);
+            if (ns_c != 1u || !uc.fuse_out || !uc.fuse_out2 || (uc.fuse_out->flags & GGML_TENSOR_FLAG_OUTPUT)) continue;
+            const MemRange conv_out_r = tensor_range(uc.fuse_out);
+            int gi_idx = -1;
+            const size_t lim = std::min(op_units.size(), ui + 12u);
+            for (size_t uj = ui + 1u; uj < lim; ++uj) {
+                if (op_units[uj].mega_dead) continue;
+                if (op_units[uj].fuse_kind == 11) {
+                    const ggml_tensor* gn = cgraph->nodes[op_units[uj].node_idx];
+                    const GdnL2Info* l2 = (op_units[uj].gdn_l2_idx >= 0) ? &gdn_l2_infos[op_units[uj].gdn_l2_idx] : nullptr;
+                    const ggml_tensor* q = (l2 && l2->q_raw) ? l2->q_raw : gn->src[0];
+                    const ggml_tensor* k = (l2 && l2->k_raw) ? l2->k_raw : gn->src[1];
+                    const ggml_tensor* v = gn->src[2];
+                    const uintptr_t qp = reinterpret_cast<uintptr_t>(q->data);
+                    const uintptr_t kp = reinterpret_cast<uintptr_t>(k->data);
+                    const uintptr_t vp = reinterpret_cast<uintptr_t>(v->data);
+                    if (qp >= conv_out_r.lo && qp < conv_out_r.hi &&
+                        kp >= conv_out_r.lo && kp < conv_out_r.hi &&
+                        vp >= conv_out_r.lo && vp < conv_out_r.hi) {
+                        gi_idx = static_cast<int>(uj);
+                        break;
+                    }
+                }
+                if (units_conflict(uc, op_units[uj])) break;
+            }
+            if (gi_idx < 0) continue;
+            OpUnit& ug = op_units[gi_idx];
+            const ggml_tensor* gn = cgraph->nodes[ug.node_idx];
+            const GdnL2Info* l2 = (ug.gdn_l2_idx >= 0) ? &gdn_l2_infos[ug.gdn_l2_idx] : nullptr;
+            const ggml_tensor* q = (l2 && l2->q_raw) ? l2->q_raw : gn->src[0];
+            const ggml_tensor* k = (l2 && l2->k_raw) ? l2->k_raw : gn->src[1];
+            const ggml_tensor* v = gn->src[2];
+            const uint32_t S = static_cast<uint32_t>(v->ne[0]);
+            const uint32_t H = static_cast<uint32_t>(v->ne[1]);
+            const uint32_t nt = static_cast<uint32_t>(v->ne[2]);
+            const uint32_t ns = static_cast<uint32_t>(v->ne[3]);
+            const bool kda = (gn->src[3]->ne[0] == v->ne[0]);
+            const uint32_t neq1 = static_cast<uint32_t>(q->ne[1]);
+            const uint32_t nek1 = static_cast<uint32_t>(k->ne[1]);
+            if (S != 128u || kda || nt != 1u || ns != 1u || H == 0u || H > 64u ||
+                neq1 == 0u || neq1 > 64u || nek1 == 0u || nek1 > 64u ||
+                (H % neq1) != 0u || (H % nek1) != 0u) continue;
+            if (q->nb[0] != 4u || k->nb[0] != 4u || v->nb[0] != 4u ||
+                q->nb[1] != 512u || k->nb[1] != 512u || v->nb[1] != 512u) continue;
+            const uintptr_t base_p = conv_out_r.lo;
+            const uint64_t q_off = reinterpret_cast<uintptr_t>(q->data) - base_p;
+            const uint64_t k_off = reinterpret_cast<uintptr_t>(k->data) - base_p;
+            const uint64_t v_off = reinterpret_cast<uintptr_t>(v->data) - base_p;
+            if ((q_off & 3u) != 0u || (k_off & 3u) != 0u || (v_off & 3u) != 0u) continue;
+            const uint32_t q_ch = static_cast<uint32_t>(q_off >> 2);
+            const uint32_t k_ch = static_cast<uint32_t>(k_off >> 2);
+            const uint32_t v_ch = static_cast<uint32_t>(v_off >> 2);
+            if (q_ch + neq1 * 128u > nr || k_ch + nek1 * 128u > nr || v_ch + H * 128u > nr ||
+                (neq1 + nek1 + H) * 128u != nr) continue;
+            auto dis = [](uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1) { return a1 <= b0 || b1 <= a0; };
+            if (!dis(q_ch, q_ch + neq1 * 128u, k_ch, k_ch + nek1 * 128u) ||
+                !dis(q_ch, q_ch + neq1 * 128u, v_ch, v_ch + H * 128u) ||
+                !dis(k_ch, k_ch + nek1 * 128u, v_ch, v_ch + H * 128u)) continue;
+            if (!is_dead_outside(uc.fuse_out, uc.fuse_end_idx + 1, ug.fuse_end_idx)) continue;
+            bool can_move_c = true;
+            for (size_t uk = ui + 1u; uk < static_cast<size_t>(gi_idx); ++uk) {
+                if (op_units[uk].mega_dead) continue;
+                if (units_conflict(uc, op_units[uk])) { can_move_c = false; break; }
+            }
+            if (!can_move_c) continue;
+
+            // Optional 3rd stage: absorb f28 (RMS_NORM_MUL_GATE) if it directly consumes ug's output
+            int ng_idx = -1;
+            const MemRange gdn_out_r = { reinterpret_cast<uintptr_t>(gn->data),
+                                         reinterpret_cast<uintptr_t>(gn->data) + static_cast<size_t>(H) * 128u * 4u };
+            if (!(gn->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+                const size_t lim2 = std::min(op_units.size(), static_cast<size_t>(gi_idx) + 6u);
+                for (size_t uk = static_cast<size_t>(gi_idx) + 1u; uk < lim2; ++uk) {
+                    if (op_units[uk].mega_dead) continue;
+                    if (op_units[uk].fuse_kind == 28) {
+                        const ggml_tensor* nn = cgraph->nodes[op_units[uk].node_idx];
+                        const ggml_tensor* nx = nn->src[0];
+                        const ggml_tensor* nw = op_units[uk].extra_srcs[0];
+                        const ggml_tensor* nz = op_units[uk].extra_srcs[1];
+                        const ggml_tensor* nd = op_units[uk].fuse_out;
+                        if (nx->data == gn->data && nd->ne[0] == 128 &&
+                            static_cast<uint64_t>(nd->ne[1]) * nd->ne[2] * nd->ne[3] == H &&
+                            nx->nb[1] == 512u && nd->nb[1] == 512u &&
+                            nw->ne[2] == 1 && nw->ne[3] == 1 &&
+                            nz->ne[2] == 1 && nz->ne[3] == 1 &&
+                            nd->ne[2] == 1 && nd->ne[3] == 1 &&
+                            aligned16(nw->data) && aligned16(nz->data) && aligned16(nd->data) &&
+                            ((nw->nb[1] | nz->nb[1] | nd->nb[1]) & 15u) == 0u) {
+                            bool can_pull_ng = true;
+                            for (size_t um = static_cast<size_t>(gi_idx) + 1u; um < uk; ++um) {
+                                if (op_units[um].mega_dead) continue;
+                                if (units_conflict(op_units[um], op_units[uk]) ||
+                                    unit_touches_range(op_units[um], gdn_out_r, true, true)) {
+                                    can_pull_ng = false; break;
+                                }
+                            }
+                            const bool gdn_out_dead = (nd->data == gn->data)
+                                ? true
+                                : is_range_dead_after(static_cast<size_t>(gi_idx) + 1u, gdn_out_r, static_cast<int>(uk));
+                            if (can_pull_ng && gdn_out_dead) {
+                                ng_idx = static_cast<int>(uk);
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+
+            ug.fuse_kind = 36;
+            ug.mega_aux_idx = uc.node_idx;
+            ug.mega_t0 = uc.extra_srcs[0];
+            ug.mega_t1 = uc.fuse_out2;
+            ug.mega_u0 = q_ch;
+            ug.mega_u1 = k_ch;
+            ug.mega_u2 = v_ch;
+            ug.mega_slot_idx = next_mega_slot++;
+            ug.mega_has_ng = (ng_idx >= 0);
+            if (ng_idx >= 0) {
+                const OpUnit& ung = op_units[ng_idx];
+                const ggml_tensor* nn = cgraph->nodes[ung.node_idx];
+                ug.mega_t2 = ung.extra_srcs[0];
+                ug.mega_t3 = ung.extra_srcs[1];
+                ug.mega_t4 = ung.fuse_out;
+                ug.mega_f0 = op_f32(nn, 0);
+                ug.fuse_umode = ung.fuse_umode;
+                op_units[ng_idx].mega_dead = true;
+            }
+            uc.mega_dead = true;
+
+            ug.read_off = static_cast<uint32_t>(unit_reads.size());
+            ug.write_off = static_cast<uint32_t>(unit_writes.size());
+            ug.r_min = UINTPTR_MAX; ug.r_max = 0; ug.w_min = UINTPTR_MAX; ug.w_max = 0;
+            auto mr_r = [&](const ggml_tensor* t) {
+                const MemRange r = tensor_range(t);
+                if (r.lo < r.hi) { unit_reads.push_back(r); if (r.lo < ug.r_min) ug.r_min = r.lo; if (r.hi > ug.r_max) ug.r_max = r.hi; }
+            };
+            auto mr_w = [&](const ggml_tensor* t) {
+                const MemRange r = tensor_range(t);
+                if (r.lo < r.hi) { unit_writes.push_back(r); if (r.lo < ug.w_min) ug.w_min = r.lo; if (r.hi > ug.w_max) ug.w_max = r.hi; }
+            };
+            mr_r(cnode->src[0]); mr_r(cnode->src[1]); mr_r(ug.mega_t0);
+            mr_r(gn->src[3]); mr_r(gn->src[4]); mr_r(gn->src[5]);
+            mr_w(ug.mega_t1); mr_w(gn); mr_w(ug.fuse_out);
+            if (ug.mega_has_ng) {
+                mr_r(ug.mega_t2); mr_r(ug.mega_t3); mr_w(ug.mega_t4);
+            }
+            ug.read_cnt = static_cast<uint32_t>(unit_reads.size()) - ug.read_off;
+            ug.write_cnt = static_cast<uint32_t>(unit_writes.size()) - ug.write_off;
+            any_merged = true;
+        }
+        if (any_merged) {
+            op_units.erase(std::remove_if(op_units.begin(), op_units.end(),
+                                          [](const OpUnit& u_) { return u_.mega_dead; }),
+                           op_units.end());
+        }
+    }
+
     // Phase 2: Universal Dependency-Preserving Wave-Level Local List Scheduler (DAG Barrier Coalescing!)
     const size_t n_units = op_units.size();
     static thread_local std::vector<uint32_t> sched_order;
@@ -9825,6 +10073,51 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                         fused_ok = launch_args(runtime, "k_wmma_moe_swiglu_16_q8_0", m_tiles * T_max, 1, 1, 128, 1, 1, wargs);
                     }
                 }
+            }
+        } else if (fuse_kind == 36) {
+            // Wave-6A Intra-WG Mega-GDN: CONV_STATE_SSM_SILU + L2_NORM(Q,K) + GDN_S128 + STATE_CPY [+ RMS_NORM_MUL_GATE]
+            const ggml_tensor* cnode = cgraph->nodes[unit.mega_aux_idx];
+            const ggml_tensor* conv_si = cnode->src[0];
+            const ggml_tensor* qkv_in  = cnode->src[1];
+            const ggml_tensor* conv_cf = unit.mega_t0;
+            const ggml_tensor* conv_sd = unit.mega_t1;
+            const GdnL2Info* l2 = (unit.gdn_l2_idx >= 0) ? &gdn_l2_infos[unit.gdn_l2_idx] : nullptr;
+            const ggml_tensor* q = (l2 && l2->q_raw) ? l2->q_raw : node->src[0];
+            const ggml_tensor* k = (l2 && l2->k_raw) ? l2->k_raw : node->src[1];
+            const ggml_tensor* v = node->src[2];
+            const ggml_tensor* state = node->src[5];
+            const uint32_t H = static_cast<uint32_t>(v->ne[1]);
+            const uint32_t neq1 = static_cast<uint32_t>(q->ne[1]);
+            const uint32_t nek1 = static_cast<uint32_t>(k->ne[1]);
+            void* sync_p = ctx->registry->ensure_mega_sync_slot(unit.mega_slot_idx);
+            if (sync_p) {
+                ArgBuf fa;
+                fa.ptr(conv_si->data); fa.ptr(qkv_in->data); fa.ptr(conv_cf->data); fa.ptr(conv_sd->data);
+                fa.ptr(node->src[3]->data); fa.ptr(node->src[4]->data);
+                fa.ptr(state->data); fa.ptr(node->data); fa.ptr(fuse_out->data);
+                fa.ptr(sync_p);
+                fa.u32(H); fa.u32(neq1); fa.u32(nek1);
+                fa.u32(unit.mega_u0); fa.u32(unit.mega_u1); fa.u32(unit.mega_u2);
+                fa.u64(conv_si->nb[0]); fa.u64(conv_si->nb[1]); fa.u64(qkv_in->nb[1]); fa.u64(conv_cf->nb[1]);
+                fa.u64(node->src[3]->nb[1]); fa.u64(node->src[4]->nb[1]);
+                fa.f32(l2 ? l2->q_eps : 0.0f); fa.f32(l2 ? l2->q_sc : 0.0f);
+                fa.f32(l2 ? l2->k_eps : 0.0f); fa.f32(l2 ? l2->k_sc : 0.0f);
+                if (unit.mega_has_ng) {
+                    const ggml_tensor* nw = unit.mega_t2;
+                    const ggml_tensor* nz = unit.mega_t3;
+                    const ggml_tensor* nd = unit.mega_t4;
+                    fa.ptr(nw->data); fa.ptr(nz->data); fa.ptr(nd->data);
+                    fa.u64(nw->ne[1] > 1 ? nw->nb[1] : 0u);
+                    fa.u64(nz->nb[1]);
+                    fa.u64(nd->nb[1]);
+                    fa.f32(unit.mega_f0);
+                    fa.u32(static_cast<uint32_t>(unit.fuse_umode));
+                }
+                const bool use_gdn_nt = kfd_nt_enabled() && g_nt_gdn_large;
+                const char* gname = unit.mega_has_ng
+                    ? (use_gdn_nt ? "k_mega_gdn_full_s128_w4_ovl_nt" : "k_mega_gdn_full_s128_w4")
+                    : (use_gdn_nt ? "k_mega_gdn_conv_s128_w4_ovl_nt" : "k_mega_gdn_conv_s128_w4");
+                fused_ok = launch_args_static(runtime, gname, H * 4u, 1, 1, 256, 1, 1, fa);
             }
         } else if (fuse_kind == 29) {
             const ggml_tensor* as    = node->src[0];
