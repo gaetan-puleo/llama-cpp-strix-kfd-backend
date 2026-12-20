@@ -7211,59 +7211,61 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
         } else if (fuse_kind == 24) {
             const ggml_tensor* x = node->src[0];
             const ggml_tensor* w = extra_srcs[0];
-            const ggml_tensor* pos = extra_srcs[1];
-            const ggml_tensor* freq = (extra_cnt >= 3) ? extra_srcs[2] : nullptr;
-            const uint32_t ne0_ = static_cast<uint32_t>(fuse_out->ne[0]);
-            const uint32_t ne1_ = static_cast<uint32_t>(fuse_out->ne[1]);
-            const uint32_t ne2_ = static_cast<uint32_t>(fuse_out->ne[2]);
-            const uint32_t ne3_ = static_cast<uint32_t>(fuse_out->ne[3]);
-            const uint64_t rows = static_cast<uint64_t>(ne1_) * ne2_ * ne3_;
-            if (rows > 0 && rows <= 0xffffffffULL) {
-                const int n_dims = op_i32(fuse_out, 1);
-                const int mode = op_i32(fuse_out, 2);
-                const int n_ctx_orig = op_i32(fuse_out, 4);
-                const bool truncate = op_i32(fuse_out, 3) == 0;
-                const float freq_base = op_f32(fuse_out, 5);
-                const float freq_scale = op_f32(fuse_out, 6);
-                const float ext_factor = op_f32(fuse_out, 7);
-                const float attn_factor = op_f32(fuse_out, 8);
-                const float beta_fast = op_f32(fuse_out, 9);
-                const float beta_slow = op_f32(fuse_out, 10);
-                const int32_t s0 = op_i32(fuse_out, 11), s1 = op_i32(fuse_out, 12);
-                const int32_t s2 = op_i32(fuse_out, 13), s3 = op_i32(fuse_out, 14);
-                const float theta_scale = std::pow(freq_base, -2.0f / static_cast<float>(n_dims));
-                const float log2_ts = std::log2(theta_scale);
-                auto corr_dim = [&](float n_rot) -> float {
-                    return static_cast<float>(n_dims) *
-                           std::log(static_cast<float>(n_ctx_orig) / (n_rot * 2.0f * KFD_PI)) /
-                           (2.0f * std::log(freq_base));
-                };
-                float corr0 = corr_dim(beta_fast);
-                float corr1 = corr_dim(beta_slow);
-                if (truncate) { corr0 = std::floor(corr0); corr1 = std::ceil(corr1); }
-                corr0 = std::max(0.0f, corr0);
-                corr1 = std::min(static_cast<float>(n_dims - 1), corr1);
-                float mscale = attn_factor;
-                if (ext_factor != 0.0f) mscale *= 1.0f + 0.1f * std::log(1.0f / freq_scale);
-                const uint32_t wpw = (rows <= 64u) ? 1u : 4u;
-                ArgBuf fa;
-                fa.ptr(x->data); fa.ptr(w->data); fa.ptr(fuse_out->data);
-                fa.ptr(pos->data); fa.ptr(freq ? freq->data : nullptr);
-                fa.u32(ne0_); fa.u32(ne1_); fa.u32(ne2_); fa.u32(ne3_);
-                fa.u32(static_cast<uint32_t>(n_dims)); fa.u32(static_cast<uint32_t>(mode));
-                fa.u32(static_cast<uint32_t>(s0)); fa.u32(static_cast<uint32_t>(s1));
-                fa.u32(static_cast<uint32_t>(s2)); fa.u32(static_cast<uint32_t>(s3));
-                fa.f32(log2_ts); fa.f32(freq_scale); fa.f32(ext_factor);
-                fa.f32(mscale); fa.f32(corr0); fa.f32(corr1); fa.f32(op_f32(node, 0));
-                fa.u32(wpw);
-                fa.u64(x->nb[1]); fa.u64(x->nb[2]); fa.u64(x->nb[3]);
-                fa.u64(w->ne[1] > 1 ? w->nb[1] : 0u);
-                fa.u64(w->ne[2] > 1 ? w->nb[2] : 0u);
-                fa.u64(w->ne[3] > 1 ? w->nb[3] : 0u);
-                fa.u64(fuse_out->nb[1]); fa.u64(fuse_out->nb[2]); fa.u64(fuse_out->nb[3]);
-                fused_ok = launch_args(runtime, "k_rms_norm_mul_rope_f32",
-                                       grid_for(rows, wpw), 1, 1, wpw * 32u, 1, 1, fa);
-            }
+            const ggml_tensor* rn = f24_rope;
+            const ggml_tensor* pos = rn->src[1];
+            const ggml_tensor* freq = rn->src[2];
+            const int n_dims = op_i32(rn, 1);
+            const int mode = op_i32(rn, 2);
+            const int n_ctx_orig = op_i32(rn, 4);
+            const bool truncate = op_i32(rn, 3) == 0;
+            const float freq_base = op_f32(rn, 5);
+            const float freq_scale = op_f32(rn, 6);
+            const float ext_factor = op_f32(rn, 7);
+            const float attn_factor = op_f32(rn, 8);
+            const float beta_fast = op_f32(rn, 9);
+            const float beta_slow = op_f32(rn, 10);
+            const int n_offs = op_i32(rn, 15);
+            const int32_t s0 = op_i32(rn, 11), s1 = op_i32(rn, 12);
+            const int32_t s2 = op_i32(rn, 13), s3 = op_i32(rn, 14);
+            const float theta_scale = std::pow(freq_base, -2.0f / static_cast<float>(n_dims));
+            auto corr_dim = [&](float n_rot) -> float {
+                return static_cast<float>(n_dims) *
+                       std::log(static_cast<float>(n_ctx_orig) / (n_rot * 2.0f * KFD_PI)) /
+                       (2.0f * std::log(freq_base));
+            };
+            float corr0 = corr_dim(beta_fast);
+            float corr1 = corr_dim(beta_slow);
+            if (truncate) { corr0 = std::floor(corr0); corr1 = std::ceil(corr1); }
+            corr0 = std::max(0.0f, corr0);
+            corr1 = std::min(static_cast<float>(n_dims - 1), corr1);
+            float mscale = attn_factor;
+            if (ext_factor != 0.0f) mscale *= 1.0f + 0.1f * std::log(1.0f / freq_scale);
+            const uint32_t ne0_ = static_cast<uint32_t>(rn->ne[0]);
+            const uint32_t ne1_ = static_cast<uint32_t>(rn->ne[1]);
+            const uint32_t ne2_ = static_cast<uint32_t>(rn->ne[2]);
+            const uint32_t ne3_ = static_cast<uint32_t>(rn->ne[3]);
+            const uint32_t rows = ne1_ * ne2_ * ne3_;
+            const ggml_tensor* sr = f24_set_rows;
+            ArgBuf fa;
+            fa.ptr(x->data); fa.ptr(w->data); fa.ptr(rn->data);
+            fa.ptr(pos->data); fa.ptr(freq ? freq->data : nullptr);
+            fa.ptr(sr ? sr->src[2]->data : nullptr);
+            fa.ptr(sr ? sr->src[1]->data : nullptr);
+            fa.u32(ne0_); fa.u32(ne1_); fa.u32(ne2_); fa.u32(ne3_);
+            fa.u32(static_cast<uint32_t>(n_dims)); fa.u32(static_cast<uint32_t>(mode)); fa.u32(static_cast<uint32_t>(n_offs));
+            fa.u32(static_cast<uint32_t>(s0)); fa.u32(static_cast<uint32_t>(s1));
+            fa.u32(static_cast<uint32_t>(s2)); fa.u32(static_cast<uint32_t>(s3));
+            fa.f32(op_f32(node, 0)); fa.f32(theta_scale); fa.f32(freq_scale);
+            fa.f32(ext_factor); fa.f32(mscale); fa.f32(corr0); fa.f32(corr1); fa.f32(1.0f);
+            fa.u32(sr && sr->src[1]->type == GGML_TYPE_I64 ? 1u : 0u);
+            fa.u64(x->nb[1]); fa.u64(x->nb[2]); fa.u64(x->nb[3]);
+            fa.u64(w->ne[1] > 1 ? w->nb[1] : 0u);
+            fa.u64(w->ne[2] > 1 ? w->nb[2] : 0u);
+            fa.u64(w->ne[3] > 1 ? w->nb[3] : 0u);
+            fa.u64(rn->nb[1]); fa.u64(rn->nb[2]); fa.u64(rn->nb[3]);
+            fa.u64(sr ? sr->src[2]->nb[1] : 0u);
+            fa.u64(sr ? sr->src[1]->nb[0] : 0u);
+            fused_ok = launch_args(runtime, "k_rms_norm_mul_rope_f32", rows, 1, 1, 32, 1, 1, fa);
         } else if (fuse_kind == 2 || fuse_kind == 4) {
             const ggml_tensor* ux = node->src[0];
             const uint32_t n = static_cast<uint32_t>(ggml_nelements(fuse_out));
