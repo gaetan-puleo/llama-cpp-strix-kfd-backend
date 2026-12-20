@@ -88,6 +88,22 @@ typedef u32 u32x4_u __attribute__((ext_vector_type(4), aligned(1)));
 typedef float f32x4_u __attribute__((ext_vector_type(4), aligned(1)));
 typedef u16 u16_u __attribute__((aligned(1)));
 
+static inline u32x4 ld_nt_u32x4_(const u32x4 * p) {
+    return __builtin_nontemporal_load((const __attribute__((address_space(1))) u32x4 *) p);
+}
+static inline f32x4 ld_nt_f32x4_(const f32x4 * p) {
+    return __builtin_nontemporal_load((const __attribute__((address_space(1))) f32x4 *) p);
+}
+static inline u32x4 ld_nt_u32x4_u_(const void * p) {
+    return __builtin_nontemporal_load((const __attribute__((address_space(1))) u32x4_u *) p);
+}
+static inline u32 ld_nt_u32_u_(const void * p) {
+    return __builtin_nontemporal_load((const __attribute__((address_space(1))) u32_u *) p);
+}
+static inline void st_nt_f32x4_(f32x4 v, f32x4 * p) {
+    __builtin_nontemporal_store(v, (__attribute__((address_space(1))) f32x4 *) p);
+}
+
 static inline u32 pack_f16_mul_i8_(f16 d, i8 q0, i8 q1) {
     f16x2 dv = {d, d};
     f16x2 qv = {(f16) q0, (f16) q1};
@@ -1530,6 +1546,29 @@ OCC16_KERNELS_128 = {
     "k_fa_decode256_g4_f16",
 }
 
+def _nt_weight_loads(code):
+    import re
+    code = re.sub(r'\baf\[([^\]]+)\]', r'ld_nt_f32x4_(af + (\1))', code)
+    av_fn = "ld_nt_f32x4_" if "const f32x4 * av" in code else "ld_nt_u32x4_"
+    code = re.sub(r'\b(av|av0|av1)\[([^\]]+)\]', av_fn + r'(\1 + (\2))', code)
+    def repl_unaligned(m):
+        fn = {"u32_u": "ld_nt_u32_u_", "u32x4_u": "ld_nt_u32x4_u_"}[m.group(1)]
+        expr = m.group(2).strip()
+        return f"{fn}({expr})"
+    code = re.sub(r'\*\(const\s+(u32_u|u32x4_u)\s*\*\)\s*(\([^;,)\n]*\)|[A-Za-z_][A-Za-z0-9_]*)', repl_unaligned, code)
+    return code
+
+NT_DUP_KERNELS = {
+    "k_mv1_f32", "k_mv_sk_f32",
+    "k_mv1_f16", "k_mv_sk_f16",
+    "k_mv1_bf16", "k_mv_sk_bf16",
+    "k_mv1_q8_0", "k_mv_sk_q8_0",
+    "k_mv_sk_2l_q8_0",
+    "k_mv_sk_swiglu_bf16", "k_mv_sk_swiglu_f16", "k_mv_swiglu_f16", "k_mv_sk_swiglu_q8_0",
+    "k_mv_hc_pre_bf16", "k_mv_sk8_hc_down_q8_0", "k_mv_sk8_f32", "k_mv_sk2_bf16",
+    "k_mm_id_down_wsum_q8_0", "k_mm_id_down_wsum_r2_q8_0",
+}
+
 def emit_kernel(name, params, body, attrs=""):
     sig = ", ".join(params)
     if attrs:
@@ -1538,11 +1577,22 @@ def emit_kernel(name, params, body, attrs=""):
         attr_s = "amdgpu_kernel, amdgpu_flat_work_group_size(128, 128), amdgpu_waves_per_eu(13, 16)"
     else:
         attr_s = "amdgpu_kernel"
-    return f"""
+    res = f"""
 __attribute__(({attr_s})) void {name}({sig}) {{
 {body}
 }}
 """
+    if name in NT_DUP_KERNELS:
+        nt_body = _nt_weight_loads(body)
+        if name == "k_mv_hc_pre_bf16":
+            import re
+            nt_body = re.sub(r'\b(p0|p1|p2|p3)\[(lane|idx)\]', r'ld_nt_u32x4_(\1 + (\2))', nt_body)
+        res += f"""
+__attribute__(({attr_s})) void {name}_nt({sig}) {{
+{nt_body}
+}}
+"""
+    return res
 
 
 # ---------------------------------------------------------------------------
@@ -14884,6 +14934,17 @@ def emit_gdn_fast_kernel():
                       "u64 b_nb1", "u64 b_nb2", "u64 b_nb3"]
             kname = f"k_gated_delta_net_fast_s{S_val}" if kda_val == 0 else f"k_gated_delta_net_fast_s{S_val}_kda"
             out.append(emit_kernel(kname, params, body))
+            if S_val == 128 and kda_val == 0:
+                import re as _re
+                nt_gdn = _re.sub(
+                    r'\*\(const f32x4 \*\)\(s_in \+ ([^;\n]+)\);',
+                    r'ld_nt_f32x4_((const f32x4 *)(s_in + \1));',
+                    body)
+                nt_gdn = _re.sub(
+                    r'\*\(f32x4 \*\)\(s_out \+ ([^=\n]+)\) = (s[0-3]);',
+                    r'st_nt_f32x4_(\2, (f32x4 *)(s_out + \1));',
+                    nt_gdn)
+                out.append(emit_kernel("k_gated_delta_net_fast_s128_nt", params, nt_gdn))
 
     return out
 
