@@ -205,7 +205,15 @@ struct KfdRegistry {
     uint64_t zip_epoch = 1;
     size_t zip_total_bytes = 0;
 
+    void drain_retired_scratch() {
+        for (auto& a : retired_scratch) {
+            if (a.va) runtime.release(a);
+        }
+        retired_scratch.clear();
+    }
+
     ~KfdRegistry() {
+        drain_retired_scratch();
         for (auto& e : zip_entries) {
             if (e.alloc.va) runtime.release(e.alloc);
         }
@@ -1002,6 +1010,10 @@ struct ArgBuf {
         while (size % a) data[size++] = 0;
     }
     void append(const void* p, size_t n) {
+        if (__builtin_expect(size + n > sizeof(data), 0)) {
+            std::fprintf(stderr, "ggml-kfd: ArgBuf overflow (%zu + %zu > %zu)\n", size, n, sizeof(data));
+            std::abort();
+        }
         std::memcpy(data + size, p, n);
         size += n;
     }
@@ -2380,7 +2392,7 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                 const uint32_t total_blocks = static_cast<uint32_t>(ggml_nelements(node) / blk);
                 const bool has_warp_q = (src0->type == GGML_TYPE_F32 && src0->nb[0] == 4u &&
                                          (node->type == GGML_TYPE_Q8_0 || node->type == GGML_TYPE_Q4_0 ||
-                                          node->type == GGML_TYPE_Q4_K ||
+                                          node->type == GGML_TYPE_Q4_K || node->type == GGML_TYPE_Q5_K ||
                                           node->type == GGML_TYPE_Q6_K || node->type == GGML_TYPE_IQ4_XS));
                 if (has_warp_q) {
                     const char* wname = node->type == GGML_TYPE_Q8_0 ? "k_quant_warp_q8_0"
@@ -2399,7 +2411,7 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                     wargs.u64(src0->nb[1]); wargs.u64(src0->nb[2]); wargs.u64(src0->nb[3]);
                     wargs.u64(node->nb[0]); wargs.u64(node->nb[1]); wargs.u64(node->nb[2]); wargs.u64(node->nb[3]);
                     const uint32_t sb_per_wg = (node->type == GGML_TYPE_Q8_0 || node->type == GGML_TYPE_Q4_0) ? 32u
-                                             : (node->type == GGML_TYPE_Q4_K ? 16u : 8u);
+                                             : ((node->type == GGML_TYPE_Q4_K || node->type == GGML_TYPE_Q5_K) ? 16u : 8u);
                     return launch_args_static(runtime, wname, grid_for(total_blocks, sb_per_wg), 1, 1, 128, 1, 1, wargs);
                 }
                 std::string name = std::string("k_copy_quant_") + type_suffix(node->type);
@@ -6105,6 +6117,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
 
     // Build exact consumer counts for safe universal 2-op fusion (RMS_NORM+MUL, SILU+MUL, MUL_MAT(m=1)+ADD)
     static const bool no_fuse = std::getenv("GGML_KFD_NO_FUSE") != nullptr;
+    static const bool no_wmma_f29 = std::getenv("GGML_KFD_NO_WMMA") != nullptr;
     struct UseSlot { const ggml_tensor* key; uint32_t gen; uint32_t cnt; };
     static thread_local std::vector<UseSlot> use_tbl;
     static thread_local uint32_t use_gen = 0;
@@ -7015,7 +7028,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                        node->src[1]->nb[0] == ggml_type_size(node->src[1]->type) &&
                        ((reinterpret_cast<uintptr_t>(node->src[0]->data) | node->src[0]->nb[1] | node->src[0]->nb[2]) & 1u) == 0 &&
                        ggml_is_contiguous(next_node) && !(next_node->flags & GGML_TENSOR_FLAG_OUTPUT) &&
-                       std::getenv("GGML_KFD_NO_WMMA") == nullptr) {
+                       !no_wmma_f29) {
                 const uint32_t ns_ = static_cast<uint32_t>(node->src[2]->ne[0]);
                 const uint32_t nt_ = static_cast<uint32_t>(node->src[2]->ne[1]);
                 const uint32_t ne_ = static_cast<uint32_t>(node->src[0]->ne[2]);
@@ -7549,7 +7562,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 }
             }
         }
-        // Fusion 25: ggml_conv_3d composite graph (IM2COL_3D + RESHAPE + MUL_MAT + RESHAPE + PERMUTE + CONT) -> Direct Implicit-GEMM WMMA!
+        // Fusion 31: ggml_conv_3d composite graph (IM2COL_3D + RESHAPE + MUL_MAT + RESHAPE + PERMUTE + CONT) -> Direct Implicit-GEMM WMMA!
         if (fuse_kind == 0 && !no_fuse && !no_wmma_conv_f && node->op == GGML_OP_IM2COL_3D &&
             next_node && next_node->op == GGML_OP_MUL_MAT &&
             node->src[0] && node->src[1] && next_node->src[0] && next_node->src[1]) {
@@ -7648,17 +7661,12 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 need_inv_barrier = true;
             } else {
                 for (uint32_t r_ = 0; !need_inv_barrier && r_ < n_op_reads; ++r_) {
-                    for (const auto& w : dirty_writes) {
-                        if (ranges_overlap(op_reads[r_], w)) { need_inv_barrier = true; break; }
-                    }
+                    if (overlaps_dw(op_reads[r_])) { need_inv_barrier = true; break; }
                 }
                 if (!need_inv_barrier) {
                     for (uint32_t w_ = 0; !need_flush_barrier && w_ < n_op_writes; ++w_) {
-                        for (const auto& r : dirty_reads) {
-                            if (ranges_overlap(op_writes[w_], r)) { need_flush_barrier = true; break; }
-                        }
-                        for (const auto& pw : dirty_writes) {
-                            if (ranges_overlap(op_writes[w_], pw)) { need_flush_barrier = true; break; }
+                        if (overlaps_dr(op_writes[w_]) || overlaps_dw(op_writes[w_])) {
+                            need_flush_barrier = true; break;
                         }
                     }
                 }
@@ -7686,6 +7694,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 return GGML_STATUS_FAILED;
             }
             dirty_reads.clear();
+            dr_min = UINTPTR_MAX; dr_max = 0;
             ctx->registry->clear_in_use();
         }
 
@@ -8338,7 +8347,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
         if (fused_ok) {
             for (uint32_t w_ = 0; w_ < n_op_writes; ++w_) {
                 const MemRange& wr = op_writes[w_];
-                dirty_writes.push_back(wr);
+                push_dw(wr);
                 for (int s = 0; s < KfdRegistry::kPackSlots; ++s) {
                     auto& pc = ctx->registry->pack_slots[s].cache;
                     if (pc.valid && ranges_overlap(wr, {pc.src_lo, pc.src_hi})) pc.valid = false;
@@ -8348,12 +8357,12 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 if (wr.lo < wr.hi) ctx->registry->invalidate_zip_range(wr.lo, wr.hi);
             }
             for (uint32_t r_ = 0; r_ < n_op_reads; ++r_) {
-                dirty_reads.push_back(op_reads[r_]);
+                push_dr(op_reads[r_]);
             }
         } else {
             const MemRange wr = tensor_range(node);
             if (wr.lo < wr.hi) {
-                dirty_writes.push_back(wr);
+                push_dw(wr);
                 for (int s = 0; s < KfdRegistry::kPackSlots; ++s) {
                     auto& pc = ctx->registry->pack_slots[s].cache;
                     if (pc.valid && ranges_overlap(wr, {pc.src_lo, pc.src_hi})) pc.valid = false;
@@ -8364,19 +8373,19 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             }
             if (node->op == GGML_OP_SET_ROWS && node->src[2]) {
                 const MemRange wr2 = tensor_range(node->src[2]);
-                if (wr2.lo < wr2.hi) dirty_writes.push_back(wr2);
+                if (wr2.lo < wr2.hi) push_dw(wr2);
             }
             for (int s = 0; s < GGML_MAX_SRC; ++s) {
                 const MemRange sr = tensor_range(node->src[s]);
                 if (sr.lo < sr.hi) {
-                    dirty_reads.push_back(sr);
+                    push_dr(sr);
                     if (mutates_opt_srcs && (s == 0 || (node->op == GGML_OP_OPT_STEP_ADAMW && (s == 2 || s == 3)))) {
-                        dirty_writes.push_back(sr);
+                        push_dw(sr);
                     }
                 }
             }
         }
-        if (uses_scratch || (fused_ok && (fuse_kind == 24 || fuse_kind == 25))) scratch_dirty = true;
+        if (uses_scratch || (fused_ok && (fuse_kind == 30 || fuse_kind == 31))) scratch_dirty = true;
         ++real_launches;
         if (real_launches == 1u || (real_launches & 63u) == 0u) runtime.flush();
     }
@@ -8442,6 +8451,9 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
     if (!runtime.finish()) {
         std::fprintf(stderr, "ggml-kfd: finish failed: %s\n", runtime.last_error().c_str());
         return GGML_STATUS_FAILED;
+    }
+    if (!ctx->registry->retired_scratch.empty()) {
+        ctx->registry->drain_retired_scratch();
     }
     if (do_ts) {
         g_ts_recs = nullptr; g_ts_va = 0;
