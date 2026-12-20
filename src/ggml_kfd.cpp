@@ -2494,8 +2494,8 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                         return launch_args(runtime, "k_mv_sk_2l_q8_0", n, 1, 1, 128, 1, 1, fargs);
                     }
                     const bool use_sk = (k >= 1024u) && (n <= 4096u || k >= 8192u || ((a->type == GGML_TYPE_BF16 || a->type == GGML_TYPE_F16 || a->type == GGML_TYPE_F32 || a->type == GGML_TYPE_Q4_K || a->type == GGML_TYPE_Q5_K || a->type == GGML_TYPE_Q6_K) && n <= 16384u) || (a->type == GGML_TYPE_Q8_0 && n <= 8192u));
-                    char kname[32];
-                    std::snprintf(kname, sizeof(kname), use_sk ? "k_mv_sk_%s" : ((a->type == GGML_TYPE_Q8_0 && k >= 1024u) ? "k_mv1_2l_%s" : "k_mv1_%s"), mv_sfx);
+                    const bool use_2l = !use_sk && a->type == GGML_TYPE_Q8_0 && k >= 1024u;
+                    const char* kname = mv_kernel_name(a->type, use_sk, use_2l);
                     const uint32_t gx = use_sk ? n : ((n + 3u) / 4u);
                     return launch_args_static(runtime, kname, gx, 1, 1, 128, 1, 1, fargs);
                 }
@@ -5946,8 +5946,8 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             return launch_args(runtime, "k_mv_sk_2l_q8_0", n, 1, 1, 128, 1, 1, fargs);
         }
         const bool use_sk = (k >= 1024u) && (n <= 4096u || k >= 8192u || ((a->type == GGML_TYPE_BF16 || a->type == GGML_TYPE_F16 || a->type == GGML_TYPE_F32 || a->type == GGML_TYPE_Q4_K || a->type == GGML_TYPE_Q5_K || a->type == GGML_TYPE_Q6_K) && n <= 16384u) || (a->type == GGML_TYPE_Q8_0 && n <= 8192u));
-        char kname[32];
-        std::snprintf(kname, sizeof(kname), use_sk ? "k_mv_sk_%s" : ((a->type == GGML_TYPE_Q8_0 && k >= 1024u) ? "k_mv1_2l_%s" : "k_mv1_%s"), mv_sfx);
+        const bool use_2l = !use_sk && a->type == GGML_TYPE_Q8_0 && k >= 1024u;
+        const char* kname = mv_kernel_name(a->type, use_sk, use_2l);
         const uint32_t gx = use_sk ? n : ((n + 3u) / 4u);
         return launch_args_static(runtime, kname, gx, 1, 1, 128, 1, 1, fargs);
     };
@@ -6991,8 +6991,10 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                         }
                     }
                 }
+            }
+        }
 
-        // Fusion 24: ggml_conv_2d composite graph (IM2COL + RESHAPE + MUL_MAT + RESHAPE + PERMUTE + CONT) -> Direct Implicit-GEMM WMMA!
+        // Fusion 30: ggml_conv_2d composite graph (IM2COL + RESHAPE + MUL_MAT + RESHAPE + PERMUTE + CONT) -> Direct Implicit-GEMM WMMA!
         static const bool no_wmma_conv_f = std::getenv("GGML_KFD_NO_WMMA") != nullptr;
         if (fuse_kind == 0 && !no_fuse && !no_wmma_conv_f && node->op == GGML_OP_IM2COL &&
             op_i32(node, 6) == 1 && next_node && next_node->op == GGML_OP_MUL_MAT &&
@@ -7092,10 +7094,6 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 }
             }
         }
-        // Check barrier dependencies against ALL extra inputs and fuse_out destination!
-            }
-        }
-
         // Build exact read/write memory ranges for the actual dispatched kernel (fused or unfused)
         MemRange op_writes[6];
         uint32_t n_op_writes = 0;
