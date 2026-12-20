@@ -259,6 +259,27 @@ struct KfdRegistry {
     uint64_t zip_epoch = 1;
     size_t zip_total_bytes = 0;
 
+    // --- WAVE-7B: Lossless Bit-Exact 4-Row Interleaved HC_UP Pack Cache ---
+    struct HcPackEntry {
+        const void* src_ptr = nullptr;
+        uintptr_t src_lo = 0, src_hi = 0;
+        uint32_t n = 0, k = 0;
+        uint64_t nb1 = 0;
+        int type = 0;
+        int fmt = 0; // 0 = skip, 1 = zip4_interleaved_bf16 (1536B/grp), 2 = interleaved_q8_0 (1088B/grp)
+        KfdAllocation alloc{};
+        void* ptr = nullptr;
+        uint64_t esc_off_byte = 0;
+        uint64_t esc_dat_byte = 0;
+        size_t pack_bytes = 0;
+    };
+    std::mutex hc_mutex;
+    std::vector<HcPackEntry> hc_entries;
+    std::unordered_map<const void*, size_t> hc_by_ptr;
+    uintptr_t hc_min_lo = UINTPTR_MAX;
+    uintptr_t hc_max_hi = 0;
+    size_t hc_total_bytes = 0;
+
     void drain_retired_scratch() {
         for (auto& a : retired_scratch) {
             if (a.va) runtime.release(a);
@@ -273,6 +294,11 @@ struct KfdRegistry {
         }
         zip_entries.clear();
         zip_by_ptr.clear();
+        for (auto& e : hc_entries) {
+            if (e.alloc.va) runtime.release(e.alloc);
+        }
+        hc_entries.clear();
+        hc_by_ptr.clear();
     }
 
     void rebuild_zip_index_locked() {
@@ -312,6 +338,292 @@ struct KfdRegistry {
             rebuild_zip_index_locked();
             ++zip_epoch;
         }
+        invalidate_hc_range(lo, hi);
+    }
+
+    void rebuild_hc_index_locked() {
+        hc_by_ptr.clear();
+        hc_min_lo = UINTPTR_MAX;
+        hc_max_hi = 0;
+        for (size_t i = 0; i < hc_entries.size(); ++i) {
+            const auto& e = hc_entries[i];
+            hc_by_ptr[e.src_ptr] = i;
+            if (e.src_lo < hc_min_lo) hc_min_lo = e.src_lo;
+            if (e.src_hi > hc_max_hi) hc_max_hi = e.src_hi;
+        }
+    }
+
+    void invalidate_hc_range(uintptr_t lo, uintptr_t hi) {
+        if (lo >= hi) return;
+        std::lock_guard<std::mutex> lk(hc_mutex);
+        if (hc_entries.empty() || hi <= hc_min_lo || lo >= hc_max_hi) return;
+        bool changed = false;
+        size_t w = 0;
+        for (size_t i = 0; i < hc_entries.size(); ++i) {
+            auto& e = hc_entries[i];
+            if (lo < e.src_hi && e.src_lo < hi) {
+                if (e.alloc.va) {
+                    runtime.release(e.alloc);
+                    if (hc_total_bytes >= e.pack_bytes) hc_total_bytes -= e.pack_bytes;
+                    else hc_total_bytes = 0;
+                }
+                changed = true;
+            } else {
+                if (w != i) hc_entries[w] = e;
+                ++w;
+            }
+        }
+        if (changed) {
+            hc_entries.resize(w);
+            rebuild_hc_index_locked();
+            ++zip_epoch;
+        }
+    }
+
+    const HcPackEntry* find_hc_pack(const ggml_tensor* a) {
+        if (!a || !a->data) return nullptr;
+        std::lock_guard<std::mutex> lk(hc_mutex);
+        auto it = hc_by_ptr.find(a->data);
+        if (it == hc_by_ptr.end()) return nullptr;
+        const HcPackEntry& e = hc_entries[it->second];
+        if (e.fmt == 0) return nullptr;
+        if (e.n != static_cast<uint32_t>(a->ne[1]) ||
+            e.k != static_cast<uint32_t>(a->ne[0]) ||
+            e.nb1 != a->nb[1] ||
+            e.type != static_cast<int>(a->type)) return nullptr;
+        return &e;
+    }
+
+    bool ensure_hc_pack(const ggml_tensor* a, bool& created_any) {
+        if (!a || !a->data) return false;
+        if (a->type != GGML_TYPE_BF16 && a->type != GGML_TYPE_Q8_0) return false;
+        const uint32_t k = static_cast<uint32_t>(a->ne[0]);
+        const uint32_t n = static_cast<uint32_t>(a->ne[1]);
+        if (k != 256u || n < 4u || (n & 3u) != 0u) return false;
+        const uint32_t n_embd = n >> 2;
+        const uintptr_t lo = reinterpret_cast<uintptr_t>(a->data);
+        const uint64_t nb1 = a->nb[1];
+        if (a->type == GGML_TYPE_BF16) {
+            if (a->nb[0] != 2u || (nb1 & 15u) != 0u || (lo & 15u) != 0u) return false;
+        } else {
+            if (nb1 < 272u || ((lo | nb1) & 1u) != 0u) return false;
+        }
+        const size_t row_bytes = (a->type == GGML_TYPE_BF16) ? 512u : 272u;
+        const uintptr_t hi = lo + static_cast<size_t>(n - 1u) * nb1 + row_bytes;
+
+        {
+            std::lock_guard<std::mutex> lk(hc_mutex);
+            auto it = hc_by_ptr.find(a->data);
+            if (it != hc_by_ptr.end()) {
+                const auto& e = hc_entries[it->second];
+                if (e.n == n && e.k == k && e.nb1 == nb1 && e.type == static_cast<int>(a->type)) {
+                    return e.fmt != 0;
+                }
+                return false;
+            }
+            if (hc_total_bytes + static_cast<size_t>(n) * 512u > (2048ULL << 20)) return false;
+        }
+
+        const uint8_t* src_base = static_cast<const uint8_t*>(a->data);
+
+        if (a->type == GGML_TYPE_Q8_0) {
+            const size_t data_bytes = static_cast<size_t>(n_embd) * 1088u;
+            const size_t alloc_sz = (data_bytes + 4095u) & ~size_t(4095u);
+            KfdAllocation alloc = runtime.alloc(alloc_sz, false);
+            if (!alloc.va) return false;
+            std::vector<uint8_t> tmp(data_bytes);
+            for (uint32_t i0 = 0; i0 < n_embd; ++i0) {
+                uint8_t* grp = tmp.data() + static_cast<size_t>(i0) * 1088u;
+                for (uint32_t r = 0; r < 4u; ++r) {
+                    const uint8_t* rp = src_base + static_cast<size_t>(i0 + r * n_embd) * nb1;
+                    const uint32_t half_base = (r >= 2u) ? 544u : 0u;
+                    const uint32_t sub_off   = (r & 1u) ? 8u : 0u;
+                    uint16_t* sc_out = reinterpret_cast<uint16_t*>(grp + half_base + 512u + (r & 1u) * 16u);
+                    for (uint32_t bi = 0; bi < 8u; ++bi) {
+                        const uint8_t* blk = rp + static_cast<size_t>(bi) * 34u;
+                        uint16_t d = 0;
+                        std::memcpy(&d, blk, 2u);
+                        sc_out[bi] = d;
+                        for (uint32_t g = 0; g < 4u; ++g) {
+                            const uint32_t lane = bi * 4u + g;
+                            std::memcpy(grp + half_base + lane * 16u + sub_off, blk + 2u + g * 8u, 8u);
+                        }
+                    }
+                }
+            }
+            uint8_t* dst_base = static_cast<uint8_t*>(runtime.address(alloc));
+            nt_memcpy_to_gtt(dst_base, tmp.data(), data_bytes);
+#if defined(__x86_64__) && defined(__AVX2__)
+            for (size_t off_c = data_bytes & ~size_t(127u); off_c < data_bytes; off_c += 64u) {
+                _mm_clflush(dst_base + off_c);
+            }
+            _mm_clflush(dst_base);
+            _mm_clflush(dst_base + data_bytes - 1u);
+            _mm_sfence();
+#endif
+            {
+                std::lock_guard<std::mutex> lk(hc_mutex);
+                if (hc_by_ptr.find(a->data) != hc_by_ptr.end()) {
+                    runtime.release(alloc);
+                    return false;
+                }
+                HcPackEntry e{};
+                e.src_ptr = a->data; e.src_lo = lo; e.src_hi = hi;
+                e.n = n; e.k = k; e.nb1 = nb1; e.type = static_cast<int>(a->type);
+                e.fmt = 2;
+                e.alloc = alloc;
+                e.ptr = dst_base;
+                e.pack_bytes = data_bytes;
+                hc_total_bytes += data_bytes;
+                hc_entries.push_back(e);
+                rebuild_hc_index_locked();
+                ++zip_epoch;
+            }
+            created_any = true;
+            return true;
+        }
+
+        // BF16 -> 4-row per-lane interleaved ZipBF16-4 (1536B/group, 3 x 512B b128!)
+        uint64_t hist[256] = {};
+        for (uint32_t r = 0; r < n; ++r) {
+            const uint16_t* row = reinterpret_cast<const uint16_t*>(src_base + static_cast<size_t>(r) * nb1);
+            for (uint32_t c = 0; c < 256u; ++c) ++hist[(row[c] >> 7) & 0xffu];
+        }
+        uint32_t order[256];
+        for (uint32_t i = 0; i < 256u; ++i) order[i] = i;
+        std::partial_sort(order, order + 15, order + 256,
+                          [&](uint32_t x, uint32_t y) { return hist[x] > hist[y]; });
+        uint8_t exp2code[256];
+        std::memset(exp2code, 15, sizeof(exp2code));
+        uint32_t pal_bits[16] = {};
+        for (uint32_t i = 0; i < 15u; ++i) {
+            exp2code[order[i]] = static_cast<uint8_t>(i);
+            pal_bits[i] = order[i] << 23;
+        }
+        pal_bits[15] = 0u;
+
+        struct EscItemHc { uint32_t col; uint32_t f32_bits; };
+        const size_t data_bytes = static_cast<size_t>(n_embd) * 1536u;
+        std::vector<uint8_t> payload(256u + data_bytes, 0u);
+        std::memcpy(payload.data(), pal_bits, sizeof(pal_bits));
+        std::vector<uint32_t> row_esc_cnt(n, 0u);
+        std::vector<EscItemHc> all_escs;
+        all_escs.reserve(static_cast<size_t>(n));
+
+        for (uint32_t i0 = 0; i0 < n_embd; ++i0) {
+            uint8_t* grp = payload.data() + 256u + static_cast<size_t>(i0) * 1536u;
+            const uint16_t* rows[4];
+            for (uint32_t r = 0; r < 4u; ++r) {
+                rows[r] = reinterpret_cast<const uint16_t*>(src_base + static_cast<size_t>(i0 + r * n_embd) * nb1);
+            }
+            for (uint32_t r = 0; r < 4u; ++r) {
+                const uint32_t half_base = (r >= 2u) ? 768u : 0u;
+                const uint32_t sub_sm    = (r & 1u) ? 8u : 0u;
+                const uint32_t sub_ex    = (r & 1u) ? 4u : 0u;
+                const uint16_t* rp = rows[r];
+                uint32_t rcnt = 0u;
+                for (uint32_t lane = 0; lane < 32u; ++lane) {
+                    uint8_t* sm_out = grp + half_base + lane * 16u + sub_sm;
+                    uint8_t* ex_out = grp + half_base + 512u + lane * 8u + sub_ex;
+                    const uint32_t c0 = lane * 8u;
+                    for (uint32_t j = 0; j < 8u; j += 2u) {
+                        const uint16_t w0 = rp[c0 + j];
+                        const uint16_t w1 = rp[c0 + j + 1u];
+                        const uint8_t k0 = exp2code[(w0 >> 7) & 0xffu];
+                        const uint8_t k1 = exp2code[(w1 >> 7) & 0xffu];
+                        ex_out[j >> 1] = static_cast<uint8_t>(k0 | (k1 << 4));
+                        if (__builtin_expect(k0 != 15u, 1)) {
+                            sm_out[j] = static_cast<uint8_t>((w0 & 0x7fu) | ((w0 >> 8) & 0x80u));
+                        } else {
+                            sm_out[j] = 0u;
+                            all_escs.push_back({c0 + j, static_cast<uint32_t>(w0) << 16});
+                            ++rcnt;
+                        }
+                        if (__builtin_expect(k1 != 15u, 1)) {
+                            sm_out[j + 1u] = static_cast<uint8_t>((w1 & 0x7fu) | ((w1 >> 8) & 0x80u));
+                        } else {
+                            sm_out[j + 1u] = 0u;
+                            all_escs.push_back({c0 + j + 1u, static_cast<uint32_t>(w1) << 16});
+                            ++rcnt;
+                        }
+                    }
+                }
+                row_esc_cnt[i0 * 4u + r] = rcnt;
+            }
+        }
+
+        const size_t orig_bytes = static_cast<size_t>(n) * 512u;
+        uint64_t esc_off_byte = 0;
+        uint64_t esc_dat_byte = 0;
+        size_t final_bytes = 256u + data_bytes;
+        if (!all_escs.empty()) {
+            esc_off_byte = (256u + data_bytes + 63u) & ~size_t(63u);
+            esc_dat_byte = (esc_off_byte + static_cast<size_t>(n + 1u) * 4u + 63u) & ~size_t(63u);
+            final_bytes = esc_dat_byte + all_escs.size() * sizeof(EscItemHc);
+        }
+        if (final_bytes > (orig_bytes * 90ULL) / 100ULL) {
+            std::lock_guard<std::mutex> lk(hc_mutex);
+            if (hc_by_ptr.find(a->data) == hc_by_ptr.end()) {
+                HcPackEntry e{};
+                e.src_ptr = a->data; e.src_lo = lo; e.src_hi = hi;
+                e.n = n; e.k = k; e.nb1 = nb1; e.type = static_cast<int>(a->type);
+                e.fmt = 0;
+                hc_entries.push_back(e);
+                rebuild_hc_index_locked();
+            }
+            return false;
+        }
+        const size_t alloc_sz = (final_bytes + 4095u) & ~size_t(4095u);
+        KfdAllocation alloc = runtime.alloc(alloc_sz, false);
+        if (!alloc.va) return false;
+        uint8_t* dst_base = static_cast<uint8_t*>(runtime.address(alloc));
+        nt_memcpy_to_gtt(dst_base, payload.data(), 256u + data_bytes);
+#if defined(__x86_64__) && defined(__AVX2__)
+        for (size_t off_c = (256u + data_bytes) & ~size_t(127u); off_c < 256u + data_bytes; off_c += 64u) {
+            _mm_clflush(dst_base + off_c);
+        }
+        for (size_t off_c = 0; off_c < 256u; off_c += 64u) _mm_clflush(dst_base + off_c);
+#endif
+        if (!all_escs.empty()) {
+            uint32_t* eoff = reinterpret_cast<uint32_t*>(dst_base + esc_off_byte);
+            uint32_t acc = 0;
+            for (uint32_t r = 0; r < n; ++r) { eoff[r] = acc; acc += row_esc_cnt[r]; }
+            eoff[n] = acc;
+            nt_memcpy_to_gtt(dst_base + esc_dat_byte, all_escs.data(), all_escs.size() * sizeof(EscItemHc));
+#if defined(__x86_64__) && defined(__AVX2__)
+            for (size_t off_c = 0; off_c < static_cast<size_t>(n + 1u) * 4u; off_c += 64u) {
+                _mm_clflush(dst_base + esc_off_byte + off_c);
+            }
+            for (size_t off_c = 0; off_c < all_escs.size() * sizeof(EscItemHc); off_c += 64u) {
+                _mm_clflush(dst_base + esc_dat_byte + off_c);
+            }
+#endif
+        }
+#if defined(__x86_64__) && defined(__AVX2__)
+        _mm_sfence();
+#endif
+        {
+            std::lock_guard<std::mutex> lk(hc_mutex);
+            if (hc_by_ptr.find(a->data) != hc_by_ptr.end()) {
+                runtime.release(alloc);
+                return false;
+            }
+            HcPackEntry e{};
+            e.src_ptr = a->data; e.src_lo = lo; e.src_hi = hi;
+            e.n = n; e.k = k; e.nb1 = nb1; e.type = static_cast<int>(a->type);
+            e.fmt = 1;
+            e.alloc = alloc;
+            e.ptr = dst_base;
+            e.esc_off_byte = esc_off_byte;
+            e.esc_dat_byte = esc_dat_byte;
+            e.pack_bytes = final_bytes;
+            hc_total_bytes += final_bytes;
+            hc_entries.push_back(e);
+            rebuild_hc_index_locked();
+            ++zip_epoch;
+        }
+        created_any = true;
+        return true;
     }
 
     const ZipEntry* find_zip(const ggml_tensor* a) {
@@ -400,10 +712,17 @@ struct KfdRegistry {
             if (e[0] == '4') return 4;
             return 0;
         }();
+        static const int w7_zip3_exp = []() -> int {
+            if (std::getenv("GGML_KFD_NO_W7_ZIP3") != nullptr) return 0;
+            return 2; // Wave-7B default ON: Contiguous-Row ZipBF16-3 (fmt=3) on k>=2048, n>=2048
+        }();
         uint64_t top7_cnt = 0;
         for (uint32_t i = 0; i < 7u; ++i) top7_cnt += hist[order[i]];
+        const bool w7_try_zip3 = (w7_zip3_exp > 0) && (k >= 2048u && k <= 32768u) && (n >= 2048u) &&
+            (top7_cnt * 1000ULL >= sampled * 920ULL);
         const bool try_zip3 = (k <= 32768u) &&
-            ((zip_mode_env == 3) || (zip_mode_env == 0 && k >= 4096u && top7_cnt * 1000ULL >= sampled * 980ULL));
+            ((zip_mode_env == 3) ||
+             (zip_mode_env == 0 && ((k >= 4096u && top7_cnt * 1000ULL >= sampled * 980ULL) || w7_try_zip3)));
 
         if (try_zip3) {
             uint8_t exp2code3[256];
@@ -418,7 +737,171 @@ struct KfdRegistry {
             const uint32_t ntiles = k >> 8;
             const uint64_t row_stride3 = static_cast<uint64_t>(ntiles) * 352u;
             const size_t data_bytes3 = static_cast<size_t>(n) * static_cast<size_t>(row_stride3);
-            const size_t max_allowed3 = (orig_bytes * (zip_mode_env == 3 ? 820ULL : 715ULL)) / 1000ULL;
+            const size_t max_allowed3 = (orig_bytes * ((zip_mode_env == 3 || w7_try_zip3) ? 735ULL : 715ULL)) / 1000ULL;
+
+            // WAVE-7B Contiguous-Row ZipBF16-3 (fmt=3): [tiles][rel_off][esc_bytes] per row in ONE 32B-aligned DRAM burst!
+            if (w7_zip3_exp == 2 && zip_mode_env == 0 && ntiles <= 31u) {
+                const uint32_t rel_pad = ((ntiles + 1u) * 2u + 15u) & ~15u;
+                const size_t rows_start = (256u + static_cast<size_t>(n) * 4u + 63u) & ~size_t(63u);
+                const uint32_t n_threads3c = (ne >= 1048576ULL)
+                    ? std::min<uint32_t>(8u, std::max<uint32_t>(1u, std::thread::hardware_concurrency() / 2u))
+                    : 1u;
+                std::vector<uint32_t> row_len32(n, 0u);
+                std::vector<std::vector<uint8_t>> thr_bufs(n_threads3c);
+                std::vector<uint64_t> thr_escs_cnt(n_threads3c, 0ULL);
+
+                auto encode_range3c = [&](uint32_t tid, uint32_t r_beg, uint32_t r_end) {
+                    auto& out_b = thr_bufs[tid];
+                    const size_t est_row = static_cast<size_t>(row_stride3) + rel_pad + static_cast<size_t>(k >> 4) + 32u;
+                    out_b.reserve(static_cast<size_t>(r_end - r_beg) * est_row);
+                    std::vector<uint8_t> r_escs;
+                    r_escs.reserve(static_cast<size_t>(k >> 3));
+                    std::vector<uint16_t> rel_r(ntiles + 1u);
+                    uint64_t my_esc_tot = 0;
+                    for (uint32_t r = r_beg; r < r_end; ++r) {
+                        const uint16_t* srow = reinterpret_cast<const uint16_t*>(src_base + static_cast<size_t>(r) * nb1);
+                        const size_t base_pos = out_b.size();
+                        out_b.resize(base_pos + static_cast<size_t>(row_stride3) + rel_pad, 0u);
+                        r_escs.clear();
+                        uint32_t rcnt = 0;
+                        for (uint32_t t = 0; t < ntiles; ++t) {
+                            const uint16_t* st = srow + (t << 8);
+                            uint8_t* sm_out = out_b.data() + base_pos + static_cast<size_t>(t) * 352u;
+                            uint8_t* ex_out = sm_out + 256u;
+                            rel_r[t] = static_cast<uint16_t>(rcnt);
+                            uint8_t codes[256];
+                            bool any_esc = false;
+                            for (uint32_t l = 0; l < 32u; ++l) {
+                                uint32_t ex24 = 0u;
+                                const uint32_t base = l << 3;
+                                for (uint32_t j = 0; j < 8u; ++j) {
+                                    const uint16_t w = st[base + j];
+                                    const uint8_t c = exp2code3[(w >> 7) & 0xffu];
+                                    codes[base + j] = c;
+                                    ex24 |= static_cast<uint32_t>(c) << (j * 3u);
+                                    sm_out[base + j] = static_cast<uint8_t>((w & 0x7fu) | ((w >> 8) & 0x80u));
+                                    if (__builtin_expect(c == 7u, 0)) any_esc = true;
+                                }
+                                ex_out[l * 3u + 0u] = static_cast<uint8_t>(ex24 & 0xffu);
+                                ex_out[l * 3u + 1u] = static_cast<uint8_t>((ex24 >> 8) & 0xffu);
+                                ex_out[l * 3u + 2u] = static_cast<uint8_t>((ex24 >> 16) & 0xffu);
+                            }
+                            if (any_esc) {
+                                for (uint32_t j = 0; j < 8u; ++j) {
+                                    for (uint32_t l = 0; l < 32u; ++l) {
+                                        const uint32_t idx = (l << 3) + j;
+                                        if (__builtin_expect(codes[idx] == 7u, 0)) {
+                                            r_escs.push_back(static_cast<uint8_t>((st[idx] >> 7) & 0xffu));
+                                            ++rcnt;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        rel_r[ntiles] = static_cast<uint16_t>(rcnt);
+                        std::memcpy(out_b.data() + base_pos + static_cast<size_t>(row_stride3),
+                                    rel_r.data(), static_cast<size_t>(ntiles + 1u) * sizeof(uint16_t));
+                        const size_t row_bytes_pad = (static_cast<size_t>(row_stride3) + rel_pad + rcnt + 31u) & ~size_t(31u);
+                        out_b.resize(base_pos + row_bytes_pad, 0u);
+                        if (rcnt > 0) {
+                            std::memcpy(out_b.data() + base_pos + static_cast<size_t>(row_stride3) + rel_pad,
+                                        r_escs.data(), rcnt);
+                        }
+                        row_len32[r] = static_cast<uint32_t>(row_bytes_pad >> 5);
+                        my_esc_tot += rcnt;
+                    }
+                    thr_escs_cnt[tid] = my_esc_tot;
+                };
+
+                if (n_threads3c <= 1u) {
+                    encode_range3c(0, 0, n);
+                } else {
+                    std::vector<std::thread> workers;
+                    workers.reserve(n_threads3c - 1u);
+                    const uint32_t chunk = (n + n_threads3c - 1u) / n_threads3c;
+                    for (uint32_t t = 1u; t < n_threads3c; ++t) {
+                        const uint32_t rb = std::min(n, t * chunk);
+                        const uint32_t re = std::min(n, rb + chunk);
+                        workers.emplace_back(encode_range3c, t, rb, re);
+                    }
+                    encode_range3c(0, 0, std::min(n, chunk));
+                    for (auto& w : workers) w.join();
+                }
+
+                size_t total_row_bytes = 0;
+                uint64_t total_esc3c = 0;
+                for (uint32_t t = 0; t < n_threads3c; ++t) {
+                    total_row_bytes += thr_bufs[t].size();
+                    total_esc3c += thr_escs_cnt[t];
+                }
+                const size_t final_bytes3c = rows_start + total_row_bytes + 64u;
+                if (final_bytes3c <= max_allowed3) {
+                    const size_t exact_sz = (final_bytes3c + 4095u) & ~size_t(4095u);
+                    KfdAllocation alloc3c = runtime.alloc(exact_sz, false);
+                    if (alloc3c.va) {
+                        uint8_t* dst3c = static_cast<uint8_t*>(runtime.address(alloc3c));
+                        uint8_t hdr3c[256] = {};
+                        std::memcpy(hdr3c, pal_bits3, sizeof(pal_bits3));
+                        nt_memcpy_to_gtt(dst3c, hdr3c, 256);
+                        uint32_t* roff = reinterpret_cast<uint32_t*>(dst3c + 256u);
+                        uint32_t cur32 = static_cast<uint32_t>(rows_start >> 5);
+                        for (uint32_t r = 0; r < n; ++r) {
+                            roff[r] = cur32;
+                            cur32 += row_len32[r];
+                        }
+                        size_t dst_pos = rows_start;
+                        for (uint32_t t = 0; t < n_threads3c; ++t) {
+                            if (!thr_bufs[t].empty()) {
+                                uint8_t* dp = dst3c + dst_pos;
+                                const size_t nb = thr_bufs[t].size();
+                                nt_memcpy_to_gtt(dp, thr_bufs[t].data(), nb);
+#if defined(__x86_64__) && defined(__AVX2__)
+                                _mm_clflush(dp);
+                                for (size_t off_c = nb & ~size_t(127u); off_c < nb; off_c += 64u) _mm_clflush(dp + off_c);
+                                _mm_clflush(dp + nb - 1u);
+#endif
+                                dst_pos += nb;
+                            }
+                        }
+#if defined(__x86_64__) && defined(__AVX2__)
+                        for (size_t off_c = 0; off_c < rows_start; off_c += 64u) _mm_clflush(dst3c + off_c);
+                        _mm_sfence();
+#endif
+                        static const bool zip_log3c = std::getenv("GGML_KFD_ZIP_LOG") != nullptr;
+                        if (zip_log3c) {
+                            std::fprintf(stderr, "[kfd-zip3c] BF16 %ux%u: %.2f MB -> %.2f MB (%.2f%%, esc=%llu = %.3f%%)\n",
+                                         k, n, orig_bytes / 1e6, final_bytes3c / 1e6,
+                                         100.0 * double(final_bytes3c) / double(orig_bytes),
+                                         static_cast<unsigned long long>(total_esc3c),
+                                         100.0 * double(total_esc3c) / double(ne));
+                        }
+                        {
+                            std::lock_guard<std::mutex> lk(zip_mutex);
+                            if (zip_by_ptr.find(a->data) != zip_by_ptr.end()) {
+                                runtime.release(alloc3c);
+                                return false;
+                            }
+                            ZipEntry e{};
+                            e.src_ptr = a->data; e.src_lo = lo; e.src_hi = hi;
+                            e.n = n; e.k = k; e.nb1 = nb1; e.type = static_cast<int>(a->type);
+                            e.fmt = 3;
+                            e.alloc = alloc3c;
+                            e.ptr = dst3c;
+                            e.row_stride = row_stride3;
+                            e.esc_off_byte = 256u;
+                            e.esc_dat_byte = rel_pad;
+                            e.orig_bytes = orig_bytes;
+                            e.zip_bytes = final_bytes3c;
+                            zip_total_bytes += final_bytes3c;
+                            zip_entries.push_back(e);
+                            rebuild_zip_index_locked();
+                            ++zip_epoch;
+                        }
+                        created_any = true;
+                        return true;
+                    }
+                }
+            }
             const size_t esc_off_byte3 = (256u + data_bytes3 + 63u) & ~size_t(63u);
             const size_t meta_bytes3 = static_cast<size_t>(n) * 4u + static_cast<size_t>(n) * static_cast<size_t>(ntiles + 1u) * 2u;
             const size_t esc_dat_byte3 = (esc_off_byte3 + meta_bytes3 + 63u) & ~size_t(63u);
@@ -1529,6 +2012,15 @@ static thread_local bool g_nt_gdn_large = false;
 static thread_local std::vector<const void*> g_mall_pinned_ptrs;
 static thread_local uint32_t g_zipf_hot_k = 0;
 
+static inline bool kfd_w7_hc_enabled() {
+    static const bool en = (std::getenv("GGML_KFD_NO_W7_HC") == nullptr);
+    return en;
+}
+static inline bool kfd_w7_mall_enabled() {
+    static const bool en = (std::getenv("GGML_KFD_NO_W7_MALL") == nullptr);
+    return en;
+}
+
 static inline bool kfd_nt_enabled() {
     static const bool enabled = (std::getenv("GGML_KFD_NO_NT") == nullptr);
     return enabled;
@@ -1578,7 +2070,9 @@ static const char* mv_kernel_name(ggml_type t, bool use_sk, bool use_2l, bool us
                 default: break;
             }
         } else {
-            if (use_2l && t == GGML_TYPE_Q8_0) return "k_mv1_2l_q8_0";
+            if (use_2l && t == GGML_TYPE_Q8_0) {
+                return kfd_w7_mall_enabled() ? "k_w7_mv1_2l_q8_0_slc" : "k_mv1_2l_q8_0";
+            }
             switch (t) {
                 case GGML_TYPE_F32:  return "k_mv1_f32_nt";
                 case GGML_TYPE_F16:  return "k_mv1_f16_nt";
@@ -3398,6 +3892,18 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                             zargs.u64(ze->row_stride); zargs.u64(ze->esc_off_byte); zargs.u64(ze->esc_dat_byte);
                             zargs.u64(node->nb[0]);
                             const bool use_nt_z = kfd_use_nt_for(ze->zip_bytes);
+                            if (ze->fmt == 3) {
+                                ArgBuf zc;
+                                zc.ptr(ze->ptr); zc.ptr(b->data); zc.ptr(node->data); zc.ptr(nullptr);
+                                zc.u32(n); zc.u32(k);
+                                zc.u64(ze->esc_off_byte); zc.u32(static_cast<uint32_t>(ze->esc_dat_byte)); zc.u64(node->nb[0]);
+                                if (k == 2048u && n >= 4096u && n <= 16384u) {
+                                    return launch_args_static(runtime, "k_w7_mv_sk2_bx64_zip3c_bf16_slc", n, 1, 1, 64, 1, 1, zc);
+                                }
+                                const bool use_sk_zc = (k >= 1024u) && ((n <= 16384u) || k >= 8192u);
+                                return launch_args_static(runtime, use_sk_zc ? "k_w7_mv_sk_zip3c_bf16_slc" : "k_w7_mv1_zip3c_bf16_slc",
+                                                          use_sk_zc ? n : ((n + 3u) / 4u), 1, 1, 128, 1, 1, zc);
+                            }
                             if (ze->fmt == 2) {
                                 if (k == 512u && n >= 1024u) {
                                     return launch_args(runtime, use_nt_z ? "k_mv_sk2_zip3_bf16_nt" : "k_mv_sk2_zip3_bf16", (n + 1u) / 2u, 1, 1, 128, 1, 1, zargs);
@@ -6688,6 +7194,70 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
     if (!no_mega_gdn_pre && !is_prefill_graph) {
         ctx->registry->ensure_mega_sync_slot(0);
     }
+    // WAVE-7B: Pre-pack HC_UP 4-row interleaved buffers BEFORE begin_capture() so PM4 replay never hangs!
+    if (kfd_w7_hc_enabled() && !is_prefill_graph && cgraph->n_nodes >= 2) {
+        static thread_local std::vector<MemRange> pre_wr;
+        pre_wr.clear();
+        bool has_hc_pre = false;
+        for (int j = 0; j < cgraph->n_nodes; ++j) {
+            const ggml_tensor* t = cgraph->nodes[j];
+            if (t && t->op == GGML_OP_DSV4_HC_PRE && op_i32(t, 1) != 0) { has_hc_pre = true; break; }
+        }
+        if (has_hc_pre) {
+            pre_wr.reserve(static_cast<size_t>(cgraph->n_nodes));
+            for (int j = 0; j < cgraph->n_nodes; ++j) {
+                const ggml_tensor* t = cgraph->nodes[j];
+                if (!t) continue;
+                const ggml_op op = t->op;
+                if (op == GGML_OP_NONE || op == GGML_OP_RESHAPE || op == GGML_OP_VIEW ||
+                    op == GGML_OP_PERMUTE || op == GGML_OP_TRANSPOSE) continue;
+                const MemRange wr = tensor_range(t);
+                if (wr.lo < wr.hi) pre_wr.push_back(wr);
+                if (op == GGML_OP_SET_ROWS && t->src[2]) {
+                    const MemRange wr2 = tensor_range(t->src[2]);
+                    if (wr2.lo < wr2.hi) pre_wr.push_back(wr2);
+                } else if (op == GGML_OP_SET || op == GGML_OP_ACC ||
+                           op == GGML_OP_OPT_STEP_ADAMW || op == GGML_OP_OPT_STEP_SGD) {
+                    for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                        if (t->src[s]) {
+                            const MemRange wr2 = tensor_range(t->src[s]);
+                            if (wr2.lo < wr2.hi) pre_wr.push_back(wr2);
+                        }
+                    }
+                }
+            }
+            auto pre_is_written = [&](const ggml_tensor* a) -> bool {
+                if (!a || !a->data || a->op != GGML_OP_NONE) return true;
+                const MemRange ar = tensor_range(a);
+                if (ar.lo >= ar.hi) return true;
+                for (const auto& wr : pre_wr) {
+                    if (ar.lo < wr.hi && wr.lo < ar.hi) return true;
+                }
+                return false;
+            };
+            bool hc_created = false;
+            for (int j = 0; j < cgraph->n_nodes; ++j) {
+                const ggml_tensor* hn = cgraph->nodes[j];
+                if (!hn || hn->op != GGML_OP_DSV4_HC_PRE || op_i32(hn, 1) == 0) continue;
+                if (!hn->src[0] || !hn->src[1] || hn->src[0]->ne[1] != 4 || hn->src[0]->ne[2] != 1) continue;
+                const ggml_tensor* mm = hn->src[1];
+                while (mm && mm->op != GGML_OP_MUL_MAT && mm->view_src) mm = mm->view_src;
+                if (!mm || mm->op != GGML_OP_MUL_MAT || !mm->src[0] || !mm->src[1]) continue;
+                const ggml_tensor* a = mm->src[0];
+                if (a->ne[0] != 256 || a->ne[1] != hn->src[0]->ne[0] * 4) continue;
+                if (mm->src[1]->ne[1] != 1 || a->ne[2] != 1 || a->ne[3] != 1) continue;
+                if (a->type != GGML_TYPE_BF16 && a->type != GGML_TYPE_Q8_0) continue;
+                if (pre_is_written(a)) continue;
+                ctx->registry->ensure_hc_pack(a, hc_created);
+            }
+            if (hc_created) {
+#if defined(__x86_64__) && defined(__AVX2__)
+                _mm_sfence();
+#endif
+                runtime.mark_host_written();
+            }
+        }
+    }
     const bool do_capture = allow_replay && !is_prefill_graph && cgraph->n_nodes >= 4 && runtime.begin_capture();
 
     // Build exact consumer counts for safe universal 2-op fusion (RMS_NORM+MUL, SILU+MUL, MUL_MAT(m=1)+ADD)
@@ -6927,7 +7497,9 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             if (b->ne[1] != 1 || a->ne[2] != 1 || a->ne[3] != 1 || b->ne[2] != 1 || b->ne[3] != 1) continue;
             if (is_tensor_written(a)) continue;
             if (a->type == GGML_TYPE_BF16) {
-                ctx->registry->ensure_zip_bf16(a, zip_created);
+                if (!(kfd_w7_hc_enabled() && ctx->registry->find_hc_pack(a) != nullptr)) {
+                    ctx->registry->ensure_zip_bf16(a, zip_created);
+                }
             } else if (a->type == GGML_TYPE_F32 && !no_mega_moe_pre && a->ne[1] >= 8 && a->ne[1] <= 256) {
                 ctx->registry->ensure_f32_router_zip(a, zip_created);
             }
@@ -7089,6 +7661,18 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 zargs.u64(ze->row_stride); zargs.u64(ze->esc_off_byte); zargs.u64(ze->esc_dat_byte);
                 zargs.u64(add_node->nb[0]);
                 const bool use_nt_z = kfd_use_nt_for(ze->zip_bytes);
+                if (ze->fmt == 3) {
+                    ArgBuf zc;
+                    zc.ptr(ze->ptr); zc.ptr(b->data); zc.ptr(add_node->data); zc.ptr(other->data);
+                    zc.u32(n); zc.u32(k);
+                    zc.u64(ze->esc_off_byte); zc.u32(static_cast<uint32_t>(ze->esc_dat_byte)); zc.u64(add_node->nb[0]);
+                    if (k == 2048u && n >= 4096u && n <= 16384u) {
+                        return launch_args_static(runtime, "k_w7_mv_sk2_bx64_zip3c_bf16_slc", n, 1, 1, 64, 1, 1, zc);
+                    }
+                    const bool use_sk_zc = (k >= 1024u) && ((n <= 16384u) || k >= 8192u);
+                    return launch_args_static(runtime, use_sk_zc ? "k_w7_mv_sk_zip3c_bf16_slc" : "k_w7_mv1_zip3c_bf16_slc",
+                                              use_sk_zc ? n : ((n + 3u) / 4u), 1, 1, 128, 1, 1, zc);
+                }
                 if (ze->fmt == 2) {
                     if (k == 512u && n >= 1024u) {
                         return launch_args(runtime, use_nt_z ? "k_mv_sk2_zip3_bf16_nt" : "k_mv_sk2_zip3_bf16", (n + 1u) / 2u, 1, 1, 128, 1, 1, zargs);
@@ -9571,9 +10155,13 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 std::snprintf(kname9, sizeof(kname9), "k_mm_id_swiglu_%s_sel", type_suffix(sw_ag->type));
                 fused_ok = launch_args(runtime, kname9, grid_for(tw, 4), 1, 1, 128, 1, 1, args);
             } else {
-                char kname9[40];
-                std::snprintf(kname9, sizeof(kname9), nt9 ? "k_mm_id_swiglu_%s_nt" : "k_mm_id_swiglu_%s", type_suffix(sw_ag->type));
-                fused_ok = launch_args(runtime, kname9, grid_for(tw, 4), 1, 1, 128, 1, 1, args);
+                if (sw_ag->type == GGML_TYPE_Q8_0 && kfd_w7_mall_enabled() && kfd_use_nt_for(wbytes9)) {
+                    fused_ok = launch_args(runtime, "k_w7_mm_id_swiglu_q8_0_slc_p", grid_for(tw, 4), 1, 1, 128, 1, 1, args);
+                } else {
+                    char kname9[40];
+                    std::snprintf(kname9, sizeof(kname9), nt9 ? "k_mm_id_swiglu_%s_nt" : "k_mm_id_swiglu_%s", type_suffix(sw_ag->type));
+                    fused_ok = launch_args(runtime, kname9, grid_for(tw, 4), 1, 1, 128, 1, 1, args);
+                }
             }
         } else if (fuse_kind == 11) {
             const GdnL2Info* l2 = (gdn_l2_idx >= 0) ? &gdn_l2_infos[gdn_l2_idx] : nullptr;
@@ -9779,6 +10367,28 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
         } else if (fuse_kind == 17) {
             const uint32_t n_embd = static_cast<uint32_t>(fuse_out->ne[0]);
             const uint32_t k_in = static_cast<uint32_t>(node->src[0]->ne[0]);
+            const KfdRegistry::HcPackEntry* hp = nullptr;
+            if (kfd_w7_hc_enabled() && k_in == 256u && !is_tensor_written(node->src[0])) {
+                hp = ctx->registry->find_hc_pack(node->src[0]);
+            }
+            if (hp) {
+                const bool use_nt_h = kfd_use_nt_for(hp->pack_bytes, node->src[0]->data);
+                if (hp->fmt == 1) {
+                    ArgBuf fa;
+                    fa.ptr(hp->ptr); fa.ptr(node->src[1]->data); fa.ptr(extra_srcs[0]->data); fa.ptr(fuse_out->data);
+                    fa.u32(n_embd); fa.f32(op_f32(fuse_out, 0));
+                    fa.u64(hp->esc_off_byte); fa.u64(hp->esc_dat_byte); fa.u64(extra_srcs[0]->nb[1]);
+                    const char* hk = use_nt_h ? "k_w7_mv_hc_pre_packed_zip_bf16_nt" : "k_w7_mv_hc_pre_packed_zip_bf16";
+                    fused_ok = launch_args_static(runtime, hk, grid_for(n_embd, 4), 1, 1, 128, 1, 1, fa);
+                } else if (hp->fmt == 2) {
+                    ArgBuf fa;
+                    fa.ptr(hp->ptr); fa.ptr(node->src[1]->data); fa.ptr(extra_srcs[0]->data); fa.ptr(fuse_out->data);
+                    fa.u32(n_embd); fa.f32(op_f32(fuse_out, 0));
+                    fa.u64(extra_srcs[0]->nb[1]);
+                    const char* hk = use_nt_h ? "k_w7_mv_hc_pre_packed_q8_0_slc" : "k_w7_mv_hc_pre_packed_q8_0";
+                    fused_ok = launch_args_static(runtime, hk, grid_for(n_embd, 4), 1, 1, 128, 1, 1, fa);
+                }
+            } else {
             const KfdRegistry::ZipEntry* ze = nullptr;
             if (node->src[0]->type == GGML_TYPE_BF16 && !kfd_zip_disabled() && !is_tensor_written(node->src[0])) {
                 ze = ctx->registry->find_zip(node->src[0]);
@@ -9801,6 +10411,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 fa.u64(node->src[0]->nb[1]); fa.u64(extra_srcs[0]->nb[1]);
                 const bool nt17 = kfd_use_nt_for(static_cast<size_t>(n_embd) * 4u * node->src[0]->nb[1], node->src[0]->data);
                 fused_ok = launch_args(runtime, node->src[0]->type == GGML_TYPE_Q8_0 ? (nt17 ? "k_mv_hc_pre_q8_0_nt" : "k_mv_hc_pre_q8_0") : (nt17 ? "k_mv_hc_pre_bf16_nt" : "k_mv_hc_pre_bf16"), grid_for(n_embd, 4), 1, 1, 128, 1, 1, fa);
+            }
             }
         } else if (fuse_kind == 22) {
             const uint32_t n_embd = static_cast<uint32_t>(fuse_out2->ne[0]);
@@ -9884,7 +10495,11 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             fa.u32(n_); fa.u32(k_); fa.u32(sn_); fa.f32(fuse_f0); fa.f32(fuse_f1);
             fa.u64(node->src[0]->nb[1]);
             const bool nt21 = kfd_use_nt_for(static_cast<size_t>(n_) * node->src[0]->nb[1], node->src[0]->data);
-            fused_ok = launch_args(runtime, nt21 ? "k_mv_sk8_hc_down_q8_0_nt" : "k_mv_sk8_hc_down_q8_0", n_, 1, 1, 256, 1, 1, fa);
+            if (kfd_w7_hc_enabled() && nt21) {
+                fused_ok = launch_args(runtime, "k_w7_mv_sk2_p_hc_down_q8_0_slc", n_, 1, 1, 64, 1, 1, fa);
+            } else {
+                fused_ok = launch_args(runtime, nt21 ? "k_mv_sk8_hc_down_q8_0_nt" : "k_mv_sk8_hc_down_q8_0", n_, 1, 1, 256, 1, 1, fa);
+            }
         } else if (fuse_kind == 25) {
             const uint32_t n_ = static_cast<uint32_t>(node->src[0]->ne[1]);
             const uint32_t k_ = static_cast<uint32_t>(node->src[0]->ne[0]);
