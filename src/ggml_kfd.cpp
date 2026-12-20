@@ -271,7 +271,7 @@ struct KfdRegistry {
         const uint32_t k = static_cast<uint32_t>(a->ne[0]);
         const uint32_t n = static_cast<uint32_t>(a->ne[1]);
         const uint64_t ne = static_cast<uint64_t>(n) * k;
-        if (ne < 2097152ULL || (k & 255u) != 0u || a->nb[0] != 2u || (a->nb[1] & 15u) != 0u) return false;
+        if (ne < 1048576ULL || (k & 255u) != 0u || a->nb[0] != 2u || (a->nb[1] & 15u) != 0u) return false;
         const uintptr_t lo = reinterpret_cast<uintptr_t>(a->data);
         if ((lo & 15u) != 0u) return false;
         const size_t orig_bytes = static_cast<size_t>(ne) * 2u;
@@ -327,6 +327,226 @@ struct KfdRegistry {
                 rebuild_zip_index_locked();
             }
         };
+
+        // Zip mode selection: auto (0) picks ZipBF16-3 (352B 32B-aligned tile + 1-byte raw_exp, ~11.15 b/w = 69.7%)
+        // for long-K concentrated BF16 matrices (k >= 4096, Top-7 >= 98.0%, final <= 71.5%) where pipelining hides
+        // escape-table latency and beats ZipBF16-4 + NT; otherwise falls back cleanly to ZipBF16-4 + NT (75.2%).
+        static const int zip_mode_env = []() -> int {
+            const char* e = std::getenv("GGML_KFD_ZIP_MODE");
+            if (!e || !e[0]) return 0;
+            if (e[0] == '3') return 3;
+            if (e[0] == '4') return 4;
+            return 0;
+        }();
+        uint64_t top7_cnt = 0;
+        for (uint32_t i = 0; i < 7u; ++i) top7_cnt += hist[order[i]];
+        const bool try_zip3 = (k <= 32768u) &&
+            ((zip_mode_env == 3) || (zip_mode_env == 0 && k >= 4096u && top7_cnt * 1000ULL >= sampled * 980ULL));
+
+        if (try_zip3) {
+            uint8_t exp2code3[256];
+            std::memset(exp2code3, 7, sizeof(exp2code3));
+            uint32_t pal_bits3[8] = {};
+            for (uint32_t i = 0; i < 7u; ++i) {
+                exp2code3[order[i]] = static_cast<uint8_t>(i);
+                pal_bits3[i] = order[i] << 23;
+            }
+            pal_bits3[7] = 0u;
+
+            const uint32_t ntiles = k >> 8;
+            const uint64_t row_stride3 = static_cast<uint64_t>(ntiles) * 352u;
+            const size_t data_bytes3 = static_cast<size_t>(n) * static_cast<size_t>(row_stride3);
+            const size_t max_allowed3 = (orig_bytes * (zip_mode_env == 3 ? 820ULL : 715ULL)) / 1000ULL;
+            const size_t esc_off_byte3 = (256u + data_bytes3 + 63u) & ~size_t(63u);
+            const size_t meta_bytes3 = static_cast<size_t>(n) * 4u + static_cast<size_t>(n) * static_cast<size_t>(ntiles + 1u) * 2u;
+            const size_t esc_dat_byte3 = (esc_off_byte3 + meta_bytes3 + 63u) & ~size_t(63u);
+
+            if (esc_dat_byte3 + 64u < max_allowed3) {
+                const uint64_t est_esc3 = ((sampled - top7_cnt) * ne) / std::max<uint64_t>(sampled, 1ULL);
+                size_t alloc_bytes3 = esc_dat_byte3 + static_cast<size_t>(est_esc3 + (est_esc3 >> 2) + 16384ULL);
+                if (alloc_bytes3 > max_allowed3) alloc_bytes3 = max_allowed3;
+                alloc_bytes3 = (alloc_bytes3 + 4095u) & ~size_t(4095u);
+
+                KfdAllocation alloc3 = runtime.alloc(alloc_bytes3, false);
+                if (alloc3.va) {
+                    uint8_t* dst3 = static_cast<uint8_t*>(runtime.address(alloc3));
+                    uint8_t hdr3[256] = {};
+                    std::memcpy(hdr3, pal_bits3, sizeof(pal_bits3));
+                    nt_memcpy_to_gtt(dst3, hdr3, 256);
+#if defined(__x86_64__) && defined(__AVX2__)
+                    for (size_t off_c = 0; off_c < 256; off_c += 64) _mm_clflush(dst3 + off_c);
+#endif
+                    const uint32_t n_threads3 = (ne >= 1048576ULL)
+                        ? std::min<uint32_t>(8u, std::max<uint32_t>(1u, std::thread::hardware_concurrency() / 2u))
+                        : 1u;
+                    std::vector<uint32_t> row_esc_cnt3(n, 0u);
+                    std::vector<uint16_t> tile_rel3(static_cast<size_t>(n) * static_cast<size_t>(ntiles + 1u), 0u);
+                    std::vector<std::vector<uint8_t>> thr_escs3(n_threads3);
+
+                    auto encode_range3 = [&](uint32_t tid, uint32_t r_beg, uint32_t r_end) {
+                        auto& my_escs = thr_escs3[tid];
+                        std::vector<uint8_t> row_buf(static_cast<size_t>(row_stride3));
+                        for (uint32_t r = r_beg; r < r_end; ++r) {
+                            const uint16_t* srow = reinterpret_cast<const uint16_t*>(src_base + static_cast<size_t>(r) * nb1);
+                            uint8_t* drow = dst3 + 256u + static_cast<size_t>(r) * static_cast<size_t>(row_stride3);
+                            uint16_t* rel_r = tile_rel3.data() + static_cast<size_t>(r) * static_cast<size_t>(ntiles + 1u);
+                            uint32_t rcnt = 0;
+                            for (uint32_t t = 0; t < ntiles; ++t) {
+                                const uint16_t* st = srow + (t << 8);
+                                uint8_t* sm_out = row_buf.data() + static_cast<size_t>(t) * 352u;
+                                uint8_t* ex_out = sm_out + 256u;
+                                rel_r[t] = static_cast<uint16_t>(rcnt);
+                                uint8_t codes[256];
+                                bool any_esc = false;
+                                for (uint32_t l = 0; l < 32u; ++l) {
+                                    uint32_t ex24 = 0u;
+                                    const uint32_t base = l << 3;
+                                    for (uint32_t j = 0; j < 8u; ++j) {
+                                        const uint16_t w = st[base + j];
+                                        const uint8_t c = exp2code3[(w >> 7) & 0xffu];
+                                        codes[base + j] = c;
+                                        ex24 |= static_cast<uint32_t>(c) << (j * 3u);
+                                        sm_out[base + j] = static_cast<uint8_t>((w & 0x7fu) | ((w >> 8) & 0x80u));
+                                        if (__builtin_expect(c == 7u, 0)) any_esc = true;
+                                    }
+                                    ex_out[l * 3u + 0u] = static_cast<uint8_t>(ex24 & 0xffu);
+                                    ex_out[l * 3u + 1u] = static_cast<uint8_t>((ex24 >> 8) & 0xffu);
+                                    ex_out[l * 3u + 2u] = static_cast<uint8_t>((ex24 >> 16) & 0xffu);
+                                }
+                                if (any_esc) {
+                                    for (uint32_t j = 0; j < 8u; ++j) {
+                                        for (uint32_t l = 0; l < 32u; ++l) {
+                                            const uint32_t idx = (l << 3) + j;
+                                            if (__builtin_expect(codes[idx] == 7u, 0)) {
+                                                my_escs.push_back(static_cast<uint8_t>((st[idx] >> 7) & 0xffu));
+                                                ++rcnt;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            rel_r[ntiles] = static_cast<uint16_t>(rcnt);
+                            nt_memcpy_to_gtt(drow, row_buf.data(), static_cast<size_t>(row_stride3));
+#if defined(__x86_64__) && defined(__AVX2__)
+                            const size_t head = (32u - (reinterpret_cast<uintptr_t>(drow) & 31u)) & 31u;
+                            if (head) _mm_clflush(drow);
+                            const size_t rem = static_cast<size_t>(row_stride3) - head;
+                            const size_t n128 = rem & ~size_t(127u);
+                            for (size_t off_c = head + n128; off_c < static_cast<size_t>(row_stride3); off_c += 64) {
+                                _mm_clflush(drow + off_c);
+                            }
+                            if (static_cast<size_t>(row_stride3) > 0u) {
+                                _mm_clflush(drow + static_cast<size_t>(row_stride3) - 1u);
+                            }
+#endif
+                            row_esc_cnt3[r] = rcnt;
+                        }
+                    };
+
+                    if (n_threads3 <= 1u) {
+                        encode_range3(0, 0, n);
+                    } else {
+                        std::vector<std::thread> workers;
+                        workers.reserve(n_threads3 - 1u);
+                        const uint32_t chunk = (n + n_threads3 - 1u) / n_threads3;
+                        for (uint32_t t = 1u; t < n_threads3; ++t) {
+                            const uint32_t rb = std::min(n, t * chunk);
+                            const uint32_t re = std::min(n, rb + chunk);
+                            workers.emplace_back(encode_range3, t, rb, re);
+                        }
+                        encode_range3(0, 0, std::min(n, chunk));
+                        for (auto& w : workers) w.join();
+                    }
+
+                    uint64_t total_esc3 = 0;
+                    for (uint32_t t = 0; t < n_threads3; ++t) total_esc3 += thr_escs3[t].size();
+                    const size_t final_bytes3 = esc_dat_byte3 + static_cast<size_t>(total_esc3) + 64u;
+                    if (final_bytes3 <= max_allowed3) {
+                        if (final_bytes3 > alloc3.size) {
+                            const size_t exact_sz = (final_bytes3 + 4095u) & ~size_t(4095u);
+                            KfdAllocation alloc_r = runtime.alloc(exact_sz, false);
+                            if (!alloc_r.va) {
+                                runtime.release(alloc3);
+                                alloc3 = {};
+                            } else {
+                                uint8_t* dst_r = static_cast<uint8_t*>(runtime.address(alloc_r));
+                                nt_memcpy_to_gtt(dst_r, dst3, 256u + data_bytes3);
+#if defined(__x86_64__) && defined(__AVX2__)
+                                const size_t tot_copy = 256u + data_bytes3;
+                                for (size_t off_c = tot_copy & ~size_t(127u); off_c < tot_copy; off_c += 64) _mm_clflush(dst_r + off_c);
+                                _mm_clflush(dst_r + tot_copy - 1u);
+#endif
+                                runtime.release(alloc3);
+                                alloc3 = alloc_r;
+                                dst3 = dst_r;
+                            }
+                        }
+                        if (alloc3.va) {
+                            uint32_t* row_ebase = reinterpret_cast<uint32_t*>(dst3 + esc_off_byte3);
+                            uint32_t acc = 0;
+                            for (uint32_t r = 0; r < n; ++r) {
+                                row_ebase[r] = acc;
+                                acc += row_esc_cnt3[r];
+                            }
+                            uint8_t* rel_dst = dst3 + esc_off_byte3 + static_cast<size_t>(n) * 4u;
+                            const size_t rel_bytes = tile_rel3.size() * sizeof(uint16_t);
+                            nt_memcpy_to_gtt(rel_dst, tile_rel3.data(), rel_bytes);
+                            uint8_t* edat3 = dst3 + esc_dat_byte3;
+                            size_t pos3 = 0;
+                            for (uint32_t t = 0; t < n_threads3; ++t) {
+                                if (!thr_escs3[t].empty()) {
+                                    nt_memcpy_to_gtt(edat3 + pos3, thr_escs3[t].data(), thr_escs3[t].size());
+                                    pos3 += thr_escs3[t].size();
+                                }
+                            }
+#if defined(__x86_64__) && defined(__AVX2__)
+                            for (size_t off_c = 0; off_c < meta_bytes3; off_c += 64) _mm_clflush(dst3 + esc_off_byte3 + off_c);
+                            for (size_t off_c = 0; off_c < static_cast<size_t>(total_esc3) + 64u; off_c += 64) _mm_clflush(dst3 + esc_dat_byte3 + off_c);
+                            _mm_sfence();
+#endif
+                            static const bool zip_log3 = std::getenv("GGML_KFD_ZIP_LOG") != nullptr;
+                            if (zip_log3) {
+                                std::fprintf(stderr, "[kfd-zip3] BF16 %ux%u: %.2f MB -> %.2f MB (%.2f%%, esc=%llu = %.3f%%)\n",
+                                             k, n, orig_bytes / 1e6, final_bytes3 / 1e6,
+                                             100.0 * double(final_bytes3) / double(orig_bytes),
+                                             static_cast<unsigned long long>(total_esc3),
+                                             100.0 * double(total_esc3) / double(ne));
+                            }
+                            {
+                                std::lock_guard<std::mutex> lk(zip_mutex);
+                                if (zip_by_ptr.find(a->data) != zip_by_ptr.end()) {
+                                    runtime.release(alloc3);
+                                    return false;
+                                }
+                                ZipEntry e{};
+                                e.src_ptr = a->data; e.src_lo = lo; e.src_hi = hi;
+                                e.n = n; e.k = k; e.nb1 = nb1; e.type = static_cast<int>(a->type);
+                                e.fmt = 2;
+                                e.alloc = alloc3;
+                                e.ptr = dst3;
+                                e.row_stride = row_stride3;
+                                e.esc_off_byte = esc_off_byte3;
+                                e.esc_dat_byte = esc_dat_byte3;
+                                e.orig_bytes = orig_bytes;
+                                e.zip_bytes = alloc3.size;
+                                zip_total_bytes += alloc3.size;
+                                zip_entries.push_back(e);
+                                rebuild_zip_index_locked();
+                                ++zip_epoch;
+                            }
+                            created_any = true;
+                            return true;
+                        }
+                    } else {
+                        runtime.release(alloc3);
+                    }
+                }
+            }
+            if (zip_mode_env == 3) {
+                cache_incompressible();
+                return false;
+            }
+        }
 
         // Require >= 97% in top-15 on sample (even 98.5% -> 12 + 0.015*64 = 12.96 bits = 81% of 16 bits)
         if (top15_cnt * 100ULL < sampled * 97ULL) {
@@ -2875,14 +3095,28 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                             zargs.u32(n); zargs.u32(k);
                             zargs.u64(ze->row_stride); zargs.u64(ze->esc_off_byte); zargs.u64(ze->esc_dat_byte);
                             zargs.u64(node->nb[0]);
+                            const bool use_nt_z = kfd_use_nt_for(ze->zip_bytes);
+                            if (ze->fmt == 2) {
+                                if (k == 512u && n >= 1024u) {
+                                    return launch_args(runtime, use_nt_z ? "k_mv_sk2_zip3_bf16_nt" : "k_mv_sk2_zip3_bf16", (n + 1u) / 2u, 1, 1, 128, 1, 1, zargs);
+                                }
+                                const bool use_sk_z = (k >= 1024u) && (n <= 16384u || k >= 8192u);
+                                const char* zk = use_sk_z
+                                    ? (use_nt_z ? "k_mv_sk_zip3_bf16_nt" : "k_mv_sk_zip3_bf16")
+                                    : (use_nt_z ? "k_mv1_zip3_bf16_nt" : "k_mv1_zip3_bf16");
+                                const uint32_t zgx = use_sk_z ? n : ((n + 3u) / 4u);
+                                return launch_args_static(runtime, zk, zgx, 1, 1, 128, 1, 1, zargs);
+                            }
                             if (k == 256u && n >= 4096u) {
-                                return launch_args(runtime, "k_mv8_zip_bf16", (n + 15u) / 16u, 1, 1, 128, 1, 1, zargs);
+                                return launch_args(runtime, use_nt_z ? "k_mv8_zip_bf16_nt" : "k_mv8_zip_bf16", (n + 15u) / 16u, 1, 1, 128, 1, 1, zargs);
                             }
                             if (k == 512u && n >= 1024u) {
-                                return launch_args(runtime, "k_mv_sk2_zip_bf16", (n + 1u) / 2u, 1, 1, 128, 1, 1, zargs);
+                                return launch_args(runtime, use_nt_z ? "k_mv_sk2_zip_bf16_nt" : "k_mv_sk2_zip_bf16", (n + 1u) / 2u, 1, 1, 128, 1, 1, zargs);
                             }
                             const bool use_sk_z = (k >= 1024u) && (n <= 16384u || k >= 8192u);
-                            const char* zk = use_sk_z ? "k_mv_sk_zip_bf16" : "k_mv1_zip_bf16";
+                            const char* zk = use_sk_z
+                                ? (use_nt_z ? "k_mv_sk_zip_bf16_nt" : "k_mv_sk_zip_bf16")
+                                : (use_nt_z ? "k_mv1_zip_bf16_nt" : "k_mv1_zip_bf16");
                             const uint32_t zgx = use_sk_z ? n : ((n + 3u) / 4u);
                             return launch_args_static(runtime, zk, zgx, 1, 1, 128, 1, 1, zargs);
                         }
@@ -6423,14 +6657,28 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 zargs.u32(n); zargs.u32(k);
                 zargs.u64(ze->row_stride); zargs.u64(ze->esc_off_byte); zargs.u64(ze->esc_dat_byte);
                 zargs.u64(add_node->nb[0]);
+                const bool use_nt_z = kfd_use_nt_for(ze->zip_bytes);
+                if (ze->fmt == 2) {
+                    if (k == 512u && n >= 1024u) {
+                        return launch_args(runtime, use_nt_z ? "k_mv_sk2_zip3_bf16_nt" : "k_mv_sk2_zip3_bf16", (n + 1u) / 2u, 1, 1, 128, 1, 1, zargs);
+                    }
+                    const bool use_sk_z = (k >= 1024u) && (n <= 16384u || k >= 8192u);
+                    const char* zk = use_sk_z
+                        ? (use_nt_z ? "k_mv_sk_zip3_bf16_nt" : "k_mv_sk_zip3_bf16")
+                        : (use_nt_z ? "k_mv1_zip3_bf16_nt" : "k_mv1_zip3_bf16");
+                    const uint32_t zgx = use_sk_z ? n : ((n + 3u) / 4u);
+                    return launch_args_static(runtime, zk, zgx, 1, 1, 128, 1, 1, zargs);
+                }
                 if (k == 256u && n >= 4096u) {
-                    return launch_args(runtime, "k_mv8_zip_bf16", (n + 15u) / 16u, 1, 1, 128, 1, 1, zargs);
+                    return launch_args(runtime, use_nt_z ? "k_mv8_zip_bf16_nt" : "k_mv8_zip_bf16", (n + 15u) / 16u, 1, 1, 128, 1, 1, zargs);
                 }
                 if (k == 512u && n >= 1024u) {
-                    return launch_args(runtime, "k_mv_sk2_zip_bf16", (n + 1u) / 2u, 1, 1, 128, 1, 1, zargs);
+                    return launch_args(runtime, use_nt_z ? "k_mv_sk2_zip_bf16_nt" : "k_mv_sk2_zip_bf16", (n + 1u) / 2u, 1, 1, 128, 1, 1, zargs);
                 }
                 const bool use_sk_z = (k >= 1024u) && (n <= 16384u || k >= 8192u);
-                const char* zk = use_sk_z ? "k_mv_sk_zip_bf16" : "k_mv1_zip_bf16";
+                const char* zk = use_sk_z
+                    ? (use_nt_z ? "k_mv_sk_zip_bf16_nt" : "k_mv_sk_zip_bf16")
+                    : (use_nt_z ? "k_mv1_zip_bf16_nt" : "k_mv1_zip_bf16");
                 const uint32_t zgx = use_sk_z ? n : ((n + 3u) / 4u);
                 return launch_args_static(runtime, zk, zgx, 1, 1, 128, 1, 1, zargs);
             }
@@ -7819,14 +8067,21 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 zg = ctx->registry->find_zip(sw_ag);
                 zu = ctx->registry->find_zip(sw_au);
             }
-            if (zg && zu) {
+            if (zg && zu && zg->fmt == zu->fmt) {
                 ArgBuf zargs;
                 zargs.ptr(zg->ptr); zargs.ptr(zu->ptr); zargs.ptr(node->src[1]->data); zargs.ptr(fuse_out->data);
                 zargs.u32(n); zargs.u32(k); zargs.u64(zg->row_stride);
                 zargs.u64(zg->esc_off_byte); zargs.u64(zg->esc_dat_byte);
                 zargs.u64(zu->esc_off_byte); zargs.u64(zu->esc_dat_byte);
                 zargs.u64(fuse_out->nb[0]);
-                const char* zk = use_sw_sk ? "k_mv_sk_swiglu_zip_bf16" : "k_mv_swiglu_zip_bf16";
+                const bool use_nt_z = kfd_use_nt_for(zg->zip_bytes + zu->zip_bytes);
+                const char* zk = (zg->fmt == 2)
+                    ? (use_sw_sk
+                        ? (use_nt_z ? "k_mv_sk_swiglu_zip3_bf16_nt" : "k_mv_sk_swiglu_zip3_bf16")
+                        : (use_nt_z ? "k_mv_swiglu_zip3_bf16_nt" : "k_mv_swiglu_zip3_bf16"))
+                    : (use_sw_sk
+                        ? (use_nt_z ? "k_mv_sk_swiglu_zip_bf16_nt" : "k_mv_sk_swiglu_zip_bf16")
+                        : (use_nt_z ? "k_mv_swiglu_zip_bf16_nt" : "k_mv_swiglu_zip_bf16"));
                 fused_ok = launch_args_static(runtime, zk, use_sw_sk ? n : ((n + 3u) / 4u), 1, 1, 128, 1, 1, zargs);
             } else {
                 const char* ksfx = (sw_ag->type == GGML_TYPE_BF16) ? "bf16" :
@@ -7970,7 +8225,11 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 fa.u32(n_embd); fa.u32(k_in); fa.f32(op_f32(fuse_out, 0));
                 fa.u64(ze->row_stride); fa.u64(ze->esc_off_byte); fa.u64(ze->esc_dat_byte);
                 fa.u64(extra_srcs[0]->nb[1]);
-                fused_ok = launch_args_static(runtime, "k_mv_hc_pre_zip_bf16", grid_for(n_embd, 4), 1, 1, 128, 1, 1, fa);
+                const bool use_nt_z = kfd_use_nt_for(ze->zip_bytes);
+                const char* hck = (ze->fmt == 2)
+                    ? (use_nt_z ? "k_mv_hc_pre_zip3_bf16_nt" : "k_mv_hc_pre_zip3_bf16")
+                    : (use_nt_z ? "k_mv_hc_pre_zip_bf16_nt" : "k_mv_hc_pre_zip_bf16");
+                fused_ok = launch_args_static(runtime, hck, grid_for(n_embd, 4), 1, 1, 128, 1, 1, fa);
             } else {
                 ArgBuf fa;
                 fa.ptr(node->src[0]->data); fa.ptr(node->src[1]->data); fa.ptr(extra_srcs[0]->data); fa.ptr(fuse_out->data);
