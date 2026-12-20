@@ -4415,6 +4415,21 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
             args.u64(B->nb[2]); args.u64(B->nb[3]);
             args.u64(C->nb[2]); args.u64(C->nb[3]);
             if (K == 1u && nc <= 128u) {
+                static const bool no_wmma_ssm = std::getenv("GGML_KFD_NO_WMMA") != nullptr;
+                if (!no_wmma_ssm && A->ne[0] == 1 && nt >= 16u && nr >= 8u) {
+                    ArgBuf cargs;
+                    cargs.ptr(s_in->data); cargs.ptr(x->data); cargs.ptr(dt->data);
+                    cargs.ptr(A->data); cargs.ptr(B->data); cargs.ptr(C->data);
+                    cargs.ptr(ids->data); cargs.ptr(node->data);
+                    cargs.u32(nc); cargs.u32(nr); cargs.u32(nh); cargs.u32(ng); cargs.u32(nt); cargs.u32(ns);
+                    cargs.u64(s_off);
+                    cargs.u64(s_in->nb[2]); cargs.u64(s_in->nb[3]);
+                    cargs.u64(x->nb[2]); cargs.u64(x->nb[3]);
+                    cargs.u64(dt->nb[1]); cargs.u64(dt->nb[2]);
+                    cargs.u64(B->nb[2]); cargs.u64(B->nb[3]);
+                    cargs.u64(C->nb[2]); cargs.u64(C->nb[3]);
+                    return launch_args(runtime, "k_ssm_scan_wmma_f32", grid_for(nr, 16), nh, ns, 128, 1, 1, cargs);
+                }
                 ArgBuf fargs;
                 fargs.ptr(s_in->data); fargs.ptr(x->data); fargs.ptr(dt->data);
                 fargs.ptr(A->data); fargs.ptr(B->data); fargs.ptr(C->data);
@@ -4442,6 +4457,11 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                 fa.ptr(src0->data); fa.ptr(src1->data); fa.ptr(node->src[2]->data);
                 fa.ptr(node->src[3]->data); fa.ptr(node->src[4]->data); fa.ptr(node->src[5]->data); fa.ptr(node->data);
                 fa.u32(H); fa.u32(T); fa.u32(ns); fa.u32(T / ns);
+                if (S == 64u && (T / ns) >= 16u && aligned16(src0->data) && aligned16(src1->data) &&
+                    aligned16(node->src[2]->data) && aligned16(node->src[4]->data) &&
+                    aligned16(node->src[5]->data) && aligned16(node->data)) {
+                    return launch_args(runtime, "k_rwkv_wkv6_fast64_lds_f32", ns * H * 2u, 1, 1, 128, 1, 1, fa);
+                }
                 return launch_args(runtime, (S == 64u) ? "k_rwkv_wkv6_fast64_f32" : "k_rwkv_wkv6_fast128_f32",
                                    ns * H * (S / 16u), 1, 1, 128, 1, 1, fa);
             }
@@ -4489,6 +4509,11 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                 fa.ptr(src0->data); fa.ptr(src1->data); fa.ptr(node->src[2]->data); fa.ptr(node->src[3]->data);
                 fa.ptr(node->src[4]->data); fa.ptr(node->src[5]->data); fa.ptr(node->src[6]->data); fa.ptr(node->data);
                 fa.u32(H); fa.u32(T); fa.u32(ns); fa.u32(T / ns);
+                if (S == 64u && (T / ns) >= 16u && aligned16(src0->data) && aligned16(src1->data) &&
+                    aligned16(node->src[2]->data) && aligned16(node->src[3]->data) &&
+                    aligned16(node->src[4]->data) && aligned16(node->src[5]->data) && aligned16(node->data)) {
+                    return launch_args(runtime, "k_rwkv_wkv7_fast64_lds_f32", ns * H * 2u, 1, 1, 128, 1, 1, fa);
+                }
                 return launch_args(runtime, (S == 64u) ? "k_rwkv_wkv7_fast64_f32" : "k_rwkv_wkv7_fast128_f32",
                                    ns * H * (S / 16u), 1, 1, 128, 1, 1, fa);
             }
@@ -4528,7 +4553,7 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                 ((q->nb[1] | q->nb[2] | q->nb[3] | k->nb[1] | k->nb[2] | k->nb[3] | v->nb[1] | v->nb[2] | v->nb[3]) & 15u) == 0u;
             if (!has_replay && keep == 0u && K == 1u && (S == 64u || (S == 128u && (kda || gdn_al16))) && qkv_type == 0u &&
                 q->nb[0] == 4u && k->nb[0] == 4u && v->nb[0] == 4u) {
-                const uint32_t wgs_per_head = S == 128u ? 8u : 4u;
+                const uint32_t wgs_per_head = (S == 128u) ? 8u : 4u;
                 const uint32_t grid = ns * H * wgs_per_head;
                 ArgBuf fa;
                 fa.ptr(q->data); fa.ptr(k->data); fa.ptr(v->data);
@@ -4594,6 +4619,10 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                 (reinterpret_cast<uintptr_t>(q->data) & 15u) == 0 && (reinterpret_cast<uintptr_t>(k->data) & 15u) == 0 &&
                 (q->nb[1] & 15u) == 0 && (q->nb[2] & 15u) == 0 && (q->nb[3] & 15u) == 0 &&
                 (k->nb[2] & 15u) == 0 && (k->nb[3] & 15u) == 0) {
+                if (!no_wmma_li && hsk == 128u && nh <= 16u && nb_tokens >= 16u && n_kv >= 16u) {
+                    return launch_args(runtime, "k_lightning_indexer_wmma_h128_f32",
+                                       grid_for(n_kv, 64), grid_for(nb_tokens, 128), n_streams, 256, 1, 1, args);
+                }
                 if (!no_wmma_li && nb_tokens >= 8u && n_kv >= 16u && hsk >= 16u) {
                     return launch_args(runtime, "k_lightning_indexer_wmma_f32",
                                        grid_for(n_kv, 64), grid_for(nb_tokens, 64), n_streams, 128, 1, 1, args);
@@ -4626,15 +4655,16 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                 src0->nb[0] == 4u && node->nb[0] == 4u && aligned16(src0->data) && aligned16(node->data) &&
                 ((src0->nb[1] | src0->nb[2] | node->nb[1]) & 15u) == 0 &&
                 (!gated || (src1->nb[0] == 4u && aligned16(src1->data) && ((src1->nb[1] | src1->nb[2]) & 15u) == 0))) {
+                const uint32_t bx = (nt <= 8u) ? 32u : 256u;
                 ArgBuf vargs;
                 vargs.ptr(src0->data); vargs.ptr(src1->data); vargs.ptr(node->data);
-                vargs.u32(n_embd); vargs.u32(hc); vargs.u32(nt);
+                vargs.u32(n_embd); vargs.u32(hc); vargs.u32(nt); vargs.u32(bx);
                 vargs.f32(op_f32(node, 0)); vargs.u32(gated);
                 vargs.u64(src0->nb[1]); vargs.u64(src0->nb[2]);
                 vargs.u64(src1->nb[0]); vargs.u64(src1->nb[1]); vargs.u64(src1->nb[2]);
                 vargs.u64(node->nb[1]);
                 return launch_args(runtime, "k_dsv4_hc_pre_f32_v4",
-                                   grid_for(n_embd >> 2, 256), nt, 1, 256, 1, 1, vargs);
+                                   grid_for(n_embd >> 2, bx), nt, 1, bx, 1, 1, vargs);
             }
             ArgBuf args;
             args.ptr(src0->data); args.ptr(src1->data); args.ptr(node->data);
@@ -4658,16 +4688,17 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                 src0->nb[0] == 4u && residual->nb[0] == 4u && node->nb[0] == 4u &&
                 aligned16(src0->data) && aligned16(residual->data) && aligned16(node->data) &&
                 ((src0->nb[1] | residual->nb[1] | residual->nb[2] | node->nb[1] | node->nb[2]) & 15u) == 0) {
+                const uint32_t bx = (nt <= 8u) ? 32u : 256u;
                 ArgBuf vargs;
                 vargs.ptr(src0->data); vargs.ptr(residual->data); vargs.ptr(post->data);
                 vargs.ptr(comb ? comb->data : post->data); vargs.ptr(node->data);
-                vargs.u32(n_embd); vargs.u32(hc); vargs.u32(nt); vargs.u32(comb ? 1u : 0u);
+                vargs.u32(n_embd); vargs.u32(hc); vargs.u32(nt); vargs.u32(bx); vargs.u32(comb ? 1u : 0u);
                 vargs.u64(src0->nb[1]); vargs.u64(residual->nb[1]); vargs.u64(residual->nb[2]);
                 vargs.u64(post->nb[0]); vargs.u64(post->nb[1]);
                 vargs.u64(comb ? comb->nb[0] : 0); vargs.u64(comb ? comb->nb[1] : 0); vargs.u64(comb ? comb->nb[2] : 0);
                 vargs.u64(node->nb[1]); vargs.u64(node->nb[2]);
                 return launch_args(runtime, "k_dsv4_hc_post_f32_v4",
-                                   grid_for(n_embd >> 2, 256), nt, 1, 256, 1, 1, vargs);
+                                   grid_for(n_embd >> 2, bx), nt, 1, bx, 1, 1, vargs);
             }
             const void* dummy = src0->data;
             ArgBuf args;
@@ -4695,6 +4726,34 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
             if (blocks) n_pick = static_cast<uint32_t>(blocks->ne[1]);
             else if (score) n_pick = static_cast<uint32_t>(score->ne[0]);
             else n_pick = static_cast<uint32_t>(mask->ne[0]);
+            const uint32_t n_kv_u = static_cast<uint32_t>(mask->ne[0]);
+            const uint64_t n_rows_tk = static_cast<uint64_t>(ne1) * ne2 * ne3;
+            const bool fast_tkm = !blocks && !extra && top_k->nb[0] == 4u &&
+                (!score || (score->nb[0] == 4u && aligned16(score->data) && ((score->nb[1] | score->nb[2] | score->nb[3]) & 15u) == 0)) &&
+                (mask->type == GGML_TYPE_F16 || (aligned16(node->data) && ((node->nb[1] | node->nb[2] | node->nb[3]) & 15u) == 0));
+            if (fast_tkm && n_kv_u <= 131072u) {
+                uint32_t kv_splits = 1u;
+                if (n_rows_tk <= 4u && n_kv_u >= 2048u) kv_splits = 8u;
+                else if (n_rows_tk <= 16u && n_kv_u >= 2048u) kv_splits = 4u;
+                while ((n_kv_u + kv_splits - 1u) / kv_splits > 32768u) kv_splits *= 2u;
+                const uint32_t chunk_kv = (((n_kv_u + kv_splits - 1u) / kv_splits) + 31u) & ~31u;
+                const uint32_t gy = (n_kv_u + chunk_kv - 1u) / chunk_kv;
+                ArgBuf fa;
+                fa.ptr(mask->data); fa.ptr(top_k->data); fa.ptr(score ? score->data : dummy); fa.ptr(node->data);
+                fa.u32(mask->type == GGML_TYPE_F16 ? 1u : 0u);
+                fa.u32(n_kv_u); fa.u32(chunk_kv);
+                fa.u32(ne1); fa.u32(ne2); fa.u32(ne3);
+                fa.u32(static_cast<uint32_t>(mask->ne[1])); fa.u32(static_cast<uint32_t>(mask->ne[2]));
+                fa.u32(static_cast<uint32_t>(mask->ne[3]));
+                fa.u32(static_cast<uint32_t>(top_k->ne[0])); fa.u32(n_pick);
+                fa.u32(score ? 1u : 0u);
+                fa.u64(mask->nb[1]); fa.u64(mask->nb[2]); fa.u64(mask->nb[3]);
+                fa.u64(node->nb[1]); fa.u64(node->nb[2]); fa.u64(node->nb[3]);
+                fa.u64(top_k->nb[1]); fa.u64(top_k->nb[2]); fa.u64(top_k->nb[3]);
+                fa.u64(score ? score->nb[1] : 0); fa.u64(score ? score->nb[2] : 0); fa.u64(score ? score->nb[3] : 0);
+                return launch_args(runtime, "k_top_k_mask_fast",
+                                   static_cast<uint32_t>(n_rows_tk), gy, 1, 256, 1, 1, fa);
+            }
             ArgBuf args;
             args.ptr(mask->data); args.ptr(top_k->data); args.ptr(score ? score->data : dummy);
             args.ptr(blocks ? blocks->data : dummy); args.ptr(extra ? extra->data : dummy); args.ptr(node->data);
