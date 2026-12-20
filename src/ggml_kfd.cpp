@@ -292,7 +292,7 @@ struct KfdRegistry {
         const uint32_t k = static_cast<uint32_t>(a->ne[0]);
         const uint32_t n = static_cast<uint32_t>(a->ne[1]);
         const uint64_t ne = static_cast<uint64_t>(n) * k;
-        if (ne < 1048576ULL || (k & 255u) != 0u || a->nb[0] != 2u || (a->nb[1] & 15u) != 0u) return false;
+        if (ne < 2097152ULL || (k & 255u) != 0u || a->nb[0] != 2u || (a->nb[1] & 15u) != 0u) return false;
         const uintptr_t lo = reinterpret_cast<uintptr_t>(a->data);
         if ((lo & 15u) != 0u) return false;
         const size_t orig_bytes = static_cast<size_t>(ne) * 2u;
@@ -8233,7 +8233,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             args.u64(fuse_out->nb[0]); args.u64(fuse_out->nb[1]); args.u64(fuse_out->nb[2]);
             const bool is_kquant9 = (sw_ag->type == GGML_TYPE_Q4_K || sw_ag->type == GGML_TYPE_Q5_K || sw_ag->type == GGML_TYPE_Q6_K);
             const size_t wbytes9 = static_cast<size_t>(n) * n_slots * (sw_ag->nb[1] + sw_au->nb[1]);
-            const bool nt9 = (sw_ag->type == GGML_TYPE_Q8_0) && (n_tokens == 1u) && kfd_use_nt_for(wbytes9);
+            const bool nt9 = false; // k_mm_id_swiglu_q8_0_nt regresses Q8_0 by +153us (scale GL1 bypass)
             void* zslot9 = (is_kquant9 && (n_tokens == 1u) && g_zipf_hot_k > 0 && kfd_use_nt_for(wbytes9) && sw_ag->ne[2] <= 256)
                            ? ctx->registry->ensure_zipf_slot(cur_moe_swiglu_idx) : nullptr;
             ++cur_moe_swiglu_idx;
