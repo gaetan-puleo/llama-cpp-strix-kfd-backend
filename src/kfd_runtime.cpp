@@ -199,6 +199,7 @@ struct KfdRuntime::Impl {
 
     uint64_t put = 0;
     uint64_t committed = 0;
+    uint64_t cached_rptr = 0;
     uint64_t fence = 0;
     uint64_t fence_put = 0;
     size_t koff = 0;
@@ -211,9 +212,80 @@ struct KfdRuntime::Impl {
     std::vector<uint32_t> capture_words;
     QueueState state;
     std::deque<std::string> kernel_names;
-    std::unordered_map<std::string_view, KfdKernelInfo> kernels;
-    std::string_view last_kname_sv;
-    const KfdKernelInfo* last_kinfo = nullptr;
+    std::deque<KfdKernelInfo> kernel_infos;
+    struct FlatSlot {
+        uint64_t hash = 0;
+        const char* key = nullptr;
+        uint32_t len = 0;
+        const KfdKernelInfo* info = nullptr;
+    };
+    std::vector<FlatSlot> flat_kernels;
+    size_t flat_mask = 0;
+    struct StaticPtrSlot {
+        const char* ptr = nullptr;
+        const KfdKernelInfo* info = nullptr;
+    };
+    StaticPtrSlot static_ptr_cache[2048];
+
+    inline const KfdKernelInfo* find_kernel_static(const char* lit) {
+        const size_t idx = (reinterpret_cast<uintptr_t>(lit) >> 3) & 2047u;
+        if (__builtin_expect(static_ptr_cache[idx].ptr == lit, 1)) {
+            return static_ptr_cache[idx].info;
+        }
+        const KfdKernelInfo* info = find_kernel_info(lit);
+        if (info) {
+            static_ptr_cache[idx] = {lit, info};
+        }
+        return info;
+    }
+
+    static inline uint64_t fnv1a_cstr(const char* s, uint32_t& out_len) {
+        uint64_t h = 14695981039346656037ULL;
+        const unsigned char* p = reinterpret_cast<const unsigned char*>(s);
+        while (*p) {
+            h ^= static_cast<uint64_t>(*p++);
+            h *= 1099511628211ULL;
+        }
+        out_len = static_cast<uint32_t>(p - reinterpret_cast<const unsigned char*>(s));
+        return h ? h : 1ULL;
+    }
+
+    void rebuild_flat_table() {
+        for (auto& sp : static_ptr_cache) sp = {nullptr, nullptr};
+        size_t cap = 256;
+        while (cap < kernel_infos.size() * 4u) cap <<= 1;
+        flat_kernels.assign(cap, FlatSlot{});
+        flat_mask = cap - 1u;
+        for (size_t i = 0; i < kernel_infos.size(); ++i) {
+            const char* k = kernel_names[i].c_str();
+            uint32_t len = 0;
+            uint64_t h = fnv1a_cstr(k, len);
+            size_t pos = static_cast<size_t>(h) & flat_mask;
+            while (flat_kernels[pos].info != nullptr) {
+                if (flat_kernels[pos].hash == h && flat_kernels[pos].len == len &&
+                    std::memcmp(flat_kernels[pos].key, k, len) == 0) {
+                    break;
+                }
+                pos = (pos + 1u) & flat_mask;
+            }
+            flat_kernels[pos] = {h, k, len, &kernel_infos[i]};
+        }
+    }
+
+    inline const KfdKernelInfo* find_kernel_info(const char* name) const {
+        if (__builtin_expect(flat_kernels.empty() || !name, 0)) return nullptr;
+        uint32_t len = 0;
+        const uint64_t h = fnv1a_cstr(name, len);
+        size_t pos = static_cast<size_t>(h) & flat_mask;
+        for (;;) {
+            const FlatSlot& sl = flat_kernels[pos];
+            if (!sl.info) return nullptr;
+            if (sl.hash == h && sl.len == len && std::memcmp(sl.key, name, len) == 0) {
+                return sl.info;
+            }
+            pos = (pos + 1u) & flat_mask;
+        }
+    }
 
     bool fail(const std::string& message) {
         error = message;
@@ -484,7 +556,6 @@ struct KfdRuntime::Impl {
         *wptr = put;
         __builtin_ia32_sfence();
         *doorbell = put;
-        __builtin_ia32_sfence();
 #else
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
         *wptr = put;
@@ -495,27 +566,34 @@ struct KfdRuntime::Impl {
     }
 
     void emit_raw(const uint32_t* words, size_t count) {
-        const size_t capacity = RING_BYTES / sizeof(uint32_t);
-        const size_t mask = capacity - 1;
+        constexpr size_t capacity = RING_BYTES / sizeof(uint32_t);
+        constexpr size_t mask = capacity - 1;
 
-        while ((((put - *rptr) & mask) + count) > capacity - 64) {
-            if (committed != put) {
-                kick();
-            }
-            const auto start = std::chrono::steady_clock::now();
-            while ((((put - *rptr) & mask) + count) > capacity - 64) {
-                if (std::chrono::steady_clock::now() - start > std::chrono::seconds(5)) {
-                    error = "GPU ring buffer stuck";
-                    return;
+        if (__builtin_expect((((put - cached_rptr) & mask) + count) > capacity - 64, 0)) {
+            cached_rptr = *rptr;
+            while ((((put - cached_rptr) & mask) + count) > capacity - 64) {
+                if (committed != put) {
+                    kick();
                 }
-                std::this_thread::yield();
+                const auto start = std::chrono::steady_clock::now();
+                while ((((put - cached_rptr) & mask) + count) > capacity - 64) {
+                    cached_rptr = *rptr;
+                    if ((((put - cached_rptr) & mask) + count) <= capacity - 64) break;
+                    if (std::chrono::steady_clock::now() - start > std::chrono::seconds(5)) {
+                        error = "GPU ring buffer stuck";
+                        return;
+                    }
+                    std::this_thread::yield();
+                }
             }
         }
 
         const size_t index = put & mask;
-        const size_t first = std::min(count, capacity - index);
-        std::memcpy(ring + index, words, first * sizeof(uint32_t));
-        if (first < count) {
+        if (__builtin_expect(index + count <= capacity, 1)) {
+            std::memcpy(ring + index, words, count * sizeof(uint32_t));
+        } else {
+            const size_t first = capacity - index;
+            std::memcpy(ring + index, words, first * sizeof(uint32_t));
             std::memcpy(ring, words + first, (count - first) * sizeof(uint32_t));
         }
         put += count;
@@ -528,30 +606,38 @@ struct KfdRuntime::Impl {
         emit_raw(words.begin(), words.size());
     }
 
-    void open_stream() {
+    void open_stream_slow() {
         if (stream_is_open) {
-            if (code_dirty) {
-                code_dirty = false;
-                emit({pkt3(PKT3_ACQUIRE_MEM, 6), 0, 0xffffffff, 0xffffff,
-                      0, 0, 0, AM_CODE_INV});
-            }
+            code_dirty = false;
+            const uint32_t w[8] = {pkt3(PKT3_ACQUIRE_MEM, 6), 0, 0xffffffff, 0xffffff,
+                                   0, 0, 0, AM_CODE_INV};
+            emit_raw(w, 8);
             return;
         }
-
         stream_is_open = true;
         const uint32_t gcr = AM_READ_INV | (code_dirty ? AM_CODE_INV : 0);
         code_dirty = false;
-        emit({pkt3(PKT3_ACQUIRE_MEM, 6), 0, 0xffffffff, 0xffffff,
-              0, 0, 0, gcr});
+        const uint32_t w[8] = {pkt3(PKT3_ACQUIRE_MEM, 6), 0, 0xffffffff, 0xffffff,
+                               0, 0, 0, gcr};
+        emit_raw(w, 8);
+    }
+
+    inline void open_stream() {
+        if (__builtin_expect(!stream_is_open || code_dirty, 0)) {
+            open_stream_slow();
+        }
     }
 
     bool barrier() {
-        error.clear();
+        if (__builtin_expect(!error.empty(), 0)) error.clear();
         open_stream();
-        emit({pkt3(PKT3_EVENT_WRITE, 0),
-              EV_CS_PARTIAL_FLUSH | (EV_INDEX_PARTIAL_FLUSH << 8),
-              pkt3(PKT3_ACQUIRE_MEM, 6), 0, 0xffffffff, 0xffffff,
-              0, 0, 0, AM_BARRIER_INV});
+        const uint32_t w[10] = {
+            pkt3(PKT3_EVENT_WRITE, 0),
+            EV_CS_PARTIAL_FLUSH | (EV_INDEX_PARTIAL_FLUSH << 8),
+            pkt3(PKT3_ACQUIRE_MEM, 6), 0, 0xffffffff, 0xffffff,
+            0, 0, 0, AM_BARRIER_INV
+        };
+        emit_raw(w, 10);
         return error.empty();
     }
 
@@ -738,40 +824,26 @@ struct KfdRuntime::Impl {
             info.kernarg_size = kernarg_size;
             info.kcp = kcp;
             kernel_names.push_back(kernel_name.substr(0, kernel_name.size() - 3));
-            kernels[std::string_view(kernel_names.back())] = info;
+            kernel_infos.push_back(info);
         }
 
-        last_kinfo = nullptr;
+        rebuild_flat_table();
         code_dirty = true;
         karg_gen = 0;
         return true;
     }
 
-    bool launch(const char* name,
-                uint32_t gx, uint32_t gy, uint32_t gz,
-                uint32_t bx, uint32_t by, uint32_t bz,
-                const void* args_ptr, size_t args_size) {
-        error.clear();
-        const std::string_view sv(name);
-        const KfdKernelInfo* kptr = nullptr;
-        if (last_kinfo && sv == last_kname_sv) {
-            kptr = last_kinfo;
-        } else {
-            auto it = kernels.find(sv);
-            if (it == kernels.end()) {
-                return fail(std::string("kernel not found in HSACO: ") + name);
-            }
-            kptr = &it->second;
-            last_kname_sv = it->first;
-            last_kinfo = kptr;
-        }
-        const KfdKernelInfo& kernel = *kptr;
+    bool launch_info(const KfdKernelInfo& kernel,
+                     uint32_t gx, uint32_t gy, uint32_t gz,
+                     uint32_t bx, uint32_t by, uint32_t bz,
+                     const void* args_ptr, size_t args_size) {
+        if (__builtin_expect(!error.empty(), 0)) error.clear();
         open_stream();
 
         const bool dispatch_ptr = (kernel.kcp & KCP_DISPATCH_PTR) != 0;
-        const size_t kernel_args_size = std::max<size_t>(kernel.kernarg_size, args_size);
+        const size_t kernel_args_size = kernel.kernarg_size > args_size ? kernel.kernarg_size : args_size;
         const size_t allocation_size = rup(rup(kernel_args_size, 64) + (dispatch_ptr ? 64 : 0), 128);
-        if (koff + allocation_size > karg_size) {
+        if (__builtin_expect(koff + allocation_size > karg_size, 0)) {
             if (capturing) capture_overflow = true;
             if (!wait(submit())) {
                 return false;
@@ -786,16 +858,16 @@ struct KfdRuntime::Impl {
         const uint64_t kernel_args = karg_va + koff;
         koff += allocation_size;
         uint8_t* kernarg = reinterpret_cast<uint8_t*>(kernel_args);
-        if (args_size > 0 && args_ptr != nullptr) {
+        if (__builtin_expect(args_size > 0 && args_ptr != nullptr, 1)) {
             std::memcpy(kernarg, args_ptr, args_size);
         }
-        if (kernel_args_size > args_size) {
+        if (__builtin_expect(kernel_args_size > args_size, 0)) {
             std::memset(kernarg + args_size, 0, kernel_args_size - args_size);
         }
 
-        uint32_t user_data[8];
+        uint32_t user_data[4];
         size_t n_ud = 0;
-        if (dispatch_ptr) {
+        if (__builtin_expect(dispatch_ptr, 0)) {
             const uint64_t packet = kernel_args + rup(kernel_args_size, 64);
             std::memset(reinterpret_cast<void*>(packet), 0, 64);
             uint8_t* p = reinterpret_cast<uint8_t*>(packet);
@@ -809,33 +881,40 @@ struct KfdRuntime::Impl {
             user_data[n_ud++] = static_cast<uint32_t>(packet);
             user_data[n_ud++] = static_cast<uint32_t>(packet >> 32);
         }
-        if (kernel.kcp & KCP_KERNARG_PTR) {
+        if (__builtin_expect((kernel.kcp & KCP_KERNARG_PTR) != 0, 1)) {
             user_data[n_ud++] = static_cast<uint32_t>(kernel_args);
             user_data[n_ud++] = static_cast<uint32_t>(kernel_args >> 32);
         }
 
-        uint32_t words[64];
+        uint32_t words[48];
         size_t nw = 0;
-        auto push = [&](std::initializer_list<uint32_t> vals) {
-            for (uint32_t v : vals) words[nw++] = v;
-        };
         const bool first = !state.valid;
         if (first || state.pgm != kernel.pgm) {
-            push({pkt3(PKT3_SET_SH_REG, 2),
-                R_COMPUTE_PGM_LO - SH_REG_BASE, kernel.pgm_lo, kernel.pgm_hi});
+            words[nw++] = pkt3(PKT3_SET_SH_REG, 2);
+            words[nw++] = R_COMPUTE_PGM_LO - SH_REG_BASE;
+            words[nw++] = kernel.pgm_lo;
+            words[nw++] = kernel.pgm_hi;
         }
         if (first || state.rsrc1 != kernel.rsrc1 || state.rsrc2 != kernel.rsrc2_eff) {
-            push({pkt3(PKT3_SET_SH_REG, 2),
-                R_COMPUTE_PGM_RSRC1 - SH_REG_BASE, kernel.rsrc1, kernel.rsrc2_eff});
+            words[nw++] = pkt3(PKT3_SET_SH_REG, 2);
+            words[nw++] = R_COMPUTE_PGM_RSRC1 - SH_REG_BASE;
+            words[nw++] = kernel.rsrc1;
+            words[nw++] = kernel.rsrc2_eff;
         }
         if (first || state.rsrc3 != kernel.rsrc3) {
-            push({pkt3(PKT3_SET_SH_REG, 1),
-                R_COMPUTE_PGM_RSRC3 - SH_REG_BASE, kernel.rsrc3});
+            words[nw++] = pkt3(PKT3_SET_SH_REG, 1);
+            words[nw++] = R_COMPUTE_PGM_RSRC3 - SH_REG_BASE;
+            words[nw++] = kernel.rsrc3;
         }
-        if (first) {
-            push({pkt3(PKT3_SET_SH_REG, 1),
-                R_COMPUTE_RESOURCE_LIMITS - SH_REG_BASE, 0,
-                pkt3(PKT3_SET_SH_REG, 3), R_COMPUTE_RESTART_X - SH_REG_BASE, 0, 0, 0});
+        if (__builtin_expect(first, 0)) {
+            words[nw++] = pkt3(PKT3_SET_SH_REG, 1);
+            words[nw++] = R_COMPUTE_RESOURCE_LIMITS - SH_REG_BASE;
+            words[nw++] = 0;
+            words[nw++] = pkt3(PKT3_SET_SH_REG, 3);
+            words[nw++] = R_COMPUTE_RESTART_X - SH_REG_BASE;
+            words[nw++] = 0;
+            words[nw++] = 0;
+            words[nw++] = 0;
         }
         if (n_ud > 0) {
             words[nw++] = pkt3(PKT3_SET_SH_REG, static_cast<uint32_t>(n_ud));
@@ -843,10 +922,20 @@ struct KfdRuntime::Impl {
             for (size_t i = 0; i < n_ud; ++i) words[nw++] = user_data[i];
         }
         if (first || state.bx != bx || state.by != by || state.bz != bz) {
-            push({pkt3(PKT3_SET_SH_REG, 6),
-                R_COMPUTE_START_X - SH_REG_BASE, 0, 0, 0, bx, by, bz});
+            words[nw++] = pkt3(PKT3_SET_SH_REG, 6);
+            words[nw++] = R_COMPUTE_START_X - SH_REG_BASE;
+            words[nw++] = 0;
+            words[nw++] = 0;
+            words[nw++] = 0;
+            words[nw++] = bx;
+            words[nw++] = by;
+            words[nw++] = bz;
         }
-        push({pkt3(PKT3_DISPATCH_DIRECT, 3), gx, gy, gz, DISPATCH_INIT_W32});
+        words[nw++] = pkt3(PKT3_DISPATCH_DIRECT, 3);
+        words[nw++] = gx;
+        words[nw++] = gy;
+        words[nw++] = gz;
+        words[nw++] = DISPATCH_INIT_W32;
         emit_raw(words, nw);
 
         state.pgm = kernel.pgm;
@@ -858,6 +947,17 @@ struct KfdRuntime::Impl {
         state.bz = bz;
         state.valid = true;
         return error.empty();
+    }
+
+    bool launch(const char* name,
+                uint32_t gx, uint32_t gy, uint32_t gz,
+                uint32_t bx, uint32_t by, uint32_t bz,
+                const void* args_ptr, size_t args_size) {
+        const KfdKernelInfo* kernel = find_kernel_info(name);
+        if (__builtin_expect(!kernel, 0)) {
+            return fail(std::string("kernel not found in HSACO: ") + name);
+        }
+        return launch_info(*kernel, gx, gy, gz, bx, by, bz, args_ptr, args_size);
     }
 
     void shutdown() {
@@ -1039,10 +1139,87 @@ bool KfdRuntime::load_hsaco(const std::string& path) {
     return result;
 }
 
+namespace {
+thread_local KfdRuntime* g_tl_batch_rt = nullptr;
+}
+
+KfdRuntime::BatchGuard::BatchGuard(KfdRuntime& rt) : rt_(rt), prev_(g_tl_batch_rt) {
+    rt_.mutex_.lock();
+    g_tl_batch_rt = &rt_;
+}
+
+KfdRuntime::BatchGuard::~BatchGuard() {
+    g_tl_batch_rt = prev_;
+    rt_.mutex_.unlock();
+}
+
+KfdRuntime::KernelHandle KfdRuntime::find_kernel(const char* name) const {
+    if (g_tl_batch_rt == this) {
+        return impl_ ? impl_->find_kernel_info(name) : nullptr;
+    }
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    return impl_ ? impl_->find_kernel_info(name) : nullptr;
+}
+
+bool KfdRuntime::launch_handle(KernelHandle handle,
+                               uint32_t gx, uint32_t gy, uint32_t gz,
+                               uint32_t bx, uint32_t by, uint32_t bz,
+                               const void* args, size_t args_size) {
+    if (__builtin_expect(g_tl_batch_rt == this, 1)) {
+        if (__builtin_expect(!impl_ || !handle, 0)) {
+            last_error_ = !impl_ ? "KFD runtime is not initialized" : "null kernel handle";
+            return false;
+        }
+        const bool result = impl_->launch_info(*static_cast<const KfdKernelInfo*>(handle),
+                                               gx, gy, gz, bx, by, bz, args, args_size);
+        if (__builtin_expect(!result, 0)) last_error_ = impl_->error;
+        return result;
+    }
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (!impl_ || !handle) {
+        last_error_ = !impl_ ? "KFD runtime is not initialized" : "null kernel handle";
+        return false;
+    }
+    const bool result = impl_->launch_info(*static_cast<const KfdKernelInfo*>(handle),
+                                           gx, gy, gz, bx, by, bz, args, args_size);
+    if (!result) last_error_ = impl_->error;
+    return result;
+}
+
+bool KfdRuntime::launch_static(const char* static_name,
+                               uint32_t gx, uint32_t gy, uint32_t gz,
+                               uint32_t bx, uint32_t by, uint32_t bz,
+                               const void* args, size_t args_size) {
+    if (__builtin_expect(g_tl_batch_rt == this, 1)) {
+        if (__builtin_expect(!impl_, 0)) {
+            last_error_ = "KFD runtime is not initialized";
+            return false;
+        }
+        const KfdKernelInfo* kernel = impl_->find_kernel_static(static_name);
+        if (__builtin_expect(!kernel, 0)) {
+            last_error_ = std::string("kernel not found in HSACO: ") + static_name;
+            return false;
+        }
+        const bool result = impl_->launch_info(*kernel, gx, gy, gz, bx, by, bz, args, args_size);
+        if (__builtin_expect(!result, 0)) last_error_ = impl_->error;
+        return result;
+    }
+    return launch(static_name, gx, gy, gz, bx, by, bz, args, args_size);
+}
+
 bool KfdRuntime::launch(const char* name,
                         uint32_t gx, uint32_t gy, uint32_t gz,
                         uint32_t bx, uint32_t by, uint32_t bz,
                         const void* args, size_t args_size) {
+    if (__builtin_expect(g_tl_batch_rt == this, 1)) {
+        if (__builtin_expect(!impl_, 0)) {
+            last_error_ = "KFD runtime is not initialized";
+            return false;
+        }
+        const bool result = impl_->launch(name, gx, gy, gz, bx, by, bz, args, args_size);
+        if (__builtin_expect(!result, 0)) last_error_ = impl_->error;
+        return result;
+    }
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (!impl_) {
         last_error_ = "KFD runtime is not initialized";
@@ -1063,6 +1240,15 @@ bool KfdRuntime::launch(const std::string& name,
 }
 
 bool KfdRuntime::barrier() {
+    if (__builtin_expect(g_tl_batch_rt == this, 1)) {
+        if (__builtin_expect(!impl_, 0)) {
+            last_error_ = "KFD runtime is not initialized";
+            return false;
+        }
+        const bool result = impl_->barrier();
+        if (__builtin_expect(!result, 0)) last_error_ = impl_->error;
+        return result;
+    }
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (!impl_) {
         last_error_ = "KFD runtime is not initialized";
@@ -1089,14 +1275,29 @@ bool KfdRuntime::barrier_flush_only() {
 }
 
 void KfdRuntime::flush() {
+    if (__builtin_expect(g_tl_batch_rt == this, 1)) {
+        if (impl_ && impl_->committed != impl_->put) {
+            impl_->kick();
+        }
+        return;
+    }
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (impl_ && impl_->committed != impl_->put) {
-        __atomic_thread_fence(__ATOMIC_RELEASE);
         impl_->kick();
     }
 }
 
 void KfdRuntime::record_timestamp(uint64_t gpu_va) {
+    if (__builtin_expect(g_tl_batch_rt == this, 1)) {
+        if (!impl_) return;
+        impl_->open_stream();
+        const uint32_t event = 40u | (EV_INDEX_END_OF_PIPE << 8);
+        const uint32_t w[8] = {pkt3(PKT3_RELEASE_MEM, 6), event, 3u << 29,
+                               static_cast<uint32_t>(gpu_va), static_cast<uint32_t>(gpu_va >> 32),
+                               0u, 0u, 0u};
+        impl_->emit_raw(w, 8);
+        return;
+    }
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (!impl_) return;
     impl_->open_stream();
@@ -1108,6 +1309,15 @@ void KfdRuntime::record_timestamp(uint64_t gpu_va) {
 }
 
 bool KfdRuntime::finish() {
+    if (__builtin_expect(g_tl_batch_rt == this, 1)) {
+        if (__builtin_expect(!impl_, 0)) {
+            last_error_ = "KFD runtime is not initialized";
+            return false;
+        }
+        const bool result = impl_->wait(impl_->submit());
+        if (__builtin_expect(!result, 0)) last_error_ = impl_->error;
+        return result;
+    }
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (!impl_) {
         last_error_ = "KFD runtime is not initialized";
@@ -1121,6 +1331,20 @@ bool KfdRuntime::finish() {
 }
 
 bool KfdRuntime::mark_host_written() {
+    if (__builtin_expect(g_tl_batch_rt == this, 1)) {
+        if (__builtin_expect(!impl_, 0)) {
+            last_error_ = "KFD runtime is not initialized";
+            return false;
+        }
+        if (__builtin_expect(impl_->put != impl_->fence_put, 0)) {
+            if (!impl_->wait(impl_->submit())) {
+                last_error_ = impl_->error;
+                return false;
+            }
+        }
+        impl_->stream_is_open = false;
+        return true;
+    }
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (!impl_) {
         last_error_ = "KFD runtime is not initialized";
