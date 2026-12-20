@@ -6266,7 +6266,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                             ggml_are_same_shape(n2, next_node) &&
                             n2->type == GGML_TYPE_F32 && n2->nb[0] == 4u &&
                             n2->src[1]->type == GGML_TYPE_I32 &&
-                            (!n2->src[2] || n2->src[2]->type == GGML_TYPE_F32) &&
+                            (!n2->src[2] || (n2->src[2]->type == GGML_TYPE_F32 && !same_or_view_of(n2->src[2], next_node) && !same_or_view_of(n2->src[2], node))) &&
                             op_i32(n2, 2) != 24 && // non-vision RoPE
                             is_dead_outside(next_node, i1 + 1, i2_r)) {
                             fuse_kind = 24;
