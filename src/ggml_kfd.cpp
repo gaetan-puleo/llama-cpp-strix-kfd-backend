@@ -3063,23 +3063,29 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                 const bool use_wmma = !no_fa_wmma && kv_is_float && (rows_group >= 16u && n_q >= 8u) &&
                                       (op_i32(node, 3) != GGML_PREC_F32 || k->type == GGML_TYPE_F16);
                 if (!kv_is_float && rows_group >= 16u && n_q >= 8u) goto fa_tile_fallback;
-                const bool use_dec_g4 = !use_wmma && n_q == 1u &&
+                const bool use_dec_wmma = !no_fa_wmma && !use_wmma &&
+                                          (k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_Q8_0 || k->type == GGML_TYPE_Q4_0) &&
+                                          (rows_group >= 4u) &&
+                                          !bias && op_f32(node, 1) == 0.0f && op_f32(node, 2) == 0.0f &&
+                                          (!mask || mask->ne[2] == 1);
+                const bool use_dec_g4 = !use_wmma && !use_dec_wmma && n_q == 1u &&
                                         k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 &&
                                         (dk_fa > 128u || dv_fa > 128u) &&
                                         !bias && op_f32(node, 1) == 0.0f && op_f32(node, 2) == 0.0f &&
                                         (!mask || mask->ne[2] == 1);
                 const bool dec128 = (!use_wmma && !use_dec_g4 && dk_fa <= 128u && dv_fa <= 128u);
                 const uint32_t br = use_wmma ? ((dk_fa <= 128u && dv_fa <= 128u) ? 128u : 64u)
-                                             : (use_dec_g4 ? 4u : 8u);
+                                             : (use_dec_wmma ? (dec128 ? 16u : 8u)
+                                                             : (use_dec_g4 ? 4u : 8u));
                 const uint32_t bx = use_wmma ? 256u : 128u;
                 const uint32_t row_tiles = (rows_group + br - 1u) / br;
                 const uint64_t base_wgs = static_cast<uint64_t>(n_batch) * k_h * row_tiles;
                 uint32_t split = 1u;
                 uint32_t chunk_cols = n_cols;
                 const uint32_t min_chunk = use_wmma ? 128u : (n_cols <= 256u ? 64u : 32u);
-                const uint32_t target_wgs = use_wmma ? 320u : 160u;
+                const uint32_t target_wgs = use_wmma ? 320u : (use_dec_wmma ? 120u : 160u);
                 if (base_wgs > 0 && base_wgs < target_wgs && n_cols > min_chunk) {
-                    uint64_t want = (target_wgs + base_wgs - 1u) / base_wgs;
+                    uint64_t want = use_dec_wmma ? (target_wgs / base_wgs) : ((target_wgs + base_wgs - 1u) / base_wgs);
                     if (use_wmma && base_wgs >= 40u && n_cols <= 2048u) want = 1u;
                     const uint32_t max_split = (n_cols + min_chunk - 1u) / min_chunk;
                     if (want > max_split) want = max_split;
@@ -3087,28 +3093,57 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                     if (want > 1u) {
                         split = static_cast<uint32_t>(want);
                         chunk_cols = (n_cols + split - 1u) / split;
-                        if (use_wmma) chunk_cols = (chunk_cols + 31u) & ~31u;
+                        if (use_wmma) {
+                            const uint32_t bc = (dk_fa <= 128u && dv_fa <= 128u) ? 64u : 32u;
+                            chunk_cols = (chunk_cols + bc - 1u) & ~(bc - 1u);
+                        } else if (use_dec_wmma && n_cols >= 256u) {
+                            chunk_cols = (chunk_cols + 15u) & ~15u;
+                        }
                         split = (n_cols + chunk_cols - 1u) / chunk_cols;
                     }
                 }
                 const uint64_t rows_total = static_cast<uint64_t>(n_batch) * n_h * n_q;
-                void * scratch = nullptr;
-                if (split > 1u) {
-                    const uint64_t bytes = rows_total * split * (2u + dv_fa) * 4u;
-                    scratch = registry->ensure_scratch(static_cast<size_t>(bytes));
-                    if (!scratch) return false;
+                const uint32_t q_dpad = (dk_fa <= 128u && dv_fa <= 128u) ? 128u : 256u;
+                const uint64_t q_f16_bytes = use_wmma ? ((static_cast<uint64_t>(n_batch) * k_h * rows_group * q_dpad * 2u + 255u) & ~255ULL) : 0u;
+                const uint64_t part_bytes = (split > 1u) ? (rows_total * split * (2u + dv_fa) * 4u) : 0u;
+                void * scratch_all = nullptr;
+                if (q_f16_bytes + part_bytes > 0u) {
+                    scratch_all = registry->ensure_scratch(static_cast<size_t>(q_f16_bytes + part_bytes));
+                    if (!scratch_all) return false;
+                }
+                void * q_ptr = use_wmma ? scratch_all : q->data;
+                void * scratch = (split > 1u) ? static_cast<void *>(static_cast<uint8_t *>(scratch_all) + q_f16_bytes) : nullptr;
+                if (use_wmma) {
+                    const uint64_t total_g8 = static_cast<uint64_t>(n_batch) * k_h * rows_group * (q_dpad >> 3);
+                    if (total_g8 > 0u) {
+                        ArgBuf pargs;
+                        pargs.ptr(q->data); pargs.ptr(q_ptr);
+                        pargs.u32(dk_fa); pargs.u32(q_dpad);
+                        pargs.u32(n_q); pargs.u32(n_h); pargs.u32(k_h); pargs.u32(n_batch);
+                        pargs.u64(q->nb[1]); pargs.u64(q->nb[2]); pargs.u64(q->nb[3]);
+                        const uint64_t pgx = (total_g8 + 255u) / 256u;
+                        if (pgx > 0xffffffffULL) return false;
+                        if (!launch_args(runtime, "k_fa_pack_q_f16", static_cast<uint32_t>(pgx), 1, 1, 256, 1, 1, pargs)) return false;
+                        if (!runtime.barrier()) return false;
+                    }
                 }
                 char faname[40];
                 if (use_wmma) {
                     std::snprintf(faname, sizeof(faname), "k_fa_wmma%u_%s",
                                   (dk_fa <= 128u && dv_fa <= 128u) ? 128u : 256u, kvsfx);
+                } else if (use_dec_wmma) {
+                    std::snprintf(faname, sizeof(faname), "k_fa_dec_wmma%u_%s",
+                                  dec128 ? 128u : 256u, kvsfx);
                 } else if (use_dec_g4) {
                     std::snprintf(faname, sizeof(faname), "k_fa_decode256_g4_f16");
                 } else {
                     std::snprintf(faname, sizeof(faname), "k_fa_decode%u_%s", dec128 ? 128u : 256u, kvsfx);
                 }
+                const uint64_t q_nb1_eff = use_wmma ? static_cast<uint64_t>(q_dpad) * 2u : static_cast<uint64_t>(q->nb[1]);
+                const uint64_t q_nb2_eff = use_wmma ? static_cast<uint64_t>(rows_group) * q_nb1_eff : static_cast<uint64_t>(q->nb[2]);
+                const uint64_t q_nb3_eff = use_wmma ? static_cast<uint64_t>(k_h) * q_nb2_eff : static_cast<uint64_t>(q->nb[3]);
                 ArgBuf fargs;
-                fargs.ptr(q->data); fargs.ptr(k->data); fargs.ptr(v->data);
+                fargs.ptr(q_ptr); fargs.ptr(k->data); fargs.ptr(v->data);
                 fargs.ptr(mask ? mask->data : nullptr);
                 fargs.ptr(sinks ? sinks->data : nullptr);
                 fargs.ptr(kv_rows ? kv_rows->data : nullptr);
@@ -3124,7 +3159,7 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                 fargs.u32(split); fargs.u32(split > 1u ? 1u : 0u);
                 fargs.u32(row_tiles); fargs.u32(chunk_cols);
                 fargs.f32(op_f32(node, 0)); fargs.f32(op_f32(node, 1)); fargs.f32(op_f32(node, 2));
-                fargs.u64(q->nb[1]); fargs.u64(q->nb[2]); fargs.u64(q->nb[3]);
+                fargs.u64(q_nb1_eff); fargs.u64(q_nb2_eff); fargs.u64(q_nb3_eff);
                 fargs.u64(k->nb[1]); fargs.u64(k->nb[2]); fargs.u64(k->nb[3]);
                 fargs.u64(v->nb[1]); fargs.u64(v->nb[2]); fargs.u64(v->nb[3]);
                 fargs.u64(node->nb[1]); fargs.u64(node->nb[2]); fargs.u64(node->nb[3]);
