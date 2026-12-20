@@ -1533,6 +1533,10 @@ static inline bool kfd_nt_enabled() {
     static const bool enabled = (std::getenv("GGML_KFD_NO_NT") == nullptr);
     return enabled;
 }
+static inline bool kfd_w7_moe_enabled() {
+    static const bool enabled = (std::getenv("GGML_KFD_NO_W7_MOE") == nullptr);
+    return enabled;
+}
 static inline bool kfd_mall_pin_enabled() {
     static const bool enabled = (std::getenv("GGML_KFD_NO_MALL_PIN") == nullptr);
     return enabled;
@@ -1584,6 +1588,9 @@ static const char* mv_kernel_name(ggml_type t, bool use_sk, bool use_2l, bool us
                 case GGML_TYPE_F16:  return "k_mv1_f16_nt";
                 case GGML_TYPE_BF16: return "k_mv1_bf16_nt";
                 case GGML_TYPE_Q8_0: return "k_mv1_q8_0_nt";
+                case GGML_TYPE_Q6_K:
+                    if (kfd_w7_moe_enabled()) return "k_w7_mv1_q6_k_slc";
+                    break;
                 default: break;
             }
         }
@@ -9557,9 +9564,25 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             const bool is_kquant9 = (sw_ag->type == GGML_TYPE_Q4_K || sw_ag->type == GGML_TYPE_Q5_K || sw_ag->type == GGML_TYPE_Q6_K);
             const size_t wbytes9 = static_cast<size_t>(n) * n_slots * (sw_ag->nb[1] + sw_au->nb[1]);
             const bool nt9 = false; // k_mm_id_swiglu_q8_0_nt regresses Q8_0 by +153us (scale GL1 bypass)
-            void* zslot9 = (is_kquant9 && (n_tokens == 1u) && g_zipf_hot_k > 0 && kfd_use_nt_for(wbytes9) && sw_ag->ne[2] <= 256)
+            const bool can_w7_sw = kfd_w7_moe_enabled() &&
+                                   (sw_ag->type == GGML_TYPE_Q4_K || sw_ag->type == GGML_TYPE_Q5_K) &&
+                                   n_tokens == 1u && k == 2048u && n_slots >= 1u && n_slots <= 65535u &&
+                                   kfd_use_nt_for(wbytes9);
+            void* zslot9 = (!can_w7_sw && is_kquant9 && (n_tokens == 1u) && g_zipf_hot_k > 0 && kfd_use_nt_for(wbytes9) && sw_ag->ne[2] <= 256)
                            ? ctx->registry->ensure_zipf_slot(unit.moe_slot_idx) : nullptr;
-            if (zslot9) {
+            if (can_w7_sw) {
+                ArgBuf wa;
+                wa.ptr(sw_ag->data); wa.ptr(sw_au->data); wa.ptr(b->data); wa.ptr(fuse_out->data); wa.ptr(ids->data);
+                wa.u32(n); wa.u32(k); wa.u32(n_slots); wa.u32(static_cast<uint32_t>(b->ne[1]));
+                wa.u64(ids->nb[0]);
+                wa.u64(sw_ag->nb[1]); wa.u64(sw_ag->nb[2]);
+                wa.u64(sw_au->nb[1]); wa.u64(sw_au->nb[2]);
+                wa.u64(b->nb[1]); wa.u64(fuse_out->nb[0]); wa.u64(fuse_out->nb[1]);
+                const char* kname9 = (sw_ag->type == GGML_TYPE_Q4_K)
+                    ? "k_w7_mm_id_swiglu_lds_swiz_b128_q4_k_slc"
+                    : "k_w7_mm_id_swiglu_lds_swiz_b128_q5_k_slc";
+                fused_ok = launch_args(runtime, kname9, grid_for(n, 4), n_slots, 1, 128, 1, 1, wa);
+            } else if (zslot9) {
                 // Zero-sync GPU Zipf hot-expert tracker (1 WG of 32 threads, <0.5 us)
                 ArgBuf za;
                 za.ptr(ids->data); za.ptr(zslot9);
@@ -9669,14 +9692,24 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             if (as->type == GGML_TYPE_Q8_0 && k == 512u && n >= 256u) {
                 fused_ok = launch_args(runtime, nt15 ? "k_mm_id_down_wsum_r2_q8_0_nt" : "k_mm_id_down_wsum_r2_q8_0", grid_for(n, 4), 1, 1, 64, 1, 1, fa);
             } else if (is_kquant15 && k == 512u && n >= 256u) {
-                char kname15[48];
-                if (zslot15) {
-                    fa.ptr(zslot15);
-                    std::snprintf(kname15, sizeof(kname15), "k_mm_id_down_wsum_r2_%s_sel", type_suffix(as->type));
+                const bool can_w7_dn = kfd_w7_moe_enabled() && !zslot15 && nt15 &&
+                                       (as->type == GGML_TYPE_Q5_K || as->type == GGML_TYPE_Q6_K) &&
+                                       ns >= 1u && as->nb[1] <= 0x10000000ULL;
+                if (can_w7_dn) {
+                    const char* kname15 = (as->type == GGML_TYPE_Q5_K)
+                        ? "k_w7_mm_id_down_wsum_r2_bx64_q5_k_slc"
+                        : "k_w7_mm_id_down_wsum_r2_bx64_q6_k_slc";
+                    fused_ok = launch_args(runtime, kname15, grid_for(n, 4), 1, 1, 64, 1, 1, fa);
                 } else {
-                    std::snprintf(kname15, sizeof(kname15), nt15 ? "k_mm_id_down_wsum_r2_%s_nt" : "k_mm_id_down_wsum_r2_%s", type_suffix(as->type));
+                    char kname15[48];
+                    if (zslot15) {
+                        fa.ptr(zslot15);
+                        std::snprintf(kname15, sizeof(kname15), "k_mm_id_down_wsum_r2_%s_sel", type_suffix(as->type));
+                    } else {
+                        std::snprintf(kname15, sizeof(kname15), nt15 ? "k_mm_id_down_wsum_r2_%s_nt" : "k_mm_id_down_wsum_r2_%s", type_suffix(as->type));
+                    }
+                    fused_ok = launch_args(runtime, kname15, grid_for(n, 8), 1, 1, 128, 1, 1, fa);
                 }
-                fused_ok = launch_args(runtime, kname15, grid_for(n, 8), 1, 1, 128, 1, 1, fa);
             } else {
                 char kname15[48];
                 std::snprintf(kname15, sizeof(kname15), nt15 ? "k_mm_id_down_wsum_%s_nt" : "k_mm_id_down_wsum_%s", type_suffix(as->type));
@@ -9715,14 +9748,17 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                     ? ctx->registry->find_f32_router_zip(node->src[0]) : nullptr;
                 if (rze && rze->fmt == 2) {
                     const bool use_nt34 = kfd_use_nt_for(rze->zip_bytes, node->src[0]->data);
+                    const bool can_w7_rt = kfd_w7_moe_enabled() && use_nt34 &&
+                                           n_exp >= 8u && n_exp <= 256u && k_in == 2048u && k_top >= 1u && k_top <= 8u;
                     ArgBuf fa;
                     fa.ptr(rze->ptr); fa.ptr(node->src[1]->data); fa.ptr(node->data);
                     fa.ptr(fuse_out2->data); fa.ptr(fuse_out->data); fa.ptr(sync_ptr);
                     fa.u32(n_exp); fa.u32(k_in); fa.u32(k_top); fa.u32(num_wgs);
                     fa.f32(sm_sc_); fa.f32(fuse_f0); fa.f32(fuse_f1);
                     fa.u64(rze->row_stride); fa.u64(rze->esc_off_byte); fa.u64(rze->esc_dat_byte);
-                    fused_ok = launch_args(runtime, use_nt34 ? "k_mega_moe_router_zip3_bf16_nt" : "k_mega_moe_router_zip3_bf16",
-                                           num_wgs, 1, 1, 128, 1, 1, fa);
+                    const char* rtk = can_w7_rt ? "k_w7_mega_moe_router_zip3_sk4_k2048_early_slc"
+                                                : (use_nt34 ? "k_mega_moe_router_zip3_bf16_nt" : "k_mega_moe_router_zip3_bf16");
+                    fused_ok = launch_args(runtime, rtk, num_wgs, 1, 1, 128, 1, 1, fa);
                 } else if (rze && rze->fmt == 3) {
                     const bool use_nt34 = kfd_use_nt_for(rze->zip_bytes, node->src[0]->data);
                     ArgBuf fa;

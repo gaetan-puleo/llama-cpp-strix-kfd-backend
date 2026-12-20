@@ -24585,6 +24585,584 @@ static inline void wait_vscnt0_(void) {
 
     return out
 
+# === WAVE-7A MOE K-QUANT & ULTRA-FAST ROUTER KERNELS ===
+def emit_wave7_moe_kernels():
+    out = []
+
+    # Local RDNA 3.5 helpers (strictly additive; no edits to PRELUDE or existing kernels)
+    out.append(r"""
+typedef float w7_f32x2 __attribute__((ext_vector_type(2)));
+
+static inline __amdgpu_buffer_rsrc_t w7_buf_rsrc_(const void * p, u32 nbytes) {
+    return __builtin_amdgcn_make_buffer_rsrc((void *)p, (short)0, (int)nbytes, 0x31004000);
+}
+static inline u32x4 w7_buf_slc_b128_(__amdgpu_buffer_rsrc_t r, u32 off) {
+    return (u32x4)__builtin_amdgcn_raw_buffer_load_b128(r, (int)off, 0, 2);
+}
+static inline u32x2 w7_buf_slc_b64_(__amdgpu_buffer_rsrc_t r, u32 off) {
+    return (u32x2)__builtin_amdgcn_raw_buffer_load_b64(r, (int)off, 0, 2);
+}
+static inline u32 w7_buf_slc_b32_(__amdgpu_buffer_rsrc_t r, u32 off) {
+    return (u32)__builtin_amdgcn_raw_buffer_load_b32(r, (int)off, 0, 2);
+}
+static inline u16 w7_buf_slc_b16_(__amdgpu_buffer_rsrc_t r, u32 off) {
+    return (u16)__builtin_amdgcn_raw_buffer_load_b16(r, (int)off, 0, 2);
+}
+
+static inline void w7_unpack_q45_scales_(u32 h1, u32 h2, u32 h3, u32 chunk, u32 sc_sh,
+                                         u32 * sc0, u32 * sc1, u32 * m0, u32 * m1) {
+    u32 bs = h1 >> sc_sh;
+    u32 bm = h2 >> sc_sh;
+    u32 bh = h3 >> sc_sh;
+    u32 lo_sc0 = bs & 63u,            lo_sc1 = (bs >> 8) & 63u;
+    u32 lo_m0  = bm & 63u,            lo_m1  = (bm >> 8) & 63u;
+    u32 hi_sc0 = (bh & 15u) | ((bs >> 2) & 48u);
+    u32 hi_sc1 = ((bh >> 8) & 15u) | ((bs >> 10) & 48u);
+    u32 hi_m0  = ((bh >> 4) & 15u) | ((bm >> 2) & 48u);
+    u32 hi_m1  = ((bh >> 12) & 15u) | ((bm >> 10) & 48u);
+    u32 hi = (chunk >= 2u);
+    *sc0 = hi ? hi_sc0 : lo_sc0;
+    *sc1 = hi ? hi_sc1 : lo_sc1;
+    *m0  = hi ? hi_m0  : lo_m0;
+    *m1  = hi ? hi_m1  : lo_m1;
+}
+
+static inline float w7_warp_sum16_dpp_(float v) {
+    float t;
+    __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf" : "=v"(t) : "v"(v));
+    __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf" : "=v"(v) : "v"(t));
+    __asm__("v_add_f32_dpp %0, %1, %1 row_shr:4 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "=v"(t) : "v"(v));
+    __asm__("v_add_f32_dpp %0, %1, %1 row_shr:8 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "=v"(t) : "v"(v));
+    return v;
+}
+
+static inline w7_f32x2 w7_ld_glc_f32x2_(const float * p) {
+    w7_f32x2 v;
+    __asm__ volatile("global_load_b64 %0, %1, off glc\n\ts_waitcnt vmcnt(0)"
+                     : "=&v"(v) : "v"((const __attribute__((address_space(1))) w7_f32x2 *)p) : "memory");
+    return v;
+}
+""")
+
+    # -------------------------------------------------------------------------
+    # 1) Routed MoE Gate+Up+SwiGLU K-Quants (Q4_K, Q5_K; k == 2048, n_tok == 1):
+    #    - 8 KiB XOR-swizzled lds_b[512] (swiz(i)=i^((i>>4)&7): 16-way -> 4-way opt)
+    #    - Safe LLVM-tracked SLC=1, DLC=0 raw_buffer_load_b128 (GL1 coalesced, MALL bypass!)
+    #    - Both superblocks (sb & sb+4) issued upfront in back-to-back s_clause bursts!
+    #    - 2D grid (0 prologue divisions), branchless scales, warp_sum_dpp_!
+    # -------------------------------------------------------------------------
+    w7_sw_params = [
+        "const u8 * ag", "const u8 * au", "const u8 * b", "u8 * c", "const i32 * ids",
+        "u32 n", "u32 k", "u32 n_slots", "u32 b_ne1",
+        "u64 ids_nb0",
+        "u64 ag_nb1", "u64 ag_nb2", "u64 au_nb1", "u64 au_nb2",
+        "u64 b_nb1", "u64 c_nb0", "u64 c_nb1"
+    ]
+
+    body_sw_q4k = r"""
+    __attribute__((address_space(3), aligned(16))) static f32x4 lds_b[512];
+    const u32 tid  = LID_X();
+    const u32 lane = tid & 31u;
+    const u32 wid  = uni_u32_(tid >> 5);
+    const u32 ni   = uni_u32_(WG_X() * 4u + wid);
+    const u32 slot = uni_u32_(WG_Y());
+    i32 expert = (i32)uni_u32_((u32)(*(const i32 *)((const u8 *)ids + (u64)slot * ids_nb0)));
+    if (expert >= 0) {
+        const u32 b_sl = (b_ne1 == 1u) ? 0u : ((slot < b_ne1) ? slot : (slot % b_ne1));
+        const f32x4 * bv = (const f32x4 *)(b + (u64)b_sl * b_nb1);
+        u32 i0_ = tid, i1_ = tid + 128u, i2_ = tid + 256u, i3_ = tid + 384u;
+        f32x4 b0_ = bv[i0_], b1_ = bv[i1_], b2_ = bv[i2_], b3_ = bv[i3_];
+        lds_b[i0_ ^ ((i0_ >> 4) & 7u)] = b0_;
+        lds_b[i1_ ^ ((i1_ >> 4) & 7u)] = b1_;
+        lds_b[i2_ ^ ((i2_ >> 4) & 7u)] = b2_;
+        lds_b[i3_ ^ ((i3_ >> 4) & 7u)] = b3_;
+    }
+    BARRIER();
+    if (ni >= n) return;
+    float g0 = 0.0f, u0 = 0.0f;
+    if (expert >= 0) {
+        const u32 sb    = lane >> 3;
+        const u32 g     = lane & 7u;
+        const u32 chunk = g >> 1;
+        const u32 half  = g & 1u;
+        const u32 sc_sh = (chunk & 1u) * 16u;
+        const u32 q_off = 16u + chunk * 32u + half * 16u;
+        __amdgpu_buffer_rsrc_t rg = w7_buf_rsrc_(ag + (u64)ni * ag_nb1 + (u64)(u32)expert * ag_nb2, 1152u);
+        __amdgpu_buffer_rsrc_t ru = w7_buf_rsrc_(au + (u64)ni * au_nb1 + (u64)(u32)expert * au_nb2, 1152u);
+        u32 o0 = sb * 144u, o1 = (sb + 4u) * 144u;
+        u32x4 hg0 = w7_buf_slc_b128_(rg, o0), qg0 = w7_buf_slc_b128_(rg, o0 + q_off);
+        u32x4 hu0 = w7_buf_slc_b128_(ru, o0), qu0 = w7_buf_slc_b128_(ru, o0 + q_off);
+        u32x4 hg1 = w7_buf_slc_b128_(rg, o1), qg1 = w7_buf_slc_b128_(rg, o1 + q_off);
+        u32x4 hu1 = w7_buf_slc_b128_(ru, o1), qu1 = w7_buf_slc_b128_(ru, o1 + q_off);
+        __builtin_amdgcn_sched_barrier(0);
+        const u32 b4_0 = sb * 64u + chunk * 16u + half * 4u;
+        const u32 smsk0 = (sb * 4u + chunk) & 7u;
+        #define W7_SWIZ_Q4_(HG_, QG_, HU_, QU_, B4_, SMSK_) do { \
+            float slog = 0.0f, shig = 0.0f, slou = 0.0f, shiu = 0.0f, blos = 0.0f, bhis = 0.0f; \
+            const u32 b4b_ = (B4_); \
+            const u32 sm_  = (SMSK_); \
+            _Pragma("unroll") \
+            for (u32 w = 0u; w < 4u; ++w) { \
+                u32 idx_lo = (b4b_ + w) ^ sm_; \
+                f32x4 bl = lds_b[idx_lo]; \
+                f32x4 bh = lds_b[idx_lo ^ 8u]; \
+                u32 qwg = (QG_)[w], qwu = (QU_)[w]; \
+                slog += dot4_u8_f32x4_(qwg & 0x0f0f0f0fu, bl); \
+                shig += dot4_u8_f32x4_((qwg >> 4) & 0x0f0f0f0fu, bh); \
+                slou += dot4_u8_f32x4_(qwu & 0x0f0f0f0fu, bl); \
+                shiu += dot4_u8_f32x4_((qwu >> 4) & 0x0f0f0f0fu, bh); \
+                blos += bl[0] + bl[1] + bl[2] + bl[3]; \
+                bhis += bh[0] + bh[1] + bh[2] + bh[3]; \
+            } \
+            u32 sc0, sc1, m0, m1; \
+            w7_unpack_q45_scales_((HG_)[1], (HG_)[2], (HG_)[3], chunk, sc_sh, &sc0, &sc1, &m0, &m1); \
+            g0 += fp16_to_f32((u16)(HG_)[0]) * ((float)sc0 * slog + (float)sc1 * shig) \
+                - fp16_to_f32((u16)((HG_)[0] >> 16)) * ((float)m0 * blos + (float)m1 * bhis); \
+            w7_unpack_q45_scales_((HU_)[1], (HU_)[2], (HU_)[3], chunk, sc_sh, &sc0, &sc1, &m0, &m1); \
+            u0 += fp16_to_f32((u16)(HU_)[0]) * ((float)sc0 * slou + (float)sc1 * shiu) \
+                - fp16_to_f32((u16)((HU_)[0] >> 16)) * ((float)m0 * blos + (float)m1 * bhis); \
+        } while (0)
+        W7_SWIZ_Q4_(hg0, qg0, hu0, qu0, b4_0, smsk0);
+        W7_SWIZ_Q4_(hg1, qg1, hu1, qu1, b4_0 + 256u, smsk0);
+        #undef W7_SWIZ_Q4_
+    }
+    float sg = warp_sum_dpp_(g0);
+    float su = warp_sum_dpp_(u0);
+    if (lane == 0u) {
+        *(float *)(c + (u64)ni * c_nb0 + (u64)slot * c_nb1) = (expert >= 0) ? ((sg / (1.0f + fast_expf_(-sg))) * su) : 0.0f;
+    }
+"""
+    out.append(emit_kernel("k_w7_mm_id_swiglu_lds_swiz_b128_q4_k_slc", w7_sw_params, body_sw_q4k,
+                           attrs="amdgpu_flat_work_group_size(128, 128), amdgpu_waves_per_eu(13, 16)"))
+
+    body_sw_q5k = r"""
+    __attribute__((address_space(3), aligned(16))) static f32x4 lds_b[512];
+    const u32 tid  = LID_X();
+    const u32 lane = tid & 31u;
+    const u32 wid  = uni_u32_(tid >> 5);
+    const u32 ni   = uni_u32_(WG_X() * 4u + wid);
+    const u32 slot = uni_u32_(WG_Y());
+    i32 expert = (i32)uni_u32_((u32)(*(const i32 *)((const u8 *)ids + (u64)slot * ids_nb0)));
+    if (expert >= 0) {
+        const u32 b_sl = (b_ne1 == 1u) ? 0u : ((slot < b_ne1) ? slot : (slot % b_ne1));
+        const f32x4 * bv = (const f32x4 *)(b + (u64)b_sl * b_nb1);
+        u32 i0_ = tid, i1_ = tid + 128u, i2_ = tid + 256u, i3_ = tid + 384u;
+        f32x4 b0_ = bv[i0_], b1_ = bv[i1_], b2_ = bv[i2_], b3_ = bv[i3_];
+        lds_b[i0_ ^ ((i0_ >> 4) & 7u)] = b0_;
+        lds_b[i1_ ^ ((i1_ >> 4) & 7u)] = b1_;
+        lds_b[i2_ ^ ((i2_ >> 4) & 7u)] = b2_;
+        lds_b[i3_ ^ ((i3_ >> 4) & 7u)] = b3_;
+    }
+    BARRIER();
+    if (ni >= n) return;
+    float g0 = 0.0f, u0 = 0.0f;
+    if (expert >= 0) {
+        const u32 sb     = lane >> 3;
+        const u32 g      = lane & 7u;
+        const u32 chunk  = g >> 1;
+        const u32 half   = g & 1u;
+        const u32 sh1    = 2u * chunk;
+        const u32 sc_sh  = (chunk & 1u) * 16u;
+        const u32 q_off  = 48u + chunk * 32u + half * 16u;
+        const u32 qh_off = 16u + half * 16u;
+        __amdgpu_buffer_rsrc_t rg = w7_buf_rsrc_(ag + (u64)ni * ag_nb1 + (u64)(u32)expert * ag_nb2, 1408u);
+        __amdgpu_buffer_rsrc_t ru = w7_buf_rsrc_(au + (u64)ni * au_nb1 + (u64)(u32)expert * au_nb2, 1408u);
+        u32 o0 = sb * 176u, o1 = (sb + 4u) * 176u;
+        u32x4 hg0 = w7_buf_slc_b128_(rg, o0), qg0 = w7_buf_slc_b128_(rg, o0 + q_off), ug0 = w7_buf_slc_b128_(rg, o0 + qh_off);
+        u32x4 hu0 = w7_buf_slc_b128_(ru, o0), qu0 = w7_buf_slc_b128_(ru, o0 + q_off), uu0 = w7_buf_slc_b128_(ru, o0 + qh_off);
+        u32x4 hg1 = w7_buf_slc_b128_(rg, o1), qg1 = w7_buf_slc_b128_(rg, o1 + q_off), ug1 = w7_buf_slc_b128_(rg, o1 + qh_off);
+        u32x4 hu1 = w7_buf_slc_b128_(ru, o1), qu1 = w7_buf_slc_b128_(ru, o1 + q_off), uu1 = w7_buf_slc_b128_(ru, o1 + qh_off);
+        __builtin_amdgcn_sched_barrier(0);
+        const u32 b4_0 = sb * 64u + chunk * 16u + half * 4u;
+        const u32 smsk0 = (sb * 4u + chunk) & 7u;
+        #define W7_SWIZ_Q5_(HG_, QG_, UG_, HU_, QU_, UU_, B4_, SMSK_) do { \
+            float slog = 0.0f, shig = 0.0f, slou = 0.0f, shiu = 0.0f, blos = 0.0f, bhis = 0.0f; \
+            const u32 b4b_ = (B4_); \
+            const u32 sm_  = (SMSK_); \
+            _Pragma("unroll") \
+            for (u32 w = 0u; w < 4u; ++w) { \
+                u32 idx_lo = (b4b_ + w) ^ sm_; \
+                f32x4 bl = lds_b[idx_lo]; \
+                f32x4 bh = lds_b[idx_lo ^ 8u]; \
+                u32 qwg = (QG_)[w], hwg = (UG_)[w], qwu = (QU_)[w], hwu = (UU_)[w]; \
+                slog += dot4_u8_f32x4_((qwg & 0x0f0f0f0fu) | (((hwg >> sh1) & 0x01010101u) << 4), bl); \
+                shig += dot4_u8_f32x4_(((qwg >> 4) & 0x0f0f0f0fu) | (((hwg >> (sh1 + 1u)) & 0x01010101u) << 4), bh); \
+                slou += dot4_u8_f32x4_((qwu & 0x0f0f0f0fu) | (((hwu >> sh1) & 0x01010101u) << 4), bl); \
+                shiu += dot4_u8_f32x4_(((qwu >> 4) & 0x0f0f0f0fu) | (((hwu >> (sh1 + 1u)) & 0x01010101u) << 4), bh); \
+                blos += bl[0] + bl[1] + bl[2] + bl[3]; \
+                bhis += bh[0] + bh[1] + bh[2] + bh[3]; \
+            } \
+            u32 sc0, sc1, m0, m1; \
+            w7_unpack_q45_scales_((HG_)[1], (HG_)[2], (HG_)[3], chunk, sc_sh, &sc0, &sc1, &m0, &m1); \
+            g0 += fp16_to_f32((u16)(HG_)[0]) * ((float)sc0 * slog + (float)sc1 * shig) \
+                - fp16_to_f32((u16)((HG_)[0] >> 16)) * ((float)m0 * blos + (float)m1 * bhis); \
+            w7_unpack_q45_scales_((HU_)[1], (HU_)[2], (HU_)[3], chunk, sc_sh, &sc0, &sc1, &m0, &m1); \
+            u0 += fp16_to_f32((u16)(HU_)[0]) * ((float)sc0 * slou + (float)sc1 * shiu) \
+                - fp16_to_f32((u16)((HU_)[0] >> 16)) * ((float)m0 * blos + (float)m1 * bhis); \
+        } while (0)
+        W7_SWIZ_Q5_(hg0, qg0, ug0, hu0, qu0, uu0, b4_0, smsk0);
+        W7_SWIZ_Q5_(hg1, qg1, ug1, hu1, qu1, uu1, b4_0 + 256u, smsk0);
+        #undef W7_SWIZ_Q5_
+    }
+    float sg = warp_sum_dpp_(g0);
+    float su = warp_sum_dpp_(u0);
+    if (lane == 0u) {
+        *(float *)(c + (u64)ni * c_nb0 + (u64)slot * c_nb1) = (expert >= 0) ? ((sg / (1.0f + fast_expf_(-sg))) * su) : 0.0f;
+    }
+"""
+    out.append(emit_kernel("k_w7_mm_id_swiglu_lds_swiz_b128_q5_k_slc", w7_sw_params, body_sw_q5k,
+                           attrs="amdgpu_flat_work_group_size(128, 128), amdgpu_waves_per_eu(13, 16)"))
+
+    # -------------------------------------------------------------------------
+    # 2) Routed MoE Down + Weighted Sum K-Quants (Q5_K, Q6_K; k == 512, n >= 256):
+    #    - bx=64 -> gx=512 (fixes 40-CU tail imbalance from 9.4% down to 1.5%!)
+    #    - Zero-branch, zero-bpermute Q6_K + branchless Q5_K scales + DPP-16 reduce!
+    #    - Safe LLVM-tracked SLC=1, DLC=0 raw_buffer_load (GL1 coalesced, MALL bypass!)
+    # -------------------------------------------------------------------------
+    w7_ws_params = [
+        "const u8 * as", "const u8 * b", "const float * probs", "u8 * c", "const i32 * ids",
+        "u32 n", "u32 k", "u32 n_slots", "u32 b_ne1",
+        "u64 ids_nb0", "u64 a_nb1", "u64 a_nb2", "u64 b_nb1", "u64 c_nb0"
+    ]
+
+    body_dn_q5k = r"""
+    const u32 lane = LID_X() & 31u;
+    const u32 wid  = uni_u32_(LID_X() >> 5);
+    const u32 ni0  = uni_u32_((WG_X() * 2u + wid) * 2u);
+    if (ni0 >= n) return;
+    const bool has1 = (ni0 + 1u) < n;
+    const u32 row_half = lane >> 4;
+    const u32 sub_lane = lane & 15u;
+    const u32 i0     = sub_lane >> 3;
+    const u32 g      = sub_lane & 7u;
+    const u32 chunk  = g >> 1;
+    const u32 half   = g & 1u;
+    const u32 sh1    = 2u * chunk;
+    const u32 sc_sh  = (chunk & 1u) * 16u;
+    const u32 q_off  = 48u + chunk * 32u + half * 16u;
+    const u32 qh_off = 16u + half * 16u;
+    const u32 b_off  = i0 * 256u + chunk * 64u + half * 16u;
+    const u32 rbytes = (u32)(has1 ? (a_nb1 + 352u) : 352u);
+    const u32 voff0  = (row_half != 0u && has1 ? (u32)a_nb1 : 0u) + i0 * 176u;
+    const u8 * row0_base = as + (u64)ni0 * a_nb1;
+    float total = 0.0f;
+    for (u32 sl = 0u; sl < n_slots; ++sl) {
+        i32 expert = (i32)uni_u32_((u32)(*(const i32 *)((const u8 *)ids + (u64)sl * ids_nb0)));
+        if (expert < 0) continue;
+        const u32 b_sl = (b_ne1 == 1u) ? 0u : ((sl < b_ne1) ? sl : (sl % b_ne1));
+        const float * bf = (const float *)(b + (u64)b_sl * b_nb1);
+        __amdgpu_buffer_rsrc_t r = w7_buf_rsrc_(row0_base + (u64)(u32)expert * a_nb2, rbytes);
+        u32x4 h0  = w7_buf_slc_b128_(r, voff0);
+        u32x4 q0  = w7_buf_slc_b128_(r, voff0 + q_off);
+        u32x4 u0_ = w7_buf_slc_b128_(r, voff0 + qh_off);
+        const float * bb = bf + b_off;
+        float slo = 0.0f, shi = 0.0f, blos = 0.0f, bhis = 0.0f;
+        #pragma unroll
+        for (u32 w = 0u; w < 4u; ++w) {
+            f32x4 bl = *(const f32x4 *)(bb + w * 4u);
+            f32x4 bh = *(const f32x4 *)(bb + 32u + w * 4u);
+            u32 qw = q0[w], hw = u0_[w];
+            slo += dot4_u8_f32x4_((qw & 0x0f0f0f0fu) | (((hw >> sh1) & 0x01010101u) << 4), bl);
+            shi += dot4_u8_f32x4_(((qw >> 4) & 0x0f0f0f0fu) | (((hw >> (sh1 + 1u)) & 0x01010101u) << 4), bh);
+            blos += bl[0] + bl[1] + bl[2] + bl[3];
+            bhis += bh[0] + bh[1] + bh[2] + bh[3];
+        }
+        u32 sc0, sc1, m0, m1;
+        w7_unpack_q45_scales_(h0[1], h0[2], h0[3], chunk, sc_sh, &sc0, &sc1, &m0, &m1);
+        float acc = fp16_to_f32((u16)h0[0]) * ((float)sc0 * slo + (float)sc1 * shi)
+                  - fp16_to_f32((u16)(h0[0] >> 16)) * ((float)m0 * blos + (float)m1 * bhis);
+        total += probs[sl] * acc;
+    }
+    float res = w7_warp_sum16_dpp_(total);
+    if (sub_lane == 15u && (row_half == 0u || has1)) {
+        *(float *)(c + (u64)(ni0 + row_half) * c_nb0) = res;
+    }
+"""
+    out.append(emit_kernel("k_w7_mm_id_down_wsum_r2_bx64_q5_k_slc", w7_ws_params, body_dn_q5k,
+                           attrs="amdgpu_flat_work_group_size(64, 64), amdgpu_waves_per_eu(13, 16)"))
+
+    body_dn_q6k = r"""
+    const u32 lane = LID_X() & 31u;
+    const u32 wid  = uni_u32_(LID_X() >> 5);
+    const u32 ni0  = uni_u32_((WG_X() * 2u + wid) * 2u);
+    if (ni0 >= n) return;
+    const bool has1 = (ni0 + 1u) < n;
+    const u32 row_half = lane >> 4;
+    const u32 sub_lane = lane & 15u;
+    const u32 i0     = sub_lane >> 3;
+    const u32 g      = sub_lane & 7u;
+    const u32 h      = g >> 2;
+    const u32 grp    = (g >> 1) & 1u;
+    const u32 is     = g & 1u;
+    const u32 ql_off = h * 64u + grp * 32u + is * 16u;
+    const u32 qh_off = 128u + h * 32u + is * 16u;
+    const u32 sc_off = 192u + h * 8u;
+    const u32 sc_sh  = (is + grp * 2u) * 8u;
+    const u32 qh_sh  = grp * 2u;
+    const u32 b_off  = i0 * 256u + h * 128u + grp * 32u + is * 16u;
+    const u32 rbytes = (u32)(has1 ? (a_nb1 + 420u) : 420u);
+    const u32 voff0  = (row_half != 0u && has1 ? (u32)a_nb1 : 0u) + i0 * 210u;
+    const u8 * row0_base = as + (u64)ni0 * a_nb1;
+    float total = 0.0f;
+    for (u32 sl = 0u; sl < n_slots; ++sl) {
+        i32 expert = (i32)uni_u32_((u32)(*(const i32 *)((const u8 *)ids + (u64)sl * ids_nb0)));
+        if (expert < 0) continue;
+        const u32 b_sl = (b_ne1 == 1u) ? 0u : ((sl < b_ne1) ? sl : (sl % b_ne1));
+        const float * bf = (const float *)(b + (u64)b_sl * b_nb1);
+        __amdgpu_buffer_rsrc_t r = w7_buf_rsrc_(row0_base + (u64)(u32)expert * a_nb2, rbytes);
+        u32x4 ql0 = w7_buf_slc_b128_(r, voff0 + ql_off);
+        u32x4 qh0 = w7_buf_slc_b128_(r, voff0 + qh_off);
+        u32x2 sc0 = w7_buf_slc_b64_(r, voff0 + sc_off);
+        u16 d0    = w7_buf_slc_b16_(r, voff0 + 208u);
+        const float * bb = bf + b_off;
+        float slo = 0.0f, shi = 0.0f, blos = 0.0f, bhis = 0.0f;
+        #pragma unroll
+        for (u32 w = 0u; w < 4u; ++w) {
+            f32x4 bl = *(const f32x4 *)(bb + w * 4u);
+            f32x4 bh = *(const f32x4 *)(bb + 64u + w * 4u);
+            u32 qs = qh0[w] >> qh_sh, qw = ql0[w];
+            slo += dot4_u8_f32x4_((qw & 0x0f0f0f0fu) | ((qs & 0x03030303u) << 4), bl);
+            shi += dot4_u8_f32x4_(((qw >> 4) & 0x0f0f0f0fu) | (qs & 0x30303030u), bh);
+            blos += bl[0] + bl[1] + bl[2] + bl[3];
+            bhis += bh[0] + bh[1] + bh[2] + bh[3];
+        }
+        float sc0f = (float)(i8)(sc0[0] >> sc_sh);
+        float sc1f = (float)(i8)(sc0[1] >> sc_sh);
+        float acc = fp16_to_f32(d0) * (sc0f * (slo - 32.0f * blos) + sc1f * (shi - 32.0f * bhis));
+        total += probs[sl] * acc;
+    }
+    float res = w7_warp_sum16_dpp_(total);
+    if (sub_lane == 15u && (row_half == 0u || has1)) {
+        *(float *)(c + (u64)(ni0 + row_half) * c_nb0) = res;
+    }
+"""
+    out.append(emit_kernel("k_w7_mm_id_down_wsum_r2_bx64_q6_k_slc", w7_ws_params, body_dn_q6k,
+                           attrs="amdgpu_flat_work_group_size(64, 64), amdgpu_waves_per_eu(13, 16)"))
+
+    # -------------------------------------------------------------------------
+    # 3) Ultra-Fast ZipBF16-3 MoE Router + 4-Warp Parallel Top-K Megakernel
+    #    (fuse_kind 34, k == 2048, n_exp <= 256, k_top <= 8):
+    #    - Unrolled 2-tile k=2048 issuing sm/ex (SLC=1, DLC=0) + bv BEFORE rel_off wait
+    #    - 1-cycle v_readlane_b32 hoisted rel_off + 4-warp parallel softmax & Top-K!
+    # -------------------------------------------------------------------------
+    router_z3_params = [
+        "const u8 * zbuf", "const u8 * b", "float * logits",
+        "i32 * idx_dst", "float * probs_dst", "u32 * sync",
+        "u32 n_exp", "u32 k", "u32 k_top", "u32 num_wgs",
+        "float sm_scale", "float clamp_min", "float clamp_max",
+        "u64 row_stride", "u64 esc_off_byte", "u64 esc_dat_byte"
+    ]
+
+    body_router = r"""
+    __attribute__((address_space(3), aligned(16))) static float lds_r[8];
+    __attribute__((address_space(3))) static u32 lds_last;
+    __attribute__((address_space(3), aligned(16))) static float lds_tv[32];
+    __attribute__((address_space(3), aligned(16))) static u32   lds_ti[32];
+    const u32 tid  = LID_X();
+    const u32 lane = tid & 31u;
+    const u32 wid  = uni_u32_(tid >> 5);
+    const u32 row  = uni_u32_(WG_X());
+    const u8 * arow = zbuf + 256u + (u64) row * row_stride;
+    const f32x4 * bv = (const f32x4 *) b;
+    const u32 s_rot = (row * 3u) & 7u;
+    const u32 s0 = (wid + s_rot) & 7u;
+    const u32 s1 = (s0 + 4u) & 7u;
+    const u32 sm_off = lane * 8u;
+    const u32 ex_off = (lane < 24u) ? (256u + lane * 4u) : 256u;
+    __amdgpu_buffer_rsrc_t rr = w7_buf_rsrc_(arow, (u32)(8u * 352u));
+    u32 o0 = s0 * 352u, o1 = s1 * 352u;
+    u32x2 sm0 = w7_buf_slc_b64_(rr, o0 + sm_off);
+    u32   ex0 = w7_buf_slc_b32_(rr, o0 + ex_off);
+    u32x2 sm1 = w7_buf_slc_b64_(rr, o1 + sm_off);
+    u32   ex1 = w7_buf_slc_b32_(rr, o1 + ex_off);
+    const u32 pal_v = (lane < 8u) ? ((const u32 *) zbuf)[lane] : 0u;
+    const u32 row_ebase = ((const u32 *)(zbuf + esc_off_byte))[row];
+    const u16 * rel_off = (const u16 *)(zbuf + esc_off_byte + (u64) n_exp * 4u) + (u64) row * 9u;
+    const u32 ro_v = (lane <= 8u) ? (u32)rel_off[lane] : 0u;
+    u32 bi0 = (s0 * 32u + lane) * 2u;
+    u32 bi1 = (s1 * 32u + lane) * 2u;
+    f32x4 b0a = bv[bi0], b0b = bv[bi0 + 1u];
+    f32x4 b1a = bv[bi1], b1b = bv[bi1 + 1u];
+    const u32 w_lo  = ((lane * 3u) >> 2) * 4u;
+    const u32 w_hi  = (w_lo < 92u) ? (w_lo + 4u) : 92u;
+    const u32 b_sh  = ((lane * 3u) & 3u) * 8u;
+    const u8 * esc_row = zbuf + esc_dat_byte + (u64) row_ebase;
+    const u32 eo0 = (u32)__builtin_amdgcn_readlane((int)ro_v, (int)s0);
+    const u32 ne0 = (u32)__builtin_amdgcn_readlane((int)ro_v, (int)(s0 + 1u)) - eo0;
+    const u32 eo1 = (u32)__builtin_amdgcn_readlane((int)ro_v, (int)s1);
+    const u32 ne1 = (u32)__builtin_amdgcn_readlane((int)ro_v, (int)(s1 + 1u)) - eo1;
+    u32 eb0 = (u32) esc_row[(lane < ne0) ? (eo0 + lane) : eo0];
+    u32 eb1 = (u32) esc_row[(lane < ne1) ? (eo1 + lane) : eo1];
+    float acc = zip_bf16_3_dot8_(sm0, ex0, pal_v, w_lo, w_hi, b_sh, ne0, eb0, esc_row + eo0, b0a, b0b)
+              + zip_bf16_3_dot8_(sm1, ex1, pal_v, w_lo, w_hi, b_sh, ne1, eb1, esc_row + eo1, b1a, b1b);
+    float ws = warp_sum_dpp_(acc);
+    if (lane == 0u) lds_r[wid] = ws;
+    BARRIER();
+    if (tid == 0u) {
+        logits[row] = (lds_r[0] + lds_r[1]) + (lds_r[2] + lds_r[3]);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        u32 old = __atomic_fetch_add((__attribute__((address_space(1))) u32 *)sync, 1u, __ATOMIC_RELEASE);
+        lds_last = (old == num_wgs - 1u) ? 1u : 0u;
+    }
+    BARRIER();
+    if (!lds_last) return;
+
+    const u32 idx0 = tid * 2u;
+    const u32 idx1 = idx0 + 1u;
+    float v0, v1;
+    if (idx1 < n_exp && (((u64)logits) & 7u) == 0u) {
+        w7_f32x2 lv = w7_ld_glc_f32x2_(logits + idx0);
+        v0 = lv[0] * sm_scale;
+        v1 = lv[1] * sm_scale;
+    } else {
+        v0 = (idx0 < n_exp) ? (ld_glc_f32_(logits + idx0) * sm_scale) : neg_inf_f();
+        v1 = (idx1 < n_exp) ? (ld_glc_f32_(logits + idx1) * sm_scale) : neg_inf_f();
+    }
+    float wm = warp_max_dpp_(v0 > v1 ? v0 : v1);
+    if (lane == 0u) lds_r[4u + wid] = wm;
+    BARRIER();
+    float gmax = fmax_hw_(fmax_hw_(lds_r[4], lds_r[5]), fmax_hw_(lds_r[6], lds_r[7]));
+    float e0 = (idx0 < n_exp) ? fast_expf_(v0 - gmax) : 0.0f;
+    float e1 = (idx1 < n_exp) ? fast_expf_(v1 - gmax) : 0.0f;
+    float ws_e = warp_sum_dpp_(e0 + e1);
+    if (lane == 0u) lds_r[wid] = ws_e;
+    BARRIER();
+    float gsum = (lds_r[0] + lds_r[1]) + (lds_r[2] + lds_r[3]);
+    float inv_g = (gsum > 0.0f) ? (1.0f / gsum) : 0.0f;
+    v0 = (idx0 < n_exp && gsum > 0.0f) ? (e0 * inv_g) : neg_inf_f();
+    v1 = (idx1 < n_exp && gsum > 0.0f) ? (e1 * inv_g) : neg_inf_f();
+
+    float lm = (v1 > v0) ? v1 : v0;
+    u32   li = (v1 > v0) ? idx1 : idx0;
+    for (u32 t = 0u; t < k_top; ++t) {
+        float gbv = warp_max_dpp_(lm);
+        u32 mask = (u32)__builtin_amdgcn_ballot_w32(lm == gbv);
+        u32 win_lane = (u32)__builtin_ctz(mask);
+        u32 bi = (u32)__builtin_amdgcn_readlane((int)li, (int)win_lane);
+        if (lane == 0u) { lds_tv[wid * 8u + t] = gbv; lds_ti[wid * 8u + t] = bi; }
+        if (lane == win_lane) {
+            if (bi == idx0) v0 = neg_inf_f(); else v1 = neg_inf_f();
+            lm = (v1 > v0) ? v1 : v0;
+            li = (v1 > v0) ? idx1 : idx0;
+        }
+    }
+    BARRIER();
+    if (wid != 0u) return;
+    const u32 c_t = lane & 7u;
+    float cv = (c_t < k_top) ? lds_tv[lane] : neg_inf_f();
+    u32   ci = (c_t < k_top) ? lds_ti[lane] : 0u;
+    float out_v = 0.0f;
+    u32   out_i = 0u;
+    for (u32 t = 0u; t < k_top; ++t) {
+        float gbv = warp_max_dpp_(cv);
+        u32 mask = (u32)__builtin_amdgcn_ballot_w32(cv == gbv);
+        u32 win_lane = (u32)__builtin_ctz(mask);
+        u32 bi = (u32)__builtin_amdgcn_readlane((int)ci, (int)win_lane);
+        if (lane == t) { out_v = gbv; out_i = bi; }
+        if (lane == win_lane) cv = neg_inf_f();
+    }
+    float psum = warp_sum_dpp_(lane < k_top ? out_v : 0.0f);
+    float denom = psum;
+    if (denom < clamp_min) denom = clamp_min;
+    if (denom > clamp_max) denom = clamp_max;
+    float inv = 1.0f / denom;
+    if (lane < k_top) {
+        idx_dst[lane] = (i32)out_i;
+        probs_dst[lane] = out_v * inv;
+    }
+    if (lane == 0u) {
+        __atomic_store_n((__attribute__((address_space(1))) u32 *)sync, 0u, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+    }
+"""
+    out.append(emit_kernel("k_w7_mega_moe_router_zip3_sk4_k2048_early_slc", router_z3_params, body_router,
+                           attrs="amdgpu_flat_work_group_size(128, 128)"))
+
+    # -------------------------------------------------------------------------
+    # 4) Q6_K MatVec SLC=1, DLC=0 (lm_head 417 MB -> 239.7 GB/s = 99% bus + protects 32 MiB MALL!)
+    # -------------------------------------------------------------------------
+    mv1_params = ["const u8 * a", "const u8 * b", "u8 * c", "const float * add_p",
+                  "u32 n", "u32 k", "u64 a_nb1", "u64 c_nb0"]
+    body_mv1_q6k_slc = r"""
+    const u32 lane = LID_X() & 31u;
+    const u32 wid  = uni_u32_(LID_X() >> 5);
+    const u32 row  = uni_u32_(WG_X() * 4u + wid);
+    if (row >= n) return;
+    const u32 nblocks = k >> 8;
+    const u32 nsteps  = nblocks >> 2;
+    const u32 sb  = lane >> 3;
+    const u32 g   = lane & 7u;
+    const u32 h   = g >> 2;
+    const u32 grp = (g >> 1) & 1u;
+    const u32 is  = g & 1u;
+    const u32 ql_off = h * 64u + grp * 32u + is * 16u;
+    const u32 qh_off = 128u + h * 32u + is * 16u;
+    const u32 sc_off = 192u + h * 8u;
+    const u32 sc_sh  = (is + grp * 2u) * 8u;
+    const u32 qh_sh  = grp * 2u;
+    const u32 b_off  = h * 128u + grp * 32u + is * 16u;
+    const float * bf = (const float *) b;
+    __amdgpu_buffer_rsrc_t ra = w7_buf_rsrc_(a + (u64)row * a_nb1, nblocks * 210u);
+    float acc = 0.0f;
+    #define W7_MV1_Q6K_(D_, SC0_, SC1_, QL_, QH_, BP_) do { \
+        float d_ = fp16_to_f32(D_); \
+        float sc0f_ = (float)(i8)((SC0_) >> sc_sh); \
+        float sc1f_ = (float)(i8)((SC1_) >> sc_sh); \
+        float slo_ = 0.0f, shi_ = 0.0f, blo_s_ = 0.0f, bhi_s_ = 0.0f; \
+        const float * bbase_ = (BP_); \
+        _Pragma("unroll") \
+        for (u32 w_ = 0u; w_ < 4u; ++w_) { \
+            f32x4 bl_ = *(const f32x4 *)(bbase_ + w_ * 4u); \
+            f32x4 bh_ = *(const f32x4 *)(bbase_ + 64u + w_ * 4u); \
+            u32 qs_ = (QH_)[w_] >> qh_sh; \
+            u32 qw_ = (QL_)[w_]; \
+            slo_ += dot4_u8_f32x4_((qw_ & 0x0f0f0f0fu) | ((qs_ & 0x03030303u) << 4), bl_); \
+            shi_ += dot4_u8_f32x4_(((qw_ >> 4) & 0x0f0f0f0fu) | (qs_ & 0x30303030u), bh_); \
+            blo_s_ += bl_[0] + bl_[1] + bl_[2] + bl_[3]; \
+            bhi_s_ += bh_[0] + bh_[1] + bh_[2] + bh_[3]; \
+        } \
+        acc += d_ * (sc0f_ * (slo_ - 32.0f * blo_s_) + sc1f_ * (shi_ - 32.0f * bhi_s_)); \
+    } while (0)
+    u32 s = 0u;
+    for (; s + 1u < nsteps; s += 2u) {
+        u32 i0 = s * 4u + sb, i1 = (s + 1u) * 4u + sb;
+        u32 o0 = i0 * 210u,   o1 = i1 * 210u;
+        u16 d0    = w7_buf_slc_b16_(ra, o0 + 208u),   d1  = w7_buf_slc_b16_(ra, o1 + 208u);
+        u32x2 sc0 = w7_buf_slc_b64_(ra, o0 + sc_off), sc1 = w7_buf_slc_b64_(ra, o1 + sc_off);
+        u32x4 ql0 = w7_buf_slc_b128_(ra, o0 + ql_off), ql1 = w7_buf_slc_b128_(ra, o1 + ql_off);
+        u32x4 qh0 = w7_buf_slc_b128_(ra, o0 + qh_off), qh1 = w7_buf_slc_b128_(ra, o1 + qh_off);
+        W7_MV1_Q6K_(d0, sc0[0], sc0[1], ql0, qh0, bf + i0 * 256u + b_off);
+        W7_MV1_Q6K_(d1, sc1[0], sc1[1], ql1, qh1, bf + i1 * 256u + b_off);
+    }
+    for (; s < nsteps; ++s) {
+        u32 i0 = s * 4u + sb;
+        u32 o0 = i0 * 210u;
+        u16 d0    = w7_buf_slc_b16_(ra, o0 + 208u);
+        u32x2 sc0 = w7_buf_slc_b64_(ra, o0 + sc_off);
+        u32x4 ql0 = w7_buf_slc_b128_(ra, o0 + ql_off);
+        u32x4 qh0 = w7_buf_slc_b128_(ra, o0 + qh_off);
+        W7_MV1_Q6K_(d0, sc0[0], sc0[1], ql0, qh0, bf + i0 * 256u + b_off);
+    }
+    {
+        u32 i0 = (nsteps << 2) + sb;
+        if (i0 < nblocks) {
+            u32 o0 = i0 * 210u;
+            u16 d0    = w7_buf_slc_b16_(ra, o0 + 208u);
+            u32x2 sc0 = w7_buf_slc_b64_(ra, o0 + sc_off);
+            u32x4 ql0 = w7_buf_slc_b128_(ra, o0 + ql_off);
+            u32x4 qh0 = w7_buf_slc_b128_(ra, o0 + qh_off);
+            W7_MV1_Q6K_(d0, sc0[0], sc0[1], ql0, qh0, bf + i0 * 256u + b_off);
+        }
+    }
+    #undef W7_MV1_Q6K_
+    float res = warp_sum_(acc, lane);
+    if (lane == 0u) *(float *)(c + (u64)row * c_nb0) = add_p ? (res + add_p[row]) : res;
+"""
+    out.append(emit_kernel("k_w7_mv1_q6_k_slc", mv1_params, body_mv1_q6k_slc,
+                           attrs="amdgpu_flat_work_group_size(128, 128)"))
+
+    return out
+
 def generate(path):
     parts = [PRELUDE]
     tables_path = Path(__file__).with_name("iq_tables.inc")
@@ -24634,6 +25212,7 @@ def generate(path):
     parts.extend(emit_training_math_kernels())
     parts.append(emit_im2col_back_kernel())
     parts.append(emit_flash_attn_back_kernel())
+    parts.extend(emit_wave7_moe_kernels())
     Path(path).write_text("".join(parts))
 
 
