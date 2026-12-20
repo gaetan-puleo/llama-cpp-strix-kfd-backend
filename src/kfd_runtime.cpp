@@ -1,0 +1,1062 @@
+#include "kfd_runtime.h"
+
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <elf.h>
+#include <fcntl.h>
+#include <fstream>
+#include <initializer_list>
+#include <iterator>
+#include <map>
+#include <new>
+#include <string>
+#include <string_view>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <thread>
+#include <unistd.h>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace {
+
+constexpr size_t PAGE_SIZE = 4096;
+constexpr size_t HUGE_PAGE_SIZE = 2 << 20;
+constexpr size_t RING_BYTES = 1 << 20;
+constexpr size_t KARG_BYTES = 64 << 20;
+constexpr uint32_t GFX1151_TARGET_VERSION = 110501;
+constexpr uint32_t GFX1151_CU = 40;
+constexpr uint32_t GFX1151_LDS_BYTES = 65536;
+
+constexpr unsigned long IOC_GET_VERSION = 0x80084b01;
+constexpr unsigned long IOC_CREATE_QUEUE = 0xc0604b02;
+constexpr unsigned long IOC_DESTROY_QUEUE = 0xc0084b03;
+constexpr unsigned long IOC_ACQUIRE_VM = 0x40084b15;
+constexpr unsigned long IOC_RUNTIME_ENABLE = 0xc0104b25;
+constexpr unsigned long IOC_ALLOC_MEMORY_OF_GPU = 0xc0284b16;
+constexpr unsigned long IOC_FREE_MEMORY_OF_GPU = 0x40084b17;
+constexpr unsigned long IOC_MAP_MEMORY_TO_GPU = 0xc0184b18;
+constexpr unsigned long IOC_UNMAP_MEMORY_FROM_GPU = 0xc0184b19;
+
+constexpr uint32_t FLAG_VRAM = 0x00000001;
+constexpr uint32_t FLAG_GTT = 0x00000002;
+constexpr uint32_t FLAG_WRITABLE = 0x80000000;
+constexpr uint32_t FLAG_EXECUTABLE = 0x40000000;
+constexpr uint32_t FLAG_PUBLIC = 0x20000000;
+constexpr uint32_t FLAG_NO_SUBSTITUTE = 0x10000000;
+constexpr uint32_t FLAG_COHERENT = 0x04000000;
+constexpr uint32_t FLAG_UNCACHED = 0x02000000;
+
+constexpr uint32_t MEM_CACHED = 0;
+constexpr uint32_t MEM_UNCACHED = 1;
+
+constexpr uint32_t PKT3_NOP = 0x10;
+constexpr uint32_t PKT3_EVENT_WRITE = 0x46;
+constexpr uint32_t PKT3_DISPATCH_DIRECT = 0x15;
+constexpr uint32_t PKT3_RELEASE_MEM = 0x49;
+constexpr uint32_t PKT3_ACQUIRE_MEM = 0x58;
+constexpr uint32_t PKT3_SET_SH_REG = 0x76;
+constexpr uint32_t SH_REG_BASE = 0x2c00;
+constexpr uint32_t R_COMPUTE_START_X = 0x2e04;
+constexpr uint32_t R_COMPUTE_PGM_LO = 0x2e0c;
+constexpr uint32_t R_COMPUTE_PGM_RSRC1 = 0x2e12;
+constexpr uint32_t R_COMPUTE_RESOURCE_LIMITS = 0x2e15;
+constexpr uint32_t R_COMPUTE_RESTART_X = 0x2e1b;
+constexpr uint32_t R_COMPUTE_PGM_RSRC3 = 0x2e28;
+constexpr uint32_t R_COMPUTE_USER_DATA_0 = 0x2e40;
+constexpr uint32_t DISPATCH_INIT_W32 = (1u << 0) | (1u << 2) | (1u << 15);
+constexpr uint32_t EV_CS_PARTIAL_FLUSH = 7;
+constexpr uint32_t EV_INDEX_PARTIAL_FLUSH = 4;
+constexpr uint32_t EV_INDEX_END_OF_PIPE = 5;
+constexpr uint32_t EV_CACHE_FLUSH_AND_INV_TS = 20;
+constexpr uint32_t RM_GCR_ALL = (1u << 12) | (1u << 13) | (1u << 14) |
+                                (1u << 15) | (1u << 20) | (1u << 21) | (1u << 22);
+constexpr uint32_t AM_READ_INV = (1u << 7) | (1u << 8) | (1u << 9) |
+                                 (1u << 5) | (1u << 4);
+constexpr uint32_t AM_BARRIER_INV = (1u << 7) | (1u << 8) | (1u << 9);
+constexpr uint32_t AM_CODE_INV = (1u << 0) | (1u << 14) | (1u << 15);
+constexpr uint32_t KCP_BAD = (1u << 0) | (1u << 2) | (1u << 4) |
+                             (1u << 5) | (1u << 6) | (1u << 11);
+constexpr uint32_t KCP_DISPATCH_PTR = 1u << 1;
+constexpr uint32_t KCP_KERNARG_PTR = 1u << 3;
+constexpr uint32_t KCP_WAVE32 = 1u << 10;
+constexpr uint32_t RSRC1_PRIV = 1u << 20;
+
+inline size_t rup(size_t value, size_t alignment) {
+    return (value + alignment - 1) & ~(alignment - 1);
+}
+
+inline uint32_t pkt3(uint32_t op, uint32_t count) {
+    return (3u << 30) | ((op & 0xffu) << 8) | ((count & 0x3fffu) << 16);
+}
+
+#pragma pack(push, 1)
+struct CreateQueueArgs {
+    uint64_t ring_base;
+    uint64_t ring_read_ptr;
+    uint64_t ring_write_ptr;
+    uint64_t doorbell_offset;
+    uint32_t ring_size;
+    uint32_t gpu_id;
+    uint32_t field6;
+    uint32_t field7;
+    uint32_t field8;
+    uint32_t queue_id;
+    uint64_t eop_address;
+    uint64_t eop_size;
+    uint64_t cwsr_address;
+    uint32_t cwsr_size;
+    uint32_t ctl_stack_size;
+    uint32_t field15;
+    uint32_t field16;
+};
+
+struct AllocMemoryArgs {
+    uint64_t va;
+    uint64_t size;
+    uint64_t handle;
+    uint64_t mmap_offset;
+    uint32_t gpu_id;
+    uint32_t flags;
+};
+
+struct MapMemoryArgs {
+    uint64_t handle;
+    uint64_t gpu_ids_ptr;
+    uint32_t count;
+    uint32_t flags;
+};
+#pragma pack(pop)
+
+struct KfdKernelInfo {
+    uint64_t pgm = 0;
+    uint32_t pgm_lo = 0;
+    uint32_t pgm_hi = 0;
+    uint32_t rsrc1 = 0;
+    uint32_t rsrc2 = 0;
+    uint32_t rsrc2_eff = 0;
+    uint32_t rsrc3 = 0;
+    uint32_t lds = 0;
+    uint32_t kernarg_size = 0;
+    uint32_t kcp = 0;
+};
+
+struct QueueState {
+    uint64_t pgm = 0;
+    uint32_t rsrc1 = 0;
+    uint32_t rsrc2 = 0;
+    uint32_t rsrc3 = 0;
+    uint32_t bx = 0;
+    uint32_t by = 0;
+    uint32_t bz = 0;
+    bool valid = false;
+};
+
+template <typename T>
+inline void store_value(void* destination, const T& value) {
+    std::memcpy(destination, &value, sizeof(value));
+}
+
+} // namespace
+
+struct KfdRuntime::Impl {
+    struct Allocation {
+        uint64_t va = 0;
+        uint64_t handle = 0;
+        size_t size = 0;
+        bool uncached = false;
+    };
+
+    int kfd = -1;
+    int drm = -1;
+    uint32_t gpu_id = 0;
+    int queue_id = -1;
+    uint32_t cwsr_size = 0;
+    uint32_t ctl_stack_size = 0;
+    uint32_t debug_mem = 0;
+    std::string error;
+
+    std::vector<Allocation> allocations;
+
+    uint64_t ring_va = 0;
+    uint64_t gart_va = 0;
+    uint64_t eop_va = 0;
+    uint64_t cwsr_va = 0;
+    uint64_t karg_va = 0;
+    uint64_t karg_size = KARG_BYTES;
+    uint64_t sig_va = 0;
+    uint32_t* ring = nullptr;
+    volatile uint64_t* rptr = nullptr;
+    volatile uint64_t* wptr = nullptr;
+    volatile uint64_t* doorbell = nullptr;
+    volatile uint64_t* fence_mem = nullptr;
+    void* db_page = nullptr;
+
+    uint64_t put = 0;
+    uint64_t committed = 0;
+    uint64_t fence = 0;
+    uint64_t fence_put = 0;
+    size_t koff = 0;
+    bool stream_is_open = false;
+    bool code_dirty = false;
+    QueueState state;
+    std::deque<std::string> kernel_names;
+    std::unordered_map<std::string_view, KfdKernelInfo> kernels;
+
+    bool fail(const std::string& message) {
+        error = message;
+        return false;
+    }
+
+    int xioctl(unsigned long request, void* argument) {
+        int result;
+        do {
+            result = ::ioctl(kfd, request, argument);
+        } while (result < 0 && errno == EINTR);
+        return result;
+    }
+
+    bool open_device() {
+        bool found = false;
+        uint32_t simd_count = 0;
+        uint32_t simd_per_cu = 1;
+        uint32_t max_waves_per_simd = 1;
+        uint32_t render_minor = 0;
+
+        for (int node = 0; node < 16; ++node) {
+            const std::string base = "/sys/class/kfd/kfd/topology/nodes/" + std::to_string(node);
+            std::ifstream properties(base + "/properties");
+            if (!properties) {
+                break;
+            }
+
+            std::map<std::string, uint32_t> values;
+            std::string key;
+            std::string value;
+            while (properties >> key >> value) {
+                try {
+                    values[key] = static_cast<uint32_t>(std::stoul(value));
+                } catch (...) {
+                }
+            }
+
+            auto it = values.find("gfx_target_version");
+            if (it == values.end() || it->second != GFX1151_TARGET_VERSION) {
+                continue;
+            }
+
+            found = true;
+            simd_count = values["simd_count"];
+            simd_per_cu = values["simd_per_cu"] ? values["simd_per_cu"] : 1;
+            max_waves_per_simd = values["max_waves_per_simd"] ? values["max_waves_per_simd"] : 1;
+            cwsr_size = values["cwsr_size"];
+            ctl_stack_size = values["ctl_stack_size"];
+            render_minor = values["drm_render_minor"];
+
+            std::ifstream gpu_id_file(base + "/gpu_id");
+            gpu_id_file >> gpu_id;
+            break;
+        }
+
+        if (!found) {
+            return fail("no gfx1151 GPU found in KFD topology");
+        }
+        if (simd_per_cu == 0 || simd_count / simd_per_cu != GFX1151_CU) {
+            return fail("unexpected CU count for gfx1151");
+        }
+
+        const uint64_t waves = static_cast<uint64_t>(simd_count) * max_waves_per_simd;
+        debug_mem = static_cast<uint32_t>(rup(waves * 32, 64));
+
+        kfd = ::open("/dev/kfd", O_RDWR | O_CLOEXEC);
+        if (kfd < 0) {
+            return fail(std::string("cannot open /dev/kfd: ") + std::strerror(errno));
+        }
+
+        const std::string drm_path = "/dev/dri/renderD" + std::to_string(render_minor);
+        drm = ::open(drm_path.c_str(), O_RDWR | O_CLOEXEC);
+        if (drm < 0) {
+            return fail("cannot open " + drm_path + ": " + std::strerror(errno));
+        }
+
+        uint32_t version[2] = {0, 0};
+        if (xioctl(IOC_GET_VERSION, version) < 0) {
+            return fail(std::string("IOC_GET_VERSION failed: ") + std::strerror(errno));
+        }
+        if (version[0] != 1 || version[1] < 14) {
+            return fail("unsupported KFD version");
+        }
+
+        uint32_t acquire[2] = {static_cast<uint32_t>(drm), gpu_id};
+        if (xioctl(IOC_ACQUIRE_VM, acquire) < 0) {
+            return fail(std::string("IOC_ACQUIRE_VM failed: ") + std::strerror(errno));
+        }
+
+        uint64_t runtime_enable[2] = {0, 0};
+        xioctl(IOC_RUNTIME_ENABLE, runtime_enable); // optional on older kernels
+        return true;
+    }
+
+    uint64_t alloc_raw(size_t size, bool uncached) {
+        size = rup(std::max<size_t>(size, 64), PAGE_SIZE);
+        const size_t alignment = size >= HUGE_PAGE_SIZE ? HUGE_PAGE_SIZE : PAGE_SIZE;
+        void* reserved = ::mmap(nullptr, size + alignment, PROT_NONE,
+                                MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (reserved == MAP_FAILED) {
+            fail(std::string("mmap reservation failed: ") + std::strerror(errno));
+            return 0;
+        }
+
+        uintptr_t address = reinterpret_cast<uintptr_t>(reserved);
+        const uintptr_t aligned = (address + alignment - 1) & ~(alignment - 1);
+        if (aligned > address) {
+            ::munmap(reserved, aligned - address);
+        }
+        const uintptr_t tail = address + size + alignment - (aligned + size);
+        if (tail) {
+            ::munmap(reinterpret_cast<void*>(aligned + size), tail);
+        }
+
+        const uint64_t va = aligned;
+        // Strix Halo exposes a small VRAM carveout (~1 GiB) and a large GTT
+        // window (~124 GiB) over unified memory. Model/tensor buffers must use
+        // GTT; `uncached` selects coherent uncached GTT for ring/fence pages.
+        uint32_t flags = FLAG_GTT | FLAG_WRITABLE |
+                         FLAG_EXECUTABLE | FLAG_NO_SUBSTITUTE | FLAG_PUBLIC;
+        if (uncached) {
+            flags |= FLAG_COHERENT | FLAG_UNCACHED;
+        }
+
+        AllocMemoryArgs args{};
+        args.va = va;
+        args.size = size;
+        args.gpu_id = gpu_id;
+        args.flags = flags;
+        if (xioctl(IOC_ALLOC_MEMORY_OF_GPU, &args) < 0) {
+            fail(std::string("IOC_ALLOC_MEMORY_OF_GPU failed: ") + std::strerror(errno));
+            ::munmap(reinterpret_cast<void*>(va), size);
+            return 0;
+        }
+
+        void* mapped = ::mmap(reinterpret_cast<void*>(va), size,
+                              PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED,
+                              drm, static_cast<off_t>(args.mmap_offset));
+        if (mapped != reinterpret_cast<void*>(va)) {
+            fail(std::string("GPU mmap failed: ") + std::strerror(errno));
+            uint64_t handle = args.handle;
+            xioctl(IOC_FREE_MEMORY_OF_GPU, &handle);
+            ::munmap(reinterpret_cast<void*>(va), size);
+            return 0;
+        }
+
+        uint32_t gpu_ids = gpu_id;
+        MapMemoryArgs map{};
+        map.handle = args.handle;
+        map.gpu_ids_ptr = reinterpret_cast<uint64_t>(&gpu_ids);
+        map.count = 1;
+        if (xioctl(IOC_MAP_MEMORY_TO_GPU, &map) < 0) {
+            fail(std::string("IOC_MAP_MEMORY_TO_GPU failed: ") + std::strerror(errno));
+            xioctl(IOC_FREE_MEMORY_OF_GPU, &args.handle);
+            ::munmap(reinterpret_cast<void*>(va), size);
+            return 0;
+        }
+
+        allocations.push_back({va, args.handle, size, uncached});
+        return va;
+    }
+
+    void free_raw(uint64_t va) {
+        auto it = std::find_if(allocations.begin(), allocations.end(),
+                               [va](const Allocation& item) { return item.va == va; });
+        if (it == allocations.end()) {
+            return;
+        }
+
+        uint32_t gpu_ids = gpu_id;
+        MapMemoryArgs unmap{};
+        unmap.handle = it->handle;
+        unmap.gpu_ids_ptr = reinterpret_cast<uint64_t>(&gpu_ids);
+        unmap.count = 1;
+        xioctl(IOC_UNMAP_MEMORY_FROM_GPU, &unmap);
+        uint64_t handle = it->handle;
+        xioctl(IOC_FREE_MEMORY_OF_GPU, &handle);
+        ::munmap(reinterpret_cast<void*>(it->va), it->size);
+        allocations.erase(it);
+    }
+
+    bool create_queue() {
+        ring_va = alloc_raw(RING_BYTES, true);
+        gart_va = alloc_raw(PAGE_SIZE, true);
+        eop_va = alloc_raw(PAGE_SIZE, false);
+        cwsr_va = alloc_raw(rup(cwsr_size + debug_mem, PAGE_SIZE), false);
+        karg_va = alloc_raw(KARG_BYTES, false);
+        sig_va = alloc_raw(PAGE_SIZE, true);
+        if (!ring_va || !gart_va || !eop_va || !cwsr_va || !karg_va || !sig_va) {
+            return fail("failed to allocate KFD queue memory: " + error);
+        }
+
+        std::memset(reinterpret_cast<void*>(ring_va), 0, RING_BYTES);
+        std::memset(reinterpret_cast<void*>(gart_va), 0, PAGE_SIZE);
+        std::memset(reinterpret_cast<void*>(sig_va), 0, PAGE_SIZE);
+
+        ring = reinterpret_cast<uint32_t*>(ring_va);
+        rptr = reinterpret_cast<volatile uint64_t*>(gart_va);
+        wptr = reinterpret_cast<volatile uint64_t*>(gart_va + 64);
+        fence_mem = reinterpret_cast<volatile uint64_t*>(sig_va);
+
+        CreateQueueArgs args{};
+        args.ring_base = ring_va;
+        args.ring_read_ptr = gart_va + 64;
+        args.ring_write_ptr = gart_va;
+        args.ring_size = RING_BYTES;
+        args.gpu_id = gpu_id;
+        args.field7 = 100;
+        args.field8 = 15;
+        args.eop_address = eop_va;
+        args.eop_size = PAGE_SIZE;
+        args.cwsr_address = cwsr_va;
+        args.cwsr_size = cwsr_size;
+        args.ctl_stack_size = ctl_stack_size;
+
+        if (xioctl(IOC_CREATE_QUEUE, &args) < 0) {
+            return fail(std::string("IOC_CREATE_QUEUE failed: ") + std::strerror(errno));
+        }
+        queue_id = static_cast<int>(args.queue_id);
+
+        const uint64_t db_base = args.doorbell_offset & ~0x1fffULL;
+        db_page = ::mmap(nullptr, 0x2000, PROT_READ | PROT_WRITE, MAP_SHARED,
+                         kfd, static_cast<off_t>(db_base));
+        if (db_page == MAP_FAILED) {
+            db_page = nullptr;
+            return fail(std::string("doorbell mmap failed: ") + std::strerror(errno));
+        }
+        doorbell = reinterpret_cast<volatile uint64_t*>(
+            static_cast<uint8_t*>(db_page) + (args.doorbell_offset - db_base));
+
+        // Startup probe: the queue must answer a release-memory fence.
+        barrier();
+        const uint64_t probe = submit();
+        const auto start = std::chrono::steady_clock::now();
+        while (*fence_mem < probe) {
+            if (std::chrono::steady_clock::now() - start > std::chrono::milliseconds(500)) {
+                return fail("GPU queue did not answer startup probe");
+            }
+#if defined(__x86_64__) || defined(_M_X64)
+            __builtin_ia32_pause();
+#else
+            std::this_thread::yield();
+#endif
+        }
+        koff = 0;
+        stream_is_open = false;
+        state.valid = false;
+        return true;
+    }
+
+    void kick() {
+#if defined(__x86_64__) || defined(_M_X64)
+        __builtin_ia32_sfence();
+        *wptr = put;
+        __builtin_ia32_sfence();
+        *doorbell = put;
+        __builtin_ia32_sfence();
+#else
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        *wptr = put;
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        *doorbell = put;
+#endif
+        committed = put;
+    }
+
+    void emit_raw(const uint32_t* words, size_t count) {
+        const size_t capacity = RING_BYTES / sizeof(uint32_t);
+        const size_t mask = capacity - 1;
+
+        while ((((put - *rptr) & mask) + count) > capacity - 64) {
+            if (committed != put) {
+                kick();
+            }
+            const auto start = std::chrono::steady_clock::now();
+            while ((((put - *rptr) & mask) + count) > capacity - 64) {
+                if (std::chrono::steady_clock::now() - start > std::chrono::seconds(5)) {
+                    error = "GPU ring buffer stuck";
+                    return;
+                }
+                std::this_thread::yield();
+            }
+        }
+
+        const size_t index = put & mask;
+        for (size_t i = 0; i < count; ++i) {
+            ring[(index + i) & mask] = words[i];
+        }
+        put += count;
+    }
+
+    void emit(std::initializer_list<uint32_t> words) {
+        emit_raw(words.begin(), words.size());
+    }
+
+    void open_stream() {
+        if (stream_is_open) {
+            if (code_dirty) {
+                code_dirty = false;
+                emit({pkt3(PKT3_ACQUIRE_MEM, 6), 0, 0xffffffff, 0xffffff,
+                      0, 0, 0, AM_CODE_INV});
+            }
+            return;
+        }
+
+        stream_is_open = true;
+        const uint32_t gcr = AM_READ_INV | (code_dirty ? AM_CODE_INV : 0);
+        code_dirty = false;
+        emit({pkt3(PKT3_ACQUIRE_MEM, 6), 0, 0xffffffff, 0xffffff,
+              0, 0, 0, gcr});
+    }
+
+    bool barrier() {
+        error.clear();
+        open_stream();
+        emit({pkt3(PKT3_EVENT_WRITE, 0),
+              EV_CS_PARTIAL_FLUSH | (EV_INDEX_PARTIAL_FLUSH << 8),
+              pkt3(PKT3_ACQUIRE_MEM, 6), 0, 0xffffffff, 0xffffff,
+              0, 0, 0, AM_BARRIER_INV});
+        return error.empty();
+    }
+
+    uint64_t submit() {
+        if (put == fence_put) {
+            return fence;
+        }
+
+        ++fence;
+        const uint64_t current = fence;
+        const uint64_t address = sig_va;
+        const uint32_t event = EV_CACHE_FLUSH_AND_INV_TS |
+                               (EV_INDEX_END_OF_PIPE << 8) | RM_GCR_ALL;
+        emit({pkt3(PKT3_RELEASE_MEM, 6), event, 2u << 29,
+              static_cast<uint32_t>(address), static_cast<uint32_t>(address >> 32),
+              static_cast<uint32_t>(current), static_cast<uint32_t>(current >> 32), 0});
+        fence_put = put;
+        kick();
+        stream_is_open = false;
+        state.valid = false;
+        return current;
+    }
+
+    bool wait(uint64_t target) {
+        const auto start = std::chrono::steady_clock::now();
+        while (*fence_mem < target) {
+            if (std::chrono::steady_clock::now() - start > std::chrono::seconds(30)) {
+                return fail("GPU hang while waiting for fence");
+            }
+#if defined(__x86_64__) || defined(_M_X64)
+            __builtin_ia32_pause();
+#else
+            std::this_thread::yield();
+#endif
+        }
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (target >= fence && put == fence_put) {
+            koff = 0;
+        }
+        return true;
+    }
+
+    bool load_hsaco(const std::string& path) {
+        std::ifstream input(path, std::ios::binary);
+        if (!input) {
+            return fail("cannot open HSACO: " + path);
+        }
+        std::vector<uint8_t> data((std::istreambuf_iterator<char>(input)),
+                                  std::istreambuf_iterator<char>());
+        if (data.size() < sizeof(Elf64_Ehdr)) {
+            return fail("HSACO file is too small");
+        }
+
+        Elf64_Ehdr header{};
+        std::memcpy(&header, data.data(), sizeof(header));
+        if (header.e_machine != EM_AMDGPU || header.e_type != ET_DYN ||
+            (header.e_flags & 0xff) != 0x4a) {
+            return fail("HSACO is not a gfx1151 AMDGPU code object");
+        }
+        if (header.e_phoff + header.e_phnum * header.e_phentsize > data.size() ||
+            header.e_shoff + header.e_shnum * header.e_shentsize > data.size()) {
+            return fail("invalid HSACO header offsets");
+        }
+
+        std::vector<Elf64_Phdr> phdrs(header.e_phnum);
+        for (size_t i = 0; i < phdrs.size(); ++i) {
+            std::memcpy(&phdrs[i], data.data() + header.e_phoff + i * header.e_phentsize,
+                        sizeof(Elf64_Phdr));
+        }
+        std::vector<Elf64_Shdr> shdrs(header.e_shnum);
+        for (size_t i = 0; i < shdrs.size(); ++i) {
+            std::memcpy(&shdrs[i], data.data() + header.e_shoff + i * header.e_shentsize,
+                        sizeof(Elf64_Shdr));
+        }
+
+        uint64_t span = 0;
+        for (const auto& ph : phdrs) {
+            if (ph.p_type == PT_LOAD) {
+                span = std::max(span, ph.p_vaddr + ph.p_memsz);
+            }
+        }
+        if (span == 0) {
+            return fail("HSACO has no PT_LOAD segments");
+        }
+
+        const uint64_t base = alloc_raw(span, false);
+        if (!base) {
+            return false;
+        }
+        uint8_t* code = reinterpret_cast<uint8_t*>(base);
+        std::memset(code, 0, span);
+
+        for (const auto& ph : phdrs) {
+            if (ph.p_type == PT_LOAD && ph.p_filesz) {
+                if (ph.p_offset + ph.p_filesz > data.size()) {
+                    return fail("invalid HSACO segment");
+                }
+                std::memcpy(code + ph.p_vaddr, data.data() + ph.p_offset, ph.p_filesz);
+            }
+        }
+
+        const Elf64_Shdr* symbol_section = nullptr;
+        for (const auto& section : shdrs) {
+            if (section.sh_type == SHT_RELA) {
+                if (section.sh_entsize == 0 || section.sh_offset + section.sh_size > data.size()) {
+                    return fail("invalid HSACO relocation section");
+                }
+                for (size_t offset = section.sh_offset;
+                     offset < section.sh_offset + section.sh_size;
+                     offset += section.sh_entsize) {
+                    Elf64_Rela rela{};
+                    std::memcpy(&rela, data.data() + offset, sizeof(rela));
+                    if (ELF64_R_TYPE(rela.r_info) != 13) { // R_AMDGPU_RELATIVE64
+                        return fail("unsupported HSACO relocation");
+                    }
+                    store_value(code + rela.r_offset,
+                                static_cast<uint64_t>(base + rela.r_addend));
+                }
+            } else if ((section.sh_type == SHT_SYMTAB || section.sh_type == SHT_DYNSYM) &&
+                       !symbol_section) {
+                symbol_section = &section;
+            }
+        }
+        if (!symbol_section) {
+            return fail("HSACO has no symbol table");
+        }
+
+        const size_t symbol_count = symbol_section->sh_size / symbol_section->sh_entsize;
+        const Elf64_Shdr& strings = shdrs[symbol_section->sh_link];
+        const uint8_t* strtab = data.data() + strings.sh_offset;
+        const size_t strtab_size = strings.sh_size;
+
+        for (size_t i = 0; i < symbol_count; ++i) {
+            Elf64_Sym symbol{};
+            std::memcpy(&symbol, data.data() + symbol_section->sh_offset +
+                        i * symbol_section->sh_entsize, sizeof(symbol));
+            if (symbol.st_name >= strtab_size) {
+                continue;
+            }
+            const char* name = reinterpret_cast<const char*>(strtab + symbol.st_name);
+            const std::string kernel_name(name);
+            if (kernel_name.size() < 3 || kernel_name.compare(kernel_name.size() - 3, 3, ".kd") != 0) {
+                continue;
+            }
+
+            const uint64_t kd_address = base + symbol.st_value;
+            uint8_t* kd = code + symbol.st_value;
+            uint32_t lds = 0, priv = 0, kernarg_size = 0;
+            int64_t entry_offset = 0;
+            uint32_t rsrc3 = 0, rsrc1 = 0, rsrc2 = 0;
+            uint16_t kcp = 0;
+            std::memcpy(&lds, kd + 0, sizeof(lds));
+            std::memcpy(&priv, kd + 4, sizeof(priv));
+            std::memcpy(&kernarg_size, kd + 8, sizeof(kernarg_size));
+            std::memcpy(&entry_offset, kd + 16, sizeof(entry_offset));
+            std::memcpy(&rsrc3, kd + 44, sizeof(rsrc3));
+            std::memcpy(&rsrc1, kd + 48, sizeof(rsrc1));
+            std::memcpy(&rsrc2, kd + 52, sizeof(rsrc2));
+            std::memcpy(&kcp, kd + 56, sizeof(kcp));
+
+            const uint64_t pgm = kd_address + entry_offset;
+            if (priv || (kcp & KCP_BAD) || !(kcp & KCP_WAVE32) ||
+                lds > GFX1151_LDS_BYTES || (pgm & 0xff)) {
+                continue;
+            }
+
+            KfdKernelInfo info;
+            info.pgm = pgm;
+            info.pgm_lo = static_cast<uint32_t>((pgm >> 8) & 0xffffffff);
+            info.pgm_hi = static_cast<uint32_t>((pgm >> 40) & 0xffffffff);
+            info.rsrc1 = rsrc1 | RSRC1_PRIV;
+            info.rsrc2 = rsrc2;
+            info.rsrc2_eff = rsrc2 | ((lds ? ((lds + 511) / 512) : 0) << 15);
+            info.rsrc3 = rsrc3;
+            info.lds = lds;
+            info.kernarg_size = kernarg_size;
+            info.kcp = kcp;
+            kernel_names.push_back(kernel_name.substr(0, kernel_name.size() - 3));
+            kernels[std::string_view(kernel_names.back())] = info;
+        }
+
+        code_dirty = true;
+        return true;
+    }
+
+    bool launch(const char* name,
+                uint32_t gx, uint32_t gy, uint32_t gz,
+                uint32_t bx, uint32_t by, uint32_t bz,
+                const void* args_ptr, size_t args_size) {
+        error.clear();
+        auto it = kernels.find(std::string_view(name));
+        if (it == kernels.end()) {
+            return fail(std::string("kernel not found in HSACO: ") + name);
+        }
+        const KfdKernelInfo& kernel = it->second;
+        open_stream();
+
+        const bool dispatch_ptr = (kernel.kcp & KCP_DISPATCH_PTR) != 0;
+        const size_t kernel_args_size = std::max<size_t>(kernel.kernarg_size, args_size);
+        const size_t allocation_size = rup(rup(kernel_args_size, 64) + (dispatch_ptr ? 64 : 0), 128);
+        if (koff + allocation_size > karg_size) {
+            if (!wait(submit())) {
+                return false;
+            }
+            koff = 0;
+            open_stream();
+        }
+
+        const uint64_t kernel_args = karg_va + koff;
+        koff += allocation_size;
+        uint8_t* kernarg = reinterpret_cast<uint8_t*>(kernel_args);
+        if (args_size > 0 && args_ptr != nullptr) {
+            std::memcpy(kernarg, args_ptr, args_size);
+        }
+        if (kernel_args_size > args_size) {
+            std::memset(kernarg + args_size, 0, kernel_args_size - args_size);
+        }
+
+        uint32_t user_data[8];
+        size_t n_ud = 0;
+        if (dispatch_ptr) {
+            const uint64_t packet = kernel_args + rup(kernel_args_size, 64);
+            std::memset(reinterpret_cast<void*>(packet), 0, 64);
+            uint8_t* p = reinterpret_cast<uint8_t*>(packet);
+            const uint16_t header[6] = {0, 3, static_cast<uint16_t>(bx),
+                                        static_cast<uint16_t>(by), static_cast<uint16_t>(bz), 0};
+            std::memcpy(p, header, sizeof(header));
+            const uint32_t grid[3] = {gx * bx, gy * by, gz * bz};
+            std::memcpy(p + 12, grid, sizeof(grid));
+            store_value(p + 28, kernel.lds);
+            store_value(p + 40, kernel_args);
+            user_data[n_ud++] = static_cast<uint32_t>(packet);
+            user_data[n_ud++] = static_cast<uint32_t>(packet >> 32);
+        }
+        if (kernel.kcp & KCP_KERNARG_PTR) {
+            user_data[n_ud++] = static_cast<uint32_t>(kernel_args);
+            user_data[n_ud++] = static_cast<uint32_t>(kernel_args >> 32);
+        }
+
+        uint32_t words[64];
+        size_t nw = 0;
+        auto push = [&](std::initializer_list<uint32_t> vals) {
+            for (uint32_t v : vals) words[nw++] = v;
+        };
+        const bool first = !state.valid;
+        if (first || state.pgm != kernel.pgm) {
+            push({pkt3(PKT3_SET_SH_REG, 2),
+                R_COMPUTE_PGM_LO - SH_REG_BASE, kernel.pgm_lo, kernel.pgm_hi});
+        }
+        if (first || state.rsrc1 != kernel.rsrc1 || state.rsrc2 != kernel.rsrc2_eff) {
+            push({pkt3(PKT3_SET_SH_REG, 2),
+                R_COMPUTE_PGM_RSRC1 - SH_REG_BASE, kernel.rsrc1, kernel.rsrc2_eff});
+        }
+        if (first || state.rsrc3 != kernel.rsrc3) {
+            push({pkt3(PKT3_SET_SH_REG, 1),
+                R_COMPUTE_PGM_RSRC3 - SH_REG_BASE, kernel.rsrc3});
+        }
+        if (first) {
+            push({pkt3(PKT3_SET_SH_REG, 1),
+                R_COMPUTE_RESOURCE_LIMITS - SH_REG_BASE, 0,
+                pkt3(PKT3_SET_SH_REG, 3), R_COMPUTE_RESTART_X - SH_REG_BASE, 0, 0, 0});
+        }
+        if (n_ud > 0) {
+            words[nw++] = pkt3(PKT3_SET_SH_REG, static_cast<uint32_t>(n_ud));
+            words[nw++] = R_COMPUTE_USER_DATA_0 - SH_REG_BASE;
+            for (size_t i = 0; i < n_ud; ++i) words[nw++] = user_data[i];
+        }
+        if (first || state.bx != bx || state.by != by || state.bz != bz) {
+            push({pkt3(PKT3_SET_SH_REG, 6),
+                R_COMPUTE_START_X - SH_REG_BASE, 0, 0, 0, bx, by, bz});
+        }
+        push({pkt3(PKT3_DISPATCH_DIRECT, 3), gx, gy, gz, DISPATCH_INIT_W32});
+        emit_raw(words, nw);
+
+        state.pgm = kernel.pgm;
+        state.rsrc1 = kernel.rsrc1;
+        state.rsrc2 = kernel.rsrc2_eff;
+        state.rsrc3 = kernel.rsrc3;
+        state.bx = bx;
+        state.by = by;
+        state.bz = bz;
+        state.valid = true;
+        return error.empty();
+    }
+
+    void shutdown() {
+        if (queue_id >= 0 && kfd >= 0) {
+            const uint64_t current = submit();
+            wait(current);
+            uint32_t destroy[2] = {static_cast<uint32_t>(queue_id), 0};
+            xioctl(IOC_DESTROY_QUEUE, destroy);
+            queue_id = -1;
+        }
+        if (db_page) {
+            ::munmap(db_page, 0x2000);
+            db_page = nullptr;
+            doorbell = nullptr;
+        }
+        while (!allocations.empty()) {
+            free_raw(allocations.back().va);
+        }
+        if (drm >= 0) {
+            ::close(drm);
+            drm = -1;
+        }
+        if (kfd >= 0) {
+            ::close(kfd);
+            kfd = -1;
+        }
+    }
+};
+
+KfdRuntime::~KfdRuntime() {
+    close();
+}
+
+bool KfdRuntime::available() {
+    return ::access("/dev/kfd", R_OK | W_OK) == 0;
+}
+
+bool KfdRuntime::memory_info(size_t* free_bytes, size_t* total_bytes) {
+    unsigned long long mem_total_kb = 0;
+    unsigned long long mem_avail_kb = 0;
+    std::ifstream meminfo("/proc/meminfo");
+    std::string line;
+    while (std::getline(meminfo, line)) {
+        unsigned long long value = 0;
+        if (std::sscanf(line.c_str(), "MemTotal: %llu kB", &value) == 1) {
+            mem_total_kb = value;
+        } else if (std::sscanf(line.c_str(), "MemAvailable: %llu kB", &value) == 1) {
+            mem_avail_kb = value;
+        }
+    }
+
+    unsigned long long gtt_total = 0;
+    unsigned long long gtt_used = 0;
+    for (int card = 0; card < 16; ++card) {
+        const std::string base = "/sys/class/drm/card" + std::to_string(card) + "/device/";
+        std::ifstream total_file(base + "mem_info_gtt_total");
+        std::ifstream used_file(base + "mem_info_gtt_used");
+        if (!total_file || !used_file) {
+            continue;
+        }
+        unsigned long long total_value = 0;
+        unsigned long long used_value = 0;
+        if ((total_file >> total_value) && total_value > 0 &&
+            (used_file >> used_value)) {
+            gtt_total = total_value;
+            gtt_used = used_value;
+            break;
+        }
+    }
+
+    size_t mem_total = static_cast<size_t>(mem_total_kb) * 1024u;
+    size_t mem_available = static_cast<size_t>(mem_avail_kb) * 1024u;
+    size_t total = mem_total;
+    size_t available = mem_available;
+    if (gtt_total > 0) {
+        total = static_cast<size_t>(gtt_total);
+        size_t gtt_free = gtt_used < gtt_total
+            ? static_cast<size_t>(gtt_total - gtt_used)
+            : 0;
+        if (available == 0 || gtt_free < available) {
+            available = gtt_free;
+        }
+    }
+
+    if (free_bytes) {
+        *free_bytes = available;
+    }
+    if (total_bytes) {
+        *total_bytes = total;
+    }
+    return total != 0;
+}
+
+bool KfdRuntime::open() {
+    return initialize();
+}
+
+bool KfdRuntime::initialize() {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (impl_) {
+        return true;
+    }
+
+    impl_ = new (std::nothrow) Impl;
+    if (!impl_) {
+        last_error_ = "out of memory";
+        return false;
+    }
+    if (!impl_->open_device() || !impl_->create_queue()) {
+        last_error_ = impl_->error;
+        close();
+        return false;
+    }
+    last_error_.clear();
+    return true;
+}
+
+void KfdRuntime::close() {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (!impl_) {
+        return;
+    }
+    impl_->shutdown();
+    delete impl_;
+    impl_ = nullptr;
+}
+
+KfdAllocation KfdRuntime::alloc(size_t size, bool uncached) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (!impl_) {
+        last_error_ = "KFD runtime is not initialized";
+        return {};
+    }
+    const uint64_t va = impl_->alloc_raw(size, uncached);
+    if (!va) {
+        last_error_ = impl_->error;
+        return {};
+    }
+    const auto& allocation = impl_->allocations.back();
+    return {allocation.va, allocation.handle, allocation.size, allocation.uncached};
+}
+
+void KfdRuntime::release(const KfdAllocation& allocation) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (impl_) {
+        impl_->free_raw(allocation.va);
+    }
+}
+
+void* KfdRuntime::address(const KfdAllocation& allocation) const {
+    return reinterpret_cast<void*>(static_cast<uintptr_t>(allocation.va));
+}
+
+bool KfdRuntime::load_hsaco(const std::string& path) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (!impl_) {
+        last_error_ = "KFD runtime is not initialized";
+        return false;
+    }
+    const bool result = impl_->load_hsaco(path);
+    if (!result) {
+        last_error_ = impl_->error;
+    }
+    return result;
+}
+
+bool KfdRuntime::launch(const char* name,
+                        uint32_t gx, uint32_t gy, uint32_t gz,
+                        uint32_t bx, uint32_t by, uint32_t bz,
+                        const void* args, size_t args_size) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (!impl_) {
+        last_error_ = "KFD runtime is not initialized";
+        return false;
+    }
+    const bool result = impl_->launch(name, gx, gy, gz, bx, by, bz, args, args_size);
+    if (!result) {
+        last_error_ = impl_->error;
+    }
+    return result;
+}
+
+bool KfdRuntime::launch(const std::string& name,
+                        uint32_t gx, uint32_t gy, uint32_t gz,
+                        uint32_t bx, uint32_t by, uint32_t bz,
+                        const std::vector<uint8_t>& args) {
+    return launch(name.c_str(), gx, gy, gz, bx, by, bz, args.data(), args.size());
+}
+
+bool KfdRuntime::barrier() {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (!impl_) {
+        last_error_ = "KFD runtime is not initialized";
+        return false;
+    }
+    const bool result = impl_->barrier();
+    if (!result) {
+        last_error_ = impl_->error;
+    }
+    return result;
+}
+
+void KfdRuntime::flush() {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (impl_ && impl_->committed != impl_->put) {
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        impl_->kick();
+    }
+}
+
+void KfdRuntime::record_timestamp(uint64_t gpu_va) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (!impl_) return;
+    impl_->open_stream();
+    // EV_BOTTOM_OF_PIPE_TS (40), index=5 (EOP), data_sel=3 (64-bit GPU clock counter) -> ZERO stall!
+    const uint32_t event = 40u | (EV_INDEX_END_OF_PIPE << 8);
+    impl_->emit({pkt3(PKT3_RELEASE_MEM, 6), event, 3u << 29,
+                 static_cast<uint32_t>(gpu_va), static_cast<uint32_t>(gpu_va >> 32),
+                 0u, 0u, 0u});
+}
+
+bool KfdRuntime::finish() {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (!impl_) {
+        last_error_ = "KFD runtime is not initialized";
+        return false;
+    }
+    const bool result = impl_->wait(impl_->submit());
+    if (!result) {
+        last_error_ = impl_->error;
+    }
+    return result;
+}
+
+bool KfdRuntime::mark_host_written() {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (!impl_) {
+        last_error_ = "KFD runtime is not initialized";
+        return false;
+    }
+    if (impl_->put != impl_->fence_put) {
+        if (!impl_->wait(impl_->submit())) {
+            last_error_ = impl_->error;
+            return false;
+        }
+    }
+    // Force open_stream() to emit ACQUIRE_MEM/AM_READ_INV before the next launch.
+    impl_->stream_is_open = false;
+    return true;
+}
