@@ -481,7 +481,7 @@ struct KfdRegistry {
 
     static size_t w10a_bnb_scratch_need(uint32_t n) {
         const size_t ub_sz = (static_cast<size_t>(n) * 4u + 255u) & ~size_t(255u);
-        return 8192u + ub_sz * 2u;
+        return 8192u + ub_sz * 3u + 65536u;
     }
 
     void* ensure_bnb_scratch(uint32_t n) {
@@ -2488,12 +2488,53 @@ static inline bool kfd_w10a_enabled() {
     static const bool en = (std::getenv("GGML_KFD_NO_W10A") == nullptr);
     return en;
 }
-static inline bool kfd_bnb_lmhead_enabled() {
-    static const bool en = []() {
-        const char* e = std::getenv("GGML_KFD_LM_HEAD_BNB");
-        return e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0;
+struct KfdBnbLmHeadCfg {
+    bool enabled = false;
+    uint32_t topk = 1u;
+    float margin = 0.0f;
+};
+static inline const KfdBnbLmHeadCfg& kfd_bnb_lmhead_cfg() {
+    static const KfdBnbLmHeadCfg cfg = []() {
+        KfdBnbLmHeadCfg c{};
+        const char* et = std::getenv("GGML_KFD_LM_HEAD_BNB_TOPK");
+        const char* eb = std::getenv("GGML_KFD_LM_HEAD_BNB");
+        const char* em = std::getenv("GGML_KFD_LM_HEAD_BNB_MARGIN");
+        if (et != nullptr && et[0] != '\0') {
+            char* endp = nullptr;
+            long v = std::strtol(et, &endp, 10);
+            if (endp != et && v > 0) {
+                if (v > 128) {
+                    std::fprintf(stderr,
+                        "ggml-kfd: GGML_KFD_LM_HEAD_BNB_TOPK=%ld exceeds max 128; disabling BnB to preserve exactness\n",
+                        v);
+                    c.enabled = false;
+                    return c;
+                }
+                c.enabled = true;
+                c.topk = static_cast<uint32_t>(v);
+            }
+        } else if (eb != nullptr && eb[0] != '\0' && std::strcmp(eb, "0") != 0) {
+            c.enabled = true;
+            c.topk = 1u;
+        }
+        if (c.enabled && em != nullptr && em[0] != '\0') {
+            char* endp = nullptr;
+            float mv = std::strtof(em, &endp);
+            if (endp != em && std::isfinite(mv) && mv >= 0.0f) {
+                c.margin = mv;
+            } else if (endp != em && (!std::isfinite(mv) || mv < 0.0f)) {
+                std::fprintf(stderr,
+                    "ggml-kfd: invalid GGML_KFD_LM_HEAD_BNB_MARGIN=%s; disabling BnB to preserve exactness\n",
+                    em);
+                c.enabled = false;
+            }
+        }
+        return c;
     }();
-    return en;
+    return cfg;
+}
+static inline bool kfd_bnb_lmhead_enabled() {
+    return kfd_bnb_lmhead_cfg().enabled;
 }
 static inline bool kfd_w10b_enabled() {
     static const bool en = (std::getenv("GGML_KFD_NO_W10B") == nullptr);
@@ -4508,33 +4549,62 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                     default: break;
                 }
                 if (mv_sfx && mv_ok) {
-                    // WAVE-10A: Exact Lossless Dual-Norm Branch-and-Bound lm_head (opt-in GGML_KFD_LM_HEAD_BNB=1)
+                    // WAVE-10A / WAVE-11: Exact Lossless Dual-Norm Branch-and-Bound lm_head
+                    //   - GGML_KFD_LM_HEAD_BNB=1 -> Exact Top-1 (greedy)
+                    //   - GGML_KFD_LM_HEAD_BNB_TOPK=K [GGML_KFD_LM_HEAD_BNB_MARGIN=M] -> Exact Top-K + Margin (sampling)
                     if (kfd_bnb_lmhead_enabled() && src0_readonly && registry &&
                         n >= 65536u && k >= 256u && k <= 16384u && (k & 255u) == 0u &&
                         (a->type == GGML_TYPE_Q8_0 || a->type == GGML_TYPE_Q6_K || a->type == GGML_TYPE_F16)) {
                         if (const auto* be = registry->find_bnb_lmhead(a)) {
                             if (void* sptr = registry->bnb_scratch_ptr(n)) {
+                                const auto& bcfg = kfd_bnb_lmhead_cfg();
                                 uint8_t* meta_p = static_cast<uint8_t*>(sptr);
                                 const size_t ub_off = 8192u;
                                 const size_t ub_sz  = (static_cast<size_t>(n) * 4u + 255u) & ~size_t(255u);
                                 void* ub_p          = meta_p + ub_off;
                                 void* surv_p        = meta_p + ub_off + ub_sz;
-                                const char* seed_k  = (a->type == GGML_TYPE_Q8_0) ? "k_w10a_bnb_seed_q8_0"
-                                                    : (a->type == GGML_TYPE_Q6_K) ? "k_w10a_bnb_seed_q6_k"
-                                                                                  : "k_w10a_bnb_seed_f16";
                                 const char* exact_k = (a->type == GGML_TYPE_Q8_0) ? "k_w10a_bnb_exact_q8_0"
                                                     : (a->type == GGML_TYPE_Q6_K) ? "k_w10a_bnb_exact_q6_k"
                                                                                   : "k_w10a_bnb_exact_f16";
                                 ArgBuf a1; a1.ptr(b->data); a1.ptr(meta_p); a1.u32(k);
                                 if (!launch_args_static(runtime, "k_w10a_bnb_prep_x", 1, 1, 1, 256, 1, 1, a1)) return false;
                                 if (!runtime.barrier()) return false;
-                                ArgBuf a2; a2.ptr(be->cbuf_ptr); a2.ptr(be->rnorm_ptr); a2.ptr(b->data);
-                                a2.ptr(meta_p); a2.ptr(ub_p); a2.u32(n); a2.u32(k); a2.u64(be->row_stride);
-                                if (!launch_args_static(runtime, "k_w10a_bnb_coarse_4b_slc", (n + 3u) / 4u, 1, 1, 128, 1, 1, a2)) return false;
-                                if (!runtime.barrier()) return false;
-                                ArgBuf a3; a3.ptr(a->data); a3.ptr(b->data); a3.ptr(meta_p); a3.u32(k); a3.u64(a->nb[1]);
-                                if (!launch_args_static(runtime, seed_k, 1, 1, 1, 32, 1, 1, a3)) return false;
-                                if (!runtime.barrier()) return false;
+                                if (bcfg.topk == 1u && bcfg.margin == 0.0f) {
+                                    const char* seed_k = (a->type == GGML_TYPE_Q8_0) ? "k_w10a_bnb_seed_q8_0"
+                                                       : (a->type == GGML_TYPE_Q6_K) ? "k_w10a_bnb_seed_q6_k"
+                                                                                     : "k_w10a_bnb_seed_f16";
+                                    ArgBuf a2; a2.ptr(be->cbuf_ptr); a2.ptr(be->rnorm_ptr); a2.ptr(b->data);
+                                    a2.ptr(meta_p); a2.ptr(ub_p); a2.u32(n); a2.u32(k); a2.u64(be->row_stride);
+                                    if (!launch_args_static(runtime, "k_w10a_bnb_coarse_4b_slc", (n + 3u) / 4u, 1, 1, 128, 1, 1, a2)) return false;
+                                    if (!runtime.barrier()) return false;
+                                    ArgBuf a3; a3.ptr(a->data); a3.ptr(b->data); a3.ptr(meta_p); a3.u32(k); a3.u64(a->nb[1]);
+                                    if (!launch_args_static(runtime, seed_k, 1, 1, 1, 32, 1, 1, a3)) return false;
+                                    if (!runtime.barrier()) return false;
+                                } else {
+                                    void* approx_p = meta_p + ub_off + ub_sz * 2u;
+                                    void* cand_v_p = meta_p + ub_off + ub_sz * 3u;
+                                    void* cand_i_p = meta_p + ub_off + ub_sz * 3u + 32768u;
+                                    const uint32_t s_cnt = std::min<uint32_t>(128u, bcfg.topk + 16u);
+                                    const char* seed_tk = (a->type == GGML_TYPE_Q8_0) ? "k_w11_bnb_seed_topk_q8_0"
+                                                        : (a->type == GGML_TYPE_Q6_K) ? "k_w11_bnb_seed_topk_q6_k"
+                                                                                      : "k_w11_bnb_seed_topk_f16";
+                                    ArgBuf a2; a2.ptr(be->cbuf_ptr); a2.ptr(be->rnorm_ptr); a2.ptr(b->data);
+                                    a2.ptr(meta_p); a2.ptr(ub_p); a2.ptr(approx_p); a2.u32(n); a2.u32(k); a2.u64(be->row_stride);
+                                    if (!launch_args_static(runtime, "k_w11_bnb_coarse_topk_4b_slc", (n + 3u) / 4u, 1, 1, 128, 1, 1, a2)) return false;
+                                    if (!runtime.barrier()) return false;
+                                    ArgBuf a2b; a2b.ptr(approx_p); a2b.ptr(cand_v_p); a2b.ptr(cand_i_p); a2b.u32(n); a2b.u32(s_cnt);
+                                    if (!launch_args_static(runtime, "k_w11_bnb_topk_stage1", 40, 1, 1, 128, 1, 1, a2b)) return false;
+                                    if (!runtime.barrier()) return false;
+                                    ArgBuf a2c; a2c.ptr(cand_v_p); a2c.ptr(cand_i_p); a2c.ptr(meta_p); a2c.u32(s_cnt);
+                                    if (!launch_args_static(runtime, "k_w11_bnb_topk_stage2", 1, 1, 1, 128, 1, 1, a2c)) return false;
+                                    if (!runtime.barrier()) return false;
+                                    ArgBuf a3; a3.ptr(a->data); a3.ptr(b->data); a3.ptr(meta_p); a3.u32(k); a3.u64(a->nb[1]); a3.u32(s_cnt);
+                                    if (!launch_args_static(runtime, seed_tk, (s_cnt + 3u) / 4u, 1, 1, 128, 1, 1, a3)) return false;
+                                    if (!runtime.barrier()) return false;
+                                    ArgBuf a3b; a3b.ptr(meta_p); a3b.u32(s_cnt); a3b.u32(bcfg.topk); a3b.f32(bcfg.margin);
+                                    if (!launch_args_static(runtime, "k_w11_bnb_seed_tau", 1, 1, 1, 128, 1, 1, a3b)) return false;
+                                    if (!runtime.barrier()) return false;
+                                }
                                 ArgBuf a4; a4.ptr(ub_p); a4.ptr(meta_p); a4.ptr(surv_p); a4.ptr(node->data);
                                 a4.u32(n); a4.u64(node->nb[0]);
                                 if (!launch_args_static(runtime, "k_w10a_bnb_filter", (n + 1023u) / 1024u, 1, 1, 256, 1, 1, a4)) return false;

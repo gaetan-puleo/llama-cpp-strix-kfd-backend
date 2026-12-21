@@ -37280,6 +37280,412 @@ static inline u32 w10b_pack_f16_fma_u5_(f16 dl, f16 ml, u32 q0, u32 q1) {
 # === WAVE-10B KERNELS END ===
 
 
+# === WAVE-11 BNB TOP-K + MARGIN KERNELS START ===
+def emit_wave11_bnb_topk_kernels():
+    out = []
+    occ16_128 = "amdgpu_flat_work_group_size(128, 128), amdgpu_waves_per_eu(1, 16)"
+
+    # 1) Coarse 4-bit streaming pass writing both ub_buf[row] and approx_buf[row] (no atomic contention)
+    out.append(emit_kernel("k_w11_bnb_coarse_topk_4b_slc", [
+        "const u8 * cbuf", "const float * rnorm", "const float * x",
+        "u8 * meta", "float * ub_buf", "float * approx_buf",
+        "u32 n", "u32 k", "u64 row_stride"
+    ], r"""
+    const u32 tid  = LID_X();
+    const u32 lane = tid & 31u;
+    const u32 wid  = uni_u32_(tid >> 5);
+    const u32 row  = uni_u32_(WG_X() * 4u + wid);
+    if (row < n) {
+        const u32 nhalves = k >> 5;
+        const u32 sc_off  = k >> 1;
+        const f32x4 * xv  = (const f32x4 *)x;
+        const __attribute__((address_space(1))) f32x4 * x1_blk   = (const __attribute__((address_space(1))) f32x4 *)(meta + 64u);
+        const __attribute__((address_space(1))) float * x15_half = (const __attribute__((address_space(1))) float *)(meta + 4160u);
+        __amdgpu_buffer_rsrc_t r = w10a_buf_rsrc_(cbuf + (u64)row * row_stride, (u32)row_stride);
+        float acc = 0.0f, l1_1 = 0.0f, l1_2 = 0.0f, l1_3 = 0.0f;
+        const bool is_even = ((lane & 1u) == 0u);
+        u32 h = lane;
+        for (; h + 32u < nhalves; h += 64u) {
+            u32 h1 = h + 32u;
+            u32x4 q0 = w10a_ld_slc_b128_(r, h  * 16u);
+            u16   s0 = w10a_ld_slc_b16_(r, sc_off + (h  >> 1) * 2u);
+            u32x4 q1 = w10a_ld_slc_b128_(r, h1 * 16u);
+            u16   s1 = w10a_ld_slc_b16_(r, sc_off + (h1 >> 1) * 2u);
+            float sf0 = fp16_to_f32(s0);
+            acc += sf0 * w10a_dot32_u4_f32_(q0, xv + h * 8u, x15_half[h]);
+            if (is_even) {
+                f32x4 xb0 = x1_blk[h >> 1];
+                l1_1 += sf0 * xb0[0]; l1_2 += sf0 * xb0[1]; l1_3 += sf0 * xb0[2];
+            }
+            float sf1 = fp16_to_f32(s1);
+            acc += sf1 * w10a_dot32_u4_f32_(q1, xv + h1 * 8u, x15_half[h1]);
+            if (is_even) {
+                f32x4 xb1 = x1_blk[h1 >> 1];
+                l1_1 += sf1 * xb1[0]; l1_2 += sf1 * xb1[1]; l1_3 += sf1 * xb1[2];
+            }
+        }
+        if (h < nhalves) {
+            u32x4 q0 = w10a_ld_slc_b128_(r, h * 16u);
+            u16   s0 = w10a_ld_slc_b16_(r, sc_off + (h >> 1) * 2u);
+            float sf0 = fp16_to_f32(s0);
+            acc += sf0 * w10a_dot32_u4_f32_(q0, xv + h * 8u, x15_half[h]);
+            if (is_even) {
+                f32x4 xb0 = x1_blk[h >> 1];
+                l1_1 += sf0 * xb0[0]; l1_2 += sf0 * xb0[1]; l1_3 += sf0 * xb0[2];
+            }
+        }
+        float approx, tot1, tot2, tot3;
+        warp_sum4_dpp_(&approx, &tot1, &tot2, &tot3, acc, l1_1, l1_2, l1_3);
+        if (lane == 0u) {
+            float rn = ((const __attribute__((address_space(1))) float *)rnorm)[row];
+            const __attribute__((address_space(1))) float * mf = (const __attribute__((address_space(1))) float *)meta;
+            float sl0 = rn * mf[2];
+            float sl1 = tot1 + rn * mf[5];
+            float sl2 = tot2 + rn * mf[6];
+            float sl3 = tot3 + rn * mf[7];
+            float sl  = w10a_fminf_(w10a_fminf_(sl0, sl1), w10a_fminf_(sl2, sl3));
+            ((__attribute__((address_space(1))) float *)ub_buf)[row] = approx + sl;
+            ((__attribute__((address_space(1))) float *)approx_buf)[row] = approx;
+        }
+    }
+""", occ16_128))
+
+    bitonic_256_macro = r"""
+    #define W11_BITONIC_256_DESC_(LV_, LI_) do { \
+        for (u32 sz_ = 2u; sz_ <= 256u; sz_ <<= 1) { \
+            for (u32 st_ = sz_ >> 1; st_ > 0u; st_ >>= 1) { \
+                u32 pos_ = (tid << 1) - (tid & (st_ - 1u)); \
+                u32 i0_ = pos_; \
+                u32 i1_ = pos_ + st_; \
+                bool want_desc_ = ((i0_ & sz_) == 0u); \
+                float v0_ = (LV_)[i0_], v1_ = (LV_)[i1_]; \
+                u32   id0_ = (LI_)[i0_], id1_ = (LI_)[i1_]; \
+                bool gt_ = (v0_ > v1_) || (v0_ == v1_ && id0_ < id1_); \
+                if (want_desc_ ? (!gt_) : gt_) { \
+                    (LV_)[i0_] = v1_; (LI_)[i0_] = id1_; \
+                    (LV_)[i1_] = v0_; (LI_)[i1_] = id0_; \
+                } \
+                BARRIER(); \
+            } \
+        } \
+    } while (0)
+"""
+
+    # 2) Stage-1 Exact Top-S (S <= 128) across 40 WGs (1 WG/CU, zero atomics, MALL-resident approx_buf)
+    out.append(emit_kernel("k_w11_bnb_topk_stage1", [
+        "const float * approx_buf", "float * cand_val", "u32 * cand_idx",
+        "u32 n", "u32 s_cnt"
+    ], bitonic_256_macro + r"""
+    __attribute__((address_space(3), aligned(16))) static float lds_v[256];
+    __attribute__((address_space(3), aligned(16))) static u32   lds_i[256];
+    __attribute__((address_space(3), aligned(16))) static u32   lds_wcnt[4];
+    const u32 tid  = LID_X();
+    const u32 lane = tid & 31u;
+    const u32 wid  = uni_u32_(tid >> 5);
+    const u32 lane_mask = (1u << lane) - 1u;
+    const u32 wg   = uni_u32_(WG_X());
+    lds_v[tid]        = -3.402823466e+38f;
+    lds_i[tid]        = 0xffffffffu;
+    lds_v[128u + tid] = -3.402823466e+38f;
+    lds_i[128u + tid] = 0xffffffffu;
+    BARRIER();
+
+    u32 cnt = 0u;
+    float kth = -3.402823466e+38f;
+    bool filled = false;
+    const u32 n_tiles = (n + 127u) >> 7;
+    const __attribute__((address_space(1))) float * ap = (const __attribute__((address_space(1))) float *)approx_buf;
+    for (u32 t = wg; t < n_tiles; t += 40u) {
+        u32 row = t * 128u + tid;
+        bool in_rng = (row < n);
+        float v = in_rng ? ap[row] : -3.402823466e+38f;
+        if (v != v) v = -3.402823466e+38f;
+        bool pass = in_rng && (!filled || v > kth);
+        u32 bm = (u32)__builtin_amdgcn_ballot_w32(pass);
+        if (lane == 0u) lds_wcnt[wid] = (u32)__builtin_popcount(bm);
+        BARRIER();
+        u32 w0 = lds_wcnt[0], w1 = lds_wcnt[1], w2 = lds_wcnt[2], w3 = lds_wcnt[3];
+        u32 tile_pass = w0 + w1 + w2 + w3;
+        if (tile_pass != 0u) {
+            if (cnt + tile_pass > 256u) {
+                W11_BITONIC_256_DESC_(lds_v, lds_i);
+                kth = lds_v[s_cnt - 1u];
+                filled = (lds_i[s_cnt - 1u] != 0xffffffffu);
+                lds_v[128u + tid] = -3.402823466e+38f;
+                lds_i[128u + tid] = 0xffffffffu;
+                BARRIER();
+                cnt = 128u;
+            }
+            if (pass) {
+                u32 woff = (wid == 0u) ? 0u : ((wid == 1u) ? w0 : ((wid == 2u) ? (w0 + w1) : (w0 + w1 + w2)));
+                u32 pos = cnt + woff + (u32)__builtin_popcount(bm & lane_mask);
+                lds_v[pos] = v;
+                lds_i[pos] = row;
+            }
+            cnt += tile_pass;
+        }
+        BARRIER();
+    }
+    W11_BITONIC_256_DESC_(lds_v, lds_i);
+    if (tid < s_cnt) {
+        ((__attribute__((address_space(1))) float *)cand_val)[wg * 128u + tid] = lds_v[tid];
+        ((__attribute__((address_space(1))) u32 *)cand_idx)[wg * 128u + tid] = lds_i[tid];
+    }
+    #undef W11_BITONIC_256_DESC_
+""", attrs="amdgpu_flat_work_group_size(128, 128)"))
+
+    # 3) Stage-2 Exact Global Top-S merge across 40 WG outputs -> meta[6208..6719] (seed_rows[0..s_cnt-1])
+    out.append(emit_kernel("k_w11_bnb_topk_stage2", [
+        "const float * cand_val", "const u32 * cand_idx", "u8 * meta", "u32 s_cnt"
+    ], bitonic_256_macro + r"""
+    __attribute__((address_space(3), aligned(16))) static float lds_v[256];
+    __attribute__((address_space(3), aligned(16))) static u32   lds_i[256];
+    __attribute__((address_space(3), aligned(16))) static u32   lds_wcnt[4];
+    const u32 tid  = LID_X();
+    const u32 lane = tid & 31u;
+    const u32 wid  = uni_u32_(tid >> 5);
+    const u32 lane_mask = (1u << lane) - 1u;
+    lds_v[tid]        = -3.402823466e+38f;
+    lds_i[tid]        = 0xffffffffu;
+    lds_v[128u + tid] = -3.402823466e+38f;
+    lds_i[128u + tid] = 0xffffffffu;
+    BARRIER();
+
+    u32 cnt = 0u;
+    float kth = -3.402823466e+38f;
+    bool filled = false;
+    const __attribute__((address_space(1))) float * cv = (const __attribute__((address_space(1))) float *)cand_val;
+    const __attribute__((address_space(1))) u32   * ci = (const __attribute__((address_space(1))) u32 *)cand_idx;
+    for (u32 wg = 0u; wg < 40u; ++wg) {
+        u32 idx = wg * 128u + tid;
+        bool in_rng = (tid < s_cnt);
+        u32 id = in_rng ? ci[idx] : 0xffffffffu;
+        float v = (id != 0xffffffffu) ? cv[idx] : -3.402823466e+38f;
+        if (v != v) v = -3.402823466e+38f;
+        bool pass = (id != 0xffffffffu) && (!filled || v > kth);
+        u32 bm = (u32)__builtin_amdgcn_ballot_w32(pass);
+        if (lane == 0u) lds_wcnt[wid] = (u32)__builtin_popcount(bm);
+        BARRIER();
+        u32 w0 = lds_wcnt[0], w1 = lds_wcnt[1], w2 = lds_wcnt[2], w3 = lds_wcnt[3];
+        u32 tile_pass = w0 + w1 + w2 + w3;
+        if (tile_pass != 0u) {
+            if (cnt + tile_pass > 256u) {
+                W11_BITONIC_256_DESC_(lds_v, lds_i);
+                kth = lds_v[s_cnt - 1u];
+                filled = (lds_i[s_cnt - 1u] != 0xffffffffu);
+                lds_v[128u + tid] = -3.402823466e+38f;
+                lds_i[128u + tid] = 0xffffffffu;
+                BARRIER();
+                cnt = 128u;
+            }
+            if (pass) {
+                u32 woff = (wid == 0u) ? 0u : ((wid == 1u) ? w0 : ((wid == 2u) ? (w0 + w1) : (w0 + w1 + w2)));
+                u32 pos = cnt + woff + (u32)__builtin_popcount(bm & lane_mask);
+                lds_v[pos] = v;
+                lds_i[pos] = id;
+            }
+            cnt += tile_pass;
+        }
+        BARRIER();
+    }
+    W11_BITONIC_256_DESC_(lds_v, lds_i);
+    if (tid < s_cnt) {
+        ((__attribute__((address_space(1))) u32 *)(meta + 6208u))[tid] = lds_i[tid];
+    }
+    #undef W11_BITONIC_256_DESC_
+""", attrs="amdgpu_flat_work_group_size(128, 128)"))
+
+    # 4) Parallel multi-warp exact seed evaluation for top-S distinct rows (Q8_0, Q6_K, F16)
+    seed_tk_params = ["const u8 * a", "const float * x", "u8 * meta", "u32 k", "u64 a_nb1", "u32 s_cnt"]
+
+    w11_q8_body = r"""
+        const u8 * arow = a + (u64)row * a_nb1;
+        __amdgpu_buffer_rsrc_t r_a = w10a_buf_rsrc_(arow, (k >> 5) * 34u);
+        const u32 bi_l = lane >> 1, g2 = lane & 1u, nblocks = k >> 5;
+        const u32 nsteps = nblocks >> 4;
+        const u32 q_add = 2u + g2 * 16u;
+        float acc = 0.0f;
+        u32 s = 0u;
+        for (; s + 1u < nsteps; s += 2u) {
+            u32 b0 = s * 16u + bi_l, b1 = (s + 1u) * 16u + bi_l;
+            u32 off0 = b0 * 34u, off1 = b1 * 34u;
+            u16 d0 = w10a_ld_slc_b16_(r_a, off0), d1 = w10a_ld_slc_b16_(r_a, off1);
+            u32x4 q0 = w10a_ld_slc_b128_(r_a, off0 + q_add), q1 = w10a_ld_slc_b128_(r_a, off1 + q_add);
+            acc += fp16_to_f32(d0) * dot16_i8_f32_(q0, x + b0*32u + g2*16u)
+                 + fp16_to_f32(d1) * dot16_i8_f32_(q1, x + b1*32u + g2*16u);
+        }
+        for (; s < nsteps; ++s) {
+            u32 b0 = s * 16u + bi_l;
+            u32 off0 = b0 * 34u;
+            u16 d0 = w10a_ld_slc_b16_(r_a, off0);
+            u32x4 q0 = w10a_ld_slc_b128_(r_a, off0 + q_add);
+            acc += fp16_to_f32(d0) * dot16_i8_f32_(q0, x + b0*32u + g2*16u);
+        }
+        for (u32 b0 = (nsteps << 4) + bi_l; b0 < nblocks; b0 += 16u) {
+            u32 off0 = b0 * 34u;
+            u16 d0 = w10a_ld_slc_b16_(r_a, off0);
+            u32x4 q0 = w10a_ld_slc_b128_(r_a, off0 + q_add);
+            acc += fp16_to_f32(d0) * dot16_i8_f32_(q0, x + b0*32u + g2*16u);
+        }
+        float res = warp_sum_(acc, lane);
+"""
+
+    w11_q6_body = r"""
+        const u32 nblocks = k >> 8;
+        const u32 nsteps  = nblocks >> 2;
+        const u32 sb  = lane >> 3;
+        const u32 g   = lane & 7u;
+        const u32 h   = g >> 2;
+        const u32 grp = (g >> 1) & 1u;
+        const u32 is  = g & 1u;
+        const u32 ql_off = h * 64u + grp * 32u + is * 16u;
+        const u32 qh_off = 128u + h * 32u + is * 16u;
+        const u32 sc_off = 192u + h * 8u;
+        const u32 sc_sh  = (is + grp * 2u) * 8u;
+        const u32 qh_sh  = grp * 2u;
+        const u32 b_off  = h * 128u + grp * 32u + is * 16u;
+        __amdgpu_buffer_rsrc_t ra = w10a_buf_rsrc_(a + (u64)row * a_nb1, nblocks * 210u);
+        float acc = 0.0f;
+        #define W11_Q6K_(D_, SC0_, SC1_, QL_, QH_, BP_) do { \
+            float d_ = fp16_to_f32(D_); \
+            float sc0f_ = (float)(i8)((SC0_) >> sc_sh); \
+            float sc1f_ = (float)(i8)((SC1_) >> sc_sh); \
+            float slo_ = 0.0f, shi_ = 0.0f, blo_s_ = 0.0f, bhi_s_ = 0.0f; \
+            const float * bbase_ = (BP_); \
+            _Pragma("unroll") \
+            for (u32 w_ = 0u; w_ < 4u; ++w_) { \
+                f32x4 bl_ = *(const f32x4 *)(bbase_ + w_ * 4u); \
+                f32x4 bh_ = *(const f32x4 *)(bbase_ + 64u + w_ * 4u); \
+                u32 qs_ = (QH_)[w_] >> qh_sh; \
+                u32 qw_ = (QL_)[w_]; \
+                slo_ += dot4_u8_f32x4_((qw_ & 0x0f0f0f0fu) | ((qs_ & 0x03030303u) << 4), bl_); \
+                shi_ += dot4_u8_f32x4_(((qw_ >> 4) & 0x0f0f0f0fu) | (qs_ & 0x30303030u), bh_); \
+                blo_s_ += bl_[0] + bl_[1] + bl_[2] + bl_[3]; \
+                bhi_s_ += bh_[0] + bh_[1] + bh_[2] + bh_[3]; \
+            } \
+            acc += d_ * (sc0f_ * (slo_ - 32.0f * blo_s_) + sc1f_ * (shi_ - 32.0f * bhi_s_)); \
+        } while (0)
+        u32 s = 0u;
+        for (; s + 1u < nsteps; s += 2u) {
+            u32 i0 = s * 4u + sb, i1 = (s + 1u) * 4u + sb;
+            u32 o0 = i0 * 210u,   o1 = i1 * 210u;
+            u16 d0    = w10a_ld_slc_b16_(ra, o0 + 208u),   d1  = w10a_ld_slc_b16_(ra, o1 + 208u);
+            u32x2 sc0 = w10a_ld_slc_b64_(ra, o0 + sc_off), sc1 = w10a_ld_slc_b64_(ra, o1 + sc_off);
+            u32x4 ql0 = w10a_ld_slc_b128_(ra, o0 + ql_off), ql1 = w10a_ld_slc_b128_(ra, o1 + ql_off);
+            u32x4 qh0 = w10a_ld_slc_b128_(ra, o0 + qh_off), qh1 = w10a_ld_slc_b128_(ra, o1 + qh_off);
+            W11_Q6K_(d0, sc0[0], sc0[1], ql0, qh0, x + i0 * 256u + b_off);
+            W11_Q6K_(d1, sc1[0], sc1[1], ql1, qh1, x + i1 * 256u + b_off);
+        }
+        for (; s < nsteps; ++s) {
+            u32 i0 = s * 4u + sb;
+            u32 o0 = i0 * 210u;
+            u16 d0    = w10a_ld_slc_b16_(ra, o0 + 208u);
+            u32x2 sc0 = w10a_ld_slc_b64_(ra, o0 + sc_off);
+            u32x4 ql0 = w10a_ld_slc_b128_(ra, o0 + ql_off);
+            u32x4 qh0 = w10a_ld_slc_b128_(ra, o0 + qh_off);
+            W11_Q6K_(d0, sc0[0], sc0[1], ql0, qh0, x + i0 * 256u + b_off);
+        }
+        {
+            u32 i0 = (nsteps << 2) + sb;
+            if (i0 < nblocks) {
+                u32 o0 = i0 * 210u;
+                u16 d0    = w10a_ld_slc_b16_(ra, o0 + 208u);
+                u32x2 sc0 = w10a_ld_slc_b64_(ra, o0 + sc_off);
+                u32x4 ql0 = w10a_ld_slc_b128_(ra, o0 + ql_off);
+                u32x4 qh0 = w10a_ld_slc_b128_(ra, o0 + qh_off);
+                W11_Q6K_(d0, sc0[0], sc0[1], ql0, qh0, x + i0 * 256u + b_off);
+            }
+        }
+        #undef W11_Q6K_
+        float res = warp_sum_(acc, lane);
+"""
+
+    w11_f16_body = r"""
+        const u32 nsteps = k >> 8;
+        __amdgpu_buffer_rsrc_t ra = w10a_buf_rsrc_(a + (u64)row * a_nb1, k * 2u);
+        const f32x4 * xv = (const f32x4 *)x + lane * 2u;
+        float acc = 0.0f;
+        u32 s = 0u;
+        for (; s + 1u < nsteps; s += 2u) {
+            u32x4 w0 = w10a_ld_slc_b128_(ra, (s * 32u + lane) * 16u);
+            u32x4 w1 = w10a_ld_slc_b128_(ra, ((s + 1u) * 32u + lane) * 16u);
+            f32x4 b0a = xv[s * 64u], b0b = xv[s * 64u + 1u];
+            acc += fp16_to_f32((u16)w0[0])*b0a[0] + fp16_to_f32((u16)(w0[0]>>16))*b0a[1]
+                 + fp16_to_f32((u16)w0[1])*b0a[2] + fp16_to_f32((u16)(w0[1]>>16))*b0a[3]
+                 + fp16_to_f32((u16)w0[2])*b0b[0] + fp16_to_f32((u16)(w0[2]>>16))*b0b[1]
+                 + fp16_to_f32((u16)w0[3])*b0b[2] + fp16_to_f32((u16)(w0[3]>>16))*b0b[3];
+            f32x4 b1a = xv[(s + 1u) * 64u], b1b = xv[(s + 1u) * 64u + 1u];
+            acc += fp16_to_f32((u16)w1[0])*b1a[0] + fp16_to_f32((u16)(w1[0]>>16))*b1a[1]
+                 + fp16_to_f32((u16)w1[1])*b1a[2] + fp16_to_f32((u16)(w1[1]>>16))*b1a[3]
+                 + fp16_to_f32((u16)w1[2])*b1b[0] + fp16_to_f32((u16)(w1[2]>>16))*b1b[1]
+                 + fp16_to_f32((u16)w1[3])*b1b[2] + fp16_to_f32((u16)(w1[3]>>16))*b1b[3];
+        }
+        for (; s < nsteps; ++s) {
+            u32x4 w0 = w10a_ld_slc_b128_(ra, (s * 32u + lane) * 16u);
+            f32x4 b0a = xv[s * 64u], b0b = xv[s * 64u + 1u];
+            acc += fp16_to_f32((u16)w0[0])*b0a[0] + fp16_to_f32((u16)(w0[0]>>16))*b0a[1]
+                 + fp16_to_f32((u16)w0[1])*b0a[2] + fp16_to_f32((u16)(w0[1]>>16))*b0a[3]
+                 + fp16_to_f32((u16)w0[2])*b0b[0] + fp16_to_f32((u16)(w0[2]>>16))*b0b[1]
+                 + fp16_to_f32((u16)w0[3])*b0b[2] + fp16_to_f32((u16)(w0[3]>>16))*b0b[3];
+        }
+        float res = warp_sum_(acc, lane);
+"""
+
+    for tname, rbody in (("q8_0", w11_q8_body), ("q6_k", w11_q6_body), ("f16", w11_f16_body)):
+        out.append(emit_kernel(f"k_w11_bnb_seed_topk_{tname}", seed_tk_params, f"""
+    const u32 lane = LID_X() & 31u;
+    const u32 wid  = uni_u32_(LID_X() >> 5);
+    const u32 si   = uni_u32_(WG_X() * 4u + wid);
+    if (si < s_cnt) {{
+        const u32 row = uni_u32_(((const __attribute__((address_space(1))) u32 *)(meta + 6208u))[si]);
+        if (row == 0xffffffffu) {{
+            if (lane == 0u) {{
+                ((__attribute__((address_space(1))) float *)(meta + 6720u))[si] = -3.402823466e+38f;
+            }}
+            return;
+        }}
+{rbody}
+        if (lane == 0u) {{
+            ((__attribute__((address_space(1))) float *)(meta + 6720u))[si] = res;
+        }}
+    }}
+""", occ16_128))
+
+    # 5) Compute exact K-th largest logit from S evaluated distinct seed rows minus safety margin
+    out.append(emit_kernel("k_w11_bnb_seed_tau", [
+        "u8 * meta", "u32 s_cnt", "u32 k_top", "float margin"
+    ], r"""
+    __attribute__((address_space(3), aligned(16))) static float lds_v[128];
+    const u32 tid = LID_X();
+    float v = (tid < s_cnt) ? ((const __attribute__((address_space(1))) float *)(meta + 6720u))[tid] : -3.402823466e+38f;
+    if (v != v) v = -3.402823466e+38f;
+    lds_v[tid] = v;
+    BARRIER();
+    for (u32 sz = 2u; sz <= 128u; sz <<= 1) {
+        for (u32 st = sz >> 1; st > 0u; st >>= 1) {
+            if (tid < 64u) {
+                u32 pos = (tid << 1) - (tid & (st - 1u));
+                u32 i0 = pos;
+                u32 i1 = pos + st;
+                bool want_desc = ((i0 & sz) == 0u);
+                float v0 = lds_v[i0], v1 = lds_v[i1];
+                if (want_desc ? (v0 < v1) : (v0 > v1)) {
+                    lds_v[i0] = v1;
+                    lds_v[i1] = v0;
+                }
+            }
+            BARRIER();
+        }
+    }
+    if (tid == 0u) {
+        float lk = lds_v[k_top - 1u];
+        ((__attribute__((address_space(1))) float *)meta)[3] = lk - margin;
+    }
+""", attrs="amdgpu_flat_work_group_size(128, 128)"))
+
+    return out
+# === WAVE-11 BNB TOP-K + MARGIN KERNELS END ===
+
 
 def generate(path):
     parts = [PRELUDE]
@@ -37340,6 +37746,7 @@ def generate(path):
     parts.extend(emit_wave9a_kernels())
     parts.extend(emit_wave10a_kernels())
     parts.extend(emit_wave10b_kernels())
+    parts.extend(emit_wave11_bnb_topk_kernels())
     Path(path).write_text("".join(parts))
 
 
