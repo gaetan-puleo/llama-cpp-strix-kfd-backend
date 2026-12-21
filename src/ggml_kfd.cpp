@@ -2711,7 +2711,7 @@ static bool dispatch_w8b_gdn_wy_s128(
     const uint32_t H = static_cast<uint32_t>(v->ne[1]);
     const uint32_t nt = static_cast<uint32_t>(v->ne[2]);
     const uint32_t ns = static_cast<uint32_t>(v->ne[3]);
-    if (nt < 32u || H == 0u || ns == 0u) return false;
+    if (nt < 128u || H == 0u || ns == 0u) return false;
     const uint32_t neq1 = static_cast<uint32_t>(q->ne[1]);
     const uint32_t nek1 = static_cast<uint32_t>(k->ne[1]);
     const uint32_t rq3  = static_cast<uint32_t>(q->ne[3] > 0 ? v->ne[3] / q->ne[3] : 1);
