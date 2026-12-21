@@ -2133,6 +2133,10 @@ static inline bool kfd_w10b_enabled() {
     static const bool en = (std::getenv("GGML_KFD_NO_W10B") == nullptr);
     return en;
 }
+static inline bool kfd_w11_enabled() {
+    static const bool en = (std::getenv("GGML_KFD_NO_W11") == nullptr);
+    return en;
+}
 static inline bool kfd_w10b_moe_enabled() {
     static const bool en = kfd_w10b_enabled() && (std::getenv("GGML_KFD_NO_W10B_MOE") == nullptr);
     return en;
@@ -4397,7 +4401,8 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                                 used_pack_slot = hit_slot;
                             } else {
                                 const int victim = pick_pack_victim(-1);
-                                void* b_pad = (pbytes <= (128ULL << 20)) ? registry->ensure_pack_slot(victim, static_cast<size_t>(pbytes)) : nullptr;
+                                const uint64_t pack_b_cap = kfd_w11_enabled() ? (512ULL << 20) : (128ULL << 20);
+                                void* b_pad = (pbytes <= pack_b_cap) ? registry->ensure_pack_slot(victim, static_cast<size_t>(pbytes)) : nullptr;
                                 if (!b_pad) {
                                     cfg = "sm"; bx = 128u; nt = (m + 15u) / 16u; mt = (n + 63u) / 64u;
                                 } else {
@@ -4458,7 +4463,8 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                                                      (pow2_fp_alias || a->type == GGML_TYPE_F32 || pack_a_qname != nullptr);
                             if (want_pack_a) {
                                 const uint64_t a_pbytes = d_nb1 * n;
-                                if (a_pbytes <= (64ULL << 20)) {
+                                const uint64_t pack_a_cap = kfd_w11_enabled() ? (128ULL << 20) : (64ULL << 20);
+                                if (a_pbytes <= pack_a_cap) {
                                     int ahit = -1;
                                     for (int s = 0; s < KfdRegistry::kPackSlots; ++s) {
                                         if (s == used_pack_slot) continue;
@@ -4811,7 +4817,8 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                     const uint64_t pairs_sz = (static_cast<uint64_t>(P_tot) * 4u + 255ULL) & ~255ULL;
                     const uint64_t desc_sz  = (static_cast<uint64_t>(T_max) * 12u + 255ULL) & ~255ULL;
                     const uint64_t bpad_sz  = static_cast<uint64_t>(P_tot) * d_nb1;
-                    if (meta_sz + pairs_sz + desc_sz + bpad_sz <= (256ULL << 20)) {
+                    const uint64_t moe_sz_cap = kfd_w11_enabled() ? (1024ULL << 20) : (256ULL << 20);
+                    if (meta_sz + pairs_sz + desc_sz + bpad_sz <= moe_sz_cap) {
                         const bool moe_bf16 = (as->type == GGML_TYPE_BF16);
                         auto& mc = registry->moe_cache;
                         const uint32_t b_ne1_u = static_cast<uint32_t>(b->ne[1]);
@@ -5155,6 +5162,7 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                 if (!kv_is_float && !use_w9b_wmma && rows_group >= 16u && n_q >= 8u) goto fa_tile_fallback;
                 if (use_wmma && kfd_w8a_fa_enabled() && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 && q->type == GGML_TYPE_F32) {
                     const bool is128 = (dk_fa <= 128u && dv_fa <= 128u);
+                    const bool use_w11_fa = kfd_w11_enabled();
                     const uint32_t br_w8a = is128 ? 128u : 64u;
                     const uint32_t bx_w8a = 256u;
                     const uint32_t row_tiles_w8a = (rows_group + br_w8a - 1u) / br_w8a;
@@ -5227,7 +5235,8 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                     fargs.u64(kv_rows ? kv_rows->nb[1] : 0u);
                     const uint64_t grid = base_wgs_w8a * split_w8a;
                     if (grid == 0 || grid > 0xffffffffULL) return grid == 0;
-                    if (!launch_args(runtime, is128 ? "k_w8a_fa_wmma128_f16" : "k_w8a_fa_wmma256_f16",
+                    if (!launch_args(runtime, is128 ? "k_w8a_fa_wmma128_f16"
+                                                    : (use_w11_fa ? "k_w11_fa_wmma256_f16" : "k_w8a_fa_wmma256_f16"),
                                      static_cast<uint32_t>(grid), 1, 1, bx_w8a, 1, 1, fargs)) return false;
                     if (inline_gate) fa_gate->applied = true;
                     if (split_w8a > 1u) {
@@ -5265,12 +5274,19 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                                               !bias && op_f32(node, 1) == 0.0f && op_f32(node, 2) == 0.0f &&
                                               (!mask || mask->ne[2] == 1) &&
                                               w9b_k_span <= 0x70000000ULL && w9b_v_span <= 0x70000000ULL;
-                const bool use_dec_wmma = !no_fa_wmma && !use_wmma && !use_w9b_dec_wmma &&
+                const bool use_w11_f16_dec_wmma = !no_fa_wmma && !use_wmma && !use_w9b_dec_wmma &&
+                                                  kfd_w11_enabled() &&
+                                                  k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 &&
+                                                  (rows_group >= 4u) &&
+                                                  !bias && op_f32(node, 1) == 0.0f && op_f32(node, 2) == 0.0f &&
+                                                  (!mask || mask->ne[2] == 1) &&
+                                                  w9b_k_span <= 0x70000000ULL && w9b_v_span <= 0x70000000ULL;
+                const bool use_dec_wmma = !no_fa_wmma && !use_wmma && !use_w9b_dec_wmma && !use_w11_f16_dec_wmma &&
                                           (k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_Q8_0 || k->type == GGML_TYPE_Q4_0) &&
                                           (rows_group >= 4u) &&
                                           !bias && op_f32(node, 1) == 0.0f && op_f32(node, 2) == 0.0f &&
                                           (!mask || mask->ne[2] == 1);
-                const bool any_dec_wmma = use_w9b_dec_wmma || use_dec_wmma;
+                const bool any_dec_wmma = use_w9b_dec_wmma || use_w11_f16_dec_wmma || use_dec_wmma;
                 const bool use_dec_g4 = !use_wmma && !any_dec_wmma && n_q == 1u &&
                                         k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 &&
                                         (dk_fa > 128u || dv_fa > 128u) &&
@@ -5286,7 +5302,8 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                 uint32_t split = 1u;
                 uint32_t chunk_cols = n_cols;
                 const uint32_t min_chunk = use_wmma ? 128u : (n_cols <= 256u ? 64u : 32u);
-                const uint32_t target_wgs = use_wmma ? 320u : (use_w9b_dec_wmma ? 80u : (use_dec_wmma ? 120u : 160u));
+                const bool splitd_dec = use_w9b_dec_wmma || use_w11_f16_dec_wmma;
+                const uint32_t target_wgs = use_wmma ? 320u : (splitd_dec ? 80u : (use_dec_wmma ? 120u : 160u));
                 if (base_wgs > 0 && base_wgs < target_wgs && n_cols > min_chunk) {
                     uint64_t want = any_dec_wmma ? (target_wgs / base_wgs) : ((target_wgs + base_wgs - 1u) / base_wgs);
                     if (use_wmma && base_wgs >= 40u && n_cols <= 2048u) want = 1u;
@@ -5299,7 +5316,7 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                         if (use_wmma) {
                             const uint32_t bc = (dk_fa <= 128u && dv_fa <= 128u) ? 64u : 32u;
                             chunk_cols = (chunk_cols + bc - 1u) & ~(bc - 1u);
-                        } else if (use_w9b_dec_wmma && n_cols >= 256u) {
+                        } else if (splitd_dec && n_cols >= 256u) {
                             const uint32_t al = dec128 ? 64u : 32u;
                             chunk_cols = (chunk_cols + al - 1u) & ~(al - 1u);
                         } else if (use_dec_wmma && n_cols >= 256u) {
@@ -5341,6 +5358,10 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                     const bool use_kv_slc = kfd_nt_enabled() && g_nt_graph_large && g_kv_active_bytes > (24ULL << 20);
                     std::snprintf(faname, sizeof(faname), "k_w9b_fa_dec_wmma%u_%s%s",
                                   dec128 ? 128u : 256u, kvsfx, use_kv_slc ? "_slc" : "");
+                } else if (use_w11_f16_dec_wmma) {
+                    const bool use_kv_slc = kfd_nt_enabled() && g_nt_graph_large && g_kv_active_bytes > (24ULL << 20);
+                    std::snprintf(faname, sizeof(faname), "k_w11_fa_dec_wmma%u_f16%s",
+                                  dec128 ? 128u : 256u, use_kv_slc ? "_slc" : "");
                 } else if (use_dec_wmma) {
                     std::snprintf(faname, sizeof(faname), "k_fa_dec_wmma%u_%s",
                                   dec128 ? 128u : 256u, kvsfx);
@@ -5383,6 +5404,8 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                 if (split > 1u) {
                     if (!runtime.barrier()) return false;
                     if (rows_total == 0 || rows_total > 0xffffffffULL) return rows_total == 0;
+                    const bool use_w11_red = kfd_w11_enabled() && split >= 16u && split <= 256u;
+                    const bool use_w9b_red = !use_w11_red && kfd_w9b_qkv_dec_enabled() && split <= 128u;
                     if (fa_gate) {
                         ArgBuf rargs;
                         rargs.ptr(scratch);
@@ -5393,10 +5416,11 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                         rargs.u32(split); rargs.u32(fa_gate->umode);
                         rargs.u64(fa_gate->gate->nb[1]); rargs.u64(fa_gate->gate->nb[2]); rargs.u64(fa_gate->gate->nb[3]);
                         rargs.u64(fa_gate->out->nb[1]); rargs.u64(fa_gate->out->nb[2]); rargs.u64(fa_gate->out->nb[3]);
-                        const bool use_w9b_red = kfd_w9b_qkv_dec_enabled() && split <= 128u;
-                        if (!launch_args(runtime, use_w9b_red ? "k_w9b_fa_reduce_gate" : "k_fa_reduce_gate",
+                        const char* rname = use_w11_red ? "k_w11_fa_reduce_gate"
+                                          : (use_w9b_red ? "k_w9b_fa_reduce_gate" : "k_fa_reduce_gate");
+                        if (!launch_args(runtime, rname,
                                          static_cast<uint32_t>(rows_total),
-                                         use_w9b_red ? ((dv_fa + 63u) / 64u) : ((dv_fa + 31u) / 32u), 1,
+                                         (use_w11_red || use_w9b_red) ? ((dv_fa + 63u) / 64u) : ((dv_fa + 31u) / 32u), 1,
                                          use_w9b_red ? 128 : 256, 1, 1, rargs)) return false;
                         fa_gate->applied = true;
                     } else {
@@ -5407,10 +5431,11 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                         rargs.u32(dv_fa); rargs.u32(n_q); rargs.u32(n_h); rargs.u32(n_batch);
                         rargs.u32(split);
                         rargs.u64(node->nb[1]); rargs.u64(node->nb[2]); rargs.u64(node->nb[3]);
-                        const bool use_w9b_red = kfd_w9b_qkv_dec_enabled() && split <= 128u;
-                        if (!launch_args(runtime, use_w9b_red ? "k_w9b_fa_reduce" : "k_fa_reduce",
+                        const char* rname = use_w11_red ? "k_w11_fa_reduce"
+                                          : (use_w9b_red ? "k_w9b_fa_reduce" : "k_fa_reduce");
+                        if (!launch_args(runtime, rname,
                                          static_cast<uint32_t>(rows_total),
-                                         use_w9b_red ? ((dv_fa + 63u) / 64u) : ((dv_fa + 31u) / 32u), 1,
+                                         (use_w11_red || use_w9b_red) ? ((dv_fa + 63u) / 64u) : ((dv_fa + 31u) / 32u), 1,
                                          use_w9b_red ? 128 : 256, 1, 1, rargs)) return false;
                     }
                 }
@@ -8997,7 +9022,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                                n_out_ >= 32u && k_in_ >= 64u && (k_in_ & 63u) == 0u) {
                         const uint32_t P_t = n_sl_ * n_tok_;
                         const uint32_t avg_t = (P_t + n_exp_ - 1u) / n_exp_;
-                        if (avg_t >= 9u && avg_t <= 32u) {
+                        if (avg_t >= 9u && (avg_t <= 32u || kfd_w11_enabled())) {
                             fuse_kind = 10;
                             fuse_end_idx = i2;
                             fuse_out = third_node;
@@ -9540,7 +9565,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 const uint32_t P_t_ = ns_ * nt_;
                 const uint32_t avg_t_ = (P_t_ + ne_ - 1u) / ne_;
                 const uint32_t n_out_ = static_cast<uint32_t>(node->src[0]->ne[1]);
-                if (avg_t_ >= 9u && avg_t_ <= (kfd_w8a_moe_enabled() ? 32u : 28u)) {
+                if (avg_t_ >= 9u && (avg_t_ <= (kfd_w8a_moe_enabled() ? 32u : 28u) || kfd_w11_enabled())) {
                     const uintptr_t mul_base = reinterpret_cast<uintptr_t>(next_node->data);
                     const size_t slice_stride = next_node->nb[1];
                     const size_t tok_stride = next_node->nb[2];
@@ -11521,7 +11546,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 fa.u64(fuse_out->nb[1]);
                 const uint32_t mt_hc = (n_embd + 63u) / 64u;
                 const uint32_t nt_t  = (nt_hc + 31u) / 32u;
-                fused_ok = launch_args(runtime, "k_w8b_wmma_hc_pre_bf16",
+                fused_ok = launch_args(runtime, (kfd_w11_enabled() && nt_hc >= 64u) ? "k_w11_wmma_hc_pre_bf16" : "k_w8b_wmma_hc_pre_bf16",
                                        mt_hc * nt_t, 1, 1, 256, 1, 1, fa);
             } else {
             const KfdRegistry::HcPackEntry* hp = nullptr;
@@ -11866,7 +11891,9 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             const uint32_t n_slots = static_cast<uint32_t>(ids->ne[0]);
             const uint32_t n_tokens = static_cast<uint32_t>(ids->ne[1]);
             const uint32_t P_tot = n_slots * n_tokens;
-            const uint32_t tile_bn = 32u;
+            const uint32_t avg_t_10 = (P_tot + n_experts - 1u) / n_experts;
+            const uint32_t tile_bn = (kfd_w11_enabled() && avg_t_10 > 80u) ? 128u
+                                   : ((kfd_w11_enabled() && avg_t_10 > 32u) ? 64u : 32u);
             const uint32_t k_pad = (k + 63u) & ~63u;
             const uint32_t k_stride = k_pad + 64u;
             const uint64_t d_nb1 = static_cast<uint64_t>(k_stride) * 2u;
@@ -11876,7 +11903,8 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             const uint64_t desc_sz  = (static_cast<uint64_t>(T_max) * 12u + 255ULL) & ~255ULL;
             const uint64_t bpad_sz  = static_cast<uint64_t>(P_tot) * d_nb1;
             const uint64_t total_moe_sz = meta_sz + pairs_sz + desc_sz + bpad_sz;
-            if (total_moe_sz <= (256ULL << 20)) {
+            const uint64_t f10_sz_cap = kfd_w11_enabled() ? (1024ULL << 20) : (256ULL << 20);
+            if (total_moe_sz <= f10_sz_cap) {
                 const bool moe_bf16 = (sw_ag->type == GGML_TYPE_BF16);
                 auto& mc = ctx->registry->moe_cache;
                 const uint32_t b_ne1_u = static_cast<uint32_t>(b->ne[1]);
@@ -11953,9 +11981,13 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                         wargs.u64(sw_au->nb[1]); wargs.u64(sw_au->nb[2]);
                         wargs.u64(d_nb1);
                         wargs.u64(fuse_out->nb[0]); wargs.u64(fuse_out->nb[1]); wargs.u64(fuse_out->nb[2]);
-                        char swname[48];
-                        std::snprintf(swname, sizeof(swname), "k_w8a_wmma_moe_swiglu_32_%s", type_suffix(sw_ag->type));
-                        fused_ok = launch_args(runtime, swname, m_tiles * T_max, 1, 1, 128, 1, 1, wargs);
+                        char swname[56];
+                        if (tile_bn == 32u) {
+                            std::snprintf(swname, sizeof(swname), "k_w8a_wmma_moe_swiglu_32_%s", type_suffix(sw_ag->type));
+                        } else {
+                            std::snprintf(swname, sizeof(swname), "k_w11_wmma_moe_swiglu_%u_%s", tile_bn, type_suffix(sw_ag->type));
+                        }
+                        fused_ok = launch_args(runtime, swname, m_tiles * T_max, 1, 1, (tile_bn == 32u) ? 128 : 256, 1, 1, wargs);
                         if (fused_ok) ctx->registry->moe_buf_in_use = true;
                     }
                 }
@@ -12017,7 +12049,10 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             const uint32_t n_tokens  = static_cast<uint32_t>(ids->ne[1]);
             const uint32_t P_tot = n_slots * n_tokens;
             const bool f29_w10b_q51 = kfd_w10b_moe_enabled() && (as->type == GGML_TYPE_Q5_1);
-            const uint32_t tile_bn = f29_w10b_q51 ? 64u : 32u;
+            const uint32_t avg_t_29 = (P_tot + n_experts - 1u) / n_experts;
+            const uint32_t tile_bn = f29_w10b_q51 ? 64u
+                                   : ((kfd_w11_enabled() && avg_t_29 > 80u) ? 128u
+                                   : ((kfd_w11_enabled() && avg_t_29 > 32u) ? 64u : 32u));
             const uint32_t k_pad = (k + 63u) & ~63u;
             const uint32_t k_stride = k_pad + 64u;
             const uint64_t d_nb1 = static_cast<uint64_t>(k_stride) * 2u;
@@ -12039,7 +12074,8 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             const uint64_t bpad_sz  = (static_cast<uint64_t>(P_tot) * d_nb1 + 255ULL) & ~255ULL;
             const uint64_t probs_sz = probs_alias ? ((static_cast<uint64_t>(P_tot) * 4u + 255ULL) & ~255ULL) : 0ULL;
             const uint64_t total_moe_sz = meta_sz + pairs_sz + desc_sz + bpad_sz + probs_sz;
-            if (!weight_alias && total_moe_sz <= (256ULL << 20)) {
+            const uint64_t f29_sz_cap = kfd_w11_enabled() ? (1024ULL << 20) : (256ULL << 20);
+            if (!weight_alias && total_moe_sz <= f29_sz_cap) {
                 const bool moe_bf16 = (as->type == GGML_TYPE_BF16);
                 auto& mc = ctx->registry->moe_cache;
                 const uint32_t b_ne1_u = static_cast<uint32_t>(b->ne[1]);
@@ -12123,7 +12159,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                         if (ok_p) ctx->registry->clear_in_use();
                     }
                     if (ok_p) {
-                        const uint32_t m_tiles = (n + 63u) / 64u;
+                        const uint32_t m_tiles = (!f29_w10b_q51 && tile_bn >= 64u) ? ((n + 127u) / 128u) : ((n + 63u) / 64u);
                         if (f29_w10b_q51) {
                             const ggml_tensor* sa29 = node->src[3];
                             uint32_t sa_m29 = 0u;
@@ -12153,8 +12189,12 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                             wargs.u64(probs->nb[1]); wargs.u64(probs->nb[2]);
                             wargs.u64(fuse_out->nb[0]); wargs.u64(fuse_out->nb[1]);
                             char f29_name[56];
-                            std::snprintf(f29_name, sizeof(f29_name), kfd_w8a_moe_enabled() ? "k_w8a_wmma_moe_32_down_wsum_%s" : "k_wmma_moe_32_down_wsum_%s", type_suffix(as->type));
-                            fused_ok = launch_args(runtime, f29_name, m_tiles * T_max, 1, 1, 128, 1, 1, wargs);
+                            if (tile_bn == 32u) {
+                                std::snprintf(f29_name, sizeof(f29_name), kfd_w8a_moe_enabled() ? "k_w8a_wmma_moe_32_down_wsum_%s" : "k_wmma_moe_32_down_wsum_%s", type_suffix(as->type));
+                            } else {
+                                std::snprintf(f29_name, sizeof(f29_name), "k_w11_wmma_moe_%u_down_wsum_%s", tile_bn, type_suffix(as->type));
+                            }
+                            fused_ok = launch_args(runtime, f29_name, m_tiles * T_max, 1, 1, (tile_bn == 32u) ? 128 : 256, 1, 1, wargs);
                         }
                         if (fused_ok) ctx->registry->moe_buf_in_use = true;
                     }
