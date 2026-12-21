@@ -1359,6 +1359,7 @@ bool KfdRuntime::mark_host_written() {
             return false;
         }
         if (__builtin_expect(impl_->put != impl_->fence_put, 0)) {
+            if (impl_->capturing) impl_->capture_overflow = true;
             if (!impl_->wait(impl_->submit())) {
                 last_error_ = impl_->error;
                 return false;
@@ -1373,6 +1374,7 @@ bool KfdRuntime::mark_host_written() {
         return false;
     }
     if (impl_->put != impl_->fence_put) {
+        if (impl_->capturing) impl_->capture_overflow = true;
         if (!impl_->wait(impl_->submit())) {
             last_error_ = impl_->error;
             return false;
