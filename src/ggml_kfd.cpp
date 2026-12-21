@@ -8333,7 +8333,6 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             }
         }
     }
-    const bool do_capture = allow_replay && !is_prefill_graph && cgraph->n_nodes >= 4 && runtime.begin_capture();
 
     // Build exact consumer counts for safe universal 2-op fusion (RMS_NORM+MUL, SILU+MUL, MUL_MAT(m=1)+ADD)
     static const bool no_fuse = std::getenv("GGML_KFD_NO_FUSE") != nullptr;
@@ -8598,6 +8597,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             ctx->registry->ensure_mega_moe_hbuf(65536u);
         }
     }
+    const bool do_capture = allow_replay && !is_prefill_graph && cgraph->n_nodes >= 4 && runtime.begin_capture();
 
     auto get_use_cnt = [&](const ggml_tensor* prod) -> uint32_t {
         if (!prod || use_mask == 0u) return 0u;
@@ -8671,6 +8671,8 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             other->type != GGML_TYPE_F32 || add_node->type != GGML_TYPE_F32) return false;
         if (!ggml_are_same_shape(mm, other) || !ggml_are_same_shape(mm, add_node)) return false;
         if (!ggml_is_contiguous(other) || !ggml_is_contiguous(add_node)) return false;
+        if (ranges_overlap(tensor_range(add_node), tensor_range(b)) ||
+            ranges_overlap(tensor_range(add_node), tensor_range(a))) return false;
         if (b->nb[0] != sizeof(float) || b->nb[1] == 0) return false;
         const uintptr_t b_addr = reinterpret_cast<uintptr_t>(b->data);
         const uintptr_t a_addr = reinterpret_cast<uintptr_t>(a->data);
@@ -8760,6 +8762,8 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             other->type != GGML_TYPE_F32 || add_node->type != GGML_TYPE_F32) return false;
         if (!ggml_are_same_shape(mm, other) || !ggml_are_same_shape(mm, add_node)) return false;
         if (!ggml_is_contiguous(other) || !ggml_is_contiguous(add_node)) return false;
+        if (ranges_overlap(tensor_range(add_node), tensor_range(b)) ||
+            ranges_overlap(tensor_range(add_node), tensor_range(a))) return false;
         if (b->nb[0] != sizeof(float) || b->nb[1] == 0) return false;
         const uintptr_t b_addr = reinterpret_cast<uintptr_t>(b->data);
         const uintptr_t a_addr = reinterpret_cast<uintptr_t>(a->data);
@@ -9346,7 +9350,9 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                     const uint32_t n_out_ = static_cast<uint32_t>(g_mm->src[0]->ne[1]);
                     const uint32_t k_in_  = static_cast<uint32_t>(g_mm->src[0]->ne[0]);
                     const uint64_t tw = static_cast<uint64_t>(n_out_) * n_sl_ * n_tok_;
-                    if (n_tok_ <= (kfd_w9a_moe_enabled() ? 8u : 4u) && node->src[1]->type == GGML_TYPE_F32 &&
+                    if (n_tok_ <= (kfd_w9a_moe_enabled() ? 8u : 4u) &&
+                        g_mm->src[0]->type != GGML_TYPE_Q4_0 &&
+                        node->src[1]->type == GGML_TYPE_F32 &&
                         (reinterpret_cast<uintptr_t>(node->src[1]->data) & 15u) == 0 &&
                         ((node->src[1]->nb[1] | node->src[1]->nb[2]) & 15u) == 0 &&
                         tw > 0 && tw <= 0xffffffffULL) {
