@@ -469,6 +469,12 @@ struct KfdRuntime::Impl {
         if (it == allocations.end()) {
             return;
         }
+        // Synchronize pending GPU work before unmapping/freeing any GPU VA
+        // (skip only during teardown when queue is already destroyed).
+        if (queue_id >= 0 && put != fence_put) {
+            if (capturing) capture_overflow = true;
+            wait(submit());
+        }
 
         uint32_t gpu_ids = gpu_id;
         MapMemoryArgs unmap{};
@@ -655,6 +661,9 @@ struct KfdRuntime::Impl {
         if (put == fence_put) {
             return fence;
         }
+        if (capturing) {
+            capture_overflow = true;
+        }
 
         ++fence;
         const uint64_t current = fence;
@@ -739,13 +748,17 @@ struct KfdRuntime::Impl {
         if (!base) {
             return false;
         }
+        auto fail_hsaco = [&](const std::string& msg) -> bool {
+            free_raw(base);
+            return fail(msg);
+        };
         uint8_t* code = reinterpret_cast<uint8_t*>(base);
         std::memset(code, 0, span);
 
         for (const auto& ph : phdrs) {
             if (ph.p_type == PT_LOAD && ph.p_filesz) {
                 if (ph.p_offset + ph.p_filesz > data.size()) {
-                    return fail("invalid HSACO segment");
+                    return fail_hsaco("invalid HSACO segment");
                 }
                 std::memcpy(code + ph.p_vaddr, data.data() + ph.p_offset, ph.p_filesz);
             }
@@ -755,7 +768,7 @@ struct KfdRuntime::Impl {
         for (const auto& section : shdrs) {
             if (section.sh_type == SHT_RELA) {
                 if (section.sh_entsize == 0 || section.sh_offset + section.sh_size > data.size()) {
-                    return fail("invalid HSACO relocation section");
+                    return fail_hsaco("invalid HSACO relocation section");
                 }
                 for (size_t offset = section.sh_offset;
                      offset < section.sh_offset + section.sh_size;
@@ -763,7 +776,7 @@ struct KfdRuntime::Impl {
                     Elf64_Rela rela{};
                     std::memcpy(&rela, data.data() + offset, sizeof(rela));
                     if (ELF64_R_TYPE(rela.r_info) != 13) { // R_AMDGPU_RELATIVE64
-                        return fail("unsupported HSACO relocation");
+                        return fail_hsaco("unsupported HSACO relocation");
                     }
                     store_value(code + rela.r_offset,
                                 static_cast<uint64_t>(base + rela.r_addend));
@@ -773,12 +786,17 @@ struct KfdRuntime::Impl {
                 symbol_section = &section;
             }
         }
-        if (!symbol_section) {
-            return fail("HSACO has no symbol table");
+        if (!symbol_section || symbol_section->sh_entsize < sizeof(Elf64_Sym) ||
+            symbol_section->sh_offset + symbol_section->sh_size > data.size() ||
+            symbol_section->sh_link >= shdrs.size()) {
+            return fail_hsaco("HSACO has invalid or missing symbol table");
         }
 
         const size_t symbol_count = symbol_section->sh_size / symbol_section->sh_entsize;
         const Elf64_Shdr& strings = shdrs[symbol_section->sh_link];
+        if (strings.sh_offset + strings.sh_size > data.size()) {
+            return fail_hsaco("HSACO has invalid string table");
+        }
         const uint8_t* strtab = data.data() + strings.sh_offset;
         const size_t strtab_size = strings.sh_size;
 
@@ -1270,6 +1288,10 @@ bool KfdRuntime::barrier() {
 
 bool KfdRuntime::barrier_flush_only() {
     if (__builtin_expect(g_tl_batch_rt == this, 1)) {
+        if (__builtin_expect(!impl_, 0)) {
+            last_error_ = "KFD runtime is not initialized";
+            return false;
+        }
         const bool result = impl_->barrier_flush_only();
         if (__builtin_expect(!result, 0)) {
             last_error_ = impl_->error;
@@ -1396,6 +1418,7 @@ bool KfdRuntime::begin_capture() {
     impl_->capture_overflow = false;
     impl_->capture_words.clear();
     impl_->capture_words.reserve(16384);
+    impl_->karg_gen = 0;
     return true;
 }
 
@@ -1409,6 +1432,7 @@ bool KfdRuntime::end_capture(std::vector<uint32_t>& out_pm4,
     if (impl_->capture_overflow || impl_->capture_words.empty() ||
         impl_->capture_words.size() > max_ring_words || impl_->koff > impl_->karg_size) {
         impl_->capture_words.clear();
+        impl_->karg_gen = 0;
         return false;
     }
     out_pm4 = std::move(impl_->capture_words);
@@ -1463,6 +1487,9 @@ bool KfdRuntime::replay(const std::vector<uint32_t>& pm4_words,
     // Single-shot packet-boundary-safe WC memcpy of entire cached PM4 stream (fits in 1 MiB ring).
     impl_->emit_raw(pm4_words.data(), pm4_words.size());
     if (!impl_->error.empty()) {
+        impl_->koff = 0;
+        impl_->stream_is_open = false;
+        impl_->karg_gen = 0;
         last_error_ = impl_->error;
         return false;
     }

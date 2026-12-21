@@ -176,6 +176,26 @@ static inline u32 pack_fp4_pair_(f16x2 dv, u32 n0, u32 n1) {
     return u.w;
 }
 
+static inline float fp4_val_f32_(u32 nib) {
+    static const float kfp4[16] = {
+        0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 6.0f, 8.0f, 12.0f,
+        0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f
+    };
+    return kfp4[nib & 15u];
+}
+
+static inline u32 pack_fp4_pair_e_(u32 e, f16x2 dv, u32 n0, u32 n1) {
+    if (__builtin_expect(e >= 113u && e <= 140u, 1)) return pack_fp4_pair_(dv, n0, n1);
+    union { u32 u; float f; } su;
+    su.u = (e < 2u) ? (0x00200000u << e) : ((e - 1u) << 23);
+    float s = su.f;
+    float v0 = fp4_val_f32_(n0) * s;
+    float v1 = fp4_val_f32_(n1) * s;
+    if (v0 > 65504.0f) v0 = 65504.0f; else if (v0 < -65504.0f) v0 = -65504.0f;
+    if (v1 > 65504.0f) v1 = 65504.0f; else if (v1 < -65504.0f) v1 = -65504.0f;
+    return pack_f16x2_(v0, v1);
+}
+
 static inline u32 pack_iq4nl_pair_(f16x2 dv, u32 n0, u32 n1) {
     u32 sel = (n0 & 7u) | ((n1 & 7u) << 8);
     u32 lo = __builtin_amdgcn_perm(@@IQ4NL_HI@@u, @@IQ4NL_LO@@u, sel);
@@ -4035,14 +4055,18 @@ def emit_softmax_kernel():
         float mx = warp_max_(lmax, lane);
         float sink = sinks ? sinks[i2] : neg_inf_f();
         if (sinks && sink > mx) mx = sink;
+        if (mx == neg_inf_f()) {
+            for (u32 idx = lane; idx < ne0; idx += 32u) dp[idx] = 0.0f;
+            return;
+        }
         float lsum = 0.0f;
         for (u32 j = 0u; j < cnt; ++j) {
-            float e = fast_expf_(vals[j] - mx);
+            float e = (vals[j] == neg_inf_f()) ? 0.0f : fast_expf_(vals[j] - mx);
             vals[j] = e;
             lsum += e;
         }
         float sum = warp_sum_(lsum, lane);
-        if (sinks) sum += fast_expf_(sink - mx);
+        if (sinks && sink != neg_inf_f()) sum += fast_expf_(sink - mx);
         float inv = sum == 0.0f ? 0.0f : 1.0f / sum;
         u32 j = 0u;
         for (u32 idx = lane; idx < ne0; idx += 32u) dp[idx] = vals[j++] * inv;
@@ -4061,6 +4085,10 @@ def emit_softmax_kernel():
     float mx = warp_max_(lmax, lane);
     float sink = sinks ? sinks[i2] : neg_inf_f();
     if (sinks && sink > mx) mx = sink;
+    if (mx == neg_inf_f()) {
+        for (u32 idx = lane; idx < ne0; idx += 32u) dp[idx] = 0.0f;
+        return;
+    }
     float lsum = 0.0f;
     for (u32 idx = lane; idx < ne0; idx += 32u) {
         float v = ap[idx] * scale;
@@ -4069,12 +4097,12 @@ def emit_softmax_kernel():
                                          : *(const float *) (mp + (u64) idx * 4u);
             v += slope * mv;
         }
-        float e = fast_expf_(v - mx);
+        float e = (v == neg_inf_f()) ? 0.0f : fast_expf_(v - mx);
         dp[idx] = e;
         lsum += e;
     }
     float sum = warp_sum_(lsum, lane);
-    if (sinks) sum += fast_expf_(sink - mx);
+    if (sinks && sink != neg_inf_f()) sum += fast_expf_(sink - mx);
     float inv = sum == 0.0f ? 0.0f : 1.0f / sum;
     for (u32 idx = lane; idx < ne0; idx += 32u) dp[idx] *= inv;
 """
@@ -4122,6 +4150,10 @@ def emit_softmax_kernel():
                               fmaxf_(fmaxf_(lds_m[4], lds_m[5]), fmaxf_(lds_m[6], lds_m[7])));
             float sink = sinks ? sinks[i2] : neg_inf_f();
             if (sinks && sink > mx) mx = sink;
+            if (mx == neg_inf_f()) {
+                for (u32 idx = tid; idx < n4; idx += 256u) dp4[idx] = (f32x4){0,0,0,0};
+                return;
+            }
             float lsum = 0.0f;
             for (u32 j = 0u; j < cnt; ++j) {
                 f32x4 v = buf[j];
@@ -4135,7 +4167,7 @@ def emit_softmax_kernel():
             BARRIER();
             float sum = lds_s[0] + lds_s[1] + lds_s[2] + lds_s[3]
                       + lds_s[4] + lds_s[5] + lds_s[6] + lds_s[7];
-            if (sinks) sum += fast_expf_(sink - mx);
+            if (sinks && sink != neg_inf_f()) sum += fast_expf_(sink - mx);
             float inv = sum == 0.0f ? 0.0f : fast_rcpf_(sum);
             u32 j = 0u;
             for (u32 idx = tid; idx < n4; idx += 256u) dp4[idx] = buf[j++] * inv;
@@ -4155,6 +4187,10 @@ def emit_softmax_kernel():
                           fmaxf_(fmaxf_(lds_m[4], lds_m[5]), fmaxf_(lds_m[6], lds_m[7])));
         float sink = sinks ? sinks[i2] : neg_inf_f();
         if (sinks && sink > mx) mx = sink;
+        if (mx == neg_inf_f()) {
+            for (u32 idx = tid; idx < n4; idx += 256u) dp4[idx] = (f32x4){0,0,0,0};
+            return;
+        }
         float lsum = 0.0f;
         for (u32 idx = tid; idx < n4; idx += 256u) {
             f32x4 v = ap4[idx] * scale;
@@ -4168,7 +4204,7 @@ def emit_softmax_kernel():
         BARRIER();
         float sum = lds_s[0] + lds_s[1] + lds_s[2] + lds_s[3]
                   + lds_s[4] + lds_s[5] + lds_s[6] + lds_s[7];
-        if (sinks) sum += fast_expf_(sink - mx);
+        if (sinks && sink != neg_inf_f()) sum += fast_expf_(sink - mx);
         float inv = sum == 0.0f ? 0.0f : fast_rcpf_(sum);
         for (u32 idx = tid; idx < n4; idx += 256u) dp4[idx] *= inv;
         return;
@@ -4194,9 +4230,13 @@ def emit_softmax_kernel():
         for (u32 w = 1u; w < 8u; ++w) if (lds_m[w] > mx) mx = lds_m[w];
         float sink = sinks ? sinks[i2] : neg_inf_f();
         if (sinks && sink > mx) mx = sink;
+        if (mx == neg_inf_f()) {
+            for (u32 idx = tid; idx < ne0; idx += 256u) dp[idx] = 0.0f;
+            return;
+        }
         float lsum = 0.0f;
         for (u32 j = 0u; j < cnt; ++j) {
-            float e = fast_expf_(vals[j] - mx);
+            float e = (vals[j] == neg_inf_f()) ? 0.0f : fast_expf_(vals[j] - mx);
             vals[j] = e;
             lsum += e;
         }
@@ -4205,7 +4245,7 @@ def emit_softmax_kernel():
         BARRIER();
         float sum = lds_s[0] + lds_s[1] + lds_s[2] + lds_s[3]
                   + lds_s[4] + lds_s[5] + lds_s[6] + lds_s[7];
-        if (sinks) sum += fast_expf_(sink - mx);
+        if (sinks && sink != neg_inf_f()) sum += fast_expf_(sink - mx);
         float inv = sum == 0.0f ? 0.0f : fast_rcpf_(sum);
         u32 j = 0u;
         for (u32 idx = tid; idx < ne0; idx += 256u) dp[idx] = vals[j++] * inv;
@@ -4228,6 +4268,10 @@ def emit_softmax_kernel():
     for (u32 w = 1u; w < 8u; ++w) if (lds_m[w] > mx) mx = lds_m[w];
     float sink = sinks ? sinks[i2] : neg_inf_f();
     if (sinks && sink > mx) mx = sink;
+    if (mx == neg_inf_f()) {
+        for (u32 idx = tid; idx < ne0; idx += 256u) dp[idx] = 0.0f;
+        return;
+    }
     float lsum = 0.0f;
     for (u32 idx = tid; idx < ne0; idx += 256u) {
         float v = ap[idx] * scale;
@@ -4236,7 +4280,7 @@ def emit_softmax_kernel():
                                          : *(const float *) (mp + (u64) idx * 4u);
             v += slope * mv;
         }
-        float e = fast_expf_(v - mx);
+        float e = (v == neg_inf_f()) ? 0.0f : fast_expf_(v - mx);
         dp[idx] = e;
         lsum += e;
     }
@@ -4245,7 +4289,7 @@ def emit_softmax_kernel():
     BARRIER();
     float sum = lds_s[0] + lds_s[1] + lds_s[2] + lds_s[3]
               + lds_s[4] + lds_s[5] + lds_s[6] + lds_s[7];
-    if (sinks) sum += fast_expf_(sink - mx);
+    if (sinks && sink != neg_inf_f()) sum += fast_expf_(sink - mx);
     float inv = sum == 0.0f ? 0.0f : fast_rcpf_(sum);
     for (u32 idx = tid; idx < ne0; idx += 256u) dp[idx] *= inv;
 """
@@ -4464,6 +4508,7 @@ def emit_set_rows_kernel():
     i64 target;
     if (idx_is_i64) target = *(const i64 *) (c + idx_off);
     else target = (i64) *(const i32 *) (c + idx_off);
+    if (target < 0) return;
     const u8 * srow = src + (u64) i01 * s_nb1 + (u64) i02 * s_nb2 + (u64) i03 * s_nb3;
     u8 * drow = dst + (u64) target * d_nb1 + (u64) i02 * d_nb2 + (u64) i03 * d_nb3;
     u32 se = type_elem_size_(stype);
@@ -4486,6 +4531,7 @@ def emit_set_rows_kernel():
     u32 i12 = i03 % c_ne2;
     u64 idx_off = (u64) i01 * c_nb0 + (u64) i11 * c_nb1 + (u64) i12 * c_nb2;
     i64 target = idx_is_i64 ? *(const i64 *)(c + idx_off) : (i64)(*(const i32 *)(c + idx_off));
+    if (target < 0) return;
     const float * sp = (const float *)(src + (u64) i01 * s_nb1 + (u64) i02 * s_nb2 + (u64) i03 * s_nb3);
     u16 * dp = (u16 *)(dst + (u64) target * d_nb1 + (u64) i02 * d_nb2 + (u64) i03 * d_nb3);
     if ((nc & 3u) == 0u && ((((u64)sp) & 15u) == 0u) && ((((u64)dp) & 7u) == 0u)) {
@@ -4514,6 +4560,7 @@ def emit_set_rows_kernel():
     u32 i12 = i03 % c_ne2;
     u64 idx_off = (u64) i01 * c_nb0 + (u64) i11 * c_nb1 + (u64) i12 * c_nb2;
     i64 target = idx_is_i64 ? *(const i64 *)(c + idx_off) : (i64)(*(const i32 *)(c + idx_off));
+    if (target < 0) return;
     const float * sp = (const float *)(src + (u64) i01 * s_nb1 + (u64) i02 * s_nb2 + (u64) i03 * s_nb3);
     float * dp = (float *)(dst + (u64) target * d_nb1 + (u64) i02 * d_nb2 + (u64) i03 * d_nb3);
     if ((nc & 3u) == 0u && ((((u64)sp) | ((u64)dp)) & 15u) == 0u) {
@@ -4537,6 +4584,7 @@ def emit_set_rows_kernel():
     u32 i12 = i03 % c_ne2;
     u64 idx_off = (u64) i01 * c_nb0 + (u64) i11 * c_nb1 + (u64) i12 * c_nb2;
     i64 target = idx_is_i64 ? *(const i64 *)(c + idx_off) : (i64)(*(const i32 *)(c + idx_off));
+    if (target < 0) return;
     const float * sp = (const float *)(src + (u64) i01 * s_nb1 + (u64) i02 * s_nb2 + (u64) i03 * s_nb3);
     u16 * dp = (u16 *)(dst + (u64) target * d_nb1 + (u64) i02 * d_nb2 + (u64) i03 * d_nb3);
     if ((nc & 3u) == 0u && ((((u64)sp) & 15u) == 0u) && ((((u64)dp) & 7u) == 0u)) {
@@ -6147,20 +6195,21 @@ def emit_fast_mm_kernels():
     const u32 r2   = wid >> 1;
     const u32 half = wid & 1u;
     const u32 row  = WG_X() * 2u + r2;
-    if (row >= n) return;
-    const u32x4 * av = (const u32x4 *)(a + (u64)row * a_nb1);
-    const f32x4 * bv = (const f32x4 *) b;
-    const u32 idx = half * 32u + lane;
-    u32x4 w0 = av[idx];
-    f32x4 ba = bv[idx*2u], bb = bv[idx*2u+1u];
-    float acc = bf16_to_f32((u16)w0[0])*ba[0] + bf16_to_f32((u16)(w0[0]>>16))*ba[1]
-              + bf16_to_f32((u16)w0[1])*ba[2] + bf16_to_f32((u16)(w0[1]>>16))*ba[3]
-              + bf16_to_f32((u16)w0[2])*bb[0] + bf16_to_f32((u16)(w0[2]>>16))*bb[1]
-              + bf16_to_f32((u16)w0[3])*bb[2] + bf16_to_f32((u16)(w0[3]>>16))*bb[3];
-    float ws = warp_sum_(acc, lane);
-    if (lane == 0u) lds_r[wid] = ws;
+    if (row < n) {
+        const u32x4 * av = (const u32x4 *)(a + (u64)row * a_nb1);
+        const f32x4 * bv = (const f32x4 *) b;
+        const u32 idx = half * 32u + lane;
+        u32x4 w0 = av[idx];
+        f32x4 ba = bv[idx*2u], bb = bv[idx*2u+1u];
+        float acc = bf16_to_f32((u16)w0[0])*ba[0] + bf16_to_f32((u16)(w0[0]>>16))*ba[1]
+                  + bf16_to_f32((u16)w0[1])*ba[2] + bf16_to_f32((u16)(w0[1]>>16))*ba[3]
+                  + bf16_to_f32((u16)w0[2])*bb[0] + bf16_to_f32((u16)(w0[2]>>16))*bb[1]
+                  + bf16_to_f32((u16)w0[3])*bb[2] + bf16_to_f32((u16)(w0[3]>>16))*bb[3];
+        float ws = warp_sum_(acc, lane);
+        if (lane == 0u) lds_r[wid] = ws;
+    }
     BARRIER();
-    if (half == 0u && lane == 0u) {
+    if (row < n && half == 0u && lane == 0u) {
         float sum = lds_r[r2*2u] + lds_r[r2*2u+1u];
         *(float *)(c + (u64)row * c_nb0) = add_p ? (sum + add_p[row]) : sum;
     }
@@ -6754,18 +6803,19 @@ def emit_fast_mm_kernels():
     const u32 half = wid & 1u;
     const u32 row  = WG_X() * 2u + r2;
     const u32 pal_v = (lane < 16u) ? ((const u32 *) zbuf)[lane] : 0u;
-    if (row >= n) return;
-    const u8 * tile = zbuf + 256u + (u64) row * row_stride + (u64) half * 384u;
     const float * bf = (const float *) b;
-    const f32x4 * bv = (const f32x4 *) bf;
-    u32x2 sm0 = *(const u32x2 *)(tile + lane * 8u);
-    u32   ex0 = *(const u32   *)(tile + 256u + lane * 4u);
-    u32 idx = half * 32u + lane;
-    float acc = zip_bf16_dot8_(sm0, ex0, pal_v, bv[idx * 2u], bv[idx * 2u + 1u]);
-    float ws = warp_sum_(acc, lane);
-    if (lane == 0u) lds_r[wid] = ws;
+    if (row < n) {
+        const u8 * tile = zbuf + 256u + (u64) row * row_stride + (u64) half * 384u;
+        const f32x4 * bv = (const f32x4 *) bf;
+        u32x2 sm0 = *(const u32x2 *)(tile + lane * 8u);
+        u32   ex0 = *(const u32   *)(tile + 256u + lane * 4u);
+        u32 idx = half * 32u + lane;
+        float acc = zip_bf16_dot8_(sm0, ex0, pal_v, bv[idx * 2u], bv[idx * 2u + 1u]);
+        float ws = warp_sum_(acc, lane);
+        if (lane == 0u) lds_r[wid] = ws;
+    }
     BARRIER();
-    if (half == 0u && lane == 0u) {
+    if (row < n && half == 0u && lane == 0u) {
         float sum = lds_r[r2 * 2u] + lds_r[r2 * 2u + 1u]
                   + zip_bf16_esc_fixup_(zbuf, esc_off_byte, esc_dat_byte, row, bf);
         *(float *)(c + (u64) row * c_nb0) = add_p ? (sum + add_p[row]) : sum;
@@ -6994,27 +7044,28 @@ def emit_fast_mm_kernels():
     const u32 half = wid & 1u;
     const u32 row  = uni_u32_(WG_X() * 2u + r2);
     const u32 pal_v = (lane < 8u) ? ((const u32 *) zbuf)[lane] : 0u;
-    if (row >= n) return;
-    const u32 w_lo = ((lane * 3u) >> 2) * 4u;
-    const u32 w_hi = (w_lo < 92u) ? (w_lo + 4u) : 92u;
-    const u32 b_sh = ((lane * 3u) & 3u) * 8u;
-    const u32 ex_off = (lane < 24u) ? (256u + lane * 4u) : 256u;
-    const u8 * tile = zbuf + 256u + (u64) row * row_stride + (u64) half * 352u;
-    const u32 row_ebase = ((const u32 *)(zbuf + esc_off_byte))[row];
-    const u16 * rel_off = (const u16 *)(zbuf + esc_off_byte + (u64) n * 4u) + (u64) row * 3u;
-    const u8  * esc_row = zbuf + esc_dat_byte + (u64) row_ebase;
-    u32   e0  = (u32) rel_off[half];
-    u32   ne0 = (u32) rel_off[half + 1u] - e0;
-    u32x2 sm0 = *(const u32x2 *)(tile + lane * 8u);
-    u32   ex0 = *(const u32   *)(tile + ex_off);
-    u32   eb0 = (u32) esc_row[(lane < ne0) ? (e0 + lane) : e0];
-    const f32x4 * bv = (const f32x4 *) b;
-    u32 idx = half * 32u + lane;
-    float acc = zip_bf16_3_dot8_(sm0, ex0, pal_v, w_lo, w_hi, b_sh, ne0, eb0, esc_row + e0, bv[idx * 2u], bv[idx * 2u + 1u]);
-    float ws = warp_sum_(acc, lane);
-    if (lane == 0u) lds_r[wid] = ws;
+    if (row < n) {
+        const u32 w_lo = ((lane * 3u) >> 2) * 4u;
+        const u32 w_hi = (w_lo < 92u) ? (w_lo + 4u) : 92u;
+        const u32 b_sh = ((lane * 3u) & 3u) * 8u;
+        const u32 ex_off = (lane < 24u) ? (256u + lane * 4u) : 256u;
+        const u8 * tile = zbuf + 256u + (u64) row * row_stride + (u64) half * 352u;
+        const u32 row_ebase = ((const u32 *)(zbuf + esc_off_byte))[row];
+        const u16 * rel_off = (const u16 *)(zbuf + esc_off_byte + (u64) n * 4u) + (u64) row * 3u;
+        const u8  * esc_row = zbuf + esc_dat_byte + (u64) row_ebase;
+        u32   e0  = (u32) rel_off[half];
+        u32   ne0 = (u32) rel_off[half + 1u] - e0;
+        u32x2 sm0 = *(const u32x2 *)(tile + lane * 8u);
+        u32   ex0 = *(const u32   *)(tile + ex_off);
+        u32   eb0 = (u32) esc_row[(lane < ne0) ? (e0 + lane) : e0];
+        const f32x4 * bv = (const f32x4 *) b;
+        u32 idx = half * 32u + lane;
+        float acc = zip_bf16_3_dot8_(sm0, ex0, pal_v, w_lo, w_hi, b_sh, ne0, eb0, esc_row + e0, bv[idx * 2u], bv[idx * 2u + 1u]);
+        float ws = warp_sum_(acc, lane);
+        if (lane == 0u) lds_r[wid] = ws;
+    }
     BARRIER();
-    if (half == 0u && lane == 0u) {
+    if (row < n && half == 0u && lane == 0u) {
         float sum = lds_r[r2 * 2u] + lds_r[r2 * 2u + 1u];
         *(float *)(c + (u64) row * c_nb0) = add_p ? (sum + add_p[row]) : sum;
     }
@@ -7732,14 +7783,15 @@ def emit_wmma_gemm_kernels():
     _emit_pack_a_f16("mxfp4", """
         const u8 * bp = row_p + (u64)(k0 >> 5) * 17u;
         const u32 g4 = (k0 >> 3) & 3u;
-        f16 dh = (f16) e8m0_half(bp[0]);
+        const u32 e8 = bp[0];
+        f16 dh = (f16) e8m0_half((u8)e8);
         f16x2 dv = {dh, dh};
         const u8 * qp = bp + 1u + (g4 & 1u) * 8u;
         u32 sh = (g4 & 2u) ? 4u : 0u;
         u32 w0 = (*(const u32_u *)qp) >> sh, w1 = (*(const u32_u *)(qp + 4u)) >> sh;
         u32x4 val = (u32x4){
-            pack_fp4_pair_(dv, w0&15u, (w0>>8)&15u), pack_fp4_pair_(dv, (w0>>16)&15u, (w0>>24)&15u),
-            pack_fp4_pair_(dv, w1&15u, (w1>>8)&15u), pack_fp4_pair_(dv, (w1>>16)&15u, (w1>>24)&15u)};""")
+            pack_fp4_pair_e_(e8, dv, w0&15u, (w0>>8)&15u), pack_fp4_pair_e_(e8, dv, (w0>>16)&15u, (w0>>24)&15u),
+            pack_fp4_pair_e_(e8, dv, w1&15u, (w1>>8)&15u), pack_fp4_pair_e_(e8, dv, (w1>>16)&15u, (w1>>24)&15u)};""")
 
     _emit_pack_a_f16("iq4_nl", """
         const u8 * bp = row_p + (u64)(k0 >> 5) * 18u;
@@ -8611,14 +8663,15 @@ def emit_wmma_gemm_kernels():
                 const u32 row = m_tile * 128u + sr0 + {row_off}u;
                 if ({cond}) {{
                     const u8 * bp = a_b + (u64)row * a_nb1 + (u64)(({kb_expr}) >> 5) * 17u;
-                    f16 dh = (f16) e8m0_half(bp[0]);
+                    const u32 e8 = bp[0];
+                    f16 dh = (f16) e8m0_half((u8)e8);
                     f16x2 dv = {{dh, dh}};
                     const u8 * qp = bp + 1u + (g4 & 1u) * 8u;
                     u32 sh = (g4 & 2u) ? 4u : 0u;
                     u32 w0 = (*(const u32_u *)qp) >> sh, w1 = (*(const u32_u *)(qp + 4u)) >> sh;
                     {dst_var} = (u32x4){{
-                        pack_fp4_pair_(dv, w0&15u, (w0>>8)&15u), pack_fp4_pair_(dv, (w0>>16)&15u, (w0>>24)&15u),
-                        pack_fp4_pair_(dv, w1&15u, (w1>>8)&15u), pack_fp4_pair_(dv, (w1>>16)&15u, (w1>>24)&15u)}};
+                        pack_fp4_pair_e_(e8, dv, w0&15u, (w0>>8)&15u), pack_fp4_pair_e_(e8, dv, (w0>>16)&15u, (w0>>24)&15u),
+                        pack_fp4_pair_e_(e8, dv, w1&15u, (w1>>8)&15u), pack_fp4_pair_e_(e8, dv, (w1>>16)&15u, (w1>>24)&15u)}};
                 }}
             }}"""
         if tname == "iq4_nl":
@@ -19848,6 +19901,7 @@ def emit_copy_quant_kernels():
     const u32 i12 = i03 % c_ne2;
     const u64 idx_off = (u64) i01 * c_nb0 + (u64) i11 * c_nb1 + (u64) i12 * c_nb2;
     const i64 target = idx_is_i64 ? *(const i64 *)(c + idx_off) : (i64)(*(const i32 *)(c + idx_off));
+    if (target < 0) return;
     const float * srow = (const float *)(src + (u64) i01 * s_nb1 + (u64) i02 * s_nb2 + (u64) i03 * s_nb3);
     u8 * drow = dst + (u64) target * d_nb1 + (u64) i02 * d_nb2 + (u64) i03 * d_nb3;
     for (u32 b = b_start; b < b_end; b += b_step) {{
@@ -19874,8 +19928,7 @@ def emit_copy_quant_kernels():
         float maxv = warp_max_abs_val_(v, lane);
         float d = maxv / -8.0f;
         float id = d ? (1.0f / d) : 0.0f;
-        int qv = (int)(i8)(v * id + 8.5f);
-        if (qv > 15) qv = 15;
+        int qv = (int) fmaxf_(0.0f, fminf_(15.0f, v * id + 8.5f));
         qv &= 15;
         int qhi = __builtin_amdgcn_ds_bpermute((int)((lane | 16u) * 4u), qv);
         u32 b0 = (u32)(qv | (qhi << 4));
@@ -19891,8 +19944,7 @@ def emit_copy_quant_kernels():
         float mx = warp_max_(v, lane);
         float d = (mx - mn) / 15.0f;
         float id = d ? (1.0f / d) : 0.0f;
-        int qv = (int)(i8)((v - mn) * id + 0.5f);
-        if (qv > 15) qv = 15;
+        int qv = (int) fmaxf_(0.0f, fminf_(15.0f, (v - mn) * id + 0.5f));
         qv &= 15;
         int qhi = __builtin_amdgcn_ds_bpermute((int)((lane | 16u) * 4u), qv);
         u32 b0 = (u32)(qv | (qhi << 4));
@@ -19907,8 +19959,7 @@ def emit_copy_quant_kernels():
         float maxv = warp_max_abs_val_(v, lane);
         float d = maxv / -16.0f;
         float id = d ? (1.0f / d) : 0.0f;
-        int qv = (int)(i8)(v * id + 16.5f);
-        if (qv > 31) qv = 31;
+        int qv = (int) fmaxf_(0.0f, fminf_(31.0f, v * id + 16.5f));
         u32 qh = (u32) __builtin_amdgcn_ballot_w32((qv & 16) != 0);
         int ql = qv & 15;
         int qhi = __builtin_amdgcn_ds_bpermute((int)((lane | 16u) * 4u), ql);
@@ -19925,7 +19976,7 @@ def emit_copy_quant_kernels():
         float mx = warp_max_(v, lane);
         float d = (mx - mn) / 31.0f;
         float id = d ? (1.0f / d) : 0.0f;
-        int qv = (int)(i8)((v - mn) * id + 0.5f);
+        int qv = (int) fmaxf_(0.0f, fminf_(31.0f, (v - mn) * id + 0.5f));
         u32 qh = (u32) __builtin_amdgcn_ballot_w32((qv & 16) != 0);
         int ql = qv & 15;
         int qhi = __builtin_amdgcn_ds_bpermute((int)((lane | 16u) * 4u), ql);
@@ -19968,6 +20019,7 @@ def emit_copy_quant_kernels():
     i64 target;
     if (idx_is_i64) target = *(const i64 *) (c + idx_off);
     else target = (i64) *(const i32 *) (c + idx_off);
+    if (target < 0) return;
     const u8 * srow = src + (u64) i01 * s_nb1 + (u64) i02 * s_nb2 + (u64) i03 * s_nb3;
     u8 * drow = dst + (u64) target * d_nb1 + (u64) i02 * d_nb2 + (u64) i03 * d_nb3;
     u32 se = type_elem_size_(stype);
@@ -59905,6 +59957,10 @@ static inline void w12_mall_zip3_unpack8_(
                             fmax_hw_(fmax_hw_(lds_m[4], lds_m[5]), fmax_hw_(lds_m[6], lds_m[7])));
         float sink = sinks ? sinks[i2] : neg_inf_f();
         if (sinks && sink > mx) mx = sink;
+        if (mx == neg_inf_f()) {{
+            for (u32 j = 0u; j < {max_vec}u; ++j) dp4[t_sw + j * 256u] = (f32x4){{0,0,0,0}};
+            return;
+        }}
         float lsum = 0.0f;
 {chr(10).join(fast_exps)}
         float ws = warp_sum_dpp_(lsum);
@@ -59912,7 +59968,7 @@ static inline void w12_mall_zip3_unpack8_(
         BARRIER();
         float sum = ((lds_s[0] + lds_s[1]) + (lds_s[2] + lds_s[3]))
                   + ((lds_s[4] + lds_s[5]) + (lds_s[6] + lds_s[7]));
-        if (sinks) sum += fast_expf_(sink - mx);
+        if (sinks && sink != neg_inf_f()) sum += fast_expf_(sink - mx);
         float inv = (sum == 0.0f) ? 0.0f : fast_rcpf_(sum);
 {chr(10).join(fast_stores)}
         return;
@@ -59934,6 +59990,13 @@ static inline void w12_mall_zip3_unpack8_(
                         fmax_hw_(fmax_hw_(lds_m[4], lds_m[5]), fmax_hw_(lds_m[6], lds_m[7])));
     float sink = sinks ? sinks[i2] : neg_inf_f();
     if (sinks && sink > mx) mx = sink;
+    if (mx == neg_inf_f()) {{
+        for (u32 j = 0u; j < {max_vec}u; ++j) {{
+            u32 idx = t_sw + j * 256u;
+            if (idx < n4) dp4[idx] = (f32x4){{0,0,0,0}};
+        }}
+        return;
+    }}
     float lsum = 0.0f;
 {chr(10).join(exp_unroll)}
     float ws = warp_sum_dpp_(lsum);
@@ -59941,7 +60004,7 @@ static inline void w12_mall_zip3_unpack8_(
     BARRIER();
     float sum = ((lds_s[0] + lds_s[1]) + (lds_s[2] + lds_s[3]))
               + ((lds_s[4] + lds_s[5]) + (lds_s[6] + lds_s[7]));
-    if (sinks) sum += fast_expf_(sink - mx);
+    if (sinks && sink != neg_inf_f()) sum += fast_expf_(sink - mx);
     float inv = (sum == 0.0f) ? 0.0f : fast_rcpf_(sum);
 {chr(10).join(store_unroll)}"""
         out.append(emit_kernel(f"k_w12_mall_softmax_f32_{tag}", sm_params, body_sm, occ_256))
@@ -61779,18 +61842,19 @@ static inline float w13d_load_sa_(w13d_cptr_t scale_as, u32 sa_mode, u32 exp_id,
             def commit_fn(lds_dst, ch_e):
                 return f"""
             if (a_row_ok) {{
-                f16 dh_ = (f16)e8m0_half({pfx}e);
+                const u32 e8_ = {pfx}e;
+                f16 dh_ = (f16)e8m0_half((u8)e8_);
                 f16x2 dv_ = {{dh_, dh_}};
                 *(__attribute__((address_space(3))) u32x4 *)({lds_dst} + la_lo) = (u32x4){{
-                    pack_fp4_pair_(dv_, {pfx}q0[0]&15u, ({pfx}q0[0]>>8)&15u),
-                    pack_fp4_pair_(dv_, ({pfx}q0[0]>>16)&15u, ({pfx}q0[0]>>24)&15u),
-                    pack_fp4_pair_(dv_, {pfx}q0[1]&15u, ({pfx}q0[1]>>8)&15u),
-                    pack_fp4_pair_(dv_, ({pfx}q0[1]>>16)&15u, ({pfx}q0[1]>>24)&15u)}};
+                    pack_fp4_pair_e_(e8_, dv_, {pfx}q0[0]&15u, ({pfx}q0[0]>>8)&15u),
+                    pack_fp4_pair_e_(e8_, dv_, ({pfx}q0[0]>>16)&15u, ({pfx}q0[0]>>24)&15u),
+                    pack_fp4_pair_e_(e8_, dv_, {pfx}q0[1]&15u, ({pfx}q0[1]>>8)&15u),
+                    pack_fp4_pair_e_(e8_, dv_, ({pfx}q0[1]>>16)&15u, ({pfx}q0[1]>>24)&15u)}};
                 *(__attribute__((address_space(3))) u32x4 *)({lds_dst} + la_hi) = (u32x4){{
-                    pack_fp4_pair_(dv_, ({pfx}q0[0]>>4)&15u, ({pfx}q0[0]>>12)&15u),
-                    pack_fp4_pair_(dv_, ({pfx}q0[0]>>20)&15u, ({pfx}q0[0]>>28)&15u),
-                    pack_fp4_pair_(dv_, ({pfx}q0[1]>>4)&15u, ({pfx}q0[1]>>12)&15u),
-                    pack_fp4_pair_(dv_, ({pfx}q0[1]>>20)&15u, ({pfx}q0[1]>>28)&15u)}};
+                    pack_fp4_pair_e_(e8_, dv_, ({pfx}q0[0]>>4)&15u, ({pfx}q0[0]>>12)&15u),
+                    pack_fp4_pair_e_(e8_, dv_, ({pfx}q0[0]>>20)&15u, ({pfx}q0[0]>>28)&15u),
+                    pack_fp4_pair_e_(e8_, dv_, ({pfx}q0[1]>>4)&15u, ({pfx}q0[1]>>12)&15u),
+                    pack_fp4_pair_e_(e8_, dv_, ({pfx}q0[1]>>20)&15u, ({pfx}q0[1]>>28)&15u)}};
             }} else {{
                 *(__attribute__((address_space(3))) u32x4 *)({lds_dst} + la_lo) = (u32x4){{0,0,0,0}};
                 *(__attribute__((address_space(3))) u32x4 *)({lds_dst} + la_hi) = (u32x4){{0,0,0,0}};
@@ -64145,6 +64209,7 @@ static inline u32x4 w13b_ld_f16_8_tail_buf_slc_(__amdgpu_buffer_rsrc_t r, u32 of
 {dec_store_part}
         }}
     }} else {{
+        BARRIER();
         if (wid == 0u && half == 0u) {{
             float ms_sk = 1.0f;
             float invS = 0.0f;
@@ -66619,24 +66684,48 @@ static inline u32x2 w13c_fp4_hi_f16x4_(u32 qw, f16x2 dv) {
     return (u32x2){p0.u, p1.u};
 }
 
-static inline f16x16 w13c_fp4_blk_to_f16x16_lo_(u32x4 q, f16x2 dv) {
-    u32x2 a0 = w13c_fp4_lo_f16x4_(q[0], dv);
-    u32x2 a1 = w13c_fp4_lo_f16x4_(q[1], dv);
-    u32x2 a2 = w13c_fp4_lo_f16x4_(q[2], dv);
-    u32x2 a3 = w13c_fp4_lo_f16x4_(q[3], dv);
+static inline f16x16 w13c_fp4_blk_to_f16x16_lo_(u32x4 q, f16x2 dv, u32 e) {
+    if (__builtin_expect(e >= 113u && e <= 140u, 1)) {
+        u32x2 a0 = w13c_fp4_lo_f16x4_(q[0], dv);
+        u32x2 a1 = w13c_fp4_lo_f16x4_(q[1], dv);
+        u32x2 a2 = w13c_fp4_lo_f16x4_(q[2], dv);
+        u32x2 a3 = w13c_fp4_lo_f16x4_(q[3], dv);
+        union { u32 u[8]; f16x16 f; } res;
+        res.u[0] = a0[0]; res.u[1] = a0[1]; res.u[2] = a1[0]; res.u[3] = a1[1];
+        res.u[4] = a2[0]; res.u[5] = a2[1]; res.u[6] = a3[0]; res.u[7] = a3[1];
+        return res.f;
+    }
     union { u32 u[8]; f16x16 f; } res;
-    res.u[0] = a0[0]; res.u[1] = a0[1]; res.u[2] = a1[0]; res.u[3] = a1[1];
-    res.u[4] = a2[0]; res.u[5] = a2[1]; res.u[6] = a3[0]; res.u[7] = a3[1];
+    res.u[0] = pack_fp4_pair_e_(e, dv, q[0]&15u, (q[0]>>8)&15u);
+    res.u[1] = pack_fp4_pair_e_(e, dv, (q[0]>>16)&15u, (q[0]>>24)&15u);
+    res.u[2] = pack_fp4_pair_e_(e, dv, q[1]&15u, (q[1]>>8)&15u);
+    res.u[3] = pack_fp4_pair_e_(e, dv, (q[1]>>16)&15u, (q[1]>>24)&15u);
+    res.u[4] = pack_fp4_pair_e_(e, dv, q[2]&15u, (q[2]>>8)&15u);
+    res.u[5] = pack_fp4_pair_e_(e, dv, (q[2]>>16)&15u, (q[2]>>24)&15u);
+    res.u[6] = pack_fp4_pair_e_(e, dv, q[3]&15u, (q[3]>>8)&15u);
+    res.u[7] = pack_fp4_pair_e_(e, dv, (q[3]>>16)&15u, (q[3]>>24)&15u);
     return res.f;
 }
-static inline f16x16 w13c_fp4_blk_to_f16x16_hi_(u32x4 q, f16x2 dv) {
-    u32x2 a0 = w13c_fp4_hi_f16x4_(q[0], dv);
-    u32x2 a1 = w13c_fp4_hi_f16x4_(q[1], dv);
-    u32x2 a2 = w13c_fp4_hi_f16x4_(q[2], dv);
-    u32x2 a3 = w13c_fp4_hi_f16x4_(q[3], dv);
+static inline f16x16 w13c_fp4_blk_to_f16x16_hi_(u32x4 q, f16x2 dv, u32 e) {
+    if (__builtin_expect(e >= 113u && e <= 140u, 1)) {
+        u32x2 a0 = w13c_fp4_hi_f16x4_(q[0], dv);
+        u32x2 a1 = w13c_fp4_hi_f16x4_(q[1], dv);
+        u32x2 a2 = w13c_fp4_hi_f16x4_(q[2], dv);
+        u32x2 a3 = w13c_fp4_hi_f16x4_(q[3], dv);
+        union { u32 u[8]; f16x16 f; } res;
+        res.u[0] = a0[0]; res.u[1] = a0[1]; res.u[2] = a1[0]; res.u[3] = a1[1];
+        res.u[4] = a2[0]; res.u[5] = a2[1]; res.u[6] = a3[0]; res.u[7] = a3[1];
+        return res.f;
+    }
     union { u32 u[8]; f16x16 f; } res;
-    res.u[0] = a0[0]; res.u[1] = a0[1]; res.u[2] = a1[0]; res.u[3] = a1[1];
-    res.u[4] = a2[0]; res.u[5] = a2[1]; res.u[6] = a3[0]; res.u[7] = a3[1];
+    res.u[0] = pack_fp4_pair_e_(e, dv, (q[0]>>4)&15u, (q[0]>>12)&15u);
+    res.u[1] = pack_fp4_pair_e_(e, dv, (q[0]>>20)&15u, (q[0]>>28)&15u);
+    res.u[2] = pack_fp4_pair_e_(e, dv, (q[1]>>4)&15u, (q[1]>>12)&15u);
+    res.u[3] = pack_fp4_pair_e_(e, dv, (q[1]>>20)&15u, (q[1]>>28)&15u);
+    res.u[4] = pack_fp4_pair_e_(e, dv, (q[2]>>4)&15u, (q[2]>>12)&15u);
+    res.u[5] = pack_fp4_pair_e_(e, dv, (q[2]>>20)&15u, (q[2]>>28)&15u);
+    res.u[6] = pack_fp4_pair_e_(e, dv, (q[3]>>4)&15u, (q[3]>>12)&15u);
+    res.u[7] = pack_fp4_pair_e_(e, dv, (q[3]>>20)&15u, (q[3]>>28)&15u);
     return res.f;
 }
 
@@ -67722,7 +67811,7 @@ static inline u32x4 w13c_ld_b8_f16_(w13c_cu8_p sp, u32 k0, u32 k, u32 btype) {
                 ks = ks_base + ks_off
                 ls.append("                {")
                 for tm in range(tm_cnt):
-                    ls.append(f"                    f16x16 fa{tm} = {fn}(q_{pfx}_{tm}, dv_{pfx}_{tm});")
+                    ls.append(f"                    f16x16 fa{tm} = {fn}(q_{pfx}_{tm}, dv_{pfx}_{tm}, e_{pfx}_{tm});")
                 if is_128:
                     # BN=128: no fb_n lookahead -> saves 8 VGPRs, TM=2 already gives 32 cycles/fb!
                     for tn in range(tn_cnt):
@@ -69189,7 +69278,7 @@ typedef const __attribute__((address_space(1))) i32 * __restrict__ w14b_ri32_cpt
         const float m1 = fmaxf_(fmaxf_(lds_red[4], lds_red[5]), fmaxf_(lds_red[6], lds_red[7]));
         const float smax = fmaxf_(m0, m1);
         const float sc = (smax > 256.0f) ? (smax * 0.00390625f)
-                       : ((smax > 1e-11f && smax < 1e-2f) ? (smax * 16.0f) : 1.0f);
+                       : ((smax > 1e-11f && smax < 1e-2f) ? fmaxf_(smax * 16.0f, 1e-6f) : 1.0f);
         const float s_inv = __builtin_amdgcn_rcpf(sc);
         if (tid == 0u) {
             scratch_sc[(((u64)hs * M_seg + c) * c_tiles + c_tile) * r_tiles + r_tile] = sc;
@@ -69816,6 +69905,7 @@ static inline u32x2 w14a_pack_f32x4_(f32x4 v, u32 pack_fmt) {
         st_f4 = "w12_23_st_f32x4_nt_" if is_nt else "w12_23_st_f32x4_ca_"
         out.append(emit_kernel(f"k_w14a_norm_mul_add_f32_v4_256{nt_sfx}", ln_params, f"""
     __attribute__((address_space(3), aligned(16))) static float lds_w[8];
+    __attribute__((address_space(3), aligned(16))) static float lds_v[8];
     const u32 tid  = LID_X();
     const u32 wid  = tid >> 5;
     const u32 lane = tid & 31u;
@@ -69838,9 +69928,9 @@ static inline u32x2 w14a_pack_f32x4_(f32x4 v, u32 pack_fmt) {
         float mean = (lds_w[0]+lds_w[1]+lds_w[2]+lds_w[3]+lds_w[4]+lds_w[5]+lds_w[6]+lds_w[7]) * inv_ne0;
         f32x4 d = (tid < n4) ? (v - mean) : (f32x4){{0,0,0,0}};
         float wv = warp_sum_dpp_(d[0]*d[0] + d[1]*d[1] + d[2]*d[2] + d[3]*d[3]);
-        if (lane == 0u) lds_w[wid] = wv;
+        if (lane == 0u) lds_v[wid] = wv;
         BARRIER();
-        float var = (lds_w[0]+lds_w[1]+lds_w[2]+lds_w[3]+lds_w[4]+lds_w[5]+lds_w[6]+lds_w[7]) * inv_ne0;
+        float var = (lds_v[0]+lds_v[1]+lds_v[2]+lds_v[3]+lds_v[4]+lds_v[5]+lds_v[6]+lds_v[7]) * inv_ne0;
         float inv = fast_rsqrtf_(var + eps);
         if (tid < n4) {{
             f32x4 o = d * (wp[tid] * inv);
@@ -69860,9 +69950,9 @@ static inline u32x2 w14a_pack_f32x4_(f32x4 v, u32 pack_fmt) {
         f32x4 d1 = (tid + 256u < n4) ? (v1 - mean) : (f32x4){{0,0,0,0}};
         float wv = warp_sum_dpp_(d0[0]*d0[0]+d0[1]*d0[1]+d0[2]*d0[2]+d0[3]*d0[3]
                                + d1[0]*d1[0]+d1[1]*d1[1]+d1[2]*d1[2]+d1[3]*d1[3]);
-        if (lane == 0u) lds_w[wid] = wv;
+        if (lane == 0u) lds_v[wid] = wv;
         BARRIER();
-        float var = (lds_w[0]+lds_w[1]+lds_w[2]+lds_w[3]+lds_w[4]+lds_w[5]+lds_w[6]+lds_w[7]) * inv_ne0;
+        float var = (lds_v[0]+lds_v[1]+lds_v[2]+lds_v[3]+lds_v[4]+lds_v[5]+lds_v[6]+lds_v[7]) * inv_ne0;
         float inv = fast_rsqrtf_(var + eps);
         f32x4 o0 = d0 * (wp[tid] * inv);
         if (bp) o0 += bp[tid];
@@ -69892,9 +69982,9 @@ static inline u32x2 w14a_pack_f32x4_(f32x4 v, u32 pack_fmt) {
                                + d1[0]*d1[0]+d1[1]*d1[1]+d1[2]*d1[2]+d1[3]*d1[3]
                                + d2[0]*d2[0]+d2[1]*d2[1]+d2[2]*d2[2]+d2[3]*d2[3]
                                + d3[0]*d3[0]+d3[1]*d3[1]+d3[2]*d3[2]+d3[3]*d3[3]);
-        if (lane == 0u) lds_w[wid] = wv;
+        if (lane == 0u) lds_v[wid] = wv;
         BARRIER();
-        float var = (lds_w[0]+lds_w[1]+lds_w[2]+lds_w[3]+lds_w[4]+lds_w[5]+lds_w[6]+lds_w[7]) * inv_ne0;
+        float var = (lds_v[0]+lds_v[1]+lds_v[2]+lds_v[3]+lds_v[4]+lds_v[5]+lds_v[6]+lds_v[7]) * inv_ne0;
         float inv = fast_rsqrtf_(var + eps);
         f32x4 o0 = d0 * (wp[tid] * inv);
         f32x4 o1 = d1 * (wp[tid + 256u] * inv);
@@ -69928,9 +70018,9 @@ static inline u32x2 w14a_pack_f32x4_(f32x4 v, u32 pack_fmt) {
         var += d[0]*d[0] + d[1]*d[1] + d[2]*d[2] + d[3]*d[3];
     }}
     float wv = warp_sum_dpp_(var);
-    if (lane == 0u) lds_w[wid] = wv;
+    if (lane == 0u) lds_v[wid] = wv;
     BARRIER();
-    float tot_v = (lds_w[0]+lds_w[1]+lds_w[2]+lds_w[3]+lds_w[4]+lds_w[5]+lds_w[6]+lds_w[7]) * inv_ne0;
+    float tot_v = (lds_v[0]+lds_v[1]+lds_v[2]+lds_v[3]+lds_v[4]+lds_v[5]+lds_v[6]+lds_v[7]) * inv_ne0;
     float inv = fast_rsqrtf_(tot_v + eps);
     for (u32 i = tid; i < n4; i += 256u) {{
         f32x4 o = ({ld_f4}(sp + i) - mean) * (wp[i] * inv);
@@ -70010,6 +70100,7 @@ static inline u32x2 w14a_pack_f32x4_(f32x4 v, u32 pack_fmt) {
          "u64 nb1", "u64 w_nb1", "u64 b_nb1", "u64 d_nb1", "u64 pad_nb1",
          "float eps", "float inv_ne0"], r"""
     __attribute__((address_space(3), aligned(16))) static float lds_w[8];
+    __attribute__((address_space(3), aligned(16))) static float lds_v[8];
     const u32 tid  = LID_X();
     const u32 wid  = tid >> 5;
     const u32 lane = tid & 31u;
@@ -70040,9 +70131,9 @@ static inline u32x2 w14a_pack_f32x4_(f32x4 v, u32 pack_fmt) {
                                + d1[0]*d1[0]+d1[1]*d1[1]+d1[2]*d1[2]+d1[3]*d1[3]
                                + d2[0]*d2[0]+d2[1]*d2[1]+d2[2]*d2[2]+d2[3]*d2[3]
                                + d3[0]*d3[0]+d3[1]*d3[1]+d3[2]*d3[2]+d3[3]*d3[3]);
-        if (lane == 0u) lds_w[wid] = wv;
+        if (lane == 0u) lds_v[wid] = wv;
         BARRIER();
-        float inv = fast_rsqrtf_((lds_w[0]+lds_w[1]+lds_w[2]+lds_w[3]+lds_w[4]+lds_w[5]+lds_w[6]+lds_w[7]) * inv_ne0 + eps);
+        float inv = fast_rsqrtf_((lds_v[0]+lds_v[1]+lds_v[2]+lds_v[3]+lds_v[4]+lds_v[5]+lds_v[6]+lds_v[7]) * inv_ne0 + eps);
         #define W14A_LN_EMIT_(IDX_, DV_) do { \
             if ((IDX_) < n4) { \
                 f32x4 o_ = (DV_) * (wp[(IDX_)] * inv); \
@@ -70072,9 +70163,9 @@ static inline u32x2 w14a_pack_f32x4_(f32x4 v, u32 pack_fmt) {
             var += d[0]*d[0] + d[1]*d[1] + d[2]*d[2] + d[3]*d[3];
         }
         float wv = warp_sum_dpp_(var);
-        if (lane == 0u) lds_w[wid] = wv;
+        if (lane == 0u) lds_v[wid] = wv;
         BARRIER();
-        float inv = fast_rsqrtf_((lds_w[0]+lds_w[1]+lds_w[2]+lds_w[3]+lds_w[4]+lds_w[5]+lds_w[6]+lds_w[7]) * inv_ne0 + eps);
+        float inv = fast_rsqrtf_((lds_v[0]+lds_v[1]+lds_v[2]+lds_v[3]+lds_v[4]+lds_v[5]+lds_v[6]+lds_v[7]) * inv_ne0 + eps);
         for (u32 i = tid; i < n4; i += 256u) {
             f32x4 o = (sp[i] - mean) * (wp[i] * inv);
             if (bp) o += bp[i];
@@ -72642,6 +72733,7 @@ static inline float w14e_alibi_slope_(u32 h, u32 n_head_log2, float max_bias) {
 {store_part128_sd}
         }}
     }} else {{
+        BARRIER();
         if (d_half == 0u && half == 0u) {{
             float invS = 0.0f;
             if (row_active) {{
@@ -73350,12 +73442,12 @@ static inline float w14e_alibi_slope_(u32 h, u32 n_head_log2, float max_bias) {
     float m0 = neg_inf_f(), s0 = 0.0f;
     float m1 = neg_inf_f(), s1 = 0.0f;
     if (tid < split) {
-        f32x2 ms = *(const f32x2 *)(pbase + (u64)tid * stride);
-        m0 = ms[0]; s0 = ms[1];
+        const float * pm = (const float *)(pbase + (u64)tid * stride);
+        m0 = pm[0]; s0 = pm[1];
     }
     if (tid + 128u < split) {
-        f32x2 ms = *(const f32x2 *)(pbase + (u64)(tid + 128u) * stride);
-        m1 = ms[0]; s1 = ms[1];
+        const float * pm = (const float *)(pbase + (u64)(tid + 128u) * stride);
+        m1 = pm[0]; s1 = pm[1];
     }
     float lmax = fmax_hw_((s0 != 0.0f) ? m0 : neg_inf_f(), (s1 != 0.0f) ? m1 : neg_inf_f());
     float wmax = warp_max_dpp_(lmax);
