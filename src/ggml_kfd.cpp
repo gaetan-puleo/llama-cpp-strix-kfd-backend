@@ -156,6 +156,10 @@ static inline uint32_t kfd_w13c_tile_bn(uint32_t avg_tok, uint32_t n) {
     if (avg_tok <= 80u || n < 128u) return 64u;
     return 128u;
 }
+static inline bool kfd_w13e_enabled() {
+    static const bool en = (std::getenv("GGML_KFD_NO_W13E") == nullptr);
+    return en;
+}
 static inline bool kfd_w12_moe_type(ggml_type t) {
     return t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K ||
            t == GGML_TYPE_Q6_K || t == GGML_TYPE_Q4_0 || t == GGML_TYPE_BF16 ||
@@ -3395,6 +3399,33 @@ inline bool launch_args(KfdRuntime& runtime, const char* name,
     return launch_args_impl(runtime, name, false, gx, gy, gz, bx, by, bz, args);
 }
 
+static inline bool launch_w13e_q8_mv1(KfdRuntime& runtime, uint32_t n, uint32_t k,
+                                      bool use_nt, const ArgBuf& fargs) {
+    if ((k <= 1024u && n >= 1024u) || (k <= 3072u && n >= 512u && n <= 1536u)) {
+        return launch_args_static(runtime,
+            use_nt ? "k_w13e_mv1_2l_q8_0_slc" : "k_w13e_mv1_2l_q8_0_c",
+            (n + 3u) / 4u, 1, 1, 128, 1, 1, fargs);
+    }
+    if (k <= 1024u) {
+        return launch_args_static(runtime,
+            use_nt ? "k_w13e_mv_sk2_2l_q8_0_slc" : "k_w13e_mv_sk2_2l_q8_0_c",
+            (n + 1u) / 2u, 1, 1, 128, 1, 1, fargs);
+    }
+    if (k <= 1792u || n < 512u || (k > 3584u && n < 10240u)) {
+        return launch_args_static(runtime,
+            use_nt ? "k_w13e_mv_sk_2l_q8_0_slc" : "k_w13e_mv_sk_2l_q8_0_c",
+            n, 1, 1, 128, 1, 1, fargs);
+    }
+    if (k <= 2560u || (k <= 3072u && n <= 2560u)) {
+        return launch_args_static(runtime,
+            use_nt ? "k_w13e_mv_sk6_2l_q8_0_slc" : "k_w13e_mv_sk6_2l_q8_0_c",
+            n, 1, 1, 192, 1, 1, fargs);
+    }
+    return launch_args_static(runtime,
+        use_nt ? "k_w13e_mv_sk8_2l_q8_0_slc" : "k_w13e_mv_sk8_2l_q8_0_c",
+        n, 1, 1, 256, 1, 1, fargs);
+}
+
 uint32_t grid_for(uint64_t total, uint32_t block) {
     if (total == 0) return 0;
     return static_cast<uint32_t>((total + block - 1) / block);
@@ -5922,6 +5953,10 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                             return launch_args_static(runtime, mall_mv_k, grid_for(n, 16), 1, 1, 128, 1, 1, fargs);
                         }
                     }
+                    if (kfd_w13e_enabled() && a->type == GGML_TYPE_Q8_0 && k >= 512u && (k & 31u) == 0u &&
+                        static_cast<uint64_t>(k >> 5) * 34ULL <= 0x7fffffffULL) {
+                        return launch_w13e_q8_mv1(runtime, n, k, use_nt, fargs);
+                    }
                     if (kfd_w12_mvq_enabled() && w12_mvq_type_ok(a->type, k, n)) {
                         const bool use_w12_sk = w12_mvq_use_sk(a->type, n, k);
                         const char* w12_kn = w12_mvq_kernel_name(a->type, use_w12_sk, use_nt);
@@ -6218,8 +6253,21 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                                 std::snprintf(kname, sizeof(kname), "k_w12_sp_mm_sk8_q8_0_m%u_slc", mtier);
                                 return launch_args(runtime, kname, n, 1, bz, 256, 1, 1, w9a);
                             }
-                            std::snprintf(kname, sizeof(kname), "k_w12_sp_mm_%s_q8_0_m%u_slc", use_sk ? "sk" : "r4", mtier);
-                            return launch_args(runtime, kname, gx, 1, bz, 128, 1, 1, w9a);
+                            if (kfd_w13e_enabled() && m <= 4u && (k & 255u) == 0u && k >= 256u &&
+                                static_cast<uint64_t>(k >> 5) * 34ULL <= 0x7fffffffULL &&
+                                (((k & 511u) != 0u && nbz >= 512u) ||
+                                 (nbz >= 512u && nbz <= 2560u && k >= 2560u && k < 4096u))) {
+                                const bool slc_m4 = kfd_use_slc_m4(static_cast<size_t>(n) * a->nb[1], a->data);
+                                return launch_args_static(runtime,
+                                    slc_m4 ? "k_w13e_mm_lds4l_r2_q8_0_m4_slc" : "k_w13e_mm_lds4l_r2_q8_0_m4_c",
+                                    grid_for(n, 8), 1, bz, 128, 1, 1, w9a);
+                            }
+                            const bool q8_use_sk = kfd_w13e_enabled()
+                                ? ((k >= 512u) && (nbz <= 256u || (nbz < 512u && k >= 4096u)))
+                                : use_sk;
+                            const uint32_t q8_gx = q8_use_sk ? n : ((n + 3u) / 4u);
+                            std::snprintf(kname, sizeof(kname), "k_w12_sp_mm_%s_q8_0_m%u_slc", q8_use_sk ? "sk" : "r4", mtier);
+                            return launch_args(runtime, kname, q8_gx, 1, bz, 128, 1, 1, w9a);
                         } else if (!use_sk && (a->type == GGML_TYPE_BF16 || a->type == GGML_TYPE_F16)) {
                             std::snprintf(kname, sizeof(kname), "k_w12_sp_mm_r4_%s_m%u_slc", w9sfx, mtier);
                             return launch_args(runtime, kname, gx, 1, bz, 128, 1, 1, w9a);
@@ -11355,10 +11403,15 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
         if (m != 1u && !(kfd_w9a_mm_enabled() && m >= 2u && m <= 8u && (b->nb[1] & 15u) == 0)) return false;
         if (b->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32 ||
             other->type != GGML_TYPE_F32 || add_node->type != GGML_TYPE_F32) return false;
-        if (!ggml_are_same_shape(mm, other) || !ggml_are_same_shape(mm, add_node)) return false;
+        const bool other_same = ggml_are_same_shape(mm, other);
+        const bool other_bias1d = !other_same && kfd_w13e_enabled() && m >= 2u &&
+                                  other->ne[0] == mm->ne[0] && other->ne[1] == 1 &&
+                                  other->ne[2] == 1 && other->ne[3] == 1;
+        if ((!other_same && !other_bias1d) || !ggml_are_same_shape(mm, add_node)) return false;
         if (!ggml_is_contiguous(other) || !ggml_is_contiguous(add_node)) return false;
         if (ranges_overlap(tensor_range(add_node), tensor_range(b)) ||
-            ranges_overlap(tensor_range(add_node), tensor_range(a))) return false;
+            ranges_overlap(tensor_range(add_node), tensor_range(a)) ||
+            (other_bias1d && ranges_overlap(tensor_range(add_node), tensor_range(other)))) return false;
         if (b->nb[0] != sizeof(float) || b->nb[1] == 0) return false;
         const uintptr_t b_addr = reinterpret_cast<uintptr_t>(b->data);
         const uintptr_t a_addr = reinterpret_cast<uintptr_t>(a->data);
@@ -11410,7 +11463,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             const bool use_sk = (k >= 512u) && (n < 1024u);
             const uint32_t gx = use_sk ? n : ((n + 3u) / 4u);
             const uint32_t mtier = (m <= 4u) ? 4u : 8u;
-            const uint32_t add_sm = static_cast<uint32_t>(other->nb[1] / sizeof(float));
+            const uint32_t add_sm = (other->ne[1] == 1) ? 0u : static_cast<uint32_t>(other->nb[1] / sizeof(float));
             if (a->type == GGML_TYPE_BF16 && !kfd_zip_disabled() && !is_tensor_written(a)) {
                 if (const KfdRegistry::ZipEntry* ze = ctx->registry->find_zip(a)) {
                     if (ze->fmt == 3) {
@@ -11555,8 +11608,21 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                         std::snprintf(kname, sizeof(kname), "k_w12_sp_mm_sk8_q8_0_m%u_slc", mtier);
                         return launch_args(runtime, kname, n, 1, 1, 256, 1, 1, w9a);
                     }
-                    std::snprintf(kname, sizeof(kname), "k_w12_sp_mm_%s_q8_0_m%u_slc", use_sk ? "sk" : "r4", mtier);
-                    return launch_args(runtime, kname, gx, 1, 1, 128, 1, 1, w9a);
+                    if (kfd_w13e_enabled() && m <= 4u && (k & 255u) == 0u && k >= 256u &&
+                        static_cast<uint64_t>(k >> 5) * 34ULL <= 0x7fffffffULL &&
+                        (((k & 511u) != 0u && n >= 512u) ||
+                         (n >= 512u && n <= 2560u && k >= 2560u && k < 4096u))) {
+                        const bool slc_m4 = kfd_use_slc_m4(static_cast<size_t>(n) * a->nb[1], a->data);
+                        return launch_args_static(runtime,
+                            slc_m4 ? "k_w13e_mm_lds4l_r2_q8_0_m4_slc" : "k_w13e_mm_lds4l_r2_q8_0_m4_c",
+                            grid_for(n, 8), 1, 1, 128, 1, 1, w9a);
+                    }
+                    const bool q8_use_sk = kfd_w13e_enabled()
+                        ? ((k >= 512u) && (n <= 256u || (n < 512u && k >= 4096u)))
+                        : use_sk;
+                    const uint32_t q8_gx = q8_use_sk ? n : ((n + 3u) / 4u);
+                    std::snprintf(kname, sizeof(kname), "k_w12_sp_mm_%s_q8_0_m%u_slc", q8_use_sk ? "sk" : "r4", mtier);
+                    return launch_args(runtime, kname, q8_gx, 1, 1, 128, 1, 1, w9a);
                 } else if (!use_sk && (a->type == GGML_TYPE_BF16 || a->type == GGML_TYPE_F16)) {
                     std::snprintf(kname, sizeof(kname), "k_w12_sp_mm_r4_%s_m%u_slc", w9sfx, mtier);
                     return launch_args(runtime, kname, gx, 1, 1, 128, 1, 1, w9a);
@@ -11716,6 +11782,10 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             if (mall_mv_k) {
                 return launch_args_static(runtime, mall_mv_k, grid_for(n, 16), 1, 1, 128, 1, 1, fargs);
             }
+        }
+        if (kfd_w13e_enabled() && a->type == GGML_TYPE_Q8_0 && k >= 512u && (k & 31u) == 0u &&
+            static_cast<uint64_t>(k >> 5) * 34ULL <= 0x7fffffffULL) {
+            return launch_w13e_q8_mv1(runtime, n, k, use_nt, fargs);
         }
         if (kfd_w12_mvq_enabled() && w12_mvq_type_ok(a->type, k, n)) {
             const bool use_w12_sk = w12_mvq_use_sk(a->type, n, k);
