@@ -168,6 +168,66 @@ static inline bool kfd_w13e_enabled() {
     static const bool en = (std::getenv("GGML_KFD_NO_W13E") == nullptr);
     return en;
 }
+static inline bool kfd_w14d_enabled() {
+    static const bool en = (std::getenv("GGML_KFD_NO_W14D") == nullptr);
+    return en;
+}
+struct W14dTypeInfo {
+    const char* sfx;
+    uint32_t k_mask;
+    uint32_t k_shift;
+    uint32_t step_shift;
+    uint32_t blk_bytes;
+    uint32_t m1_rows;
+    uint32_t m4_rows;
+    bool has_m1;
+    bool has_swiglu;
+};
+static inline W14dTypeInfo w14d_type_info(ggml_type t) {
+    switch (t) {
+        case GGML_TYPE_Q4_1:    return {"q4_1",     31u, 5u, 4u,  20u, 2u, 4u, false, false};
+        case GGML_TYPE_Q5_0:    return {"q5_0",     31u, 5u, 4u,  22u, 2u, 4u, true,  false};
+        case GGML_TYPE_Q5_1:    return {"q5_1",     31u, 5u, 4u,  24u, 2u, 4u, false, false};
+        case GGML_TYPE_IQ4_NL:  return {"iq4_nl",   31u, 5u, 4u,  18u, 2u, 4u, true,  true};
+        case GGML_TYPE_TQ2_0:   return {"tq2_0",   255u, 8u, 2u,  66u, 2u, 4u, true,  true};
+        case GGML_TYPE_TQ1_0:   return {"tq1_0",   255u, 8u, 2u,  54u, 2u, 2u, true,  false};
+        case GGML_TYPE_Q2_K:    return {"q2_k",    255u, 8u, 2u,  84u, 2u, 4u, true,  true};
+        case GGML_TYPE_Q3_K:    return {"q3_k",    255u, 8u, 2u, 110u, 2u, 4u, true,  true};
+        case GGML_TYPE_IQ4_XS:  return {"iq4_xs",  255u, 8u, 2u, 136u, 4u, 4u, true,  true};
+        case GGML_TYPE_Q4_K:    return {"q4_k",    255u, 8u, 2u, 144u, 2u, 2u, false, false};
+        case GGML_TYPE_Q5_K:    return {"q5_k",    255u, 8u, 2u, 176u, 2u, 2u, false, false};
+        case GGML_TYPE_Q6_K:    return {"q6_k",    255u, 8u, 2u, 210u, 2u, 2u, false, false};
+        case GGML_TYPE_IQ2_XXS: return {"iq2_xxs", 255u, 8u, 2u,  66u, 1u, 4u, true,  false};
+        case GGML_TYPE_IQ2_XS:  return {"iq2_xs",  255u, 8u, 2u,  74u, 2u, 4u, true,  true};
+        case GGML_TYPE_IQ2_S:   return {"iq2_s",   255u, 8u, 2u,  82u, 2u, 2u, true,  false};
+        case GGML_TYPE_IQ3_XXS: return {"iq3_xxs", 255u, 8u, 2u,  98u, 1u, 4u, true,  true};
+        case GGML_TYPE_IQ3_S:   return {"iq3_s",   255u, 8u, 2u, 110u, 1u, 4u, true,  true};
+        case GGML_TYPE_IQ1_S:   return {"iq1_s",   255u, 8u, 2u,  50u, 2u, 2u, true,  false};
+        case GGML_TYPE_IQ1_M:   return {"iq1_m",   255u, 8u, 2u,  56u, 2u, 2u, true,  false};
+        default:                return {nullptr,     0u, 0u, 0u,   0u, 0u, 0u, false, false};
+    }
+}
+static inline bool w14d_wmma_sfx_ok(const char* sfx) {
+    if (!sfx) return false;
+    return std::strcmp(sfx, "q2_k") == 0 || std::strcmp(sfx, "tq2_0") == 0 ||
+           std::strcmp(sfx, "iq2_xxs") == 0 || std::strcmp(sfx, "iq2_xs") == 0 ||
+           std::strcmp(sfx, "iq2_s") == 0 || std::strcmp(sfx, "iq3_xxs") == 0 ||
+           std::strcmp(sfx, "iq3_s") == 0 || std::strcmp(sfx, "iq1_s") == 0 ||
+           std::strcmp(sfx, "iq1_m") == 0;
+}
+static inline bool w14d_type_ok(ggml_type t, uint32_t k, bool need_m1, bool need_swiglu) {
+    const W14dTypeInfo ti = w14d_type_info(t);
+    if (!ti.sfx || k == 0u || (k & ti.k_mask) != 0u) return false;
+    if (need_m1 && !ti.has_m1) return false;
+    if (need_swiglu && !ti.has_swiglu) return false;
+    return static_cast<uint64_t>(k >> ti.k_shift) * ti.blk_bytes <= 0x7fffffffULL;
+}
+static inline bool w14d_prec_ok(const ggml_tensor* mm) {
+    if (!mm) return false;
+    int32_t v = 0;
+    std::memcpy(&v, mm->op_params, sizeof(v));
+    return v != GGML_PREC_F32;
+}
 static inline bool kfd_w12_moe_type(ggml_type t) {
     return t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K ||
            t == GGML_TYPE_Q6_K || t == GGML_TYPE_Q4_0 || t == GGML_TYPE_BF16 ||
@@ -3490,6 +3550,60 @@ static inline bool launch_w13e_q8_mv1(KfdRuntime& runtime, uint32_t n, uint32_t 
         n, 1, 1, 256, 1, 1, fargs);
 }
 
+static inline bool launch_w14d_mv1(KfdRuntime& runtime, ggml_type atype, uint32_t n, uint32_t k,
+                                   bool use_nt, const ArgBuf& fargs) {
+    const W14dTypeInfo ti = w14d_type_info(atype);
+    const uint32_t nblocks = k >> ti.k_shift;
+    const uint32_t nsteps4 = nblocks >> (ti.step_shift + 2u);
+    const uint32_t r_wg    = ti.m1_rows * 4u;
+    const uint32_t gx_r    = (n + r_wg - 1u) / r_wg;
+    const char* csfx       = use_nt ? "slc" : "c";
+    char kname[64];
+    const bool blk32_sk = (ti.k_shift == 5u) && (nsteps4 >= 1u) && (gx_r <= 320u);
+    if (blk32_sk || (gx_r < 160u && (nsteps4 >= 1u || (n < 512u && nblocks >= 4u)))) {
+        std::snprintf(kname, sizeof(kname), "k_w14d_mv_sk_%s_%s", ti.sfx, csfx);
+        return launch_args(runtime, kname, n, 1, 1, 128, 1, 1, fargs);
+    }
+    if (ti.m1_rows > 1u && gx_r >= 160u) {
+        std::snprintf(kname, sizeof(kname), "k_w14d_mv1_r%u_%s_%s", ti.m1_rows, ti.sfx, csfx);
+        return launch_args(runtime, kname, gx_r, 1, 1, 128, 1, 1, fargs);
+    }
+    std::snprintf(kname, sizeof(kname), "k_w14d_mv1_r1_%s_%s", ti.sfx, csfx);
+    return launch_args(runtime, kname, (n + 3u) / 4u, 1, 1, 128, 1, 1, fargs);
+}
+
+static inline bool launch_w14d_mm(KfdRuntime& runtime, const ggml_tensor* a, const ggml_tensor* b,
+                                  const ggml_tensor* dst, const void* add_ptr, uint32_t add_sm,
+                                  uint32_t n, uint32_t m, uint32_t k,
+                                  uint32_t batch2, uint32_t r2, uint32_t r3, uint32_t bz) {
+    const W14dTypeInfo ti = w14d_type_info(a->type);
+    ArgBuf args;
+    args.ptr(a->data); args.ptr(b->data); args.ptr(dst->data); args.ptr(add_ptr);
+    args.u32(n); args.u32(m); args.u32(k);
+    args.u32(batch2); args.u32(r2); args.u32(r3);
+    args.u64(a->nb[1]); args.u64(a->nb[2]); args.u64(a->nb[3]);
+    args.u64(b->nb[1]); args.u64(b->nb[2]); args.u64(b->nb[3]);
+    args.u64(dst->nb[0]); args.u64(dst->nb[1]); args.u64(dst->nb[2]); args.u64(dst->nb[3]);
+    args.u32(add_sm);
+    char kname[64];
+    if (m <= 4u) {
+        const uint32_t nblocks = k >> ti.k_shift;
+        const uint32_t nsteps4 = nblocks >> (ti.step_shift + 2u);
+        const uint32_t r_wg    = ti.m4_rows * 4u;
+        const uint32_t gx_r    = (n + r_wg - 1u) / r_wg;
+        if ((nsteps4 >= 1u && static_cast<uint64_t>(gx_r) * bz < 120ULL) ||
+            (nblocks >= 4u && static_cast<uint64_t>(n) * bz < 512ULL)) {
+            std::snprintf(kname, sizeof(kname), "k_w14d_mm_sk_%s_m4_slc", ti.sfx);
+            return launch_args(runtime, kname, n, 1, bz, 128, 1, 1, args);
+        }
+        const bool slc = kfd_use_slc_m4(static_cast<size_t>(n) * a->nb[1], a->data);
+        std::snprintf(kname, sizeof(kname), "k_w14d_mm_r%u_%s_m4_%s", ti.m4_rows, ti.sfx, slc ? "slc" : "c");
+        return launch_args(runtime, kname, gx_r, 1, bz, 128, 1, 1, args);
+    }
+    std::snprintf(kname, sizeof(kname), "k_w14d_mm_r1_%s_m8_slc", ti.sfx);
+    return launch_args(runtime, kname, (n + 3u) / 4u, 1, bz, 128, 1, 1, args);
+}
+
 uint32_t grid_for(uint64_t total, uint32_t block) {
     if (total == 0) return 0;
     return static_cast<uint32_t>((total + block - 1) / block);
@@ -6196,17 +6310,17 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                     case GGML_TYPE_Q5_K:   mv_sfx = "q5_k";   mv_ok = (k & 255u) == 0 && (a_addr & 1u) == 0 && (a->nb[1] & 1u) == 0; break;
                     case GGML_TYPE_Q6_K:   mv_sfx = "q6_k";   mv_ok = (k & 255u) == 0 && (a_addr & 1u) == 0 && (a->nb[1] & 1u) == 0; break;
                     case GGML_TYPE_IQ4_XS:  mv_sfx = "iq4_xs";  mv_ok = (k & 255u) == 0 && (a_addr & 1u) == 0 && (a->nb[1] & 1u) == 0; break;
-                    case GGML_TYPE_Q2_K:    mv_sfx = "q2_k";    mv_ok = kfd_w9b_mv_enabled() && (k & 255u) == 0; break;
-                    case GGML_TYPE_Q3_K:    mv_sfx = "q3_k";    mv_ok = kfd_w9b_mv_enabled() && (k & 255u) == 0; break;
-                    case GGML_TYPE_IQ2_XXS: mv_sfx = "iq2_xxs"; mv_ok = kfd_w9b_mv_enabled() && (k & 255u) == 0; break;
-                    case GGML_TYPE_IQ2_XS:  mv_sfx = "iq2_xs";  mv_ok = kfd_w9b_mv_enabled() && (k & 255u) == 0; break;
-                    case GGML_TYPE_IQ2_S:   mv_sfx = "iq2_s";   mv_ok = kfd_w9b_mv_enabled() && (k & 255u) == 0; break;
-                    case GGML_TYPE_IQ3_XXS: mv_sfx = "iq3_xxs"; mv_ok = kfd_w9b_mv_enabled() && (k & 255u) == 0; break;
-                    case GGML_TYPE_IQ3_S:   mv_sfx = "iq3_s";   mv_ok = kfd_w9b_mv_enabled() && (k & 255u) == 0; break;
-                    case GGML_TYPE_IQ1_S:   mv_sfx = "iq1_s";   mv_ok = kfd_w9b_mv_enabled() && (k & 255u) == 0; break;
-                    case GGML_TYPE_IQ1_M:   mv_sfx = "iq1_m";   mv_ok = kfd_w9b_mv_enabled() && (k & 255u) == 0; break;
-                    case GGML_TYPE_TQ1_0:   mv_sfx = "tq1_0";   mv_ok = kfd_w9b_mv_enabled() && (k & 255u) == 0; break;
-                    case GGML_TYPE_TQ2_0:   mv_sfx = "tq2_0";   mv_ok = kfd_w9b_mv_enabled() && (k & 255u) == 0; break;
+                    case GGML_TYPE_Q2_K:    mv_sfx = "q2_k";    mv_ok = (kfd_w9b_mv_enabled() || kfd_w14d_enabled()) && (k & 255u) == 0; break;
+                    case GGML_TYPE_Q3_K:    mv_sfx = "q3_k";    mv_ok = (kfd_w9b_mv_enabled() || kfd_w14d_enabled()) && (k & 255u) == 0; break;
+                    case GGML_TYPE_IQ2_XXS: mv_sfx = "iq2_xxs"; mv_ok = (kfd_w9b_mv_enabled() || kfd_w14d_enabled()) && (k & 255u) == 0; break;
+                    case GGML_TYPE_IQ2_XS:  mv_sfx = "iq2_xs";  mv_ok = (kfd_w9b_mv_enabled() || kfd_w14d_enabled()) && (k & 255u) == 0; break;
+                    case GGML_TYPE_IQ2_S:   mv_sfx = "iq2_s";   mv_ok = (kfd_w9b_mv_enabled() || kfd_w14d_enabled()) && (k & 255u) == 0; break;
+                    case GGML_TYPE_IQ3_XXS: mv_sfx = "iq3_xxs"; mv_ok = (kfd_w9b_mv_enabled() || kfd_w14d_enabled()) && (k & 255u) == 0; break;
+                    case GGML_TYPE_IQ3_S:   mv_sfx = "iq3_s";   mv_ok = (kfd_w9b_mv_enabled() || kfd_w14d_enabled()) && (k & 255u) == 0; break;
+                    case GGML_TYPE_IQ1_S:   mv_sfx = "iq1_s";   mv_ok = (kfd_w9b_mv_enabled() || kfd_w14d_enabled()) && (k & 255u) == 0; break;
+                    case GGML_TYPE_IQ1_M:   mv_sfx = "iq1_m";   mv_ok = (kfd_w9b_mv_enabled() || kfd_w14d_enabled()) && (k & 255u) == 0; break;
+                    case GGML_TYPE_TQ1_0:   mv_sfx = "tq1_0";   mv_ok = (kfd_w9b_mv_enabled() || kfd_w14d_enabled()) && (k & 255u) == 0; break;
+                    case GGML_TYPE_TQ2_0:   mv_sfx = "tq2_0";   mv_ok = (kfd_w9b_mv_enabled() || kfd_w14d_enabled()) && (k & 255u) == 0; break;
                     default: break;
                 }
                 if (mv_sfx && mv_ok) {
@@ -6305,6 +6419,9 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                         return launch_args(runtime, "k_mv8_bf16", (n + 15u) / 16u, 1, 1, 128, 1, 1, fargs);
                     }
                     const bool use_nt = kfd_use_nt_for(static_cast<size_t>(n) * a->nb[1], a->data);
+                    if (kfd_w14d_enabled() && w14d_type_ok(a->type, k, true, false)) {
+                        return launch_w14d_mv1(runtime, a->type, n, k, use_nt, fargs);
+                    }
                     if (kfd_w12_mall_enabled() && n >= 1024u) {
                         const char* mall_mv_k = nullptr;
                         if (a->type == GGML_TYPE_Q4_0 && static_cast<uint64_t>(k >> 5) * 18u <= 0x7fffffffULL) {
@@ -6564,6 +6681,10 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                 const char* w9sfx = nullptr;
                 bool w9ok = false;
                 const uint64_t a_al = a_addr | a->nb[1] | a->nb[2] | a->nb[3];
+                if (kfd_w14d_enabled() && w14d_prec_ok(node) && w14d_type_ok(a->type, k, false, false) &&
+                    !(a->type == GGML_TYPE_Q4_K && kfd_w12_mall_enabled() && m <= 4u && !use_sk && n >= 256u)) {
+                    return launch_w14d_mm(runtime, a, b, node, nullptr, 0u, n, m, k, batch2, r2, r3, bz);
+                }
                 if (kfd_w12_mall_enabled() && m <= 4u && (!use_sk || a->type == GGML_TYPE_Q4_0 ||
                                                           a->type == GGML_TYPE_MXFP4 || a->type == GGML_TYPE_IQ4_XS)) {
                     const char* m4_sfx = nullptr;
@@ -7125,6 +7246,8 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                         char wname[48];
                         if (use_dbA64) {
                             std::snprintf(wname, sizeof(wname), "k_wmma_128x256_dbA64_%s", wsfx_eff);
+                        } else if (kfd_w14d_enabled() && (is_256 || is_64) && w14d_wmma_sfx_ok(wsfx_eff)) {
+                            std::snprintf(wname, sizeof(wname), "k_w14d_wmma_%s_%s", cfg, wsfx_eff);
                         } else {
                             std::snprintf(wname, sizeof(wname), "k_wmma_%s_%s", cfg, wsfx_eff);
                         }
@@ -12161,19 +12284,23 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
         if (b->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32 ||
             other->type != GGML_TYPE_F32 || add_node->type != GGML_TYPE_F32) return false;
         const bool other_same = ggml_are_same_shape(mm, other);
-        const bool other_bias1d = !other_same && kfd_w13e_enabled() && m >= 2u &&
+        const bool other_bias1d = !other_same && (kfd_w13e_enabled() || kfd_w14d_enabled()) && m >= 2u &&
                                   other->ne[0] == mm->ne[0] && other->ne[1] == 1 &&
                                   other->ne[2] == 1 && other->ne[3] == 1;
         if ((!other_same && !other_bias1d) || !ggml_are_same_shape(mm, add_node)) return false;
         if (!ggml_is_contiguous(other) || !ggml_is_contiguous(add_node)) return false;
         if (ranges_overlap(tensor_range(add_node), tensor_range(b)) ||
             ranges_overlap(tensor_range(add_node), tensor_range(a)) ||
-            (other_bias1d && ranges_overlap(tensor_range(add_node), tensor_range(other)))) return false;
+            (other_bias1d && ranges_overlap(tensor_range(add_node), tensor_range(other))) ||
+            (other_same && ranges_overlap(tensor_range(add_node), tensor_range(other)) && add_node->data != other->data)) return false;
         if (b->nb[0] != sizeof(float) || b->nb[1] == 0) return false;
         const uintptr_t b_addr = reinterpret_cast<uintptr_t>(b->data);
         const uintptr_t a_addr = reinterpret_cast<uintptr_t>(a->data);
         if ((b_addr & 15u) != 0) return false;
         if (m >= 2u) {
+            if (kfd_w14d_enabled() && w14d_prec_ok(mm) && w14d_type_ok(a->type, k, false, false)) {
+                return true;
+            }
             switch (a->type) {
                 case GGML_TYPE_F32:
                 case GGML_TYPE_F16:
@@ -12190,6 +12317,9 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 case GGML_TYPE_Q6_K: return (k & 255u) == 0 && (a_addr & 1u) == 0 && (a->nb[1] & 1u) == 0;
                 default: return false;
             }
+        }
+        if (kfd_w14d_enabled() && w14d_type_ok(a->type, k, true, false)) {
+            return true;
         }
         switch (a->type) {
             case GGML_TYPE_F32:
@@ -12323,6 +12453,10 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                     }
                 }
             }
+            if (kfd_w14d_enabled() && w14d_prec_ok(mm) && w14d_type_ok(a->type, k, false, false) &&
+                !(a->type == GGML_TYPE_Q4_K && kfd_w12_mall_enabled() && m <= 4u && !use_sk && n >= 256u)) {
+                return launch_w14d_mm(runtime, a, b, add_node, other->data, add_sm, n, m, k, 1u, 1u, 1u, 1u);
+            }
             if (kfd_w12_mall_enabled() && m <= 4u && (!use_sk || a->type == GGML_TYPE_Q4_0 ||
                                                        a->type == GGML_TYPE_MXFP4 || a->type == GGML_TYPE_IQ4_XS)) {
                 const uint64_t a_al_f = reinterpret_cast<uintptr_t>(a->data) | a->nb[1];
@@ -12452,17 +12586,17 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             case GGML_TYPE_Q5_K:   mv_sfx = "q5_k";   mv_ok = (k & 255u) == 0 && (a_addr & 1u) == 0 && (a->nb[1] & 1u) == 0; break;
             case GGML_TYPE_Q6_K:   mv_sfx = "q6_k";   mv_ok = (k & 255u) == 0 && (a_addr & 1u) == 0 && (a->nb[1] & 1u) == 0; break;
             case GGML_TYPE_IQ4_XS:  mv_sfx = "iq4_xs";  mv_ok = (k & 255u) == 0 && (a_addr & 1u) == 0 && (a->nb[1] & 1u) == 0; break;
-            case GGML_TYPE_Q2_K:    mv_sfx = "q2_k";    mv_ok = kfd_w9b_mv_enabled() && (k & 255u) == 0; break;
-            case GGML_TYPE_Q3_K:    mv_sfx = "q3_k";    mv_ok = kfd_w9b_mv_enabled() && (k & 255u) == 0; break;
-            case GGML_TYPE_IQ2_XXS: mv_sfx = "iq2_xxs"; mv_ok = kfd_w9b_mv_enabled() && (k & 255u) == 0; break;
-            case GGML_TYPE_IQ2_XS:  mv_sfx = "iq2_xs";  mv_ok = kfd_w9b_mv_enabled() && (k & 255u) == 0; break;
-            case GGML_TYPE_IQ2_S:   mv_sfx = "iq2_s";   mv_ok = kfd_w9b_mv_enabled() && (k & 255u) == 0; break;
-            case GGML_TYPE_IQ3_XXS: mv_sfx = "iq3_xxs"; mv_ok = kfd_w9b_mv_enabled() && (k & 255u) == 0; break;
-            case GGML_TYPE_IQ3_S:   mv_sfx = "iq3_s";   mv_ok = kfd_w9b_mv_enabled() && (k & 255u) == 0; break;
-            case GGML_TYPE_IQ1_S:   mv_sfx = "iq1_s";   mv_ok = kfd_w9b_mv_enabled() && (k & 255u) == 0; break;
-            case GGML_TYPE_IQ1_M:   mv_sfx = "iq1_m";   mv_ok = kfd_w9b_mv_enabled() && (k & 255u) == 0; break;
-            case GGML_TYPE_TQ1_0:   mv_sfx = "tq1_0";   mv_ok = kfd_w9b_mv_enabled() && (k & 255u) == 0; break;
-            case GGML_TYPE_TQ2_0:   mv_sfx = "tq2_0";   mv_ok = kfd_w9b_mv_enabled() && (k & 255u) == 0; break;
+            case GGML_TYPE_Q2_K:    mv_sfx = "q2_k";    mv_ok = (kfd_w9b_mv_enabled() || kfd_w14d_enabled()) && (k & 255u) == 0; break;
+            case GGML_TYPE_Q3_K:    mv_sfx = "q3_k";    mv_ok = (kfd_w9b_mv_enabled() || kfd_w14d_enabled()) && (k & 255u) == 0; break;
+            case GGML_TYPE_IQ2_XXS: mv_sfx = "iq2_xxs"; mv_ok = (kfd_w9b_mv_enabled() || kfd_w14d_enabled()) && (k & 255u) == 0; break;
+            case GGML_TYPE_IQ2_XS:  mv_sfx = "iq2_xs";  mv_ok = (kfd_w9b_mv_enabled() || kfd_w14d_enabled()) && (k & 255u) == 0; break;
+            case GGML_TYPE_IQ2_S:   mv_sfx = "iq2_s";   mv_ok = (kfd_w9b_mv_enabled() || kfd_w14d_enabled()) && (k & 255u) == 0; break;
+            case GGML_TYPE_IQ3_XXS: mv_sfx = "iq3_xxs"; mv_ok = (kfd_w9b_mv_enabled() || kfd_w14d_enabled()) && (k & 255u) == 0; break;
+            case GGML_TYPE_IQ3_S:   mv_sfx = "iq3_s";   mv_ok = (kfd_w9b_mv_enabled() || kfd_w14d_enabled()) && (k & 255u) == 0; break;
+            case GGML_TYPE_IQ1_S:   mv_sfx = "iq1_s";   mv_ok = (kfd_w9b_mv_enabled() || kfd_w14d_enabled()) && (k & 255u) == 0; break;
+            case GGML_TYPE_IQ1_M:   mv_sfx = "iq1_m";   mv_ok = (kfd_w9b_mv_enabled() || kfd_w14d_enabled()) && (k & 255u) == 0; break;
+            case GGML_TYPE_TQ1_0:   mv_sfx = "tq1_0";   mv_ok = (kfd_w9b_mv_enabled() || kfd_w14d_enabled()) && (k & 255u) == 0; break;
+            case GGML_TYPE_TQ2_0:   mv_sfx = "tq2_0";   mv_ok = (kfd_w9b_mv_enabled() || kfd_w14d_enabled()) && (k & 255u) == 0; break;
             default: break;
         }
         if (!mv_sfx || !mv_ok) return false;
@@ -12561,6 +12695,9 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             return launch_args(runtime, "k_mv8_bf16", (n + 15u) / 16u, 1, 1, 128, 1, 1, fargs);
         }
         const bool use_nt = kfd_use_nt_for(static_cast<size_t>(n) * a->nb[1], a->data);
+        if (kfd_w14d_enabled() && w14d_type_ok(a->type, k, true, false)) {
+            return launch_w14d_mv1(runtime, a->type, n, k, use_nt, fargs);
+        }
         if (kfd_w12_mall_enabled() && n >= 1024u) {
             const char* mall_mv_k = nullptr;
             if (a->type == GGML_TYPE_Q4_0 && static_cast<uint64_t>(k >> 5) * 18u <= 0x7fffffffULL) {
@@ -13304,7 +13441,9 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                            (at == GGML_TYPE_Q8_0 && (kk & 31u) == 0 && (aal & 1u) == 0) ||
                            (at == GGML_TYPE_Q4_K && (kk & 255u) == 0 && (aal & 1u) == 0) ||
                            (kfd_w12_mvq_enabled() && (at == GGML_TYPE_Q5_K || at == GGML_TYPE_Q6_K) &&
-                            w12_mvq_type_ok(at, kk, static_cast<uint32_t>(g_mm->src[0]->ne[1])) && (aal & 1u) == 0))
+                            w12_mvq_type_ok(at, kk, static_cast<uint32_t>(g_mm->src[0]->ne[1])) && (aal & 1u) == 0) ||
+                           (kfd_w14d_enabled() && w14d_prec_ok(g_mm) && w14d_prec_ok(u_mm) &&
+                            w14d_type_ok(at, kk, true, true)))
                         : (((at == GGML_TYPE_BF16 || at == GGML_TYPE_F16) && (aal & 15u) == 0) ||
                            (at == GGML_TYPE_Q8_0 && (kk & 31u) == 0 && (aal & 1u) == 0)));
                     if (ok_t) {
@@ -13539,7 +13678,9 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                                              !ranges_overlap(tensor_range(n3), tensor_range(u_mm->src[0]));
                         const bool ok_w12_q = kfd_w12_mvq_enabled() && w12_mvq_type_ok(at, kk, nn) && (aal & 1u) == 0 &&
                                               !g_mm->src[3] && !u_mm->src[3];
-                        const bool ok_t = no_ovl8 && (ok_w12_q || ((nn <= 4096u) && (
+                        const bool ok_w14_q = kfd_w14d_enabled() && w14d_prec_ok(g_mm) && w14d_prec_ok(u_mm) &&
+                                              w14d_type_ok(at, kk, true, true) && !g_mm->src[3] && !u_mm->src[3];
+                        const bool ok_t = no_ovl8 && (ok_w14_q || ok_w12_q || ((nn <= 4096u) && (
                                           ((at == GGML_TYPE_BF16 || at == GGML_TYPE_F16) && (aal & 15u) == 0) ||
                                           (at == GGML_TYPE_Q8_0 && (kk & 31u) == 0 && (aal & 1u) == 0) ||
                                           (at == GGML_TYPE_Q4_K && (kk & 255u) == 0 && (aal & 1u) == 0))));
@@ -17658,7 +17799,17 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 }
             }
             if (!fused_ok) {
-            if (kfd_w12_mvq_enabled() && w12_mvq_type_ok(sw_ag->type, k, n)) {
+            if (kfd_w14d_enabled() && w14d_type_ok(sw_ag->type, k, true, true)) {
+                const W14dTypeInfo ti = w14d_type_info(sw_ag->type);
+                const bool use_w14_slc = kfd_use_nt_for(static_cast<size_t>(n) * sw_ag->nb[1], sw_ag->data) ||
+                                         kfd_use_nt_for(static_cast<size_t>(n) * sw_au->nb[1], sw_au->data);
+                char kname[64];
+                std::snprintf(kname, sizeof(kname), "k_w14d_mv_swiglu_%s_%s", ti.sfx, use_w14_slc ? "slc" : "c");
+                ArgBuf args;
+                args.ptr(sw_ag->data); args.ptr(sw_au->data); args.ptr(node->src[1]->data); args.ptr(fuse_out->data);
+                args.u32(n); args.u32(k); args.u64(sw_ag->nb[1]); args.u64(sw_au->nb[1]); args.u64(fuse_out->nb[0]);
+                fused_ok = launch_args(runtime, kname, (n + 3u) / 4u, 1, 1, 128, 1, 1, args);
+            } else if (kfd_w12_mvq_enabled() && w12_mvq_type_ok(sw_ag->type, k, n)) {
                 const bool use_w12_sk = w12_mvq_use_sk(sw_ag->type, n, k);
                 const bool use_w12_slc = kfd_use_nt_for(static_cast<size_t>(n) * sw_ag->nb[1], sw_ag->data) ||
                                          kfd_use_nt_for(static_cast<size_t>(n) * sw_au->nb[1], sw_au->data);

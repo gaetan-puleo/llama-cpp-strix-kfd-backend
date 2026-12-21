@@ -76593,6 +76593,1980 @@ static inline void w14c_warp_sum4_dpp_(float * o0, float * o1, float * o2, float
 
 
 
+# === WAVE-14D: UNIVERSAL QUANTIZED M=1 DECODE & M=2..8 SMALL-M ENGINE START ===
+def emit_w14d_mm_mv_allquants_kernels():
+    out = []
+    occ_128    = "amdgpu_flat_work_group_size(128, 128), amdgpu_waves_per_eu(8, 16)"
+    occ_128_hi = "amdgpu_flat_work_group_size(128, 128), amdgpu_waves_per_eu(4, 16)"
+
+    out.append(r"""
+/* === WAVE-14D: UNIVERSAL M=1 TRUE-FP32 DUAL-ISSUE & M=2..8 PACKED-FP16 DOT2 ENGINE === */
+typedef int w14d_i32x2 __attribute__((ext_vector_type(2)));
+typedef int w14d_i32x4 __attribute__((ext_vector_type(4)));
+
+static inline __amdgpu_buffer_rsrc_t w14d_buf_rsrc_(const void * p, u32 nbytes) {
+    return __builtin_amdgcn_make_buffer_rsrc(
+        (__attribute__((address_space(1))) void *)(u64)p,
+        0, nbytes, 0x31004000u);
+}
+static inline u32x4 w14d_ld_slc_b128_(__amdgpu_buffer_rsrc_t r, u32 voff) {
+    union { w14d_i32x4 iv; u32x4 uv; } u;
+    u.iv = __builtin_amdgcn_raw_buffer_load_b128(r, (int)voff, 0, 2);
+    return u.uv;
+}
+static inline u32x2 w14d_ld_slc_b64_(__amdgpu_buffer_rsrc_t r, u32 voff) {
+    union { w14d_i32x2 iv; u32x2 uv; } u;
+    u.iv = __builtin_amdgcn_raw_buffer_load_b64(r, (int)voff, 0, 2);
+    return u.uv;
+}
+static inline u32 w14d_ld_slc_b32_(__amdgpu_buffer_rsrc_t r, u32 voff) {
+    return (u32)__builtin_amdgcn_raw_buffer_load_b32(r, (int)voff, 0, 2);
+}
+static inline u16 w14d_ld_slc_b16_(__amdgpu_buffer_rsrc_t r, u32 voff) {
+    return (u16)__builtin_amdgcn_raw_buffer_load_b16(r, (int)voff, 0, 2);
+}
+static inline u8 w14d_ld_slc_b8_(__amdgpu_buffer_rsrc_t r, u32 voff) {
+    return (u8)__builtin_amdgcn_raw_buffer_load_b8(r, (int)voff, 0, 2);
+}
+static inline u32x4 w14d_ld_c_b128_(__amdgpu_buffer_rsrc_t r, u32 voff) {
+    union { w14d_i32x4 iv; u32x4 uv; } u;
+    u.iv = __builtin_amdgcn_raw_buffer_load_b128(r, (int)voff, 0, 0);
+    return u.uv;
+}
+static inline u32x2 w14d_ld_c_b64_(__amdgpu_buffer_rsrc_t r, u32 voff) {
+    union { w14d_i32x2 iv; u32x2 uv; } u;
+    u.iv = __builtin_amdgcn_raw_buffer_load_b64(r, (int)voff, 0, 0);
+    return u.uv;
+}
+static inline u32 w14d_ld_c_b32_(__amdgpu_buffer_rsrc_t r, u32 voff) {
+    return (u32)__builtin_amdgcn_raw_buffer_load_b32(r, (int)voff, 0, 0);
+}
+static inline u16 w14d_ld_c_b16_(__amdgpu_buffer_rsrc_t r, u32 voff) {
+    return (u16)__builtin_amdgcn_raw_buffer_load_b16(r, (int)voff, 0, 0);
+}
+static inline u8 w14d_ld_c_b8_(__amdgpu_buffer_rsrc_t r, u32 voff) {
+    return (u8)__builtin_amdgcn_raw_buffer_load_b8(r, (int)voff, 0, 0);
+}
+
+static inline u32 w14d_pk_f16_(float a, float b) {
+    u32 r;
+    __asm__("v_cvt_pkrtz_f16_f32 %0, %1, %2" : "=v"(r) : "v"(a), "v"(b));
+    return r;
+}
+static inline float w14d_dot2_(u32 a, u32 b, float c) {
+    __asm__("v_dot2_f32_f16 %0, %1, %2, %0" : "+v"(c) : "v"(a), "v"(b));
+    return c;
+}
+static inline void w14d_u8x4_f16x2_(u32 u, f16x2 nb, u32 * o01, u32 * o23) {
+    union { u32 u; f16x2 h; } a, b;
+    a.u = __builtin_amdgcn_perm(0x64646464u, u, 0x04010400u);
+    a.h += nb;
+    b.u = __builtin_amdgcn_perm(0x64646464u, u, 0x04030402u);
+    b.h += nb;
+    *o01 = a.u;
+    *o23 = b.u;
+}
+static inline void w14d_u8x4_sgn_f16x2_(u32 g4, u32 s4, u32 * o01, u32 * o23) {
+    const f16x2 nb = {(f16)(-1024.0f), (f16)(-1024.0f)};
+    union { u32 u; f16x2 h; } a, b;
+    a.u = __builtin_amdgcn_perm(0x64646464u, g4, 0x04010400u);
+    a.h += nb;
+    b.u = __builtin_amdgcn_perm(0x64646464u, g4, 0x04030402u);
+    b.h += nb;
+    u32 m01 = ((s4 << 15) & 0x8000u) | ((s4 << 30) & 0x80000000u);
+    u32 m23 = ((s4 << 13) & 0x8000u) | ((s4 << 28) & 0x80000000u);
+    *o01 = a.u ^ m01;
+    *o23 = b.u ^ m23;
+}
+static inline void w14d_pack_f16_mul_u8_sgn_(f16x2 dbv, u32 g4, u32 s4, u32 * o01, u32 * o23) {
+    u32 a, b;
+    w14d_u8x4_sgn_f16x2_(g4, s4, &a, &b);
+    union { u32 u; f16x2 h; } ua, ub;
+    ua.u = a; ub.u = b;
+    ua.h *= dbv; ub.h *= dbv;
+    *o01 = ua.u; *o23 = ub.u;
+}
+static inline void w14d_pack_f16_fma_i8_(f16x2 dlv, f16x2 ov, u32 g4, u32 * o01, u32 * o23) {
+    const f16x2 nb = {(f16)(-1152.0f), (f16)(-1152.0f)};
+    u32 a, b;
+    w14d_u8x4_f16x2_(g4 ^ 0x80808080u, nb, &a, &b);
+    union { u32 u; f16x2 h; } ua, ub;
+    ua.u = a; ub.u = b;
+    ua.h = dlv * ua.h + ov;
+    ub.h = dlv * ub.h + ov;
+    *o01 = ua.u; *o23 = ub.u;
+}
+static inline float w14d_dot4_u8_sgn_(u32 g32, u32 s4, f32x4 b) {
+    union { float f; u32 u; } b0, b1, b2, b3;
+    b0.f = b[0]; b1.f = b[1]; b2.f = b[2]; b3.f = b[3];
+    b0.u ^= (s4 << 31);
+    b1.u ^= ((s4 << 30) & 0x80000000u);
+    b2.u ^= ((s4 << 29) & 0x80000000u);
+    b3.u ^= ((s4 << 28) & 0x80000000u);
+    return dot4_u8_f32x4_(g32, (f32x4){b0.f, b1.f, b2.f, b3.f});
+}
+static inline u32 w14d_q5_hb_(u32 h4) {
+    u32 r;
+    __asm__("v_mul_u32_u24 %0, %1, 0x00204081" : "=v"(r) : "v"(h4));
+    return (r & 0x01010101u) << 4;
+}
+static inline u32 w14d_iq4nl_u8x4_(u32 q4) {
+    u32 sel  = q4 & 0x07070707u;
+    u32 sb   = (q4 >> 3) & 0x01010101u;
+    u32 lo   = __builtin_amdgcn_perm(0x766a5d4fu, 0x3f2d1801u, sel);
+    u32 hi7  = __builtin_amdgcn_perm(0x71594535u, 0x26190d01u, sel);
+    u32 mask = 0x80808080u - sb;
+    return (lo ^ ((lo ^ hi7) & mask)) | (sb << 7);
+}
+static inline u32 w14d_ksigns7_(u32 s7) {
+    return s7 | (((u32)__builtin_popcount(s7) & 1u) << 7);
+}
+static inline void w14d_unpack_q45_scales_(u32 h1, u32 h2, u32 h3, u32 chunk, u32 sc_sh,
+                                           u32 * sc0, u32 * sc1, u32 * m0, u32 * m1) {
+    u32 bs = h1 >> sc_sh;
+    u32 bm = h2 >> sc_sh;
+    u32 bh = h3 >> sc_sh;
+    u32 lo_sc0 = bs & 63u,            lo_sc1 = (bs >> 8) & 63u;
+    u32 lo_m0  = bm & 63u,            lo_m1  = (bm >> 8) & 63u;
+    u32 hi_sc0 = (bh & 15u) | ((bs >> 2) & 48u);
+    u32 hi_sc1 = ((bh >> 8) & 15u) | ((bs >> 10) & 48u);
+    u32 hi_m0  = ((bh >> 4) & 15u) | ((bm >> 2) & 48u);
+    u32 hi_m1  = ((bh >> 12) & 15u) | ((bm >> 10) & 48u);
+    u32 hi = (chunk >= 2u);
+    *sc0 = hi ? hi_sc0 : lo_sc0;
+    *sc1 = hi ? hi_sc1 : lo_sc1;
+    *m0  = hi ? hi_m0  : lo_m0;
+    *m1  = hi ? hi_m1  : lo_m1;
+}
+static inline void w14d_tq1_f32x4_(u32 q, u32 p, float * w0, float * w1, float * w2, float * w3) {
+    *w0 = (float)(((u32)(u8)((q & 0xffu) * p) * 3u) >> 8);
+    *w1 = (float)(((u32)(u8)(((q >> 8) & 0xffu) * p) * 3u) >> 8);
+    *w2 = (float)(((u32)(u8)(((q >> 16) & 0xffu) * p) * 3u) >> 8);
+    *w3 = (float)(((u32)(u8)((q >> 24) * p) * 3u) >> 8);
+}
+static inline void w14d_tq1_f16x2_(u32 q, u32 p, u32 * o01, u32 * o23) {
+    u32 t0 = (((u32)(u8)((q & 0xffu) * p) * 3u) >> 8);
+    u32 t1 = (((u32)(u8)(((q >> 8) & 0xffu) * p) * 3u) >> 8);
+    u32 t2 = (((u32)(u8)(((q >> 16) & 0xffu) * p) * 3u) >> 8);
+    u32 t3 = (((u32)(u8)((q >> 24) * p) * 3u) >> 8);
+    const f16x2 nb = {(f16)(-1025.0f), (f16)(-1025.0f)};
+    union { u32 u; f16x2 h; } a, b;
+    a.u = 0x64006400u | t0 | (t1 << 16); a.h += nb;
+    b.u = 0x64006400u | t2 | (t3 << 16); b.h += nb;
+    *o01 = a.u; *o23 = b.u;
+}
+static inline void w14d_warp_sum2_dpp_(float * o0, float * o1, float v0, float v1) {
+    float t0, t1;
+    __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf" : "=v"(t0) : "v"(v0));
+    __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf" : "=v"(t1) : "v"(v1));
+    __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf" : "=v"(v0) : "v"(t0));
+    __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf" : "=v"(v1) : "v"(t1));
+    __asm__("v_add_f32_dpp %0, %1, %1 row_shr:4 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "=v"(t0) : "v"(v0));
+    __asm__("v_add_f32_dpp %0, %1, %1 row_shr:4 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "=v"(t1) : "v"(v1));
+    __asm__("v_add_f32_dpp %0, %1, %1 row_shr:8 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "=v"(v0) : "v"(t0));
+    __asm__("v_add_f32_dpp %0, %1, %1 row_shr:8 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "=v"(v1) : "v"(t1));
+    union { float f; u32 u; } a0, a1, l0, h0, l1, h1;
+    a0.f = v0; a1.f = v1;
+    l0.u = (u32)__builtin_amdgcn_ds_bpermute(15 * 4, (int)a0.u);
+    h0.u = (u32)__builtin_amdgcn_ds_bpermute(31 * 4, (int)a0.u);
+    l1.u = (u32)__builtin_amdgcn_ds_bpermute(15 * 4, (int)a1.u);
+    h1.u = (u32)__builtin_amdgcn_ds_bpermute(31 * 4, (int)a1.u);
+    *o0 = l0.f + h0.f;
+    *o1 = l1.f + h1.f;
+}
+static inline void w14d_warp_sum4_dpp_(float * o0, float * o1, float * o2, float * o3,
+                                       float v0, float v1, float v2, float v3) {
+    float t0, t1, t2, t3;
+    __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf" : "=v"(t0) : "v"(v0));
+    __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf" : "=v"(t1) : "v"(v1));
+    __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf" : "=v"(t2) : "v"(v2));
+    __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf" : "=v"(t3) : "v"(v3));
+    __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf" : "=v"(v0) : "v"(t0));
+    __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf" : "=v"(v1) : "v"(t1));
+    __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf" : "=v"(v2) : "v"(t2));
+    __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf" : "=v"(v3) : "v"(t3));
+    __asm__("v_add_f32_dpp %0, %1, %1 row_shr:4 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "=v"(t0) : "v"(v0));
+    __asm__("v_add_f32_dpp %0, %1, %1 row_shr:4 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "=v"(t1) : "v"(v1));
+    __asm__("v_add_f32_dpp %0, %1, %1 row_shr:4 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "=v"(t2) : "v"(v2));
+    __asm__("v_add_f32_dpp %0, %1, %1 row_shr:4 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "=v"(t3) : "v"(v3));
+    __asm__("v_add_f32_dpp %0, %1, %1 row_shr:8 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "=v"(v0) : "v"(t0));
+    __asm__("v_add_f32_dpp %0, %1, %1 row_shr:8 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "=v"(v1) : "v"(t1));
+    __asm__("v_add_f32_dpp %0, %1, %1 row_shr:8 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "=v"(v2) : "v"(t2));
+    __asm__("v_add_f32_dpp %0, %1, %1 row_shr:8 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "=v"(v3) : "v"(t3));
+    union { float f; u32 u; } a0, a1, a2, a3, l0, h0, l1, h1, l2, h2, l3, h3;
+    a0.f = v0; a1.f = v1; a2.f = v2; a3.f = v3;
+    l0.u = (u32)__builtin_amdgcn_ds_bpermute(15 * 4, (int)a0.u);
+    h0.u = (u32)__builtin_amdgcn_ds_bpermute(31 * 4, (int)a0.u);
+    l1.u = (u32)__builtin_amdgcn_ds_bpermute(15 * 4, (int)a1.u);
+    h1.u = (u32)__builtin_amdgcn_ds_bpermute(31 * 4, (int)a1.u);
+    l2.u = (u32)__builtin_amdgcn_ds_bpermute(15 * 4, (int)a2.u);
+    h2.u = (u32)__builtin_amdgcn_ds_bpermute(31 * 4, (int)a2.u);
+    l3.u = (u32)__builtin_amdgcn_ds_bpermute(15 * 4, (int)a3.u);
+    h3.u = (u32)__builtin_amdgcn_ds_bpermute(31 * 4, (int)a3.u);
+    *o0 = l0.f + h0.f;
+    *o1 = l1.f + h1.f;
+    *o2 = l2.f + h2.f;
+    *o3 = l3.f + h3.f;
+}
+""")
+
+    mv_params = [
+        "const u8 * a", "const u8 * b", "u8 * c", "const float * add_p",
+        "u32 n", "u32 k", "u64 a_nb1", "u64 c_nb0"
+    ]
+    sw_params = [
+        "const u8 * ag", "const u8 * au", "const u8 * b", "u8 * c",
+        "u32 n", "u32 k", "u64 ag_nb1", "u64 au_nb1", "u64 c_nb0"
+    ]
+    mm_params = [
+        "const u8 * a", "const u8 * b", "u8 * c", "const float * add_p",
+        "u32 n", "u32 m", "u32 k", "u32 batch2", "u32 r2", "u32 r3",
+        "u64 a_nb1", "u64 a_nb2", "u64 a_nb3",
+        "u64 b_nb1", "u64 b_nb2", "u64 b_nb3",
+        "u64 c_nb0", "u64 c_nb1", "u64 c_nb2", "u64 c_nb3",
+        "u32 add_stride_m"
+    ]
+
+    def make_specs():
+        specs = []
+
+        # V4 HYBRID COMPUTE PRIMITIVES:
+        # - M=1 (m_cnt == 1): 100% True-FP32 (v_cvt_f32_ubyte0..3 + v_dual_fmac_f32) +
+        #   vmcnt-FIFO-ordered B-before-loads_n -> ZERO vmcnt(0) stalls & 16 waves/SIMD!
+        # - M>=2 (m_cnt in {4, 8}): Compact f16x2 (1-instr v_cvt_pkrtz_f16_f32 + v_dot2_f32_f16) ->
+        #   HALVES B VGPRs (8 VGPRs at M=4, 16 VGPRs at M=8), ZERO mid-chunk sched_barrier,
+        #   1 end-of-chunk sched_barrier -> 60..115 VGPRs & ZERO SPILLS across ALL 19 formats!
+        def chunk4_u8(nrows, m_cnt, koff_expr, b_idx, bpre, u32_row_fn, acc_pfx, bsum_pfx=None, nb_val=-1024.0, end_bar=False):
+            lines = ["{"]
+            if m_cnt == 1 and bpre:
+                bv0 = f"_pb{b_idx}"
+                if bsum_pfx is not None:
+                    lines.append(f"            {bsum_pfx}0 += ({bv0}[0] + {bv0}[1]) + ({bv0}[2] + {bv0}[3]);")
+                for r in range(nrows):
+                    lines.append(f"            {acc_pfx}{r}_0 += dot4_u8_f32x4_({u32_row_fn(r)}, {bv0});")
+            elif m_cnt == 1:
+                lines.append(f"            f32x4 _bv0 = *(const f32x4 *)(bf + ({koff_expr}));")
+                if bsum_pfx is not None:
+                    lines.append(f"            {bsum_pfx}0 += (_bv0[0] + _bv0[1]) + (_bv0[2] + _bv0[3]);")
+                for r in range(nrows):
+                    lines.append(f"            {acc_pfx}{r}_0 += dot4_u8_f32x4_({u32_row_fn(r)}, _bv0);")
+                if end_bar:
+                    lines.append("            __builtin_amdgcn_sched_barrier(0);")
+            elif bpre:
+                lines.append(f"            const f16x2 _nb = {{(f16)({nb_val}f), (f16)({nb_val}f)}};")
+                if bsum_pfx is not None:
+                    for t in range(m_cnt):
+                        lines.append(f"            {bsum_pfx}{t} = w14d_dot2_(_pb{b_idx}_01_{t}, 0x3c003c00u, {bsum_pfx}{t});")
+                        lines.append(f"            {bsum_pfx}{t} = w14d_dot2_(_pb{b_idx}_23_{t}, 0x3c003c00u, {bsum_pfx}{t});")
+                for r in range(nrows):
+                    lines.append(f"            {{ u32 _wa, _wb; w14d_u8x4_f16x2_({u32_row_fn(r)}, _nb, &_wa, &_wb);")
+                    for t in range(m_cnt):
+                        lines.append(f"            {acc_pfx}{r}_{t} = w14d_dot2_(_wa, _pb{b_idx}_01_{t}, {acc_pfx}{r}_{t}); "
+                                     f"{acc_pfx}{r}_{t} = w14d_dot2_(_wb, _pb{b_idx}_23_{t}, {acc_pfx}{r}_{t});")
+                    lines.append("            }")
+            else:
+                lines.append(f"            const f16x2 _nb = {{(f16)({nb_val}f), (f16)({nb_val}f)}};")
+                for t in range(m_cnt):
+                    lines.append(f"            f32x4 _bv{t} = *(const f32x4 *)(bp{t} + ({koff_expr}));")
+                for t in range(m_cnt):
+                    lines.append(f"            u32 _b01_{t} = w14d_pk_f16_(_bv{t}[0], _bv{t}[1]), _b23_{t} = w14d_pk_f16_(_bv{t}[2], _bv{t}[3]);")
+                    if bsum_pfx is not None:
+                        lines.append(f"            {bsum_pfx}{t} = w14d_dot2_(_b01_{t}, 0x3c003c00u, {bsum_pfx}{t});")
+                        lines.append(f"            {bsum_pfx}{t} = w14d_dot2_(_b23_{t}, 0x3c003c00u, {bsum_pfx}{t});")
+                for r in range(nrows):
+                    lines.append(f"            {{ u32 _wa, _wb; w14d_u8x4_f16x2_({u32_row_fn(r)}, _nb, &_wa, &_wb);")
+                    for t in range(m_cnt):
+                        lines.append(f"            {acc_pfx}{r}_{t} = w14d_dot2_(_wa, _b01_{t}, {acc_pfx}{r}_{t}); "
+                                     f"{acc_pfx}{r}_{t} = w14d_dot2_(_wb, _b23_{t}, {acc_pfx}{r}_{t});")
+                    lines.append("            }")
+                if m_cnt == 8 or end_bar:
+                    lines.append("            __builtin_amdgcn_sched_barrier(0);")
+            lines.append("            }")
+            return "\n".join(lines)
+
+        def chunk4_sgn(nrows, m_cnt, koff_expr, b_idx, bpre, pair_row_fn, acc_pfx, end_bar=False):
+            lines = ["{"]
+            if m_cnt == 1 and bpre:
+                bv0 = f"_pb{b_idx}"
+                for r in range(nrows):
+                    g_e, s_e = pair_row_fn(r)
+                    lines.append(f"            {acc_pfx}{r}_0 += w14d_dot4_u8_sgn_({g_e}, {s_e}, {bv0});")
+            elif m_cnt == 1:
+                lines.append(f"            f32x4 _bv0 = *(const f32x4 *)(bf + ({koff_expr}));")
+                for r in range(nrows):
+                    g_e, s_e = pair_row_fn(r)
+                    lines.append(f"            {acc_pfx}{r}_0 += w14d_dot4_u8_sgn_({g_e}, {s_e}, _bv0);")
+                if end_bar:
+                    lines.append("            __builtin_amdgcn_sched_barrier(0);")
+            else:
+                for t in range(m_cnt):
+                    lines.append(f"            f32x4 _bv{t} = *(const f32x4 *)(bp{t} + ({koff_expr}));")
+                for t in range(m_cnt):
+                    lines.append(f"            u32 _b01_{t} = w14d_pk_f16_(_bv{t}[0], _bv{t}[1]), _b23_{t} = w14d_pk_f16_(_bv{t}[2], _bv{t}[3]);")
+                for r in range(nrows):
+                    g_e, s_e = pair_row_fn(r)
+                    lines.append(f"            {{ u32 _wa, _wb; w14d_u8x4_sgn_f16x2_({g_e}, {s_e}, &_wa, &_wb);")
+                    for t in range(m_cnt):
+                        lines.append(f"            {acc_pfx}{r}_{t} = w14d_dot2_(_wa, _b01_{t}, {acc_pfx}{r}_{t}); "
+                                     f"{acc_pfx}{r}_{t} = w14d_dot2_(_wb, _b23_{t}, {acc_pfx}{r}_{t});")
+                    lines.append("            }")
+                if m_cnt == 8 or end_bar:
+                    lines.append("            __builtin_amdgcn_sched_barrier(0);")
+            lines.append("            }")
+            return "\n".join(lines)
+
+        def chunk4_tq1(nrows, m_cnt, koff_expr, b_idx, bpre, qp_row_fn, acc_pfx, bsum_pfx, end_bar=False):
+            lines = ["{"]
+            if m_cnt == 1 and bpre:
+                bv0 = f"_pb{b_idx}"
+                lines.append(f"            {bsum_pfx}0 += ({bv0}[0] + {bv0}[1]) + ({bv0}[2] + {bv0}[3]);")
+                for r in range(nrows):
+                    q_e, p_e = qp_row_fn(r)
+                    lines.append(f"            {{ float _w0, _w1, _w2, _w3; w14d_tq1_f32x4_({q_e}, {p_e}, &_w0, &_w1, &_w2, &_w3); "
+                                 f"{acc_pfx}{r}_0 += _w0 * {bv0}[0] + _w1 * {bv0}[1] + _w2 * {bv0}[2] + _w3 * {bv0}[3]; }}")
+            elif m_cnt == 1:
+                lines.append(f"            f32x4 _bv0 = *(const f32x4 *)(bf + ({koff_expr}));")
+                lines.append(f"            {bsum_pfx}0 += (_bv0[0] + _bv0[1]) + (_bv0[2] + _bv0[3]);")
+                for r in range(nrows):
+                    q_e, p_e = qp_row_fn(r)
+                    lines.append(f"            {{ float _w0, _w1, _w2, _w3; w14d_tq1_f32x4_({q_e}, {p_e}, &_w0, &_w1, &_w2, &_w3); "
+                                 f"{acc_pfx}{r}_0 += _w0 * _bv0[0] + _w1 * _bv0[1] + _w2 * _bv0[2] + _w3 * _bv0[3]; }}")
+                if end_bar:
+                    lines.append("            __builtin_amdgcn_sched_barrier(0);")
+            else:
+                for t in range(m_cnt):
+                    lines.append(f"            f32x4 _bv{t} = *(const f32x4 *)(bp{t} + ({koff_expr}));")
+                for t in range(m_cnt):
+                    lines.append(f"            u32 _b01_{t} = w14d_pk_f16_(_bv{t}[0], _bv{t}[1]), _b23_{t} = w14d_pk_f16_(_bv{t}[2], _bv{t}[3]);")
+                for r in range(nrows):
+                    q_e, p_e = qp_row_fn(r)
+                    lines.append(f"            {{ u32 _wa, _wb; w14d_tq1_f16x2_({q_e}, {p_e}, &_wa, &_wb);")
+                    for t in range(m_cnt):
+                        lines.append(f"            {acc_pfx}{r}_{t} = w14d_dot2_(_wa, _b01_{t}, {acc_pfx}{r}_{t}); "
+                                     f"{acc_pfx}{r}_{t} = w14d_dot2_(_wb, _b23_{t}, {acc_pfx}{r}_{t});")
+                    lines.append("            }")
+                if m_cnt == 8 or end_bar:
+                    lines.append("            __builtin_amdgcn_sched_barrier(0);")
+            lines.append("            }")
+            return "\n".join(lines)
+
+        def lds_grid_init(ctype, gname, cnt):
+            iters = cnt // 128
+            return f"""    __attribute__((address_space(3), aligned(16))) static {ctype} lds_g[{cnt}];
+    {{
+        const u32 _tid = LID_X();
+        #pragma unroll
+        for (u32 _gi = 0u; _gi < {iters}u; ++_gi) lds_g[_tid + _gi * 128u] = {gname}[_tid + _gi * 128u];
+    }}
+    BARRIER();"""
+
+        # ---- 1. Q4_1 (32 elems, 20B — M=2..8 r4 upgrade; M=1 stays on 4x-unrolled k_mv1_q4_1!) ----
+        q41_setup = """    const u32 bi_l = lane >> 1;
+    const u32 half = lane & 1u;
+    const u32 q_add = 4u + half * 8u;
+    const u32 b_off = half * 8u;"""
+        def q41_decl(r, s): return f"u32 dm{r}_{s} = 0u; u32x2 q{r}_{s} = {{0u, 0u}};"
+        def q41_load(r, s, ra, o, ld): return f"dm{r}_{s} = {ld}_b32_({ra}, {o}); q{r}_{s} = {ld}_b64_({ra}, ({o}) + q_add);"
+        def q41_asgn(r, d, s): return f"dm{r}_{d} = dm{r}_{s}; q{r}_{d} = q{r}_{s};"
+        def q41_comp(nrows, m_cnt, s, kb, bpre=False):
+            out_c = ["{"]
+            out_c.append(" ".join(f"float _s{r}_{t} = 0.0f;" for r in range(nrows) for t in range(m_cnt)))
+            out_c.append(" ".join(f"float _bs{t} = 0.0f;" for t in range(m_cnt)))
+            for w in range(2):
+                out_c.append(chunk4_u8(nrows, m_cnt, f"({kb}) + {w*4}u", w*2, bpre,
+                    lambda r, w=w: f"(q{r}_{s}[{w}] & 0x0f0f0f0fu)", "_s", "_bs", -1024.0))
+                out_c.append(chunk4_u8(nrows, m_cnt, f"({kb}) + {16+w*4}u", w*2+1, bpre,
+                    lambda r, w=w: f"((q{r}_{s}[{w}] >> 4) & 0x0f0f0f0fu)", "_s", "_bs", -1024.0))
+            for r in range(nrows):
+                out_c.append(f"float _d{r} = fp16_to_f32((u16)dm{r}_{s}), _m{r} = fp16_to_f32((u16)(dm{r}_{s} >> 16));")
+                for t in range(m_cnt):
+                    out_c.append(f"acc{r}_{t} += _d{r} * _s{r}_{t} + _m{r} * _bs{t};")
+            out_c.append("}")
+            return "\n".join(out_c)
+        specs.append(dict(tname="q4_1", blk=32, nbytes=20, k_shift=5, step_shift=4, lbn="bi_l",
+                          b_offs=(0, 16, 4, 20), lds="", occ=occ_128,
+                          setup=q41_setup, decl=q41_decl, load=q41_load, asgn=q41_asgn, comp=q41_comp,
+                          m1_rows=2, m4_rows=4, pipe_m1=True, pipe_sw=True, pipe_m4=True, has_m1=False, has_swiglu=False))
+
+        # ---- 2. Q5_0 (32 elems, 22B — M=1 + M=2..8 r4!) ----
+        q50_setup = """    const u32 bi_l = lane >> 1;
+    const u32 half = lane & 1u;
+    const u32 q_add = 6u + half * 8u;
+    const u32 b_off = half * 8u;
+    const u32 sh_lo = half * 8u;
+    const u32 sh_hi = 16u + half * 8u;"""
+        def q50_decl(r, s): return f"u32x2 h{r}_{s} = {{0u, 0u}}, q{r}_{s} = {{0u, 0u}};"
+        def q50_load(r, s, ra, o, ld): return f"h{r}_{s} = {ld}_b64_({ra}, {o}); q{r}_{s} = {ld}_b64_({ra}, ({o}) + q_add);"
+        def q50_asgn(r, d, s): return f"h{r}_{d} = h{r}_{s}; q{r}_{d} = q{r}_{s};"
+        def q50_comp(nrows, m_cnt, s, kb, bpre=False):
+            out_c = ["{"]
+            for r in range(nrows):
+                out_c.append(f"u32 _qh{r} = (h{r}_{s}[0] >> 16) | (h{r}_{s}[1] << 16);")
+            out_c.append(" ".join(f"float _s{r}_{t} = 0.0f;" for r in range(nrows) for t in range(m_cnt)))
+            if m_cnt == 1:
+                out_c.append("float _bs0 = 0.0f;")
+            bs_p = "_bs" if m_cnt == 1 else None
+            for w in range(2):
+                out_c.append(chunk4_u8(nrows, m_cnt, f"({kb}) + {w*4}u", w*2, bpre,
+                    lambda r, w=w: f"((q{r}_{s}[{w}] & 0x0f0f0f0fu) | w14d_q5_hb_((_qh{r} >> (sh_lo + {w*4}u)) & 15u))",
+                    "_s", bs_p, -1040.0))
+                out_c.append(chunk4_u8(nrows, m_cnt, f"({kb}) + {16+w*4}u", w*2+1, bpre,
+                    lambda r, w=w: f"(((q{r}_{s}[{w}] >> 4) & 0x0f0f0f0fu) | w14d_q5_hb_((_qh{r} >> (sh_hi + {w*4}u)) & 15u))",
+                    "_s", bs_p, -1040.0))
+            if m_cnt == 1:
+                out_c.append("float _b16_0 = 16.0f * _bs0;")
+            for r in range(nrows):
+                out_c.append(f"float _d{r} = fp16_to_f32((u16)h{r}_{s}[0]);")
+                for t in range(m_cnt):
+                    if m_cnt == 1:
+                        out_c.append(f"acc{r}_0 += _d{r} * (_s{r}_0 - _b16_0);")
+                    else:
+                        out_c.append(f"acc{r}_{t} += _d{r} * _s{r}_{t};")
+            out_c.append("}")
+            return "\n".join(out_c)
+        specs.append(dict(tname="q5_0", blk=32, nbytes=22, k_shift=5, step_shift=4, lbn="bi_l",
+                          b_offs=(0, 16, 4, 20), lds="", occ=occ_128,
+                          setup=q50_setup, decl=q50_decl, load=q50_load, asgn=q50_asgn, comp=q50_comp,
+                          m1_rows=2, m4_rows=4, pipe_m1=True, pipe_sw=True, pipe_m4=True, has_m1=True, has_swiglu=False))
+
+        # ---- 3. Q5_1 (32 elems, 24B — M=2..8 r4 upgrade; M=1 stays on 4x-unrolled k_mv1_q5_1!) ----
+        q51_setup = """    const u32 bi_l = lane >> 1;
+    const u32 half = lane & 1u;
+    const u32 q_add = 8u + half * 8u;
+    const u32 b_off = half * 8u;
+    const u32 sh_lo = half * 8u;
+    const u32 sh_hi = 16u + half * 8u;"""
+        def q51_decl(r, s): return f"u32x2 h{r}_{s} = {{0u, 0u}}, q{r}_{s} = {{0u, 0u}};"
+        def q51_load(r, s, ra, o, ld): return f"h{r}_{s} = {ld}_b64_({ra}, {o}); q{r}_{s} = {ld}_b64_({ra}, ({o}) + q_add);"
+        def q51_asgn(r, d, s): return f"h{r}_{d} = h{r}_{s}; q{r}_{d} = q{r}_{s};"
+        def q51_comp(nrows, m_cnt, s, kb, bpre=False):
+            out_c = ["{"]
+            out_c.append(" ".join(f"float _s{r}_{t} = 0.0f;" for r in range(nrows) for t in range(m_cnt)))
+            out_c.append(" ".join(f"float _bs{t} = 0.0f;" for t in range(m_cnt)))
+            for w in range(2):
+                out_c.append(chunk4_u8(nrows, m_cnt, f"({kb}) + {w*4}u", w*2, bpre,
+                    lambda r, w=w: f"((q{r}_{s}[{w}] & 0x0f0f0f0fu) | w14d_q5_hb_((h{r}_{s}[1] >> (sh_lo + {w*4}u)) & 15u))",
+                    "_s", "_bs", -1024.0))
+                out_c.append(chunk4_u8(nrows, m_cnt, f"({kb}) + {16+w*4}u", w*2+1, bpre,
+                    lambda r, w=w: f"(((q{r}_{s}[{w}] >> 4) & 0x0f0f0f0fu) | w14d_q5_hb_((h{r}_{s}[1] >> (sh_hi + {w*4}u)) & 15u))",
+                    "_s", "_bs", -1024.0))
+            for r in range(nrows):
+                out_c.append(f"float _d{r} = fp16_to_f32((u16)h{r}_{s}[0]), _m{r} = fp16_to_f32((u16)(h{r}_{s}[0] >> 16));")
+                for t in range(m_cnt):
+                    out_c.append(f"acc{r}_{t} += _d{r} * _s{r}_{t} + _m{r} * _bs{t};")
+            out_c.append("}")
+            return "\n".join(out_c)
+        specs.append(dict(tname="q5_1", blk=32, nbytes=24, k_shift=5, step_shift=4, lbn="bi_l",
+                          b_offs=(0, 16, 4, 20), lds="", occ=occ_128,
+                          setup=q51_setup, decl=q51_decl, load=q51_load, asgn=q51_asgn, comp=q51_comp,
+                          m1_rows=2, m4_rows=4, pipe_m1=True, pipe_sw=True, pipe_m4=True, has_m1=False, has_swiglu=False))
+
+        # ---- 4. IQ4_NL (32 elems, 18B — M=1 + M=2..8 r4!) ----
+        iq4nl_setup = """    const u32 bi_l = lane >> 1;
+    const u32 half = lane & 1u;
+    const u32 q_add = 2u + half * 8u;
+    const u32 b_off = half * 8u;"""
+        def iq4nl_decl(r, s): return f"u16 d{r}_{s} = 0u; u32x2 q{r}_{s} = {{0u, 0u}};"
+        def iq4nl_load(r, s, ra, o, ld): return f"d{r}_{s} = {ld}_b16_({ra}, {o}); q{r}_{s} = {ld}_b64_({ra}, ({o}) + q_add);"
+        def iq4nl_asgn(r, d, s): return f"d{r}_{d} = d{r}_{s}; q{r}_{d} = q{r}_{s};"
+        def iq4nl_comp(nrows, m_cnt, s, kb, bpre=False):
+            out_c = ["{"]
+            out_c.append(" ".join(f"float _s{r}_{t} = 0.0f;" for r in range(nrows) for t in range(m_cnt)))
+            if m_cnt == 1:
+                out_c.append("float _bs0 = 0.0f;")
+            bs_p = "_bs" if m_cnt == 1 else None
+            for w in range(2):
+                out_c.append(chunk4_u8(nrows, m_cnt, f"({kb}) + {w*4}u", w*2, bpre,
+                    lambda r, w=w: f"w14d_iq4nl_u8x4_(q{r}_{s}[{w}] & 0x0f0f0f0fu)", "_s", bs_p, -1152.0))
+                out_c.append(chunk4_u8(nrows, m_cnt, f"({kb}) + {16+w*4}u", w*2+1, bpre,
+                    lambda r, w=w: f"w14d_iq4nl_u8x4_((q{r}_{s}[{w}] >> 4) & 0x0f0f0f0fu)", "_s", bs_p, -1152.0))
+            if m_cnt == 1:
+                out_c.append("float _b128_0 = 128.0f * _bs0;")
+            for r in range(nrows):
+                out_c.append(f"float _d{r} = fp16_to_f32(d{r}_{s});")
+                for t in range(m_cnt):
+                    if m_cnt == 1:
+                        out_c.append(f"acc{r}_0 += _d{r} * (_s{r}_0 - _b128_0);")
+                    else:
+                        out_c.append(f"acc{r}_{t} += _d{r} * _s{r}_{t};")
+            out_c.append("}")
+            return "\n".join(out_c)
+        specs.append(dict(tname="iq4_nl", blk=32, nbytes=18, k_shift=5, step_shift=4, lbn="bi_l",
+                          b_offs=(0, 16, 4, 20), lds="", occ=occ_128,
+                          setup=iq4nl_setup, decl=iq4nl_decl, load=iq4nl_load, asgn=iq4nl_asgn, comp=iq4nl_comp,
+                          m1_rows=2, m4_rows=4, pipe_m1=True, pipe_sw=True, pipe_m4=True, has_m1=True, has_swiglu=True))
+
+        # ---- 5. TQ2_0 (256 elems, 66B — M=1 + M=2..8 r4!) ----
+        tq2_setup = """    const u32 sb = lane >> 3;
+    const u32 g = lane & 7u;
+    const u32 ch = g >> 2;
+    const u32 pos = (g & 3u) * 8u;
+    const u32 q_off = ch * 32u + pos;
+    const u32 b_off = ch * 128u + pos;"""
+        def tq2_decl(r, s): return f"u16 d{r}_{s} = 0u; u32x2 q{r}_{s} = {{0u, 0u}};"
+        def tq2_load(r, s, ra, o, ld): return f"d{r}_{s} = {ld}_b16_({ra}, ({o}) + 64u); q{r}_{s} = {ld}_b64_({ra}, ({o}) + q_off);"
+        def tq2_asgn(r, d, s): return f"d{r}_{d} = d{r}_{s}; q{r}_{d} = q{r}_{s};"
+        def tq2_comp(nrows, m_cnt, s, kb, bpre=False):
+            out_c = ["{"]
+            out_c.append(" ".join(f"float _s{r}_{t} = 0.0f;" for r in range(nrows) for t in range(m_cnt)))
+            if m_cnt == 1:
+                out_c.append("float _bs0 = 0.0f;")
+            bs_p = "_bs" if m_cnt == 1 else None
+            for sl in range(4):
+                sh = 2 * sl
+                for w in range(2):
+                    out_c.append(chunk4_u8(nrows, m_cnt, f"({kb}) + {sl*32 + w*4}u", sl*2 + w, bpre,
+                        lambda r, w=w, sh=sh: f"((q{r}_{s}[{w}] >> {sh}u) & 0x03030303u)", "_s", bs_p, -1025.0,
+                        end_bar=(not bpre and w == 1)))
+            for r in range(nrows):
+                out_c.append(f"float _d{r} = fp16_to_f32(d{r}_{s});")
+                for t in range(m_cnt):
+                    if m_cnt == 1:
+                        out_c.append(f"acc{r}_0 += _d{r} * (_s{r}_0 - _bs0);")
+                    else:
+                        out_c.append(f"acc{r}_{t} += _d{r} * _s{r}_{t};")
+            out_c.append("}")
+            return "\n".join(out_c)
+        specs.append(dict(tname="tq2_0", blk=256, nbytes=66, k_shift=8, step_shift=2, lbn="sb",
+                          b_offs=(0, 4, 32, 36, 64, 68, 96, 100), lds="", occ=occ_128,
+                          setup=tq2_setup, decl=tq2_decl, load=tq2_load, asgn=tq2_asgn, comp=tq2_comp,
+                          m1_rows=2, m4_rows=4, pipe_m1=True, pipe_sw=True, has_m1=True, has_swiglu=True))
+
+        # ---- 6. TQ1_0 (256 elems, 54B) ----
+        tq1_setup = """    const u32 sb = lane >> 3;
+    const u32 g = lane & 7u;
+    const u32 b_off = g * 32u;
+    const u32 qa_off = (g < 5u) ? 0u : 32u;
+    const u32 qb_off = (g < 5u) ? 16u : ((g < 7u) ? 32u : 48u);
+    const u32 pa = (g == 0u || g == 5u) ? 1u : (g == 1u) ? 3u : (g == 2u || g == 6u) ? 9u : (g == 3u) ? 27u : 81u;
+    const u32 pb0 = (g < 5u) ? pa : (g == 5u) ? 3u : (g == 6u) ? 27u : 1u;
+    const u32 pb1 = (g < 5u) ? pa : (g == 5u) ? 3u : (g == 6u) ? 27u : 3u;
+    const u32 pb2 = (g < 5u) ? pa : (g == 5u) ? 3u : (g == 6u) ? 27u : 9u;
+    const u32 pb3 = (g < 5u) ? pa : (g == 5u) ? 3u : (g == 6u) ? 27u : 27u;"""
+        def tq1_decl(r, s): return f"u16 d{r}_{s} = 0u; u32x4 qa{r}_{s} = {{0u,0u,0u,0u}}, qb{r}_{s} = {{0u,0u,0u,0u}};"
+        def tq1_load(r, s, ra, o, ld):
+            return (f"d{r}_{s} = {ld}_b16_({ra}, ({o}) + 52u); "
+                    f"qa{r}_{s} = {ld}_b128_({ra}, ({o}) + qa_off); "
+                    f"if (g < 7u) {{ qb{r}_{s} = {ld}_b128_({ra}, ({o}) + qb_off); }} "
+                    f"else {{ u32 _qh = {ld}_b32_({ra}, ({o}) + 48u); qb{r}_{s} = (u32x4){{_qh,_qh,_qh,_qh}}; }}")
+        def tq1_asgn(r, d, s): return f"d{r}_{d} = d{r}_{s}; qa{r}_{d} = qa{r}_{s}; qb{r}_{d} = qb{r}_{s};"
+        def tq1_comp(nrows, m_cnt, s, kb, bpre=False):
+            out_c = ["{"]
+            out_c.append(" ".join(f"float _s{r}_{t} = 0.0f;" for r in range(nrows) for t in range(m_cnt)))
+            if m_cnt == 1:
+                out_c.append("float _bs0 = 0.0f;")
+            for w in range(4):
+                out_c.append(chunk4_tq1(nrows, m_cnt, f"({kb}) + {w*4}u", w, bpre,
+                    lambda r, w=w: (f"qa{r}_{s}[{w}]", "pa"), "_s", "_bs", end_bar=(not bpre and (w & 1) == 1)))
+            pbs = ["pb0", "pb1", "pb2", "pb3"]
+            for w in range(4):
+                out_c.append(chunk4_tq1(nrows, m_cnt, f"({kb}) + {16+w*4}u", 4+w, bpre,
+                    lambda r, w=w, pb=pbs[w]: (f"qb{r}_{s}[{w}]", pb), "_s", "_bs", end_bar=(not bpre and (w & 1) == 1)))
+            for r in range(nrows):
+                out_c.append(f"float _d{r} = fp16_to_f32(d{r}_{s});")
+                for t in range(m_cnt):
+                    if m_cnt == 1:
+                        out_c.append(f"acc{r}_0 += _d{r} * (_s{r}_0 - _bs0);")
+                    else:
+                        out_c.append(f"acc{r}_{t} += _d{r} * _s{r}_{t};")
+            out_c.append("}")
+            return "\n".join(out_c)
+        specs.append(dict(tname="tq1_0", blk=256, nbytes=54, k_shift=8, step_shift=2, lbn="sb",
+                          b_offs=(0, 4, 8, 12, 16, 20, 24, 28), lds="", occ=occ_128,
+                          setup=tq1_setup, decl=tq1_decl, load=tq1_load, asgn=tq1_asgn, comp=tq1_comp,
+                          m1_rows=2, m4_rows=2, pipe_m1=False, pipe_sw=False, has_m1=True, has_swiglu=False))
+
+        # ---- 7. Q2_K (256 elems, 84B) ----
+        q2k_setup = """    const u32 sb = lane >> 3;
+    const u32 g = lane & 7u;
+    const u32 h = g >> 2;
+    const u32 p4 = g & 3u;
+    const u32 pos = p4 * 8u;
+    const u32 sc_off = h * 8u;
+    const u32 sh_odd = (p4 >= 2u) ? 8u : 0u;
+    const u32 q_off = 16u + h * 32u + pos;
+    const u32 b_off = h * 128u + pos;"""
+        def q2k_decl(r, s): return f"u32 dm{r}_{s} = 0u; u32x2 sc{r}_{s} = {{0u, 0u}}, q{r}_{s} = {{0u, 0u}};"
+        def q2k_load(r, s, ra, o, ld):
+            return (f"dm{r}_{s} = {ld}_b32_({ra}, ({o}) + 80u); "
+                    f"sc{r}_{s} = {ld}_b64_({ra}, ({o}) + sc_off); "
+                    f"q{r}_{s} = {ld}_b64_({ra}, ({o}) + q_off);")
+        def q2k_asgn(r, d, s): return f"dm{r}_{d} = dm{r}_{s}; sc{r}_{d} = sc{r}_{s}; q{r}_{d} = q{r}_{s};"
+        def q2k_comp(nrows, m_cnt, s, kb, bpre=False):
+            out_c = ["{"]
+            out_c.append(" ".join(f"float _sd{r}_{t} = 0.0f, _sm{r}_{t} = 0.0f;" for r in range(nrows) for t in range(m_cnt)))
+            for j4 in range(4):
+                sc_w = j4 >> 1
+                sc_bsh = (j4 & 1) * 16
+                out_c.append("{ " + " ".join(f"float _sl{r}_{t} = 0.0f;" for r in range(nrows) for t in range(m_cnt))
+                             + " " + " ".join(f"float _bs{t} = 0.0f;" for t in range(m_cnt)))
+                for w in range(2):
+                    out_c.append(chunk4_u8(nrows, m_cnt, f"({kb}) + {j4*32 + w*4}u", j4*2 + w, bpre,
+                        lambda r, w=w, sh=2*j4: f"((q{r}_{s}[{w}] >> {sh}u) & 0x03030303u)", "_sl", "_bs", -1024.0,
+                        end_bar=(not bpre and w == 1)))
+                for r in range(nrows):
+                    out_c.append(f"u32 _sb{r} = (sc{r}_{s}[{sc_w}] >> ({sc_bsh}u + sh_odd)) & 0xffu;")
+                    out_c.append(f"float _fsc{r} = (float)(_sb{r} & 15u), _fmn{r} = (float)(_sb{r} >> 4);")
+                    for t in range(m_cnt):
+                        out_c.append(f"_sd{r}_{t} += _fsc{r} * _sl{r}_{t}; _sm{r}_{t} += _fmn{r} * _bs{t};")
+                out_c.append("}")
+            for r in range(nrows):
+                out_c.append(f"float _d{r} = fp16_to_f32((u16)dm{r}_{s}), _dm{r} = fp16_to_f32((u16)(dm{r}_{s} >> 16));")
+                for t in range(m_cnt):
+                    out_c.append(f"acc{r}_{t} += _d{r} * _sd{r}_{t} - _dm{r} * _sm{r}_{t};")
+            out_c.append("}")
+            return "\n".join(out_c)
+        specs.append(dict(tname="q2_k", blk=256, nbytes=84, k_shift=8, step_shift=2, lbn="sb",
+                          b_offs=(0, 4, 32, 36, 64, 68, 96, 100), lds="", occ=occ_128,
+                          setup=q2k_setup, decl=q2k_decl, load=q2k_load, asgn=q2k_asgn, comp=q2k_comp,
+                          m1_rows=2, m4_rows=4, pipe_m1=True, pipe_sw=True, has_m1=True, has_swiglu=True))
+
+        # ---- 8. Q3_K (256 elems, 110B) ----
+        q3k_setup = """    const u32 sb = lane >> 3;
+    const u32 g = lane & 7u;
+    const u32 h = g >> 2;
+    const u32 p4 = g & 3u;
+    const u32 pos = p4 * 8u;
+    const u32 sh_odd = (p4 >= 2u) ? 8u : 0u;
+    const u32 q_off = 32u + h * 32u + pos;
+    const u32 b_off = h * 128u + pos;"""
+        def q3k_decl(r, s): return f"u32x2 hm{r}_{s} = {{0u,0u}}, q{r}_{s} = {{0u,0u}}, s01_{r}_{s} = {{0u,0u}}, td{r}_{s} = {{0u,0u}};"
+        def q3k_load(r, s, ra, o, ld):
+            return (f"hm{r}_{s} = {ld}_b64_({ra}, ({o}) + pos); "
+                    f"q{r}_{s} = {ld}_b64_({ra}, ({o}) + q_off); "
+                    f"s01_{r}_{s} = {ld}_b64_({ra}, ({o}) + 96u); "
+                    f"td{r}_{s} = {ld}_b64_({ra}, ({o}) + 102u);")
+        def q3k_asgn(r, d, s): return f"hm{r}_{d}=hm{r}_{s}; q{r}_{d}=q{r}_{s}; s01_{r}_{d}=s01_{r}_{s}; td{r}_{d}=td{r}_{s};"
+        def q3k_comp(nrows, m_cnt, s, kb, bpre=False):
+            out_c = ["{"]
+            for r in range(nrows):
+                out_c.append(f"u32 _tmp{r} = (td{r}_{s}[0] >> 16) | (td{r}_{s}[1] << 16);")
+                out_c.append(f"u32 _alo{r} = h ? (((s01_{r}_{s}[0] >> 4) & 0x0f0f0f0fu) | (((_tmp{r} >> 4) & 0x03030303u) << 4)) : ((s01_{r}_{s}[0] & 0x0f0f0f0fu) | ((_tmp{r} & 0x03030303u) << 4));")
+                out_c.append(f"u32 _ahi{r} = h ? (((s01_{r}_{s}[1] >> 4) & 0x0f0f0f0fu) | (((_tmp{r} >> 6) & 0x03030303u) << 4)) : ((s01_{r}_{s}[1] & 0x0f0f0f0fu) | (((_tmp{r} >> 2) & 0x03030303u) << 4));")
+                out_c.append(f"float _d{r} = fp16_to_f32((u16)(td{r}_{s}[1] >> 16));")
+            out_c.append(" ".join(f"float _sd{r}_{t} = 0.0f;" for r in range(nrows) for t in range(m_cnt)))
+            bs_p = "_bs" if m_cnt == 1 else None
+            for j4 in range(4):
+                aw = "_alo" if j4 < 2 else "_ahi"
+                ash = "sh_odd" if (j4 & 1) == 0 else "(sh_odd + 16u)"
+                out_c.append("{ " + " ".join(f"float _sl{r}_{t} = 0.0f;" for r in range(nrows) for t in range(m_cnt))
+                             + (" float _bs0 = 0.0f;" if m_cnt == 1 else ""))
+                for w in range(2):
+                    out_c.append(chunk4_u8(nrows, m_cnt, f"({kb}) + {j4*32 + w*4}u", j4*2 + w, bpre,
+                        lambda r, w=w, j4=j4: f"(((q{r}_{s}[{w}] >> {2*j4}u) & 0x03030303u) | (((hm{r}_{s}[{w}] >> (h * 4u + {j4}u)) & 0x01010101u) << 2))",
+                        "_sl", bs_p, -1028.0, end_bar=(not bpre and w == 1)))
+                if m_cnt == 1:
+                    out_c.append("float _b4_0 = 4.0f * _bs0;")
+                for r in range(nrows):
+                    out_c.append(f"float _sc{r} = (float)((i32)(({aw}{r} >> {ash}) & 0xffu) - 32);")
+                    for t in range(m_cnt):
+                        if m_cnt == 1:
+                            out_c.append(f"_sd{r}_0 += _sc{r} * (_sl{r}_0 - _b4_0);")
+                        else:
+                            out_c.append(f"_sd{r}_{t} += _sc{r} * _sl{r}_{t};")
+                out_c.append("}")
+            for r in range(nrows):
+                for t in range(m_cnt):
+                    out_c.append(f"acc{r}_{t} += _d{r} * _sd{r}_{t};")
+            out_c.append("}")
+            return "\n".join(out_c)
+        specs.append(dict(tname="q3_k", blk=256, nbytes=110, k_shift=8, step_shift=2, lbn="sb",
+                          b_offs=(0, 4, 32, 36, 64, 68, 96, 100), lds="", occ=occ_128,
+                          setup=q3k_setup, decl=q3k_decl, load=q3k_load, asgn=q3k_asgn, comp=q3k_comp,
+                          m1_rows=2, m4_rows=4, pipe_m1=False, pipe_sw=False, has_m1=True, has_swiglu=True))
+
+        # ---- 9. IQ4_XS (256 elems, 136B — M=1 r4 + swiglu, M=2..4 r4 packed FP16!) ----
+        iq4xs_setup = """    const u32 sb = lane >> 3;
+    const u32 ib = lane & 7u;
+    const u32 q_off = 8u + ib * 16u;
+    const u32 b_off = ib * 32u;
+    const u32 ls_sh = 4u * ib;
+    const u32 hs_sh = 2u * ib;"""
+        def iq4xs_decl(r, s): return f"u32x2 h{r}_{s} = {{0u,0u}}; u32x4 q{r}_{s} = {{0u,0u,0u,0u}};"
+        def iq4xs_load(r, s, ra, o, ld): return f"h{r}_{s} = {ld}_b64_({ra}, {o}); q{r}_{s} = {ld}_b128_({ra}, ({o}) + q_off);"
+        def iq4xs_asgn(r, d, s): return f"h{r}_{d} = h{r}_{s}; q{r}_{d} = q{r}_{s};"
+        def iq4xs_comp(nrows, m_cnt, s, kb, bpre=False):
+            out_c = ["{"]
+            out_c.append(" ".join(f"float _s{r}_{t} = 0.0f;" for r in range(nrows) for t in range(m_cnt)))
+            if m_cnt == 1:
+                out_c.append("float _bs0 = 0.0f;")
+            bs_p = "_bs" if m_cnt == 1 else None
+            for w in range(4):
+                out_c.append(chunk4_u8(nrows, m_cnt, f"({kb}) + {w*4}u", w*2, bpre,
+                    lambda r, w=w: f"w14d_iq4nl_u8x4_(q{r}_{s}[{w}] & 0x0f0f0f0fu)", "_s", bs_p, -1152.0))
+                out_c.append(chunk4_u8(nrows, m_cnt, f"({kb}) + {16+w*4}u", w*2+1, bpre,
+                    lambda r, w=w: f"w14d_iq4nl_u8x4_((q{r}_{s}[{w}] >> 4) & 0x0f0f0f0fu)", "_s", bs_p, -1152.0,
+                    end_bar=(not bpre and m_cnt > 1)))
+            if m_cnt == 1:
+                out_c.append("float _b128_0 = 128.0f * _bs0;")
+            for r in range(nrows):
+                out_c.append(f"float _dl{r} = fp16_to_f32((u16)h{r}_{s}[0]) * (float)((i32)((((h{r}_{s}[1] >> ls_sh) & 15u) | ((((h{r}_{s}[0] >> 16) >> hs_sh) & 3u) << 4))) - 32);")
+                for t in range(m_cnt):
+                    if m_cnt == 1:
+                        out_c.append(f"acc{r}_0 += _dl{r} * (_s{r}_0 - _b128_0);")
+                    else:
+                        out_c.append(f"acc{r}_{t} += _dl{r} * _s{r}_{t};")
+            out_c.append("}")
+            return "\n".join(out_c)
+        specs.append(dict(tname="iq4_xs", blk=256, nbytes=136, k_shift=8, step_shift=2, lbn="sb",
+                          b_offs=(0, 16, 4, 20, 8, 24, 12, 28), lds="", occ=occ_128,
+                          setup=iq4xs_setup, decl=iq4xs_decl, load=iq4xs_load, asgn=iq4xs_asgn, comp=iq4xs_comp,
+                          m1_rows=4, m4_rows=4, pipe_m1=False, pipe_sw=False, has_m1=True, has_swiglu=True))
+
+        # ---- 10. Q4_K (256 elems, 144B — M=2..8 upgrade; M=1 stays on W12 MALL peak) ----
+        q4k_setup = """    const u32 sb = lane >> 3;
+    const u32 g = lane & 7u;
+    const u32 chunk = g >> 1;
+    const u32 half = g & 1u;
+    const u32 sc_sh = (chunk & 1u) * 16u;
+    const u32 q_off = 16u + chunk * 32u + half * 16u;
+    const u32 b_off = chunk * 64u + half * 16u;"""
+        def q4k_decl(r, s): return f"u32x4 h{r}_{s} = {{0u,0u,0u,0u}}, q{r}_{s} = {{0u,0u,0u,0u}};"
+        def q4k_load(r, s, ra, o, ld): return f"h{r}_{s} = {ld}_b128_({ra}, {o}); q{r}_{s} = {ld}_b128_({ra}, ({o}) + q_off);"
+        def q4k_asgn(r, d, s): return f"h{r}_{d} = h{r}_{s}; q{r}_{d} = q{r}_{s};"
+        def q4k_comp(nrows, m_cnt, s, kb, bpre=False):
+            out_c = ["{"]
+            out_c.append(" ".join(f"float _sl{r}_{t} = 0.0f, _sh{r}_{t} = 0.0f;" for r in range(nrows) for t in range(m_cnt)))
+            out_c.append(" ".join(f"float _bl{t} = 0.0f, _bh{t} = 0.0f;" for t in range(m_cnt)))
+            for w in range(4):
+                out_c.append(chunk4_u8(nrows, m_cnt, f"({kb}) + {w*4}u", w*2, bpre,
+                    lambda r, w=w: f"(q{r}_{s}[{w}] & 0x0f0f0f0fu)", "_sl", "_bl", -1024.0))
+                out_c.append(chunk4_u8(nrows, m_cnt, f"({kb}) + {32+w*4}u", w*2+1, bpre,
+                    lambda r, w=w: f"((q{r}_{s}[{w}] >> 4) & 0x0f0f0f0fu)", "_sh", "_bh", -1024.0,
+                    end_bar=(not bpre and m_cnt > 1)))
+            for r in range(nrows):
+                out_c.append(f"u32 _sc0_{r}, _sc1_{r}, _m0_{r}, _m1_{r}; w14d_unpack_q45_scales_(h{r}_{s}[1], h{r}_{s}[2], h{r}_{s}[3], chunk, sc_sh, &_sc0_{r}, &_sc1_{r}, &_m0_{r}, &_m1_{r});")
+                out_c.append(f"float _d{r} = fp16_to_f32((u16)h{r}_{s}[0]), _dm{r} = fp16_to_f32((u16)(h{r}_{s}[0] >> 16));")
+                for t in range(m_cnt):
+                    out_c.append(f"acc{r}_{t} += _d{r} * ((float)_sc0_{r} * _sl{r}_{t} + (float)_sc1_{r} * _sh{r}_{t}) - _dm{r} * ((float)_m0_{r} * _bl{t} + (float)_m1_{r} * _bh{t});")
+            out_c.append("}")
+            return "\n".join(out_c)
+        specs.append(dict(tname="q4_k", blk=256, nbytes=144, k_shift=8, step_shift=2, lbn="sb",
+                          b_offs=(0, 32, 4, 36, 8, 40, 12, 44), lds="", occ=occ_128,
+                          setup=q4k_setup, decl=q4k_decl, load=q4k_load, asgn=q4k_asgn, comp=q4k_comp,
+                          m1_rows=2, m4_rows=2, pipe_m1=False, pipe_sw=False, has_m1=False, has_swiglu=False))
+
+        # ---- 11. Q5_K (256 elems, 176B — M=2..8 upgrade; M=1 stays on W12 MVQ!) ----
+        q5k_setup = """    const u32 sb = lane >> 3;
+    const u32 g = lane & 7u;
+    const u32 chunk = g >> 1;
+    const u32 half = g & 1u;
+    const u32 sh1 = 2u * chunk;
+    const u32 sc_sh = (chunk & 1u) * 16u;
+    const u32 q_off = 48u + chunk * 32u + half * 16u;
+    const u32 qh_off = 16u + half * 16u;
+    const u32 b_off = chunk * 64u + half * 16u;"""
+        def q5k_decl(r, s): return f"u32x4 h{r}_{s} = {{0u,0u,0u,0u}}, u{r}_{s} = {{0u,0u,0u,0u}}, q{r}_{s} = {{0u,0u,0u,0u}};"
+        def q5k_load(r, s, ra, o, ld):
+            return (f"h{r}_{s} = {ld}_b128_({ra}, {o}); "
+                    f"u{r}_{s} = {ld}_b128_({ra}, ({o}) + qh_off); "
+                    f"q{r}_{s} = {ld}_b128_({ra}, ({o}) + q_off);")
+        def q5k_asgn(r, d, s): return f"h{r}_{d}=h{r}_{s}; u{r}_{d}=u{r}_{s}; q{r}_{d}=q{r}_{s};"
+        def q5k_comp(nrows, m_cnt, s, kb, bpre=False):
+            out_c = ["{"]
+            out_c.append(" ".join(f"float _sl{r}_{t} = 0.0f, _sh{r}_{t} = 0.0f;" for r in range(nrows) for t in range(m_cnt)))
+            out_c.append(" ".join(f"float _bl{t} = 0.0f, _bh{t} = 0.0f;" for t in range(m_cnt)))
+            for w in range(4):
+                out_c.append(chunk4_u8(nrows, m_cnt, f"({kb}) + {w*4}u", w*2, bpre,
+                    lambda r, w=w: f"((q{r}_{s}[{w}] & 0x0f0f0f0fu) | (((u{r}_{s}[{w}] >> sh1) & 0x01010101u) << 4))",
+                    "_sl", "_bl", -1024.0))
+                out_c.append(chunk4_u8(nrows, m_cnt, f"({kb}) + {32+w*4}u", w*2+1, bpre,
+                    lambda r, w=w: f"(((q{r}_{s}[{w}] >> 4) & 0x0f0f0f0fu) | (((u{r}_{s}[{w}] >> sh1) & 0x02020202u) << 3))",
+                    "_sh", "_bh", -1024.0, end_bar=(not bpre and m_cnt > 1)))
+            for r in range(nrows):
+                out_c.append(f"u32 _sc0_{r}, _sc1_{r}, _m0_{r}, _m1_{r}; w14d_unpack_q45_scales_(h{r}_{s}[1], h{r}_{s}[2], h{r}_{s}[3], chunk, sc_sh, &_sc0_{r}, &_sc1_{r}, &_m0_{r}, &_m1_{r});")
+                out_c.append(f"float _d{r} = fp16_to_f32((u16)h{r}_{s}[0]), _dm{r} = fp16_to_f32((u16)(h{r}_{s}[0] >> 16));")
+                for t in range(m_cnt):
+                    out_c.append(f"acc{r}_{t} += _d{r} * ((float)_sc0_{r} * _sl{r}_{t} + (float)_sc1_{r} * _sh{r}_{t}) - _dm{r} * ((float)_m0_{r} * _bl{t} + (float)_m1_{r} * _bh{t});")
+            out_c.append("}")
+            return "\n".join(out_c)
+        specs.append(dict(tname="q5_k", blk=256, nbytes=176, k_shift=8, step_shift=2, lbn="sb",
+                          b_offs=(0, 32, 4, 36, 8, 40, 12, 44), lds="", occ=occ_128,
+                          setup=q5k_setup, decl=q5k_decl, load=q5k_load, asgn=q5k_asgn, comp=q5k_comp,
+                          m1_rows=2, m4_rows=2, pipe_m1=False, pipe_sw=False, has_m1=False, has_swiglu=False))
+
+        # ---- 12. Q6_K (256 elems, 210B — M=2..8 upgrade; M=1 stays on W12 MVQ!) ----
+        q6k_setup = """    const u32 sb = lane >> 3;
+    const u32 g = lane & 7u;
+    const u32 h = g >> 2;
+    const u32 grp = (g >> 1) & 1u;
+    const u32 is = g & 1u;
+    const u32 ql_off = h * 64u + grp * 32u + is * 16u;
+    const u32 qh_off = 128u + h * 32u + is * 16u;
+    const u32 sc_off = 192u + h * 8u;
+    const u32 sc_sh = (is + grp * 2u) * 8u;
+    const u32 qh_sh = grp * 2u;
+    const u32 b_off = h * 128u + grp * 32u + is * 16u;"""
+        def q6k_decl(r, s): return f"u16 d{r}_{s} = 0u; u32x2 sc{r}_{s} = {{0u,0u}}; u32x4 ql{r}_{s} = {{0u,0u,0u,0u}}, qh{r}_{s} = {{0u,0u,0u,0u}};"
+        def q6k_load(r, s, ra, o, ld):
+            return (f"d{r}_{s} = {ld}_b16_({ra}, ({o}) + 208u); "
+                    f"sc{r}_{s} = {ld}_b64_({ra}, ({o}) + sc_off); "
+                    f"ql{r}_{s} = {ld}_b128_({ra}, ({o}) + ql_off); "
+                    f"qh{r}_{s} = {ld}_b128_({ra}, ({o}) + qh_off);")
+        def q6k_asgn(r, d, s): return f"d{r}_{d}=d{r}_{s}; sc{r}_{d}=sc{r}_{s}; ql{r}_{d}=ql{r}_{s}; qh{r}_{d}=qh{r}_{s};"
+        def q6k_comp(nrows, m_cnt, s, kb, bpre=False):
+            out_c = ["{"]
+            out_c.append(" ".join(f"float _sl{r}_{t} = 0.0f, _sh{r}_{t} = 0.0f;" for r in range(nrows) for t in range(m_cnt)))
+            for w in range(4):
+                out_c.append(chunk4_u8(nrows, m_cnt, f"({kb}) + {w*4}u", w*2, bpre,
+                    lambda r, w=w: f"((ql{r}_{s}[{w}] & 0x0f0f0f0fu) | (((qh{r}_{s}[{w}] >> qh_sh) & 0x03030303u) << 4))",
+                    "_sl", None, -1056.0))
+                out_c.append(chunk4_u8(nrows, m_cnt, f"({kb}) + {64+w*4}u", w*2+1, bpre,
+                    lambda r, w=w: f"(((ql{r}_{s}[{w}] >> 4) & 0x0f0f0f0fu) | ((qh{r}_{s}[{w}] >> qh_sh) & 0x30303030u))",
+                    "_sh", None, -1056.0, end_bar=(not bpre and m_cnt > 1)))
+            for r in range(nrows):
+                out_c.append(f"float _d{r} = fp16_to_f32(d{r}_{s}); float _s0_{r} = (float)(i8)(sc{r}_{s}[0] >> sc_sh), _s1_{r} = (float)(i8)(sc{r}_{s}[1] >> sc_sh);")
+                for t in range(m_cnt):
+                    out_c.append(f"acc{r}_{t} += _d{r} * (_s0_{r} * _sl{r}_{t} + _s1_{r} * _sh{r}_{t});")
+            out_c.append("}")
+            return "\n".join(out_c)
+        specs.append(dict(tname="q6_k", blk=256, nbytes=210, k_shift=8, step_shift=2, lbn="sb",
+                          b_offs=(0, 64, 4, 68, 8, 72, 12, 76), lds="", occ=occ_128,
+                          setup=q6k_setup, decl=q6k_decl, load=q6k_load, asgn=q6k_asgn, comp=q6k_comp,
+                          m1_rows=2, m4_rows=2, pipe_m1=False, pipe_sw=False, has_m1=False, has_swiglu=False))
+
+        # ---- 13. IQ2_XXS (256 elems, 66B, 2 KB LDS grid!) ----
+        iq2xxs_setup = """    const u32 sb = lane >> 3;
+    const u32 g = lane & 7u;
+    const u32 base_off = 2u + 8u * g;
+    const u32 b_off = g * 32u;"""
+        def iq2xxs_decl(r, s): return f"u16 d{r}_{s} = 0u; u32x2 qa{r}_{s} = {{0u, 0u}};"
+        def iq2xxs_load(r, s, ra, o, ld): return f"d{r}_{s} = {ld}_b16_({ra}, {o}); qa{r}_{s} = {ld}_b64_({ra}, ({o}) + base_off);"
+        def iq2xxs_asgn(r, d, s): return f"d{r}_{d} = d{r}_{s}; qa{r}_{d} = qa{r}_{s};"
+        def iq2xxs_comp(nrows, m_cnt, s, kb, bpre=False):
+            out_c = ["{"]
+            out_c.append(" ".join(f"float _s{r}_{t} = 0.0f;" for r in range(nrows) for t in range(m_cnt)))
+            for l in range(4):
+                out_c.append("{")
+                for r in range(nrows):
+                    out_c.append(f"u64 _g{r} = lds_g[(qa{r}_{s}[0] >> {l*8}u) & 0xffu]; u32 _sg{r} = w14d_ksigns7_((qa{r}_{s}[1] >> {l*7}u) & 127u);")
+                out_c.append(chunk4_sgn(nrows, m_cnt, f"({kb}) + {l*8}u", l*2, bpre,
+                    lambda r: (f"(u32)_g{r}", f"_sg{r}"), "_s"))
+                out_c.append(chunk4_sgn(nrows, m_cnt, f"({kb}) + {l*8+4}u", l*2+1, bpre,
+                    lambda r: (f"(u32)(_g{r} >> 32)", f"_sg{r} >> 4"), "_s", end_bar=(not bpre)))
+                out_c.append("}")
+            for r in range(nrows):
+                out_c.append(f"float _db{r} = fp16_to_f32(d{r}_{s}) * (0.5f + (float)(qa{r}_{s}[1] >> 28)) * 0.25f;")
+                for t in range(m_cnt):
+                    out_c.append(f"acc{r}_{t} += _db{r} * _s{r}_{t};")
+            out_c.append("}")
+            return "\n".join(out_c)
+        specs.append(dict(tname="iq2_xxs", blk=256, nbytes=66, k_shift=8, step_shift=2, lbn="sb",
+                          b_offs=(0, 4, 8, 12, 16, 20, 24, 28), lds=lds_grid_init("u64", "iq2xxs_grid", 256), occ=occ_128,
+                          setup=iq2xxs_setup, decl=iq2xxs_decl, load=iq2xxs_load, asgn=iq2xxs_asgn, comp=iq2xxs_comp,
+                          m1_rows=1, m4_rows=4, pipe_m1=True, pipe_sw=True, has_m1=True, has_swiglu=False))
+
+        # ---- 14. IQ2_XS (256 elems, 74B, 4 KB LDS grid!) ----
+        iq2xs_setup = """    const u32 sb = lane >> 3;
+    const u32 g = lane & 7u;
+    const u32 q_off = 2u + 8u * g;
+    const u32 sc_off = 66u + g;
+    const u32 b_off = g * 32u;"""
+        def iq2xs_decl(r, s): return f"u16 d{r}_{s} = 0u; u8 sc{r}_{s} = 0u; u32x2 qs{r}_{s} = {{0u, 0u}};"
+        def iq2xs_load(r, s, ra, o, ld):
+            return (f"d{r}_{s} = {ld}_b16_({ra}, {o}); "
+                    f"qs{r}_{s} = {ld}_b64_({ra}, ({o}) + q_off); "
+                    f"sc{r}_{s} = {ld}_b8_({ra}, ({o}) + sc_off);")
+        def iq2xs_asgn(r, d, s): return f"d{r}_{d}=d{r}_{s}; sc{r}_{d}=sc{r}_{s}; qs{r}_{d}=qs{r}_{s};"
+        def iq2xs_comp(nrows, m_cnt, s, kb, bpre=False):
+            out_c = ["{"]
+            out_c.append(" ".join(f"float _sa{r}_{t} = 0.0f, _sb{r}_{t} = 0.0f;" for r in range(nrows) for t in range(m_cnt)))
+            for l in range(4):
+                qw = l >> 1
+                qsh = (l & 1) * 16
+                ap = "_sa" if l < 2 else "_sb"
+                out_c.append("{")
+                for r in range(nrows):
+                    out_c.append(f"u32 _q{r} = (qs{r}_{s}[{qw}] >> {qsh}u) & 0xffffu; u64 _g{r} = lds_g[_q{r} & 511u]; u32 _sg{r} = w14d_ksigns7_((_q{r} >> 9) & 127u);")
+                out_c.append(chunk4_sgn(nrows, m_cnt, f"({kb}) + {l*8}u", l*2, bpre,
+                    lambda r: (f"(u32)_g{r}", f"_sg{r}"), ap))
+                out_c.append(chunk4_sgn(nrows, m_cnt, f"({kb}) + {l*8+4}u", l*2+1, bpre,
+                    lambda r: (f"(u32)(_g{r} >> 32)", f"_sg{r} >> 4"), ap, end_bar=(not bpre)))
+                out_c.append("}")
+            for r in range(nrows):
+                out_c.append(f"float _d{r} = fp16_to_f32(d{r}_{s}) * 0.25f; float _db0_{r} = _d{r} * (0.5f + (float)(sc{r}_{s} & 15u)), _db1_{r} = _d{r} * (0.5f + (float)(sc{r}_{s} >> 4));")
+                for t in range(m_cnt):
+                    out_c.append(f"acc{r}_{t} += _db0_{r} * _sa{r}_{t} + _db1_{r} * _sb{r}_{t};")
+            out_c.append("}")
+            return "\n".join(out_c)
+        specs.append(dict(tname="iq2_xs", blk=256, nbytes=74, k_shift=8, step_shift=2, lbn="sb",
+                          b_offs=(0, 4, 8, 12, 16, 20, 24, 28), lds=lds_grid_init("u64", "iq2xs_grid", 512), occ=occ_128,
+                          setup=iq2xs_setup, decl=iq2xs_decl, load=iq2xs_load, asgn=iq2xs_asgn, comp=iq2xs_comp,
+                          m1_rows=2, m4_rows=4, pipe_m1=True, pipe_sw=True, has_m1=True, has_swiglu=True))
+
+        # ---- 15. IQ2_S (256 elems, 82B, 8 KB LDS grid!) ----
+        iq2s_setup = """    const u32 sb = lane >> 3;
+    const u32 g = lane & 7u;
+    const u32 q_off = 2u + 4u * g;
+    const u32 sg_off = 34u + 4u * g;
+    const u32 qh_off = 66u + g;
+    const u32 sc_off = 74u + g;
+    const u32 b_off = g * 32u;"""
+        def iq2s_decl(r, s): return f"u16 d{r}_{s} = 0u; u8 qh{r}_{s} = 0u, sc{r}_{s} = 0u; u32 ql{r}_{s} = 0u, sg{r}_{s} = 0u;"
+        def iq2s_load(r, s, ra, o, ld):
+            return (f"d{r}_{s} = {ld}_b16_({ra}, {o}); "
+                    f"ql{r}_{s} = {ld}_b32_({ra}, ({o}) + q_off); "
+                    f"sg{r}_{s} = {ld}_b32_({ra}, ({o}) + sg_off); "
+                    f"qh{r}_{s} = {ld}_b8_({ra}, ({o}) + qh_off); "
+                    f"sc{r}_{s} = {ld}_b8_({ra}, ({o}) + sc_off);")
+        def iq2s_asgn(r, d, s): return f"d{r}_{d}=d{r}_{s}; qh{r}_{d}=qh{r}_{s}; sc{r}_{d}=sc{r}_{s}; ql{r}_{d}=ql{r}_{s}; sg{r}_{d}=sg{r}_{s};"
+        def iq2s_comp(nrows, m_cnt, s, kb, bpre=False):
+            out_c = ["{"]
+            out_c.append(" ".join(f"float _sa{r}_{t} = 0.0f, _sb{r}_{t} = 0.0f;" for r in range(nrows) for t in range(m_cnt)))
+            for l in range(4):
+                ap = "_sa" if l < 2 else "_sb"
+                out_c.append("{")
+                for r in range(nrows):
+                    out_c.append(f"u64 _g{r} = lds_g[((ql{r}_{s} >> {l*8}u) & 0xffu) | (((u32)qh{r}_{s} << {8-2*l}u) & 0x300u)]; u32 _sg{r} = (sg{r}_{s} >> {l*8}u) & 0xffu;")
+                out_c.append(chunk4_sgn(nrows, m_cnt, f"({kb}) + {l*8}u", l*2, bpre,
+                    lambda r: (f"(u32)_g{r}", f"_sg{r}"), ap))
+                out_c.append(chunk4_sgn(nrows, m_cnt, f"({kb}) + {l*8+4}u", l*2+1, bpre,
+                    lambda r: (f"(u32)(_g{r} >> 32)", f"_sg{r} >> 4"), ap, end_bar=(not bpre)))
+                out_c.append("}")
+            for r in range(nrows):
+                out_c.append(f"float _d{r} = fp16_to_f32(d{r}_{s}) * 0.25f; float _db0_{r} = _d{r} * (0.5f + (float)(sc{r}_{s} & 15u)), _db1_{r} = _d{r} * (0.5f + (float)(sc{r}_{s} >> 4));")
+                for t in range(m_cnt):
+                    out_c.append(f"acc{r}_{t} += _db0_{r} * _sa{r}_{t} + _db1_{r} * _sb{r}_{t};")
+            out_c.append("}")
+            return "\n".join(out_c)
+        specs.append(dict(tname="iq2_s", blk=256, nbytes=82, k_shift=8, step_shift=2, lbn="sb",
+                          b_offs=(0, 4, 8, 12, 16, 20, 24, 28), lds=lds_grid_init("u64", "iq2s_grid", 1024), occ=occ_128,
+                          setup=iq2s_setup, decl=iq2s_decl, load=iq2s_load, asgn=iq2s_asgn, comp=iq2s_comp,
+                          m1_rows=2, m4_rows=2, pipe_m1=False, pipe_sw=False, has_m1=True, has_swiglu=False))
+
+        # ---- 16. IQ3_XXS (256 elems, 98B, 1 KB LDS grid!) ----
+        iq3xxs_setup = """    const u32 sb = lane >> 3;
+    const u32 g = lane & 7u;
+    const u32 q_off = 2u + 8u * g;
+    const u32 ss_off = 66u + 4u * g;
+    const u32 b_off = g * 32u;"""
+        def iq3xxs_decl(r, s): return f"u16 d{r}_{s} = 0u; u32 ss{r}_{s} = 0u; u32x2 qs{r}_{s} = {{0u, 0u}};"
+        def iq3xxs_load(r, s, ra, o, ld):
+            return (f"d{r}_{s} = {ld}_b16_({ra}, {o}); "
+                    f"qs{r}_{s} = {ld}_b64_({ra}, ({o}) + q_off); "
+                    f"ss{r}_{s} = {ld}_b32_({ra}, ({o}) + ss_off);")
+        def iq3xxs_asgn(r, d, s): return f"d{r}_{d}=d{r}_{s}; ss{r}_{d}=ss{r}_{s}; qs{r}_{d}=qs{r}_{s};"
+        def iq3xxs_comp(nrows, m_cnt, s, kb, bpre=False):
+            out_c = ["{"]
+            out_c.append(" ".join(f"float _s{r}_{t} = 0.0f;" for r in range(nrows) for t in range(m_cnt)))
+            for l in range(4):
+                qw = l >> 1
+                sh0 = (l & 1) * 16
+                out_c.append("{")
+                for r in range(nrows):
+                    out_c.append(f"u32 _sg{r} = w14d_ksigns7_((ss{r}_{s} >> {l*7}u) & 127u);")
+                out_c.append(chunk4_sgn(nrows, m_cnt, f"({kb}) + {l*8}u", l*2, bpre,
+                    lambda r, qw=qw, sh0=sh0: (f"lds_g[(qs{r}_{s}[{qw}] >> {sh0}u) & 0xffu]", f"_sg{r}"), "_s"))
+                out_c.append(chunk4_sgn(nrows, m_cnt, f"({kb}) + {l*8+4}u", l*2+1, bpre,
+                    lambda r, qw=qw, sh0=sh0: (f"lds_g[(qs{r}_{s}[{qw}] >> {sh0+8}u) & 0xffu]", f"_sg{r} >> 4"), "_s",
+                    end_bar=(not bpre)))
+                out_c.append("}")
+            for r in range(nrows):
+                out_c.append(f"float _db{r} = fp16_to_f32(d{r}_{s}) * (0.5f + (float)(ss{r}_{s} >> 28)) * 0.5f;")
+                for t in range(m_cnt):
+                    out_c.append(f"acc{r}_{t} += _db{r} * _s{r}_{t};")
+            out_c.append("}")
+            return "\n".join(out_c)
+        specs.append(dict(tname="iq3_xxs", blk=256, nbytes=98, k_shift=8, step_shift=2, lbn="sb",
+                          b_offs=(0, 4, 8, 12, 16, 20, 24, 28), lds=lds_grid_init("u32", "iq3xxs_grid", 256), occ=occ_128,
+                          setup=iq3xxs_setup, decl=iq3xxs_decl, load=iq3xxs_load, asgn=iq3xxs_asgn, comp=iq3xxs_comp,
+                          m1_rows=1, m4_rows=4, pipe_m1=True, pipe_sw=False, has_m1=True, has_swiglu=True))
+
+        # ---- 17. IQ3_S (256 elems, 110B, 2 KB LDS grid!) ----
+        iq3s_setup = """    const u32 sb = lane >> 3;
+    const u32 g = lane & 7u;
+    const u32 q_off = 2u + 8u * g;
+    const u32 qh_off = 66u + g;
+    const u32 sg_off = 74u + 4u * g;
+    const u32 sc_off = 106u + (g >> 1);
+    const u32 sc_hi = g & 1u;
+    const u32 b_off = g * 32u;"""
+        def iq3s_decl(r, s): return f"u16 d{r}_{s} = 0u; u8 qh{r}_{s} = 0u, sc{r}_{s} = 0u; u32 sg{r}_{s} = 0u; u32x2 qs{r}_{s} = {{0u, 0u}};"
+        def iq3s_load(r, s, ra, o, ld):
+            return (f"d{r}_{s} = {ld}_b16_({ra}, {o}); "
+                    f"qs{r}_{s} = {ld}_b64_({ra}, ({o}) + q_off); "
+                    f"qh{r}_{s} = {ld}_b8_({ra}, ({o}) + qh_off); "
+                    f"sg{r}_{s} = {ld}_b32_({ra}, ({o}) + sg_off); "
+                    f"sc{r}_{s} = {ld}_b8_({ra}, ({o}) + sc_off);")
+        def iq3s_asgn(r, d, s): return f"d{r}_{d}=d{r}_{s}; qh{r}_{d}=qh{r}_{s}; sc{r}_{d}=sc{r}_{s}; sg{r}_{d}=sg{r}_{s}; qs{r}_{d}=qs{r}_{s};"
+        def iq3s_comp(nrows, m_cnt, s, kb, bpre=False):
+            out_c = ["{"]
+            out_c.append(" ".join(f"float _s{r}_{t} = 0.0f;" for r in range(nrows) for t in range(m_cnt)))
+            for j in range(8):
+                qw = j >> 2
+                qsh = (j & 3) * 8
+                out_c.append(chunk4_sgn(nrows, m_cnt, f"({kb}) + {j*4}u", j, bpre,
+                    lambda r, qw=qw, qsh=qsh, j=j: (f"lds_g[((qs{r}_{s}[{qw}] >> {qsh}u) & 0xffu) | ((((u32)qh{r}_{s} >> {j}u) & 1u) << 8)]", f"sg{r}_{s} >> {j*4}u"),
+                    "_s", end_bar=(not bpre and (m_cnt == 1 or (j & 1) == 1))))
+            for r in range(nrows):
+                out_c.append(f"float _db{r} = fp16_to_f32(d{r}_{s}) * (float)(1u + 2u * (sc_hi ? (sc{r}_{s} >> 4) : (sc{r}_{s} & 15u)));")
+                for t in range(m_cnt):
+                    out_c.append(f"acc{r}_{t} += _db{r} * _s{r}_{t};")
+            out_c.append("}")
+            return "\n".join(out_c)
+        specs.append(dict(tname="iq3_s", blk=256, nbytes=110, k_shift=8, step_shift=2, lbn="sb",
+                          b_offs=(0, 4, 8, 12, 16, 20, 24, 28), lds=lds_grid_init("u32", "iq3s_grid", 512), occ=occ_128,
+                          setup=iq3s_setup, decl=iq3s_decl, load=iq3s_load, asgn=iq3s_asgn, comp=iq3s_comp,
+                          m1_rows=1, m4_rows=4, pipe_m1=True, pipe_sw=False, has_m1=True, has_swiglu=True))
+
+        # ---- 18. IQ1_S (256 elems, 50B, 16 KB LDS grid!) ----
+        iq1s_setup = """    const u32 sb = lane >> 3;
+    const u32 g = lane & 7u;
+    const u32 q_off = 2u + 4u * g;
+    const u32 qh_off = 34u + 2u * g;
+    const u32 b_off = g * 32u;"""
+        def iq1s_decl(r, s): return f"u16 d{r}_{s} = 0u, qh{r}_{s} = 0u; u32 qs{r}_{s} = 0u;"
+        def iq1s_load(r, s, ra, o, ld):
+            return (f"d{r}_{s} = {ld}_b16_({ra}, {o}); "
+                    f"qs{r}_{s} = {ld}_b32_({ra}, ({o}) + q_off); "
+                    f"qh{r}_{s} = {ld}_b16_({ra}, ({o}) + qh_off);")
+        def iq1s_asgn(r, d, s): return f"d{r}_{d}=d{r}_{s}; qh{r}_{d}=qh{r}_{s}; qs{r}_{d}=qs{r}_{s};"
+        def iq1s_comp(nrows, m_cnt, s, kb, bpre=False):
+            out_c = ["{"]
+            out_c.append(" ".join(f"float _s{r}_{t} = 0.0f;" for r in range(nrows) for t in range(m_cnt)))
+            out_c.append(" ".join(f"float _bs{t} = 0.0f;" for t in range(m_cnt)))
+            for l in range(4):
+                out_c.append("{")
+                for r in range(nrows):
+                    out_c.append(f"u64 _g{r} = lds_g[((qs{r}_{s} >> {l*8}u) & 0xffu) | ((((u32)qh{r}_{s} >> {3*l}u) & 7u) << 8)];")
+                out_c.append(chunk4_u8(nrows, m_cnt, f"({kb}) + {l*8}u", l*2, bpre,
+                    lambda r: f"(((u32)_g{r}) ^ 0x80808080u)", "_s", "_bs", -1152.0))
+                out_c.append(chunk4_u8(nrows, m_cnt, f"({kb}) + {l*8+4}u", l*2+1, bpre,
+                    lambda r: f"(((u32)(_g{r} >> 32)) ^ 0x80808080u)", "_s", "_bs", -1152.0, end_bar=(not bpre)))
+                out_c.append("}")
+            dt_neg = "-128.125f" if m_cnt == 1 else "-0.125f"
+            dt_pos = "-127.875f" if m_cnt == 1 else "0.125f"
+            for r in range(nrows):
+                out_c.append(f"float _dl{r} = fp16_to_f32(d{r}_{s}) * (float)(2u * (((u32)qh{r}_{s} >> 12) & 7u) + 1u);")
+                out_c.append(f"float _dt{r} = (qh{r}_{s} & 0x8000u) ? {dt_neg} : {dt_pos};")
+                for t in range(m_cnt):
+                    out_c.append(f"acc{r}_{t} += _dl{r} * (_s{r}_{t} + _dt{r} * _bs{t});")
+            out_c.append("}")
+            return "\n".join(out_c)
+        specs.append(dict(tname="iq1_s", blk=256, nbytes=50, k_shift=8, step_shift=2, lbn="sb",
+                          b_offs=(0, 4, 8, 12, 16, 20, 24, 28), lds=lds_grid_init("u64", "iq1s_grid", 2048), occ=occ_128_hi,
+                          setup=iq1s_setup, decl=iq1s_decl, load=iq1s_load, asgn=iq1s_asgn, comp=iq1s_comp,
+                          m1_rows=2, m4_rows=2, pipe_m1=True, pipe_sw=False, has_m1=True, has_swiglu=False))
+
+        # ---- 19. IQ1_M (256 elems, 56B, 16 KB LDS grid!) ----
+        iq1m_setup = """    const u32 sb = lane >> 3;
+    const u32 g = lane & 7u;
+    const u32 q_off = 4u * g;
+    const u32 qh_off = 32u + 2u * g;
+    const u32 sc_sh = 6u * (g & 1u);
+    const u32 b_off = g * 32u;"""
+        def iq1m_decl(r, s): return f"u16 qh{r}_{s} = 0u; u32 qs{r}_{s} = 0u; u32x2 scw{r}_{s} = {{0u, 0u}};"
+        def iq1m_load(r, s, ra, o, ld):
+            return (f"qs{r}_{s} = {ld}_b32_({ra}, ({o}) + q_off); "
+                    f"qh{r}_{s} = {ld}_b16_({ra}, ({o}) + qh_off); "
+                    f"scw{r}_{s} = {ld}_b64_({ra}, ({o}) + 48u);")
+        def iq1m_asgn(r, d, s): return f"qh{r}_{d}=qh{r}_{s}; qs{r}_{d}=qs{r}_{s}; scw{r}_{d}=scw{r}_{s};"
+        def iq1m_comp(nrows, m_cnt, s, kb, bpre=False):
+            out_c = ["{"]
+            out_c.append(" ".join(f"float _sa{r}_{t} = 0.0f, _sb{r}_{t} = 0.0f;" for r in range(nrows) for t in range(m_cnt)))
+            dt_neg = "-128.125f" if m_cnt == 1 else "-0.125f"
+            dt_pos = "-127.875f" if m_cnt == 1 else "0.125f"
+            l_cfg = [
+                (0, "(qh{r}_{s} & 0xffu)", "<< 8", "0x08u", "_sa"),
+                (1, "(qh{r}_{s} & 0xffu)", "<< 4", "0x80u", "_sa"),
+                (2, "((u32)qh{r}_{s} >> 8)", "<< 8", "0x08u", "_sb"),
+                (3, "((u32)qh{r}_{s} >> 8)", "<< 4", "0x80u", "_sb"),
+            ]
+            for l, qhexpr, qhsh, dmask, ap in l_cfg:
+                out_c.append("{ " + " ".join(f"float _sl{r}_{t} = 0.0f;" for r in range(nrows) for t in range(m_cnt))
+                             + " " + " ".join(f"float _bs{t} = 0.0f;" for t in range(m_cnt)))
+                for r in range(nrows):
+                    qh_v = qhexpr.format(r=r, s=s)
+                    out_c.append(f"u32 _qhb{r} = {qh_v}; u64 _g{r} = lds_g[((qs{r}_{s} >> {l*8}u) & 0xffu) | ((_qhb{r} {qhsh}) & 0x700u)];")
+                out_c.append(chunk4_u8(nrows, m_cnt, f"({kb}) + {l*8}u", l*2, bpre,
+                    lambda r: f"(((u32)_g{r}) ^ 0x80808080u)", "_sl", "_bs", -1152.0))
+                out_c.append(chunk4_u8(nrows, m_cnt, f"({kb}) + {l*8+4}u", l*2+1, bpre,
+                    lambda r: f"(((u32)(_g{r} >> 32)) ^ 0x80808080u)", "_sl", "_bs", -1152.0, end_bar=(not bpre)))
+                for r in range(nrows):
+                    out_c.append(f"float _dt{r} = (_qhb{r} & {dmask}) ? {dt_neg} : {dt_pos};")
+                    for t in range(m_cnt):
+                        out_c.append(f"{ap}{r}_{t} += _sl{r}_{t} + _dt{r} * _bs{t};")
+                out_c.append("}")
+            for r in range(nrows):
+                out_c.append(
+                    f"u16 _sf{r} = (u16)(((scw{r}_{s}[0] >> 12) & 0x000fu) | ((scw{r}_{s}[0] >> 24) & 0x00f0u) | "
+                    f"((scw{r}_{s}[1] >> 4) & 0x0f00u) | ((scw{r}_{s}[1] >> 16) & 0xf000u)); "
+                    f"float _d{r} = fp16_to_f32(_sf{r}); "
+                    f"u32 _scu{r} = (((g & 4u) ? scw{r}_{s}[1] : scw{r}_{s}[0]) >> ((g & 2u) * 8u)) >> sc_sh; "
+                    f"float _dl1_{r} = _d{r} * (float)(2u * (_scu{r} & 7u) + 1u), _dl2_{r} = _d{r} * (float)(2u * ((_scu{r} >> 3) & 7u) + 1u);")
+                for t in range(m_cnt):
+                    out_c.append(f"acc{r}_{t} += _dl1_{r} * _sa{r}_{t} + _dl2_{r} * _sb{r}_{t};")
+            out_c.append("}")
+            return "\n".join(out_c)
+        specs.append(dict(tname="iq1_m", blk=256, nbytes=56, k_shift=8, step_shift=2, lbn="sb",
+                          b_offs=(0, 4, 8, 12, 16, 20, 24, 28), lds=lds_grid_init("u64", "iq1s_grid", 2048), occ=occ_128_hi,
+                          setup=iq1m_setup, decl=iq1m_decl, load=iq1m_load, asgn=iq1m_asgn, comp=iq1m_comp,
+                          m1_rows=2, m4_rows=2, pipe_m1=False, pipe_sw=False, has_m1=True, has_swiglu=False))
+
+        return specs
+
+    def emit_loop_body(sp, nrows, m_cnt, ld, pipe, is_sk):
+        blk, nbytes, step_shift, lbn = sp["blk"], sp["nbytes"], sp["step_shift"], sp["lbn"]
+        step4_shift = step_shift + 2
+        decls_c = "\n        ".join(sp["decl"](r, "c") for r in range(nrows))
+        decls_n = "\n        ".join(sp["decl"](r, "n") for r in range(nrows))
+        ra_names = [f"ra{r}" for r in range(nrows)]
+        loads_c = "\n        ".join(sp["load"](r, "c", ra_names[r], f"i_c * {nbytes}u", ld) for r in range(nrows))
+        loads_n = "\n            ".join(sp["load"](r, "n", ra_names[r], f"i_n * {nbytes}u", ld) for r in range(nrows))
+        loads_t = "\n            ".join(sp["load"](r, "n", ra_names[r], f"i_t * {nbytes}u", ld) for r in range(nrows))
+        asgns   = "\n            ".join(sp["asgn"](r, "c", "n") for r in range(nrows))
+
+        use_bpre = (pipe and (m_cnt == 1 or (m_cnt == 4 and len(sp["b_offs"]) == 4)))
+        def bpre_loads(i_var):
+            b_offs = sp["b_offs"]
+            if m_cnt == 1:
+                lines = [f"const float * _bpc = bf + (u64){i_var} * {blk}u + b_off;"]
+                for idx, bo in enumerate(b_offs):
+                    lines.append(f"f32x4 _pb{idx} = *(const f32x4 *)(_bpc + {bo}u);")
+                return "\n            ".join(lines)
+            lines = [f"const u64 _kb_p = (u64){i_var} * {blk}u + b_off;"]
+            for idx, bo in enumerate(b_offs):
+                for t in range(m_cnt):
+                    lines.append(f"f32x4 _f{idx}_{t} = *(const f32x4 *)(bp{t} + _kb_p + {bo}u);")
+            for idx, bo in enumerate(b_offs):
+                for t in range(m_cnt):
+                    lines.append(f"u32 _pb{idx}_01_{t} = w14d_pk_f16_(_f{idx}_{t}[0], _f{idx}_{t}[1]), _pb{idx}_23_{t} = w14d_pk_f16_(_f{idx}_{t}[2], _f{idx}_{t}[3]);")
+            return "\n            ".join(lines)
+
+        comp_c_pre = sp["comp"](nrows, m_cnt, "c", f"(u64)i_c * {blk}u + b_off", bpre=use_bpre)
+        comp_c_raw = sp["comp"](nrows, m_cnt, "c", f"(u64)i_c * {blk}u + b_off", bpre=False)
+        comp_n_raw = sp["comp"](nrows, m_cnt, "n", f"(u64)i_t * {blk}u + b_off", bpre=False)
+
+        if is_sk:
+            if pipe:
+                pre_loop = (bpre_loads("i_c") + "\n            ") if use_bpre else ""
+                pre_epi  = (bpre_loads("i_c") + "\n        ") if use_bpre else ""
+                return f"""    const u32 nsteps4 = nblocks >> {step4_shift};
+    const u32 i_t = (nsteps4 << {step4_shift}) + {lbn} * 4u + wid;
+    const bool has_t = (i_t < nblocks);
+    if (nsteps4 > 0u) {{
+        u32 i_c = (wid << {step_shift}) + {lbn};
+        {decls_c}
+        {decls_n}
+        {loads_c}
+        #pragma clang loop unroll(disable)
+        for (u32 s = 1u; s < nsteps4; ++s) {{
+            u32 i_n = (((s << 2) + wid) << {step_shift}) + {lbn};
+            {pre_loop}{loads_n}
+            __builtin_amdgcn_sched_barrier(0);
+            {comp_c_pre}
+            i_c = i_n;
+            {asgns}
+        }}
+        {pre_epi}if (has_t) {{
+            {loads_t}
+        }}
+        __builtin_amdgcn_sched_barrier(0);
+        {comp_c_pre}
+        if (has_t) {{
+            {comp_n_raw}
+        }}
+    }} else if (has_t) {{
+        u32 i_c = i_t;
+        {decls_c}
+        {loads_c}
+        {comp_c_raw}
+    }}"""
+            else:
+                return f"""    const u32 nsteps4 = nblocks >> {step4_shift};
+    #pragma clang loop unroll(disable)
+    for (u32 s = 0u; s < nsteps4; ++s) {{
+        u32 i_c = (((s << 2) + wid) << {step_shift}) + {lbn};
+        {decls_c}
+        {loads_c}
+        __builtin_amdgcn_sched_barrier(0);
+        {comp_c_raw}
+    }}
+    {{
+        u32 i_c = (nsteps4 << {step4_shift}) + {lbn} * 4u + wid;
+        if (i_c < nblocks) {{
+            {decls_c}
+            {loads_c}
+            {comp_c_raw}
+        }}
+    }}"""
+
+        if pipe:
+            pre_loop = (bpre_loads("i_c") + "\n            ") if use_bpre else ""
+            pre_epi  = (bpre_loads("i_c") + "\n        ") if use_bpre else ""
+            return f"""    const u32 i_t = (nsteps << {step_shift}) + {lbn};
+    const bool has_t = (i_t < nblocks);
+    if (nsteps > 0u) {{
+        u32 i_c = {lbn};
+        {decls_c}
+        {decls_n}
+        {loads_c}
+        #pragma clang loop unroll(disable)
+        for (u32 s = 1u; s < nsteps; ++s) {{
+            u32 i_n = (s << {step_shift}) + {lbn};
+            {pre_loop}{loads_n}
+            __builtin_amdgcn_sched_barrier(0);
+            {comp_c_pre}
+            i_c = i_n;
+            {asgns}
+        }}
+        {pre_epi}if (has_t) {{
+            {loads_t}
+        }}
+        __builtin_amdgcn_sched_barrier(0);
+        {comp_c_pre}
+        if (has_t) {{
+            {comp_n_raw}
+        }}
+    }} else if (has_t) {{
+        u32 i_c = i_t;
+        {decls_c}
+        {loads_c}
+        {comp_c_raw}
+    }}"""
+        else:
+            return f"""    #pragma clang loop unroll(disable)
+    for (u32 s = 0u; s < nsteps; ++s) {{
+        u32 i_c = (s << {step_shift}) + {lbn};
+        {decls_c}
+        {loads_c}
+        __builtin_amdgcn_sched_barrier(0);
+        {comp_c_raw}
+    }}
+    {{
+        u32 i_c = (nsteps << {step_shift}) + {lbn};
+        if (i_c < nblocks) {{
+            {decls_c}
+            {loads_c}
+            {comp_c_raw}
+        }}
+    }}"""
+
+    batch_setup = r"""    const u32 bz = uni_u32_(WG_Z());
+    u32 ib2 = 0u, ib3 = 0u, ia2 = 0u, ia3 = 0u;
+    if (bz != 0u) {
+        ib2 = uni_u32_(bz % batch2);
+        ib3 = uni_u32_(bz / batch2);
+        ia2 = uni_u32_(ib2 / r2);
+        ia3 = uni_u32_(ib3 / r3);
+    }
+    const u8 * b_b = b + (u64)ib2 * b_nb2 + (u64)ib3 * b_nb3;
+    u8 * c_b       = c + (u64)ib2 * c_nb2 + (u64)ib3 * c_nb3;"""
+
+    for sp in make_specs():
+        tname = sp["tname"]
+        k_shift, nbytes, step_shift = sp["k_shift"], sp["nbytes"], sp["step_shift"]
+        m1_rows = sp["m1_rows"]
+        m4_rows = sp["m4_rows"]
+        occ_m1  = sp["occ"]
+
+        # -----------------------------------------------------------------
+        # 1) M=1 Decode (100% True-FP32 Dual-Issue, vmcnt-ordered B-first!)
+        # -----------------------------------------------------------------
+        if sp["has_m1"]:
+            for csfx, ld in (("slc", "w14d_ld_slc"), ("c", "w14d_ld_c")):
+                if m1_rows > 1:
+                    has_decls = "\n".join(f"    const bool has{r} = (r0 + {r}u < n);" for r in range(1, m1_rows))
+                    ra_decls = "\n".join(
+                        f"    __amdgpu_buffer_rsrc_t ra{r} = w14d_buf_rsrc_("
+                        + ("a0" if r == 0 else f"has{r} ? (a0 + a_nb1 * {r}u) : a0")
+                        + ", rbytes);"
+                        for r in range(m1_rows)
+                    )
+                    acc_decls = "    " + " ".join(f"float acc{r}_0 = 0.0f;" for r in range(m1_rows))
+                    if m1_rows == 4:
+                        red_epi = """    float s0, s1, s2, s3;
+    w14d_warp_sum4_dpp_(&s0, &s1, &s2, &s3, acc0_0, acc1_0, acc2_0, acc3_0);
+    if (lane == 0u) {
+        *(float *)(c + (u64)(r0 + 0u) * c_nb0) = add_p ? (s0 + add_p[r0 + 0u]) : s0;
+        if (has1) *(float *)(c + (u64)(r0 + 1u) * c_nb0) = add_p ? (s1 + add_p[r0 + 1u]) : s1;
+        if (has2) *(float *)(c + (u64)(r0 + 2u) * c_nb0) = add_p ? (s2 + add_p[r0 + 2u]) : s2;
+        if (has3) *(float *)(c + (u64)(r0 + 3u) * c_nb0) = add_p ? (s3 + add_p[r0 + 3u]) : s3;
+    }"""
+                    else:
+                        red_epi = """    float s0, s1;
+    w14d_warp_sum2_dpp_(&s0, &s1, acc0_0, acc1_0);
+    if (lane == 0u) {
+        *(float *)(c + (u64)(r0 + 0u) * c_nb0) = add_p ? (s0 + add_p[r0 + 0u]) : s0;
+        if (has1) *(float *)(c + (u64)(r0 + 1u) * c_nb0) = add_p ? (s1 + add_p[r0 + 1u]) : s1;
+    }"""
+                    body_mv1 = f"""{sp["lds"]}
+    const u32 lane = LID_X() & 31u;
+    const u32 wid  = uni_u32_(LID_X() >> 5);
+    const u32 r0   = uni_u32_((WG_X() * 4u + wid) * {m1_rows}u);
+    if (r0 >= n) return;
+{has_decls}
+    const u32 nblocks = k >> {k_shift};
+    const u32 nsteps  = nblocks >> {step_shift};
+{sp["setup"]}
+    const u32 rbytes = nblocks * {nbytes}u;
+    const u8 * a0 = a + (u64)r0 * a_nb1;
+{ra_decls}
+    const float * bf = (const float *)b;
+{acc_decls}
+{emit_loop_body(sp, m1_rows, 1, ld, sp["pipe_m1"], False)}
+{red_epi}"""
+                    out.append(emit_kernel(f"k_w14d_mv1_r{m1_rows}_{tname}_{csfx}", mv_params, body_mv1, occ_m1))
+
+                body_r1 = f"""{sp["lds"]}
+    const u32 lane = LID_X() & 31u;
+    const u32 wid  = uni_u32_(LID_X() >> 5);
+    const u32 row  = uni_u32_(WG_X() * 4u + wid);
+    if (row >= n) return;
+    const u32 nblocks = k >> {k_shift};
+    const u32 nsteps  = nblocks >> {step_shift};
+{sp["setup"]}
+    const u32 rbytes = nblocks * {nbytes}u;
+    __amdgpu_buffer_rsrc_t ra0 = w14d_buf_rsrc_(a + (u64)row * a_nb1, rbytes);
+    const float * bf = (const float *)b;
+    float acc0_0 = 0.0f;
+{emit_loop_body(sp, 1, 1, ld, True, False)}
+    float res = warp_sum_dpp_(acc0_0);
+    if (lane == 0u) *(float *)(c + (u64)row * c_nb0) = add_p ? (res + add_p[row]) : res;"""
+                out.append(emit_kernel(f"k_w14d_mv1_r1_{tname}_{csfx}", mv_params, body_r1, occ_m1))
+
+                body_sk = f"""{sp["lds"]}
+    __attribute__((address_space(3), aligned(16))) static float lds_red[4];
+    const u32 lane = LID_X() & 31u;
+    const u32 wid  = uni_u32_(LID_X() >> 5);
+    const u32 row  = uni_u32_(WG_X());
+    if (row >= n) return;
+    const u32 nblocks = k >> {k_shift};
+{sp["setup"]}
+    const u32 rbytes = nblocks * {nbytes}u;
+    __amdgpu_buffer_rsrc_t ra0 = w14d_buf_rsrc_(a + (u64)row * a_nb1, rbytes);
+    const float * bf = (const float *)b;
+    float acc0_0 = 0.0f;
+{emit_loop_body(sp, 1, 1, ld, True, True)}
+    float wsum = warp_sum_dpp_(acc0_0);
+    if (lane == 0u) lds_red[wid] = wsum;
+    BARRIER();
+    if (LID_X() == 0u) {{
+        float res = (lds_red[0] + lds_red[1]) + (lds_red[2] + lds_red[3]);
+        *(float *)(c + (u64)row * c_nb0) = add_p ? (res + add_p[row]) : res;
+    }}"""
+                out.append(emit_kernel(f"k_w14d_mv_sk_{tname}_{csfx}", mv_params, body_sk, occ_m1))
+
+                if sp["has_swiglu"]:
+                    body_sw = f"""{sp["lds"]}
+    const u32 lane = LID_X() & 31u;
+    const u32 wid  = uni_u32_(LID_X() >> 5);
+    const u32 row  = uni_u32_(WG_X() * 4u + wid);
+    if (row >= n) return;
+    const u32 nblocks = k >> {k_shift};
+    const u32 nsteps  = nblocks >> {step_shift};
+{sp["setup"]}
+    const u32 rbytes = nblocks * {nbytes}u;
+    __amdgpu_buffer_rsrc_t ra0 = w14d_buf_rsrc_(ag + (u64)row * ag_nb1, rbytes);
+    __amdgpu_buffer_rsrc_t ra1 = w14d_buf_rsrc_(au + (u64)row * au_nb1, rbytes);
+    const float * bf = (const float *)b;
+    float acc0_0 = 0.0f, acc1_0 = 0.0f;
+{emit_loop_body(sp, 2, 1, ld, sp["pipe_sw"], False)}
+    float sg, su;
+    w14d_warp_sum2_dpp_(&sg, &su, acc0_0, acc1_0);
+    if (lane == 0u) *(float *)(c + (u64)row * c_nb0) = (sg / (1.0f + fast_expf_(-sg))) * su;"""
+                    out.append(emit_kernel(f"k_w14d_mv_swiglu_{tname}_{csfx}", sw_params, body_sw, occ_m1))
+
+        # -----------------------------------------------------------------
+        # 2) M=2..4 Small-M: mm_r{2,4}_m4 (packed f16x2 pkrtz + dot2, 0 spills!) + mm_sk_m4
+        # -----------------------------------------------------------------
+        for csfx, ld in (("slc", "w14d_ld_slc"), ("c", "w14d_ld_c")):
+            has_m4 = "\n".join(f"    const bool has{r} = (r0 + {r}u < n);" for r in range(1, m4_rows))
+            ra_m4 = "\n".join(
+                f"    __amdgpu_buffer_rsrc_t ra{r} = w14d_buf_rsrc_("
+                + ("a0" if r == 0 else f"has{r} ? (a0 + a_nb1 * {r}u) : a0")
+                + ", rbytes);"
+                for r in range(m4_rows)
+            )
+            bp4 = "\n".join(f"    const float * bp{t} = (const float *)(b_b + (u64)({t}u < m ? {t}u : 0u) * b_nb1);" for t in range(4))
+            acc4 = "    " + " ".join(f"float acc{r}_{t} = 0.0f;" for r in range(m4_rows) for t in range(4))
+            red_m4 = "\n".join(
+                f"    float s{r}0, s{r}1, s{r}2, s{r}3; w14d_warp_sum4_dpp_(&s{r}0, &s{r}1, &s{r}2, &s{r}3, acc{r}_0, acc{r}_1, acc{r}_2, acc{r}_3);"
+                for r in range(m4_rows)
+            )
+            st_m4_lines = []
+            for r in range(m4_rows):
+                cond = "true" if r == 0 else f"has{r}"
+                st_m4_lines.append(f"""        if ({cond}) {{
+            u32 rr = r0 + {r}u;
+            u8 * cr = c_b + (u64)rr * c_nb0;
+            *(float *)(cr) = add_p ? (s{r}0 + add_p[rr]) : s{r}0;
+            if (1u < m) *(float *)(cr + c_nb1)      = add_p ? (s{r}1 + add_p[(u64)rr + (u64)add_stride_m])      : s{r}1;
+            if (2u < m) *(float *)(cr + c_nb1 * 2u) = add_p ? (s{r}2 + add_p[(u64)rr + (u64)add_stride_m * 2u]) : s{r}2;
+            if (3u < m) *(float *)(cr + c_nb1 * 3u) = add_p ? (s{r}3 + add_p[(u64)rr + (u64)add_stride_m * 3u]) : s{r}3;
+        }}""")
+            st_m4 = "\n".join(st_m4_lines)
+            body_m4 = f"""{sp["lds"]}
+    const u32 lane = LID_X() & 31u;
+    const u32 wid  = uni_u32_(LID_X() >> 5);
+    const u32 r0   = uni_u32_((WG_X() * 4u + wid) * {m4_rows}u);
+    if (r0 >= n) return;
+{has_m4}
+{batch_setup}
+    const u32 nblocks = k >> {k_shift};
+    const u32 nsteps  = nblocks >> {step_shift};
+{sp["setup"]}
+    const u32 rbytes = nblocks * {nbytes}u;
+    const u8 * a0 = a + (u64)ia2 * a_nb2 + (u64)ia3 * a_nb3 + (u64)r0 * a_nb1;
+{ra_m4}
+{bp4}
+{acc4}
+{emit_loop_body(sp, m4_rows, 4, ld, sp.get("pipe_m4", False), False)}
+{red_m4}
+    if (lane == 0u) {{
+{st_m4}
+    }}"""
+            occ_m4 = occ_128_hi if (tname in ("tq2_0", "iq4_xs", "q4_k", "q5_k", "q6_k")) else occ_128
+            out.append(emit_kernel(f"k_w14d_mm_r{m4_rows}_{tname}_m4_{csfx}", mm_params, body_m4, occ_m4))
+
+        # 2B) mm_sk_m4_slc (small-N 4 warps/row, interleaved!)
+        bp4 = "\n".join(f"    const float * bp{t} = (const float *)(b_b + (u64)({t}u < m ? {t}u : 0u) * b_nb1);" for t in range(4))
+        body_sk_m4 = f"""{sp["lds"]}
+    __attribute__((address_space(3), aligned(16))) static float lds_red[16];
+    const u32 lane = LID_X() & 31u;
+    const u32 wid  = uni_u32_(LID_X() >> 5);
+    const u32 row  = uni_u32_(WG_X());
+    if (row >= n) return;
+{batch_setup}
+    const u32 nblocks = k >> {k_shift};
+{sp["setup"]}
+    const u32 rbytes = nblocks * {nbytes}u;
+    __amdgpu_buffer_rsrc_t ra0 = w14d_buf_rsrc_(a + (u64)ia2 * a_nb2 + (u64)ia3 * a_nb3 + (u64)row * a_nb1, rbytes);
+{bp4}
+    float acc0_0 = 0.0f, acc0_1 = 0.0f, acc0_2 = 0.0f, acc0_3 = 0.0f;
+{emit_loop_body(sp, 1, 4, "w14d_ld_slc", False, True)}
+    float s0, s1, s2, s3;
+    w14d_warp_sum4_dpp_(&s0, &s1, &s2, &s3, acc0_0, acc0_1, acc0_2, acc0_3);
+    if (lane == 0u) {{
+        lds_red[wid * 4u + 0u] = s0; lds_red[wid * 4u + 1u] = s1;
+        lds_red[wid * 4u + 2u] = s2; lds_red[wid * 4u + 3u] = s3;
+    }}
+    BARRIER();
+    if (LID_X() < m) {{
+        u32 t = LID_X();
+        float val = (lds_red[t] + lds_red[4u + t]) + (lds_red[8u + t] + lds_red[12u + t]);
+        *(float *)(c_b + (u64)t * c_nb1 + (u64)row * c_nb0) = add_p ? (val + add_p[(u64)row + (u64)add_stride_m * t]) : val;
+    }}"""
+        out.append(emit_kernel(f"k_w14d_mm_sk_{tname}_m4_slc", mm_params, body_sk_m4, occ_m1))
+
+        # -----------------------------------------------------------------
+        # 3) M=5..8 Small-M: mm_r1_m8_slc (packed f16x2 pkrtz + dot2, ZERO spills!)
+        # -----------------------------------------------------------------
+        bp8 = "\n".join(f"    const float * bp{t} = (const float *)(b_b + (u64)({t}u < m ? {t}u : 0u) * b_nb1);" for t in range(8))
+        acc8 = "    " + " ".join(f"float acc0_{t} = 0.0f;" for t in range(8))
+        st8 = "\n        ".join(
+            f"if ({t}u < m) *(float *)(cr + c_nb1 * {t}u) = add_p ? (s{t} + add_p[(u64)row + (u64)add_stride_m * {t}u]) : s{t};"
+            for t in range(8)
+        )
+        body_m8 = f"""{sp["lds"]}
+    const u32 lane = LID_X() & 31u;
+    const u32 wid  = uni_u32_(LID_X() >> 5);
+    const u32 row  = uni_u32_(WG_X() * 4u + wid);
+    if (row >= n) return;
+{batch_setup}
+    const u32 nblocks = k >> {k_shift};
+    const u32 nsteps  = nblocks >> {step_shift};
+{sp["setup"]}
+    const u32 rbytes = nblocks * {nbytes}u;
+    __amdgpu_buffer_rsrc_t ra0 = w14d_buf_rsrc_(a + (u64)ia2 * a_nb2 + (u64)ia3 * a_nb3 + (u64)row * a_nb1, rbytes);
+{bp8}
+{acc8}
+{emit_loop_body(sp, 1, 8, "w14d_ld_slc", False, False)}
+    float s0, s1, s2, s3, s4, s5, s6, s7;
+    w14d_warp_sum4_dpp_(&s0, &s1, &s2, &s3, acc0_0, acc0_1, acc0_2, acc0_3);
+    w14d_warp_sum4_dpp_(&s4, &s5, &s6, &s7, acc0_4, acc0_5, acc0_6, acc0_7);
+    if (lane == 0u) {{
+        u8 * cr = c_b + (u64)row * c_nb0;
+        {st8}
+    }}"""
+        out.append(emit_kernel(f"k_w14d_mm_r1_{tname}_m8_slc", mm_params, body_m8, occ_128))
+
+    # -----------------------------------------------------------------
+    # 4) Prefill WMMA (pp512): Vectorized Software-Pipelined 128x256 & 64x64
+    #    for the 9 scalar-fallback quantized formats (q2_k, tq2_0, iq2_*, iq3_*, iq1_*)!
+    # -----------------------------------------------------------------
+    wmma_params = [
+        "const u8 * a", "const u8 * b", "u8 * c",
+        "u32 n", "u32 m", "u32 k",
+        "u32 batch2", "u32 r2", "u32 r3", "u32 n_tiles",
+        "u64 a_nb1", "u64 a_nb2", "u64 a_nb3",
+        "u64 b_nb1", "u64 b_nb2", "u64 b_nb3",
+        "u64 c_nb0", "u64 c_nb1", "u64 c_nb2", "u64 c_nb3",
+    ]
+    wmma_params_256 = wmma_params + ["const float * sa_ptr"]
+
+    WMMA_W14D_GRIDS = {
+        "iq3_xxs": ("u32", "iq3xxs_grid", 256,  True,  True),
+        "iq3_s":   ("u32", "iq3s_grid",   512,  True,  True),
+        "iq2_xxs": ("u64", "iq2xxs_grid", 256,  True,  True),
+        "iq2_xs":  ("u64", "iq2xs_grid",  512,  True,  True),
+        "iq2_s":   ("u64", "iq2s_grid",   1024, False, True),
+        "iq1_s":   ("u64", "iq1s_grid",   2048, False, True),
+        "iq1_m":   ("u64", "iq1s_grid",   2048, False, True),
+    }
+
+    def w14d_wmma_grid_init(tname, nthreads, for_256):
+        if tname not in WMMA_W14D_GRIDS:
+            return "", False
+        ctype, gname, cnt, ok256, ok64 = WMMA_W14D_GRIDS[tname]
+        use_lds = ok256 if for_256 else ok64
+        if not use_lds:
+            return "", False
+        iters = cnt // nthreads
+        code = f"""    __attribute__((address_space(3), aligned(16))) static {ctype} lds_g[{cnt}];
+    {{
+        const u32 _gt = LID_X();
+        #pragma unroll
+        for (u32 _gi = 0u; _gi < {iters}u; ++_gi) lds_g[_gt + _gi * {nthreads}u] = {gname}[_gt + _gi * {nthreads}u];
+    }}
+    BARRIER();"""
+        return code, True
+
+    def w14d_wmma_load8(tname, row_expr, k0_expr, dst_var, cond_expr, use_lds_g):
+        if tname == "tq2_0":
+            body = f"""                    const u8 * bp = a_b + (u64)row * a_nb1 + (u64)(k0 >> 8) * 66u;
+                    f16 dh = *(const f16_u *)(bp + 64u);
+                    const u32 j0 = k0 & 255u, ch = j0 >> 7, rem = j0 & 127u, l = rem >> 5, m0 = rem & 31u;
+                    u32 w0 = (*(const u32_u *)(bp + ch * 32u + m0)) >> (2u * l);
+                    u32 w1 = (*(const u32_u *)(bp + ch * 32u + m0 + 4u)) >> (2u * l);
+                    {dst_var} = (u32x4){{
+                        pack_f16_mul_i8_(dh, (i8)((i32)(w0 & 3u) - 1), (i8)((i32)((w0 >> 8) & 3u) - 1)),
+                        pack_f16_mul_i8_(dh, (i8)((i32)((w0 >> 16) & 3u) - 1), (i8)((i32)((w0 >> 24) & 3u) - 1)),
+                        pack_f16_mul_i8_(dh, (i8)((i32)(w1 & 3u) - 1), (i8)((i32)((w1 >> 8) & 3u) - 1)),
+                        pack_f16_mul_i8_(dh, (i8)((i32)((w1 >> 16) & 3u) - 1), (i8)((i32)((w1 >> 24) & 3u) - 1))}};"""
+        elif tname == "q2_k":
+            body = f"""                    const u8 * bp = a_b + (u64)row * a_nb1 + (u64)(k0 >> 8) * 84u;
+                    const u32 j0 = k0 & 255u, h = j0 >> 7, jl = j0 & 127u, j4 = jl >> 5, pos = jl & 31u;
+                    u32 sc = bp[h * 8u + j4 * 2u + (pos >> 4)];
+                    f16 dl = (*(const f16_u *)(bp + 80u)) * (f16)(u16)(sc & 15u);
+                    f16 ml = -(*(const f16_u *)(bp + 82u)) * (f16)(u16)(sc >> 4);
+                    f16x2 dlv = {{dl, dl}}, mlv = {{ml, ml}};
+                    u32 w0 = (*(const u32_u *)(bp + 16u + h * 32u + pos)) >> (2u * j4);
+                    u32 w1 = (*(const u32_u *)(bp + 20u + h * 32u + pos)) >> (2u * j4);
+                    {dst_var} = (u32x4){{
+                        pack_f16_fma_u4_(dlv, mlv, w0 & 3u, (w0 >> 8) & 3u),
+                        pack_f16_fma_u4_(dlv, mlv, (w0 >> 16) & 3u, (w0 >> 24) & 3u),
+                        pack_f16_fma_u4_(dlv, mlv, w1 & 3u, (w1 >> 8) & 3u),
+                        pack_f16_fma_u4_(dlv, mlv, (w1 >> 16) & 3u, (w1 >> 24) & 3u)}};"""
+        elif tname == "iq2_xxs":
+            garr = "lds_g" if use_lds_g else "iq2xxs_grid"
+            body = f"""                    const u8 * bp = a_b + (u64)row * a_nb1 + (u64)(k0 >> 8) * 66u;
+                    const u32 j0 = k0 & 255u, ib = j0 >> 5, l = (j0 >> 3) & 3u;
+                    const u8 * base = bp + 2u + 8u * ib;
+                    u32 aux1 = *(const u32_u *)(base + 4u);
+                    f16 db = (f16)(fp16_to_f32(*(const u16_u *)bp) * (0.5f + (float)(aux1 >> 28)) * 0.25f);
+                    f16x2 dbv = {{db, db}};
+                    u32 sg = w14d_ksigns7_((aux1 >> (7u * l)) & 127u);
+                    u64 g = {garr}[base[l]];
+                    u32 p0, p1, p2, p3;
+                    w14d_pack_f16_mul_u8_sgn_(dbv, (u32)g, sg, &p0, &p1);
+                    w14d_pack_f16_mul_u8_sgn_(dbv, (u32)(g >> 32), sg >> 4, &p2, &p3);
+                    {dst_var} = (u32x4){{p0, p1, p2, p3}};"""
+        elif tname == "iq2_xs":
+            garr = "lds_g" if use_lds_g else "iq2xs_grid"
+            body = f"""                    const u8 * bp = a_b + (u64)row * a_nb1 + (u64)(k0 >> 8) * 74u;
+                    const u32 j0 = k0 & 255u, ib = j0 >> 5, l = (j0 >> 3) & 3u;
+                    u32 q = *(const u16_u *)(bp + 2u + 2u * (4u * ib + l));
+                    u32 sc = bp[66u + ib];
+                    u32 nib = (l < 2u) ? (sc & 15u) : (sc >> 4);
+                    f16 db = (f16)(fp16_to_f32(*(const u16_u *)bp) * (0.5f + (float)nib) * 0.25f);
+                    f16x2 dbv = {{db, db}};
+                    u32 sg = w14d_ksigns7_((q >> 9) & 127u);
+                    u64 g = {garr}[q & 511u];
+                    u32 p0, p1, p2, p3;
+                    w14d_pack_f16_mul_u8_sgn_(dbv, (u32)g, sg, &p0, &p1);
+                    w14d_pack_f16_mul_u8_sgn_(dbv, (u32)(g >> 32), sg >> 4, &p2, &p3);
+                    {dst_var} = (u32x4){{p0, p1, p2, p3}};"""
+        elif tname == "iq2_s":
+            garr = "lds_g" if use_lds_g else "iq2s_grid"
+            body = f"""                    const u8 * bp = a_b + (u64)row * a_nb1 + (u64)(k0 >> 8) * 82u;
+                    const u32 j0 = k0 & 255u, ib = j0 >> 5, l = (j0 >> 3) & 3u;
+                    u32 qh = bp[66u + ib];
+                    u32 gidx = (u32)bp[2u + 4u * ib + l] | ((qh << (8u - 2u * l)) & 0x300u);
+                    u32 sc = bp[74u + ib];
+                    u32 nib = (l < 2u) ? (sc & 15u) : (sc >> 4);
+                    f16 db = (f16)(fp16_to_f32(*(const u16_u *)bp) * (0.5f + (float)nib) * 0.25f);
+                    f16x2 dbv = {{db, db}};
+                    u32 sg = bp[34u + 4u * ib + l];
+                    u64 g = {garr}[gidx];
+                    u32 p0, p1, p2, p3;
+                    w14d_pack_f16_mul_u8_sgn_(dbv, (u32)g, sg, &p0, &p1);
+                    w14d_pack_f16_mul_u8_sgn_(dbv, (u32)(g >> 32), sg >> 4, &p2, &p3);
+                    {dst_var} = (u32x4){{p0, p1, p2, p3}};"""
+        elif tname == "iq3_xxs":
+            garr = "lds_g" if use_lds_g else "iq3xxs_grid"
+            body = f"""                    const u8 * bp = a_b + (u64)row * a_nb1 + (u64)(k0 >> 8) * 98u;
+                    const u32 j0 = k0 & 255u, ib = j0 >> 5, l = (j0 >> 3) & 3u;
+                    u32 ss = *(const u32_u *)(bp + 66u + 4u * ib);
+                    f16 db = (f16)(fp16_to_f32(*(const u16_u *)bp) * (0.5f + (float)(ss >> 28)) * 0.5f);
+                    f16x2 dbv = {{db, db}};
+                    u32 sg = w14d_ksigns7_((ss >> (7u * l)) & 127u);
+                    const u8 * lp = bp + 2u + 8u * ib + 2u * l;
+                    u32 g0 = {garr}[lp[0]], g1 = {garr}[lp[1]];
+                    u32 p0, p1, p2, p3;
+                    w14d_pack_f16_mul_u8_sgn_(dbv, g0, sg, &p0, &p1);
+                    w14d_pack_f16_mul_u8_sgn_(dbv, g1, sg >> 4, &p2, &p3);
+                    {dst_var} = (u32x4){{p0, p1, p2, p3}};"""
+        elif tname == "iq3_s":
+            garr = "lds_g" if use_lds_g else "iq3s_grid"
+            body = f"""                    const u8 * bp = a_b + (u64)row * a_nb1 + (u64)(k0 >> 8) * 110u;
+                    const u32 j0 = k0 & 255u, p = j0 >> 6, sub = (j0 >> 5) & 1u, l = (j0 >> 3) & 3u;
+                    u32 sc = bp[106u + p];
+                    u32 nib = sub ? (sc >> 4) : (sc & 15u);
+                    f16 db = (*(const f16_u *)bp) * (f16)(1u + 2u * nib);
+                    f16x2 dbv = {{db, db}};
+                    u32 qh = bp[66u + 2u * p + sub];
+                    u32 sg = bp[74u + (j0 >> 3)];
+                    const u8 * lp = bp + 2u + 16u * p + 8u * sub + 2u * l;
+                    u32 g0 = {garr}[(u32)lp[0] | (((qh >> (2u * l)) & 1u) << 8)];
+                    u32 g1 = {garr}[(u32)lp[1] | (((qh >> (2u * l + 1u)) & 1u) << 8)];
+                    u32 p0, p1, p2, p3;
+                    w14d_pack_f16_mul_u8_sgn_(dbv, g0, sg, &p0, &p1);
+                    w14d_pack_f16_mul_u8_sgn_(dbv, g1, sg >> 4, &p2, &p3);
+                    {dst_var} = (u32x4){{p0, p1, p2, p3}};"""
+        elif tname == "iq1_s":
+            garr = "lds_g" if use_lds_g else "iq1s_grid"
+            body = f"""                    const u8 * bp = a_b + (u64)row * a_nb1 + (u64)(k0 >> 8) * 50u;
+                    const u32 j0 = k0 & 255u, ib = j0 >> 5, l = (j0 >> 3) & 3u;
+                    u32 qh = *(const u16_u *)(bp + 34u + 2u * ib);
+                    u32 gidx = (u32)bp[2u + 4u * ib + l] | (((qh >> (3u * l)) & 7u) << 8);
+                    f16 dl = (*(const f16_u *)bp) * (f16)(2u * ((qh >> 12) & 7u) + 1u);
+                    f16 delta = (qh & 0x8000u) ? (f16)(-0.125f) : (f16)(0.125f);
+                    f16 off_v = dl * delta;
+                    f16x2 dlv = {{dl, dl}}, ov = {{off_v, off_v}};
+                    u64 g = {garr}[gidx];
+                    u32 p0, p1, p2, p3;
+                    w14d_pack_f16_fma_i8_(dlv, ov, (u32)g, &p0, &p1);
+                    w14d_pack_f16_fma_i8_(dlv, ov, (u32)(g >> 32), &p2, &p3);
+                    {dst_var} = (u32x4){{p0, p1, p2, p3}};"""
+        elif tname == "iq1_m":
+            garr = "lds_g" if use_lds_g else "iq1s_grid"
+            body = f"""                    const u8 * bp = a_b + (u64)row * a_nb1 + (u64)(k0 >> 8) * 56u;
+                    const u32 j0 = k0 & 255u, ib = j0 >> 5, l = (j0 >> 3) & 3u;
+                    u16 sc0 = *(const u16_u *)(bp + 48u), sc1 = *(const u16_u *)(bp + 50u);
+                    u16 sc2 = *(const u16_u *)(bp + 52u), sc3 = *(const u16_u *)(bp + 54u);
+                    union {{ u16 u; f16 f; }} df_;
+                    df_.u = (u16)((sc0 >> 12) | ((sc1 >> 8) & 0x00f0u) | ((sc2 >> 4) & 0x0f00u) | (sc3 & 0xf000u));
+                    u16 sc = *(const u16_u *)(bp + 48u + 2u * (ib >> 1));
+                    u32 sh = ((u32)sc >> (6u * (ib & 1u))) >> (l < 2u ? 0u : 3u);
+                    f16 dl = df_.f * (f16)(2u * (sh & 7u) + 1u);
+                    u32 qhb = bp[32u + 2u * ib + (l >> 1)];
+                    u32 gidx = (u32)bp[4u * ib + l] | ((qhb << ((l & 1u) ? 4u : 8u)) & 0x700u);
+                    u32 dbit = qhb & ((l & 1u) ? 0x80u : 0x08u);
+                    f16 delta = dbit ? (f16)(-0.125f) : (f16)(0.125f);
+                    f16 off_v = dl * delta;
+                    f16x2 dlv = {{dl, dl}}, ov = {{off_v, off_v}};
+                    u64 g = {garr}[gidx];
+                    u32 p0, p1, p2, p3;
+                    w14d_pack_f16_fma_i8_(dlv, ov, (u32)g, &p0, &p1);
+                    w14d_pack_f16_fma_i8_(dlv, ov, (u32)(g >> 32), &p2, &p3);
+                    {dst_var} = (u32x4){{p0, p1, p2, p3}};"""
+        else:
+            raise ValueError(tname)
+        return f"""            {{
+                const u32 row = {row_expr};
+                const u32 k0 = {k0_expr};
+                if ({cond_expr}) {{
+{body}
+                }} else {{
+                    {dst_var} = (u32x4){{0, 0, 0, 0}};
+                }}
+            }}"""
+
+    def w14d_run_slice_pad40(la_nm, lb_nm, ks_val):
+        return f"""            {{
+                f16x16 fa0 = lds_load_f16x16_pad40_({la_nm} + a_r_off +  0u*40u, {ks_val}u);
+                f16x16 fa1 = lds_load_f16x16_pad40_({la_nm} + a_r_off + 16u*40u, {ks_val}u);
+                f16x16 fa2 = lds_load_f16x16_pad40_({la_nm} + a_r_off + 32u*40u, {ks_val}u);
+                f16x16 fa3 = lds_load_f16x16_pad40_({la_nm} + a_r_off + 48u*40u, {ks_val}u);
+                f16x16 fb_c = lds_load_f16x16_pad40_({lb_nm} + b_r_off, {ks_val}u);
+                f16x16 fb_n = lds_load_f16x16_pad40_({lb_nm} + b_r_off + 16u*40u, {ks_val}u);
+                __builtin_amdgcn_s_setprio(1);
+                acc_0_0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fb_c, fa0, acc_0_0);
+                acc_0_1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fb_c, fa1, acc_0_1);
+                acc_0_2 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fb_c, fa2, acc_0_2);
+                acc_0_3 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fb_c, fa3, acc_0_3);
+                __builtin_amdgcn_s_setprio(0);
+                fb_c = lds_load_f16x16_pad40_({lb_nm} + b_r_off + 32u*40u, {ks_val}u);
+                __builtin_amdgcn_s_setprio(1);
+                acc_1_0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fb_n, fa0, acc_1_0);
+                acc_1_1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fb_n, fa1, acc_1_1);
+                acc_1_2 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fb_n, fa2, acc_1_2);
+                acc_1_3 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fb_n, fa3, acc_1_3);
+                __builtin_amdgcn_s_setprio(0);
+                fb_n = lds_load_f16x16_pad40_({lb_nm} + b_r_off + 48u*40u, {ks_val}u);
+                __builtin_amdgcn_s_setprio(1);
+                acc_2_0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fb_c, fa0, acc_2_0);
+                acc_2_1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fb_c, fa1, acc_2_1);
+                acc_2_2 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fb_c, fa2, acc_2_2);
+                acc_2_3 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fb_c, fa3, acc_2_3);
+                acc_3_0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fb_n, fa0, acc_3_0);
+                acc_3_1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fb_n, fa1, acc_3_1);
+                acc_3_2 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fb_n, fa2, acc_3_2);
+                acc_3_3 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fb_n, fa3, acc_3_3);
+                __builtin_amdgcn_s_setprio(0);
+            }}"""
+
+    acc_init_256 = "\n".join(f"    f32x8 acc_{tn}_{tm} = {{0,0,0,0,0,0,0,0}};" for tn in range(4) for tm in range(4))
+    stores_256 = ["    if (sa_ptr) {", "        const float sa_scale = *sa_ptr;", "        #pragma unroll", "        for (u32 ii = 0u; ii < 8u; ++ii) {"]
+    for tn in range(4):
+        for tm in range(4):
+            stores_256.append(f"            acc_{tn}_{tm}[ii] *= sa_scale;")
+    stores_256.extend(["        }", "    }", "    if (m_full && n_full) {"])
+    for tn in range(4):
+        stores_256.append(f"        {{ const u32 tok_b = n_tile * 256u + wn * 64u + {tn*16}u + lane_half;")
+        for tm in range(4):
+            stores_256.append(f"          {{ const u32 row = m_tile * 128u + wm * 64u + {tm*16}u + lane_rc;")
+            stores_256.append("            #pragma unroll")
+            stores_256.append("            for (u32 ii = 0u; ii < 8u; ++ii) {")
+            stores_256.append(f"                *(float *)(c_b + (u64)(tok_b + ii * 2u) * c_nb1 + (u64)row * c_nb0) = acc_{tn}_{tm}[ii];")
+            stores_256.append("            } }")
+        stores_256.append("        }")
+    stores_256.append("    } else {")
+    for tn in range(4):
+        stores_256.append(f"        {{ const u32 tok_b = n_tile * 256u + wn * 64u + {tn*16}u + lane_half;")
+        for tm in range(4):
+            stores_256.append(f"          {{ const u32 row = m_tile * 128u + wm * 64u + {tm*16}u + lane_rc;")
+            stores_256.append("            if (row < n) {")
+            stores_256.append("                #pragma unroll")
+            stores_256.append("                for (u32 ii = 0u; ii < 8u; ++ii) {")
+            stores_256.append("                    u32 tok = tok_b + ii * 2u;")
+            stores_256.append(f"                    if (tok < m) *(float *)(c_b + (u64)tok * c_nb1 + (u64)row * c_nb0) = acc_{tn}_{tm}[ii];")
+            stores_256.append("                }")
+            stores_256.append("            } }")
+        stores_256.append("        }")
+    stores_256.append("    }")
+
+    def w14d_slice_64(ks_val):
+        return f"""            {{
+                f16x16 fa0 = lds_load_f16x16_bk64_(lds_a, wm * 32u + lane_rc, {ks_val}u);
+                f16x16 fa1 = lds_load_f16x16_bk64_(lds_a, wm * 32u + 16u + lane_rc, {ks_val}u);
+                f16x16 fb0 = lds_load_f16x16_bk64_(lds_b, wn * 32u + lane_rc, {ks_val}u);
+                f16x16 fb1 = lds_load_f16x16_bk64_(lds_b, wn * 32u + 16u + lane_rc, {ks_val}u);
+                __builtin_amdgcn_s_setprio(1);
+                acc_0_0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fb0, fa0, acc_0_0);
+                acc_0_1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fb0, fa1, acc_0_1);
+                acc_1_0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fb1, fa0, acc_1_0);
+                acc_1_1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fb1, fa1, acc_1_1);
+                __builtin_amdgcn_s_setprio(0);
+            }}"""
+
+    stores_64 = []
+    for tn in range(2):
+        stores_64.append(f"    {{ const u32 tok_b = n_tile * 64u + wn * 32u + {tn*16}u + lane_half;")
+        for tm in range(2):
+            stores_64.append(f"      {{ const u32 row = m_tile * 64u + wm * 32u + {tm*16}u + lane_rc;")
+            stores_64.append("        if (row < n) {")
+            stores_64.append("            #pragma unroll")
+            stores_64.append("            for (u32 ii = 0u; ii < 8u; ++ii) {")
+            stores_64.append("                u32 tok = tok_b + ii * 2u;")
+            stores_64.append(f"                if (tok < m) *(float *)(c_b + (u64)tok * c_nb1 + (u64)row * c_nb0) = acc_{tn}_{tm}[ii];")
+            stores_64.append("            }")
+            stores_64.append("        } }")
+        stores_64.append("    }")
+
+    for wt in ("q2_k", "tq2_0", "iq2_xxs", "iq2_xs", "iq2_s", "iq3_xxs", "iq3_s", "iq1_s", "iq1_m"):
+        # --- 4A. k_w14d_wmma_128x256_<wt> (vectorized + software-pipelined + LDS grid where <= 65536B!) ---
+        g_init_256, use_lds_256 = w14d_wmma_grid_init(wt, 256, True)
+        def a256(p, kb, dv, fast):
+            c_e = "true" if fast else "(row < n && k0 < k)"
+            return f"            u32x4 {dv} = {{0,0,0,0}};\n" + w14d_wmma_load8(wt, f"m_tile * 128u + sr0 + {p*64}u", f"({kb}) + g4 * 8u", dv, c_e, use_lds_256)
+        def b256(p, kb, dv, fast):
+            if fast:
+                return f"            u32x4 {dv} = *(const u32x4 *)(b_b + (u64)(n_tile*256u + sr0 + {p*64}u) * b_nb1 + (u64)(({kb}) + g4*8u) * 2u);"
+            return f"            u32x4 {dv} = (n_tile*256u + sr0 + {p*64}u < m) ? *(const u32x4 *)(b_b + (u64)(n_tile*256u + sr0 + {p*64}u) * b_nb1 + (u64)(({kb}) + g4*8u) * 2u) : (u32x4){{0,0,0,0}};"
+        def step256(la_rd, lb_rd, la_wr, lb_wr, kb_v):
+            return f"""{a256(0, kb_v, "ta0", True)}
+{a256(1, kb_v, "ta1", True)}
+{b256(0, kb_v, "tb0", True)}
+{b256(1, kb_v, "tb1", True)}
+{b256(2, kb_v, "tb2", True)}
+{b256(3, kb_v, "tb3", True)}
+{w14d_run_slice_pad40(la_rd, lb_rd, 0)}
+{w14d_run_slice_pad40(la_rd, lb_rd, 16)}
+            *(__attribute__((address_space(3))) u32x4 *)({la_wr} + s_off)           = ta0;
+            *(__attribute__((address_space(3))) u32x4 *)({la_wr} + s_off +  64u*40u) = ta1;
+            *(__attribute__((address_space(3))) u32x4 *)({lb_wr} + s_off)           = tb0;
+            *(__attribute__((address_space(3))) u32x4 *)({lb_wr} + s_off +  64u*40u) = tb1;
+            *(__attribute__((address_space(3))) u32x4 *)({lb_wr} + s_off + 128u*40u) = tb2;
+            *(__attribute__((address_space(3))) u32x4 *)({lb_wr} + s_off + 192u*40u) = tb3;"""
+
+        body_w256 = f"""
+    __attribute__((address_space(3), aligned(16))) static f16 la0[128 * 40];
+    __attribute__((address_space(3), aligned(16))) static f16 la1[128 * 40];
+    __attribute__((address_space(3), aligned(16))) static f16 lb0[256 * 40];
+    __attribute__((address_space(3), aligned(16))) static f16 lb1[256 * 40];
+{g_init_256}
+    const u32 tid = LID_X(), wid = tid >> 5, lane = tid & 31u;
+    const u32 sr0 = tid >> 2, g4 = tid & 3u;
+    const u32 wg = WG_X();
+    const u32 m_tiles = (n + 127u) / 128u;
+    const u32 grp_sz = (n_tiles <= 2u) ? 20u : 16u;
+    const u32 grp_wgs = grp_sz * n_tiles;
+    const u32 grp_id = wg / grp_wgs;
+    const u32 first_m = grp_id * grp_sz;
+    const u32 grp_m = (m_tiles - first_m < grp_sz) ? (m_tiles - first_m) : grp_sz;
+    const u32 in_grp = wg - grp_id * grp_wgs;
+    const u32 m_tile = first_m + (in_grp % grp_m);
+    const u32 nt_raw = in_grp / grp_m;
+    const u32 n_tile = (grp_id & 1u) ? (n_tiles - 1u - nt_raw) : nt_raw;
+    const u32 bz = WG_Z(), b2 = bz % batch2, b3 = bz / batch2;
+    const u8 * a_b = a + (u64)(b2 / r2) * a_nb2 + (u64)(b3 / r3) * a_nb3;
+    const u8 * b_b = b + (u64)b2 * b_nb2 + (u64)b3 * b_nb3;
+    u8 * c_b = c + (u64)b2 * c_nb2 + (u64)b3 * c_nb3;
+    const u32 wm = wid & 1u, wn = wid >> 1;
+    const u32 lane_rc = lane & 15u, lane_half = lane >> 4;
+    const u32 a_r_off = (wm * 64u + lane_rc) * 40u;
+    const u32 b_r_off = (wn * 64u + lane_rc) * 40u;
+    const u32 s_off = sr0 * 40u + g4 * 8u;
+    const bool m_full = (m_tile * 128u + 128u <= n);
+    const bool n_full = (n_tile * 256u + 256u <= m);
+{acc_init_256}
+    const u32 nk = (k + 31u) >> 5;
+    if (m_full && n_full && (k & 31u) == 0u && nk >= 4u && (nk & 1u) == 0u) {{
+        {{
+            const u32 kb0 = 0u;
+{a256(0, "kb0", "ta0", True)}
+{a256(1, "kb0", "ta1", True)}
+            *(__attribute__((address_space(3))) u32x4 *)(la0 + s_off)           = ta0;
+            *(__attribute__((address_space(3))) u32x4 *)(la0 + s_off +  64u*40u) = ta1;
+{b256(0, "kb0", "tb0", True)}
+{b256(1, "kb0", "tb1", True)}
+{b256(2, "kb0", "tb2", True)}
+{b256(3, "kb0", "tb3", True)}
+            *(__attribute__((address_space(3))) u32x4 *)(lb0 + s_off)           = tb0;
+            *(__attribute__((address_space(3))) u32x4 *)(lb0 + s_off +  64u*40u) = tb1;
+            *(__attribute__((address_space(3))) u32x4 *)(lb0 + s_off + 128u*40u) = tb2;
+            *(__attribute__((address_space(3))) u32x4 *)(lb0 + s_off + 192u*40u) = tb3;
+        }}
+        BARRIER();
+        for (u32 ki = 0u; ki + 2u < nk; ki += 2u) {{
+            {{
+                const u32 kb1 = (ki + 1u) << 5;
+{step256("la0", "lb0", "la1", "lb1", "kb1")}
+                BARRIER();
+            }}
+            {{
+                const u32 kb2 = (ki + 2u) << 5;
+{step256("la1", "lb1", "la0", "lb0", "kb2")}
+                BARRIER();
+            }}
+        }}
+        {{
+            const u32 kbl = (nk - 1u) << 5;
+{step256("la0", "lb0", "la1", "lb1", "kbl")}
+            BARRIER();
+{w14d_run_slice_pad40("la1", "lb1", 0)}
+{w14d_run_slice_pad40("la1", "lb1", 16)}
+        }}
+    }} else if (nk > 0u) {{
+        for (u32 ki = 0u; ki < nk; ++ki) {{
+            const u32 kb = ki << 5;
+            {{
+{a256(0, "kb", "ta0", False)}
+{a256(1, "kb", "ta1", False)}
+                *(__attribute__((address_space(3))) u32x4 *)(la0 + s_off)           = ta0;
+                *(__attribute__((address_space(3))) u32x4 *)(la0 + s_off +  64u*40u) = ta1;
+            }}
+            {{
+{b256(0, "kb", "tb0", False)}
+{b256(1, "kb", "tb1", False)}
+{b256(2, "kb", "tb2", False)}
+{b256(3, "kb", "tb3", False)}
+                *(__attribute__((address_space(3))) u32x4 *)(lb0 + s_off)           = tb0;
+                *(__attribute__((address_space(3))) u32x4 *)(lb0 + s_off +  64u*40u) = tb1;
+                *(__attribute__((address_space(3))) u32x4 *)(lb0 + s_off + 128u*40u) = tb2;
+                *(__attribute__((address_space(3))) u32x4 *)(lb0 + s_off + 192u*40u) = tb3;
+            }}
+            BARRIER();
+{w14d_run_slice_pad40("la0", "lb0", 0)}
+{w14d_run_slice_pad40("la0", "lb0", 16)}
+            BARRIER();
+        }}
+    }}
+{chr(10).join(stores_256)}"""
+        out.append(emit_kernel(f"k_w14d_wmma_128x256_{wt}", wmma_params_256, body_w256,
+                               "amdgpu_flat_work_group_size(256, 256)"))
+
+        # --- 4B. k_w14d_wmma_64_<wt> (vectorized + LDS grid for ALL 9 formats!) ---
+        g_init_64, use_lds_64 = w14d_wmma_grid_init(wt, 128, False)
+        pro64 = []
+        for p in range(4):
+            pro64.append(w14d_wmma_load8(wt, f"m_tile * 64u + sr0 + {p*16}u", "kbase0 + g8 * 8u", f"pa{p}", "(a_inb || (row < n && k0 < k))", use_lds_64))
+        for p in range(4):
+            pro64.append(f"            {{ const u32 tok = n_tile * 64u + sr0 + {p*16}u; pb{p} = (n_full || tok < m) ? *(const u32x4 *)(b_b + (u64)tok * b_nb1 + (u64)(kbase0 + g8 * 8u) * 2u) : (u32x4){{0,0,0,0}}; }}")
+        inter64 = []
+        for p in range(4):
+            inter64.append(f"            {{ const u32 tok = n_tile * 64u + sr0 + {p*16}u; pb{p} = (n_full || tok < m) ? *(const u32x4 *)(b_b + (u64)tok * b_nb1 + (u64)(kbase_nxt + g8 * 8u) * 2u) : (u32x4){{0,0,0,0}}; }}")
+            inter64.append(w14d_slice_64(p * 16))
+            inter64.append(w14d_wmma_load8(wt, f"m_tile * 64u + sr0 + {p*16}u", "kbase_nxt + g8 * 8u", f"pa{p}", "(a_inb || (row < n && k0 < k))", use_lds_64))
+        commit_a64 = "\n".join(f"            {{ u32 rl = sr0 + {p*16}u; *(__attribute__((address_space(3))) u32x4 *)(lds_a + rl * 64u + (g8 ^ ((rl >> 1) & 7u)) * 8u) = pa{p}; }}" for p in range(4))
+        commit_b64 = "\n".join(f"            {{ u32 rl = sr0 + {p*16}u; *(__attribute__((address_space(3))) u32x4 *)(lds_b + rl * 64u + (g8 ^ ((rl >> 1) & 7u)) * 8u) = pb{p}; }}" for p in range(4))
+        epi64 = "\n".join(w14d_slice_64(p * 16) for p in range(4))
+
+        body_w64 = f"""
+    __attribute__((address_space(3), aligned(16))) static f16 lds_a[64 * 64];
+    __attribute__((address_space(3), aligned(16))) static f16 lds_b[64 * 64];
+{g_init_64}
+    const u32 tid = LID_X(), wid = tid >> 5, lane = tid & 31u;
+    const u32 sr0 = tid >> 3, g8 = tid & 7u;
+    const u32 wg = WG_X();
+    const u32 m_tiles = (n + 63u) / 64u;
+    const u32 grp_wgs = 8u * n_tiles;
+    const u32 grp_id = wg / grp_wgs;
+    const u32 first_m = grp_id * 8u;
+    const u32 grp_m = (m_tiles - first_m < 8u) ? (m_tiles - first_m) : 8u;
+    const u32 in_grp = wg - grp_id * grp_wgs;
+    const u32 m_tile = first_m + (in_grp % grp_m);
+    const u32 n_tile = in_grp / grp_m;
+    const u32 bz = WG_Z();
+    const u32 b2 = (bz == 0u) ? 0u : (bz % batch2);
+    const u32 b3 = (bz == 0u) ? 0u : (bz / batch2);
+    const u8 * a_b = a + (u64)(b2 / r2) * a_nb2 + (u64)(b3 / r3) * a_nb3;
+    const u8 * b_b = b + (u64)b2 * b_nb2 + (u64)b3 * b_nb3;
+    u8 * c_b = c + (u64)b2 * c_nb2 + (u64)b3 * c_nb3;
+    const u32 wm = wid & 1u, wn = wid >> 1;
+    const u32 lane_rc = lane & 15u, lane_half = lane >> 4;
+    const bool m_full = (m_tile * 64u + 64u <= n);
+    const bool n_full = (n_tile * 64u + 64u <= m);
+    f32x8 acc_0_0 = {{0,0,0,0,0,0,0,0}}, acc_0_1 = {{0,0,0,0,0,0,0,0}};
+    f32x8 acc_1_0 = {{0,0,0,0,0,0,0,0}}, acc_1_1 = {{0,0,0,0,0,0,0,0}};
+    const u32 nk = (k + 63u) >> 6;
+    const u32 k_off = (nk > 8u) ? (nk >= 32u ? ((m_tile * 7u + n_tile * 13u) & 31u) : ((m_tile * 3u + n_tile * 5u) & 7u)) : 0u;
+    if (nk > 0u) {{
+        u32x4 pa0, pa1, pa2, pa3;
+        u32x4 pb0, pb1, pb2, pb3;
+        {{
+            const u32 kbase0 = k_off << 6;
+            const bool a_inb = m_full && (kbase0 + 64u <= k);
+{chr(10).join(pro64)}
+{commit_a64}
+{commit_b64}
+        }}
+        BARRIER();
+        for (u32 ki = 0u; ki + 1u < nk; ++ki) {{
+            u32 ks_blk = ki + 1u + k_off;
+            if (ks_blk >= nk) ks_blk -= nk;
+            const u32 kbase_nxt = ks_blk << 6;
+            const bool a_inb = m_full && (kbase_nxt + 64u <= k);
+{chr(10).join(inter64)}
+            BARRIER();
+{commit_a64}
+{commit_b64}
+            BARRIER();
+        }}
+        {{
+{epi64}
+        }}
+    }}
+{chr(10).join(stores_64)}"""
+        out.append(emit_kernel(f"k_w14d_wmma_64_{wt}", wmma_params, body_w64,
+                               "amdgpu_flat_work_group_size(128, 128)"))
+
+    return out
+# === WAVE-14D: UNIVERSAL QUANTIZED M=1 DECODE & M=2..8 SMALL-M ENGINE END ===
+
+
 def generate(path):
     parts = [PRELUDE]
     tables_path = Path(__file__).with_name("iq_tables.inc")
@@ -76683,6 +78657,7 @@ def generate(path):
     parts.extend(emit_w14a_kernels())
     parts.extend(emit_w14e_fa_universal_kernels())
     parts.extend(emit_w14c_moe_allquants_kernels())
+    parts.extend(emit_w14d_mm_mv_allquants_kernels())
     Path(path).write_text("".join(parts))
 
 
