@@ -58,119 +58,119 @@ namespace {
 constexpr size_t KFD_BUFFER_ALIGNMENT = 4096;
 constexpr float KFD_PI = 3.14159265358979323846f;
 
-static inline bool kfd_w12_enabled() {
-    static const bool en = (std::getenv("GGML_KFD_NO_W12") == nullptr);
-    return en;
-}
-static inline bool kfd_w12_hc_enabled() {
-    static const bool en = kfd_w12_enabled() && (std::getenv("GGML_KFD_NO_W12_HC") == nullptr);
-    return en;
-}
-static inline bool kfd_w12_im2col_enabled() {
-    static const bool en = kfd_w12_enabled() && (std::getenv("GGML_KFD_NO_W12_IM2COL") == nullptr);
-    return en;
-}
-static inline bool kfd_w12_moe_enabled() {
-    static const bool en = kfd_w12_enabled() && (std::getenv("GGML_KFD_NO_W12_MOE") == nullptr);
-    return en;
-}
-static inline bool kfd_w12_mvq_enabled() {
-    static const bool en = kfd_w12_enabled() && (std::getenv("GGML_KFD_NO_W12_MVQ") == nullptr);
-    return en;
-}
-static inline bool kfd_w12_pack_enabled() {
-    static const bool en = kfd_w12_enabled() && (std::getenv("GGML_KFD_NO_W12_PACK") == nullptr);
-    return en;
-}
-static inline bool kfd_w12_ssm_enabled() {
-    static const bool en = kfd_w12_enabled() && (std::getenv("GGML_KFD_NO_W12_SSM") == nullptr);
-    return en;
-}
-static inline bool kfd_w12_sort_enabled() {
-    static const bool en = kfd_w12_enabled() && (std::getenv("GGML_KFD_NO_W12_SORT") == nullptr);
-    return en;
-}
-static inline bool kfd_w12_conv_enabled() {
-    static const bool en = kfd_w12_enabled() && (std::getenv("GGML_KFD_NO_W12_CONV") == nullptr);
-    return en;
-}
-static inline bool kfd_w12_idx_enabled() {
-    static const bool en = kfd_w12_enabled() && (std::getenv("GGML_KFD_NO_W12_IDX") == nullptr);
-    return en;
-}
-static inline bool kfd_w12_quant_enabled() {
-    static const bool en = kfd_w12_enabled() && (std::getenv("GGML_KFD_NO_W12_QUANT") == nullptr);
-    return en;
-}
-static inline bool kfd_w12_hcp_enabled() {
-    static const bool en = kfd_w12_enabled() && (std::getenv("GGML_KFD_NO_W12_HCP") == nullptr);
-    return en;
-}
-static inline bool kfd_w12_lay_enabled() {
-    static const bool en = kfd_w12_enabled() && (std::getenv("GGML_KFD_NO_W12_LAY") == nullptr);
-    return en;
-}
-static inline bool kfd_w12_moe3_enabled() {
-    static const bool en = kfd_w12_enabled() && (std::getenv("GGML_KFD_NO_W12_MOE3") == nullptr);
-    return en;
-}
-static inline bool kfd_w12_moe4_enabled() {
-    static const bool en = kfd_w12_enabled() && (std::getenv("GGML_KFD_NO_W12_MOE4") == nullptr);
-    return en;
-}
-static inline bool kfd_w12_fa_enabled() {
-    static const bool en = kfd_w12_enabled() && (std::getenv("GGML_KFD_NO_W12_FA") == nullptr);
-    return en;
-}
-static inline bool kfd_w12_spec_enabled() {
-    static const bool en = kfd_w12_enabled() && (std::getenv("GGML_KFD_NO_W12_SPEC") == nullptr);
-    return en;
-}
-static inline bool kfd_w12_rt_enabled() {
-    static const bool en = kfd_w12_enabled() && (std::getenv("GGML_KFD_NO_W12_RT") == nullptr);
-    return en;
-}
-static inline bool kfd_w12_mall_enabled() {
-    static const bool en = kfd_w12_enabled() && (std::getenv("GGML_KFD_NO_W12_MALL") == nullptr);
-    return en;
-}
-static inline bool kfd_w14b_enabled() {
-    static const bool en = (std::getenv("GGML_KFD_NO_W14B") == nullptr);
-    return en;
-}
-static inline bool kfd_w13b_enabled() {
-    static const bool en = (std::getenv("GGML_KFD_NO_W13B") == nullptr);
-    return en;
-}
-static inline bool kfd_w13a_enabled() {
-    static const bool en = (std::getenv("GGML_KFD_NO_W13A") == nullptr);
-    return en;
-}
-static inline bool kfd_w13f_enabled() {
-    static const bool en = (std::getenv("GGML_KFD_NO_W13F") == nullptr);
-    return en;
-}
-static inline bool kfd_w14a_enabled() {
-    static const bool en = (std::getenv("GGML_KFD_NO_W14A") == nullptr);
-    return en;
-}
-static inline bool kfd_w13c_enabled() {
-    static const bool en = (std::getenv("GGML_KFD_NO_W13C") == nullptr);
-    return en;
-}
+// Default-ON feature flags (each overridable via GGML_KFD_NO_* kill-switch)
+#define KFD_ENV_DEFAULT_ON(fn_name, env_name) \
+    static inline bool fn_name() { \
+        static const bool en = (std::getenv(env_name) == nullptr); \
+        return en; \
+    }
+#define KFD_W12_SUBFLAG(fn_name, env_name) \
+    static inline bool fn_name() { \
+        static const bool en = kfd_w12_enabled() && (std::getenv(env_name) == nullptr); \
+        return en; \
+    }
+
+KFD_ENV_DEFAULT_ON(kfd_w12_enabled,  "GGML_KFD_NO_W12")
+KFD_W12_SUBFLAG(kfd_w12_hc_enabled,     "GGML_KFD_NO_W12_HC")
+KFD_W12_SUBFLAG(kfd_w12_im2col_enabled, "GGML_KFD_NO_W12_IM2COL")
+KFD_W12_SUBFLAG(kfd_w12_moe_enabled,    "GGML_KFD_NO_W12_MOE")
+KFD_W12_SUBFLAG(kfd_w12_mvq_enabled,    "GGML_KFD_NO_W12_MVQ")
+KFD_W12_SUBFLAG(kfd_w12_pack_enabled,   "GGML_KFD_NO_W12_PACK")
+KFD_W12_SUBFLAG(kfd_w12_ssm_enabled,    "GGML_KFD_NO_W12_SSM")
+KFD_W12_SUBFLAG(kfd_w12_sort_enabled,   "GGML_KFD_NO_W12_SORT")
+KFD_W12_SUBFLAG(kfd_w12_conv_enabled,   "GGML_KFD_NO_W12_CONV")
+KFD_W12_SUBFLAG(kfd_w12_idx_enabled,    "GGML_KFD_NO_W12_IDX")
+KFD_W12_SUBFLAG(kfd_w12_quant_enabled,  "GGML_KFD_NO_W12_QUANT")
+KFD_W12_SUBFLAG(kfd_w12_hcp_enabled,    "GGML_KFD_NO_W12_HCP")
+KFD_W12_SUBFLAG(kfd_w12_lay_enabled,    "GGML_KFD_NO_W12_LAY")
+KFD_W12_SUBFLAG(kfd_w12_moe3_enabled,   "GGML_KFD_NO_W12_MOE3")
+KFD_W12_SUBFLAG(kfd_w12_moe4_enabled,   "GGML_KFD_NO_W12_MOE4")
+KFD_W12_SUBFLAG(kfd_w12_fa_enabled,     "GGML_KFD_NO_W12_FA")
+KFD_W12_SUBFLAG(kfd_w12_spec_enabled,   "GGML_KFD_NO_W12_SPEC")
+KFD_W12_SUBFLAG(kfd_w12_rt_enabled,     "GGML_KFD_NO_W12_RT")
+KFD_W12_SUBFLAG(kfd_w12_mall_enabled,   "GGML_KFD_NO_W12_MALL")
+
+KFD_ENV_DEFAULT_ON(kfd_w13a_enabled, "GGML_KFD_NO_W13A")
+KFD_ENV_DEFAULT_ON(kfd_w13b_enabled, "GGML_KFD_NO_W13B")
+KFD_ENV_DEFAULT_ON(kfd_w13c_enabled, "GGML_KFD_NO_W13C")
+KFD_ENV_DEFAULT_ON(kfd_w13d_enabled, "GGML_KFD_NO_W13D")
+KFD_ENV_DEFAULT_ON(kfd_w13e_enabled, "GGML_KFD_NO_W13E")
+KFD_ENV_DEFAULT_ON(kfd_w13f_enabled, "GGML_KFD_NO_W13F")
+KFD_ENV_DEFAULT_ON(kfd_w14a_enabled, "GGML_KFD_NO_W14A")
+KFD_ENV_DEFAULT_ON(kfd_w14b_enabled, "GGML_KFD_NO_W14B")
+KFD_ENV_DEFAULT_ON(kfd_w14d_enabled, "GGML_KFD_NO_W14D")
+KFD_ENV_DEFAULT_ON(kfd_w14e_enabled, "GGML_KFD_NO_W14E")
+
+#undef KFD_W12_SUBFLAG
+#undef KFD_ENV_DEFAULT_ON
+
+// Authoritative index of all universal graph fusion kinds (0..59)
+enum FuseKind : int {
+    FK_NONE                  = 0,
+    FK_RMS_NORM_MUL          = 1,  // RMS_NORM + MUL(w) [+ direct B-pack]
+    FK_SILU_MUL              = 2,  // SILU(x) * y
+    FK_MM_ADD                = 3,  // MUL_MAT(M<=8) + ADD(res/bias1d)
+    FK_SIGMOID_MUL           = 4,  // SIGMOID(x) * y
+    FK_SCALE_UNARY           = 5,  // SCALE + UNARY
+    FK_UNARY_SCALE           = 6,  // UNARY + SCALE
+    FK_ADD_RMS_NORM          = 7,  // ADD + RMS_NORM (legacy)
+    FK_MM_SWIGLU             = 8,  // Dense Gate+Up+SwiGLU (M=1, incl. BF16 zip3c & W14D quants)
+    FK_MOE_SWIGLU_M1         = 9,  // MoE Gate+Up+SwiGLU (M=1, legacy Q8/Q4_K/BF16/F16)
+    FK_MOE_SWIGLU_WMMA       = 10, // MoE Gate+Up+SwiGLU (Prefill WMMA)
+    FK_GDN_NORM              = 11, // GDN + RMS_NORM + MUL
+    FK_MM_QKV_M1             = 12, // Shared-input 3-way Q/K/V MUL_MAT (M=1)
+    FK_MM_DUAL_M1            = 13, // Shared-input 2-way MUL_MAT (M=1)
+    FK_MOE_DOWN_WSUM_M1      = 14, // MoE Down + MUL(probs) + ADD-chain (M=1)
+    FK_MOE_DOWN_WSUM_M2_8    = 15, // MoE Down + MUL(probs) + ADD-chain (M=2..8)
+    FK_ROUTER_SOFTMAX_TOPK   = 16, // MoE Router SOFT_MAX + ARGSORT + GET_ROWS + NORM
+    FK_MM_ADD_M2_8_BF16      = 17, // Prefill BF16 MUL_MAT + direct B-pack
+    FK_ROPE_SET_ROWS         = 18, // ROPE + SET_ROWS (KV cache write)
+    FK_HC_PRE_MM             = 19, // DSV4_HC_PRE + MUL_MAT
+    FK_CONV_STATE_SILU_ADJ   = 20, // Adjacent CONCAT + CPY(state) + SSM_CONV + SILU
+    FK_MM_BIAS_RES           = 21, // MUL_MAT + ADD + ADD
+    FK_HC_POST_RMS           = 22, // DSV4_HC_POST + RMS_NORM + MUL
+    FK_HC_POST_SHEXP         = 23, // Shared-expert + DSV4_HC_POST + RMS_NORM + MUL
+    FK_RMS_ROPE_SET_ROWS     = 24, // RMS_NORM + MUL + ROPE + SET_ROWS
+    FK_RMS_SIGMOID           = 25, // RMS_NORM + MUL + SIGMOID
+    FK_ADD_ADD               = 26, // 3-input ADD + ADD
+    FK_MM_GDN_BETA_ALPHA     = 27, // MUL_MAT + GDN alpha/beta post-act
+    FK_RMS_MUL_PACK          = 28, // RMS_NORM + MUL + direct B-pack (BF16)
+    FK_MOE_DOWN_WSUM_WMMA    = 29, // MoE Down + Probs + WSum (Prefill WMMA)
+    FK_CONV_2D_WMMA          = 30, // IM2COL + MUL_MAT + PERMUTE + CONT -> Direct Conv2D WMMA
+    FK_CONV_3D_WMMA          = 31, // IM2COL_3D + MUL_MAT + PERMUTE + CONT -> Direct Conv3D WMMA
+    FK_FA_GATE_MUL           = 32, // FLASH_ATTN_EXT + SIGMOID/SILU(gate) + MUL
+    FK_HC_POST_ONLY          = 33, // DSV4_HC_POST standalone fused chain
+    FK_MEGA_MOE_ROUTER       = 34, // Mega-MoE Router (F32 MM + Softmax + TopK + Norm)
+    FK_MEGA_MOE_FFN          = 35, // Mega-MoE persistent FFN
+    FK_MEGA_GDN              = 36, // Mega-GDN persistent state fusion
+    FK_CONV_PF_NONADJ        = 37, // Non-adjacent Prefill CONCAT + CPY + SSM_CONV + SILU
+    FK_HC_POST_SIG_RMS       = 38, // SIGMOID + SCALE + DSV4_HC_POST + RMS_NORM + MUL
+    FK_SHEXP_HC_POST_DOWN    = 39, // Merged Shared-Expert + HC_POST + Down
+    FK_GDN_BETA_ALPHA_POST   = 40, // Standalone GDN alpha/beta 4-in-1 post-act
+    FK_HC_POST_DOWN          = 41, // Merged HC_POST + Down
+    FK_W13D_MOE_GLU_M1_8     = 42, // W13D Universal MoE Gate+Up+(Bias)+ALL-7 GLU (M=1..8)
+    FK_W13D_MOE_GLU_WMMA     = 43, // W13D Universal MoE Gate+Up+(Bias)+ALL-7 GLU (WMMA)
+    FK_W13D_MOE_DOWN_M1_8    = 44, // W13D Universal MoE Down+(Bias)+(Scale)+Probs+WSum (M=1..8)
+    FK_W13D_MOE_DOWN_WMMA    = 45, // W13D Universal MoE Down+(Bias)+(Scale)+Probs+WSum (WMMA)
+    FK_W13C_MXFP4_DOWN_WMMA  = 46, // W13C MXFP4 MoE Down+(Bias)+Probs+WSum (BN=16..128 WMMA)
+    FK_W13A_SMALL_F32_MM_ADD = 47, // W13A Small F32 MUL_MAT(K,N<=16) + ADD
+    FK_W13A_DUAL_F32_MM_ADD  = 48, // W13A Non-adjacent Dual F32 MUL_MAT(K,N<=4) + ADD
+    FK_W13F_RMS_MUL_ADD      = 49, // W13F RMS_NORM + MUL(w) + ADD(res)
+    FK_W13F_ADD_RMS_MUL      = 50, // W13F ADD(a,b) + RMS_NORM + MUL(w) (dual-output)
+    FK_W13F_ELEM_CHAIN       = 51, // W13F 2..6-op F32 elementwise chain
+    FK_W14A_NORM_MUL_ADD     = 52, // W14A LayerNorm NORM + MUL(w) [+ ADD(b)] [+ direct B-pack]
+    FK_W14A_MM_BIAS_ACT      = 53, // W14A MUL_MAT(M=1..4) [+ ADD(bias)] + GELU/GELU_QUICK/SILU
+    FK_W14A_ADD_BIAS_ACT_RES = 54, // W14A ADD(x,bias1d) + UNARY(act) [+ B-pack] OR + ADD(res)
+    FK_W14A_CONV_BIAS_SILU   = 55, // W14A CONCAT + CPY(state) + SSM_CONV [+ ADD(bias1d)] [+ SILU]
+    FK_W14C_MOE_DOWN         = 58, // W14C All-Quants MoE Down+(Bias)+(Scale)+Probs+WSum
+    FK_W14C_MOE_GLU          = 59, // W14C All-Quants MoE Gate+Up+(Bias)+ALL-7 GLU
+};
+
 static inline uint32_t kfd_w13c_tile_bn(uint32_t avg_tok, uint32_t n) {
     if (avg_tok <= 14u) return 16u;
     if (avg_tok <= 28u) return 32u;
     if (avg_tok <= 80u || n < 128u) return 64u;
     return 128u;
-}
-static inline bool kfd_w13e_enabled() {
-    static const bool en = (std::getenv("GGML_KFD_NO_W13E") == nullptr);
-    return en;
-}
-static inline bool kfd_w14d_enabled() {
-    static const bool en = (std::getenv("GGML_KFD_NO_W14D") == nullptr);
-    return en;
 }
 struct W14dTypeInfo {
     const char* sfx;
@@ -232,14 +232,6 @@ static inline bool kfd_w12_moe_type(ggml_type t) {
     return t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K ||
            t == GGML_TYPE_Q6_K || t == GGML_TYPE_Q4_0 || t == GGML_TYPE_BF16 ||
            t == GGML_TYPE_F16;
-}
-static inline bool kfd_w13d_enabled() {
-    static const bool en = (std::getenv("GGML_KFD_NO_W13D") == nullptr);
-    return en;
-}
-static inline bool kfd_w14e_enabled() {
-    static const bool en = (std::getenv("GGML_KFD_NO_W14E") == nullptr);
-    return en;
 }
 static inline bool kfd_w13d_quant_ok(ggml_type t, uint32_t k, uint64_t addr_stride_or) {
     switch (t) {
@@ -3963,7 +3955,6 @@ bool supports_op(const ggml_tensor* op) {
             if (op->ne[0] != src0->ne[0] || op->ne[1] != src1->ne[0] ||
                 op->ne[2] != src1->ne[1] || op->ne[3] != src1->ne[2]) return false;
             if (src0->nb[0] != ggml_type_size(src0->type)) return false;
-            if (src0->nb[1] < 0) return false;
             if (op->nb[0] != ggml_type_size(op->type)) return false;
             if (src0->type == GGML_TYPE_I32) {
                 if (op->type != GGML_TYPE_I32) return false;
@@ -6709,26 +6700,6 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                         char kname[64];
                         std::snprintf(kname, sizeof(kname), "k_w12_mall_mm_r4_%s_m4_%s", m4_sfx, slc_m4 ? "slc" : "c");
                         return launch_args(runtime, kname, grid_for(n, 16), 1, bz, 128, 1, 1, w12m4);
-                    }
-                }
-                if (kfd_w14a_enabled() && bz == 1u && a_ne2 == 1u && a_ne3 == 1u && m <= 4u) {
-                    const char* w14_sfx = nullptr;
-                    bool w14_ok = false;
-                    switch (a->type) {
-                        case GGML_TYPE_Q4_1:   w14_sfx = "q4_1";   w14_ok = (k & 31u) == 0 && (a_al & 1u) == 0 && static_cast<uint64_t>(k >> 5) * 20u <= 0x7fffffffULL; break;
-                        case GGML_TYPE_Q5_0:   w14_sfx = "q5_0";   w14_ok = (k & 31u) == 0 && (a_al & 1u) == 0 && static_cast<uint64_t>(k >> 5) * 22u <= 0x7fffffffULL; break;
-                        case GGML_TYPE_IQ2_XS: w14_sfx = "iq2_xs"; w14_ok = (k & 255u) == 0; break;
-                        default: break;
-                    }
-                    if (w14_ok) {
-                        ArgBuf w14a;
-                        w14a.ptr(a->data); w14a.ptr(b->data); w14a.ptr(node->data); w14a.ptr(nullptr);
-                        w14a.u32(n); w14a.u32(m); w14a.u32(k);
-                        w14a.u64(a->nb[1]); w14a.u64(b->nb[1]); w14a.u64(node->nb[0]); w14a.u64(node->nb[1]);
-                        w14a.u32(0u); w14a.u32(0u);
-                        char kname[64];
-                        std::snprintf(kname, sizeof(kname), "k_w14a_mm_r4_act_%s_m4_slc", w14_sfx);
-                        return launch_args(runtime, kname, grid_for(n, 4u), 1, 1, 128, 1, 1, w14a);
                     }
                 }
                 switch (a->type) {
@@ -11937,34 +11908,6 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
     static thread_local std::vector<int> next_real_arr;
     static thread_local std::vector<int> real_nodes;
     uint32_t use_mask = 0;
-    ggml_backend_buffer_t written_bufs[16];
-    uint32_t n_written_bufs = 0u;
-    bool written_bufs_overflow = false;
-    auto tensor_buf = [](const ggml_tensor* t) -> ggml_backend_buffer_t {
-        if (!t) return nullptr;
-        while (t->view_src) t = t->view_src;
-        return t->buffer;
-    };
-    auto record_written_buf = [&](const ggml_tensor* t) {
-        ggml_backend_buffer_t b = tensor_buf(t);
-        if (!b) { written_bufs_overflow = true; return; }
-        if (written_bufs_overflow) return;
-        for (uint32_t k_ = 0u; k_ < n_written_bufs; ++k_) {
-            if (written_bufs[k_] == b) return;
-        }
-        if (n_written_bufs < 16u) written_bufs[n_written_bufs++] = b;
-        else written_bufs_overflow = true;
-    };
-    auto is_buf_written = [&](const ggml_tensor* t) -> bool {
-        if (!t || !t->data) return false;
-        if (written_bufs_overflow) return true;
-        ggml_backend_buffer_t b = tensor_buf(t);
-        if (!b) return true;
-        for (uint32_t k_ = 0u; k_ < n_written_bufs; ++k_) {
-            if (written_bufs[k_] == b) return true;
-        }
-        return false;
-    };
 
     const int n_nodes_g = cgraph->n_nodes;
     real_nodes.clear();
@@ -12000,13 +11943,6 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 op != GGML_OP_PERMUTE && op != GGML_OP_TRANSPOSE &&
                 t->ne[0] > 0 && t->ne[1] > 0 && t->ne[2] > 0 && t->ne[3] > 0) {
                 real_nodes.push_back(j);
-                record_written_buf(t);
-                if (op == GGML_OP_SET_ROWS || op == GGML_OP_SET || op == GGML_OP_ACC ||
-                    op == GGML_OP_OPT_STEP_ADAMW || op == GGML_OP_OPT_STEP_SGD) {
-                    for (int s = 0; s < GGML_MAX_SRC; ++s) {
-                        if (t->src[s]) record_written_buf(t->src[s]);
-                    }
-                }
             }
         }
     } else {
@@ -12018,13 +11954,6 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 op != GGML_OP_PERMUTE && op != GGML_OP_TRANSPOSE &&
                 t->ne[0] > 0 && t->ne[1] > 0 && t->ne[2] > 0 && t->ne[3] > 0) {
                 real_nodes.push_back(j);
-                record_written_buf(t);
-                if (op == GGML_OP_SET_ROWS || op == GGML_OP_SET || op == GGML_OP_ACC ||
-                    op == GGML_OP_OPT_STEP_ADAMW || op == GGML_OP_OPT_STEP_SGD) {
-                    for (int s = 0; s < GGML_MAX_SRC; ++s) {
-                        if (t->src[s]) record_written_buf(t->src[s]);
-                    }
-                }
             }
         }
     }
@@ -12034,7 +11963,6 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
         size_t small_cached_wbytes = 0;
         size_t gdn_state_bytes = 0;
         size_t kv_active_bytes = 0;
-        size_t moe_layer_count = 0;
         size_t moe_one_expert_bytes = 0;
         struct MallCand { const void* ptr; size_t bytes; };
         static thread_local std::vector<MallCand> mall_cands;
@@ -12059,7 +11987,6 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 decode_wbytes += per_exp * static_cast<size_t>(t->src[2]->ne[0]);
                 if (t->src[0]->ne[2] > 1) {
                     moe_one_expert_bytes += per_exp;
-                    ++moe_layer_count;
                 }
             } else if (t->op == GGML_OP_GATED_DELTA_NET && t->src[5]) {
                 gdn_state_bytes += ggml_nbytes(t->src[5]);
@@ -12482,28 +12409,6 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                     char kname[64];
                     std::snprintf(kname, sizeof(kname), "k_w12_mall_mm_r4_%s_m4_%s", m4_sfx, slc_m4 ? "slc" : "c");
                     return launch_args(runtime, kname, grid_for(n, 16), 1, 1, 128, 1, 1, w12m4);
-                }
-            }
-            if (kfd_w14a_enabled() && m <= 4u &&
-                (a->type == GGML_TYPE_Q4_1 || a->type == GGML_TYPE_Q5_0 || a->type == GGML_TYPE_IQ2_XS)) {
-                const uint64_t a_al_f = reinterpret_cast<uintptr_t>(a->data) | a->nb[1];
-                const char* w14_sfx = nullptr;
-                bool w14_ok = false;
-                switch (a->type) {
-                    case GGML_TYPE_Q4_1:   w14_sfx = "q4_1";   w14_ok = (k & 31u) == 0 && (a_al_f & 1u) == 0 && static_cast<uint64_t>(k >> 5) * 20u <= 0x7fffffffULL; break;
-                    case GGML_TYPE_Q5_0:   w14_sfx = "q5_0";   w14_ok = (k & 31u) == 0 && (a_al_f & 1u) == 0 && static_cast<uint64_t>(k >> 5) * 22u <= 0x7fffffffULL; break;
-                    case GGML_TYPE_IQ2_XS: w14_sfx = "iq2_xs"; w14_ok = (k & 255u) == 0; break;
-                    default: break;
-                }
-                if (w14_ok) {
-                    ArgBuf w14a;
-                    w14a.ptr(a->data); w14a.ptr(b->data); w14a.ptr(add_node->data); w14a.ptr(other->data);
-                    w14a.u32(n); w14a.u32(m); w14a.u32(k);
-                    w14a.u64(a->nb[1]); w14a.u64(b->nb[1]); w14a.u64(add_node->nb[0]); w14a.u64(add_node->nb[1]);
-                    w14a.u32(add_sm); w14a.u32(0u);
-                    char kname[64];
-                    std::snprintf(kname, sizeof(kname), "k_w14a_mm_r4_act_%s_m4_slc", w14_sfx);
-                    return launch_args(runtime, kname, grid_for(n, 4u), 1, 1, 128, 1, 1, w14a);
                 }
             }
             const char* w9sfx = nullptr;
@@ -13260,7 +13165,8 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             static_cast<uint64_t>(root->src[0]->ne[0]) > static_cast<uint64_t>(n_experts)) return false;
         int prod_idx = -1;
         for (int j = before_idx - 1; j >= 0; --j) {
-            if (cgraph->nodes[j] == root) { prod_idx = j; break; }
+            const ggml_tensor* cj = cgraph->nodes[j];
+            if (cj == root && (cj->flags & GGML_TENSOR_FLAG_COMPUTE) != 0) { prod_idx = j; break; }
         }
         if (prod_idx < 0) return false;
         const MemRange id_r = tensor_range(ids);
@@ -13984,7 +13890,10 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 // Wave-14A Fusion 52: Universal LayerNorm NORM(x) + MUL(w) [+ optional ADD(b)]
                 const ggml_tensor* w = (next_node->src[0] == node) ? next_node->src[1] : next_node->src[0];
                 const ggml_tensor* x = node->src[0];
-                if (x && w && x->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32 &&
+                const uint64_t rows52 = static_cast<uint64_t>(node->ne[1]) * node->ne[2] * node->ne[3];
+                if (x && w && rows52 > 0ULL && rows52 <= 0xffffffffULL &&
+                    node->ne[0] > 0 && static_cast<uint64_t>(node->ne[0]) <= 0xffffffffULL &&
+                    x->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32 &&
                     node->type == GGML_TYPE_F32 && next_node->type == GGML_TYPE_F32 &&
                     ggml_are_same_shape(node, next_node) &&
                     x->nb[0] == 4u && w->nb[0] == 4u && next_node->nb[0] == 4u &&
@@ -14222,7 +14131,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                                 case GGML_TYPE_F32:
                                 case GGML_TYPE_F16:
                                 case GGML_TYPE_BF16:   type_ok = (a_al & 15u) == 0u; break;
-                                case GGML_TYPE_Q8_0:
+                                case GGML_TYPE_Q8_0:   type_ok = (!kfd_w13e_enabled() || k < 512u) && (k & 31u) == 0u && (a_al & 1u) == 0u; break;
                                 case GGML_TYPE_Q4_0:
                                 case GGML_TYPE_Q4_1:
                                 case GGML_TYPE_Q5_0:
@@ -14234,18 +14143,18 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                                 case GGML_TYPE_Q6_K:   type_ok = (k & 255u) == 0u && (a_al & 1u) == 0u; break;
                                 case GGML_TYPE_Q2_K:
                                 case GGML_TYPE_IQ2_XS:
-                                case GGML_TYPE_IQ3_S:  type_ok = (k & 255u) == 0u; break;
+                                case GGML_TYPE_IQ3_S:  type_ok = !kfd_w14d_enabled() && (k & 255u) == 0u; break;
                                 default: break;
                             }
                         } else {
                             switch (a->type) {
                                 case GGML_TYPE_F16:
                                 case GGML_TYPE_BF16:   type_ok = (a_al & 15u) == 0u && static_cast<uint64_t>(k) * 2u <= 0x7fffffffULL; break;
-                                case GGML_TYPE_Q8_0:   type_ok = (k & 31u) == 0u && (a_al & 1u) == 0u && static_cast<uint64_t>(k >> 5) * 34u <= 0x7fffffffULL; break;
+                                case GGML_TYPE_Q8_0:   type_ok = !kfd_w13e_enabled() && (k & 31u) == 0u && (a_al & 1u) == 0u && static_cast<uint64_t>(k >> 5) * 34u <= 0x7fffffffULL; break;
                                 case GGML_TYPE_Q4_1:   type_ok = (k & 31u) == 0u && (a_al & 1u) == 0u && static_cast<uint64_t>(k >> 5) * 20u <= 0x7fffffffULL; break;
                                 case GGML_TYPE_Q5_0:   type_ok = (k & 31u) == 0u && (a_al & 1u) == 0u && static_cast<uint64_t>(k >> 5) * 22u <= 0x7fffffffULL; break;
-                                case GGML_TYPE_Q4_K:   type_ok = (k & 255u) == 0u && (a_al & 1u) == 0u; break;
-                                case GGML_TYPE_IQ2_XS: type_ok = (k & 255u) == 0u; break;
+                                case GGML_TYPE_Q4_K:   type_ok = !kfd_w12_mall_enabled() && (k & 255u) == 0u && (a_al & 1u) == 0u && static_cast<uint64_t>(k >> 8) * 144u <= 0x7fffffffULL; break;
+                                case GGML_TYPE_IQ2_XS: type_ok = !kfd_w14d_enabled() && (k & 255u) == 0u; break;
                                 default: break;
                             }
                         }
@@ -16436,7 +16345,9 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                     op_i32(node, 4) == 1 && op_i32(node, 5) == 1 &&
                     (ker->type == GGML_TYPE_F16 || ker->type == GGML_TYPE_F32) &&
                     inp->type == GGML_TYPE_F32 && inp->nb[0] == 4u &&
-                    cin >= 16u && cout >= 32u && ow * oh >= 64u) {
+                    cin >= 16u && cout >= 32u && ow * oh >= 64u &&
+                    !ranges_overlap(tensor_range(cont), tensor_range(ker)) &&
+                    !ranges_overlap(tensor_range(cont), tensor_range(inp))) {
                     fuse_kind = 30;
                     fuse_end_idx = i2;
                     fuse_out = cont;
@@ -16488,7 +16399,9 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                     op_i32(node, 6) == 1 && op_i32(node, 7) == 1 && op_i32(node, 8) == 1 &&
                     (ker->type == GGML_TYPE_F16 || ker->type == GGML_TYPE_F32) &&
                     inp->type == GGML_TYPE_F32 && inp->nb[0] == 4u &&
-                    ow * oh * od >= 64u) {
+                    ow * oh * od >= 64u &&
+                    !ranges_overlap(tensor_range(cont), tensor_range(ker)) &&
+                    !ranges_overlap(tensor_range(cont), tensor_range(inp))) {
                     fuse_kind = 31;
                     fuse_end_idx = i2;
                     fuse_out = cont;
@@ -17188,6 +17101,8 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                     }
                 }
                 if (ranges_overlap(tensor_range(cj), pr)) break;
+                if (cj->op == GGML_OP_SET_ROWS && cj->src[2] && ranges_overlap(tensor_range(cj->src[2]), pr)) break;
+                if (cj->op == GGML_OP_OPT_STEP_ADAMW || cj->op == GGML_OP_OPT_STEP_SGD) break;
             }
             if (bf16_cnt > 0u || f16_cnt > 0u) {
                 u.pack_bf16_b    = bf16_b;
@@ -17399,7 +17314,6 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
         const float fuse_f2 = unit.fuse_f2, fuse_f3 = unit.fuse_f3;
         const int gdn_l2_idx = unit.gdn_l2_idx;
         const bool uses_scratch = unit.uses_scratch;
-        const bool mutates_opt_srcs = unit.mutates_opt_srcs;
         const MemRange* op_reads = unit_reads.data() + unit.read_off;
         const uint32_t n_op_reads = unit.read_cnt;
         const MemRange* op_writes = unit_writes.data() + unit.write_off;
@@ -20564,13 +20478,15 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                     const void* probs_ptr44 = probs->data;
                     bool ok44 = true;
                     if (probs_alias44) {
-                        if (ctx->registry->moe_buf_in_use) {
+                        const uint32_t P44 = ns * nt44;
+                        if (P44 > 128u) {
+                            ok44 = false;
+                        } else if (ctx->registry->moe_buf_in_use) {
                             ok44 = runtime.barrier();
                             if (ok44) ctx->registry->clear_in_use();
                         }
                         if (ok44) {
                             void* p_probs44 = static_cast<uint8_t*>(tbuf) + 3328u;
-                            const uint32_t P44 = ns * nt44;
                             const char* cpyk = pick_elem_kernel(ctx->registry, "k_copy_f32", "k_copy_f32_v4",
                                                                 P44, probs->data, nullptr, p_probs44);
                             ok44 = launch_copy(runtime, probs->data, p_probs44, P44, cpyk) && runtime.barrier();
