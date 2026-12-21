@@ -102,6 +102,28 @@ static inline bool kfd_w12_quant_enabled() {
     static const bool en = kfd_w12_enabled() && (std::getenv("GGML_KFD_NO_W12_QUANT") == nullptr);
     return en;
 }
+static inline bool kfd_w12_hcp_enabled() {
+    static const bool en = kfd_w12_enabled() && (std::getenv("GGML_KFD_NO_W12_HCP") == nullptr);
+    return en;
+}
+static inline bool kfd_w12_lay_enabled() {
+    static const bool en = kfd_w12_enabled() && (std::getenv("GGML_KFD_NO_W12_LAY") == nullptr);
+    return en;
+}
+struct KfdFastDiv32 {
+    uint32_t mul;
+    uint32_t sh;
+};
+static inline KfdFastDiv32 kfd_make_fast_div32(uint32_t d) {
+    if (d <= 1u) return {0u, 0u};
+    const uint32_t l = 32u - static_cast<uint32_t>(__builtin_clz(d - 1u));
+    uint32_t mul = 0u;
+    if ((d & (d - 1u)) != 0u) {
+        const uint64_t rem = (1ULL << l) - d;
+        mul = static_cast<uint32_t>(((rem << 32) / d) + 1ULL);
+    }
+    return {mul, l - 1u};
+}
 
 struct KfdRegistry;
 
@@ -3950,13 +3972,34 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                     const uintptr_t sa = reinterpret_cast<uintptr_t>(src0->data);
                     const uintptr_t da = reinterpret_cast<uintptr_t>(node->data);
                     const bool ptr_al = ((sa | da) & (es - 1u)) == 0;
-                    // Fast 32x32 LDS tiled transpose when src dim1 is contiguous & dst dim0 is contiguous
+                    // Fast 64x64 diagonal-swizzled (W12) / 32x32 LDS tiled transpose
                     if (ptr_al && src0->nb[1] == es && node->nb[0] == es &&
                         src0->nb[0] > es && ne0 > 1u && ne1 > 1u &&
                         ((src0->nb[0] | src0->nb[2] | src0->nb[3] | node->nb[1] | node->nb[2] | node->nb[3]) & (es - 1u)) == 0) {
+                        const uint64_t gz = static_cast<uint64_t>(ne2) * ne3;
+                        if (kfd_w12_lay_enabled() && gz > 0 && gz <= 0xffffffffULL) {
+                            const uint32_t tx_tiles = (ne0 + 63u) / 64u;
+                            const uint32_t ty_tiles = (ne1 + 63u) / 64u;
+                            const KfdFastDiv32 fd_tx  = kfd_make_fast_div32(tx_tiles);
+                            const KfdFastDiv32 fd_ne2 = kfd_make_fast_div32(ne2);
+                            const uint64_t tbytes = static_cast<uint64_t>(ne0) * ne1 * gz * es;
+                            const bool use_nt = tbytes >= (24ULL << 20);
+                            const char* kname = (es == 4u)
+                                ? (use_nt ? "k_w12_transpose_u32_nt" : "k_w12_transpose_u32")
+                                : (use_nt ? "k_w12_transpose_u16_nt" : "k_w12_transpose_u16");
+                            ArgBuf targs;
+                            targs.ptr(src0->data); targs.ptr(node->data);
+                            targs.u32(ne0); targs.u32(ne1); targs.u32(ne2); targs.u32(ne3);
+                            targs.u64(src0->nb[0]); targs.u64(src0->nb[2]); targs.u64(src0->nb[3]);
+                            targs.u64(node->nb[1]); targs.u64(node->nb[2]); targs.u64(node->nb[3]);
+                            targs.u32(tx_tiles); targs.u32(ty_tiles);
+                            targs.u32(fd_tx.mul); targs.u32(fd_tx.sh);
+                            targs.u32(fd_ne2.mul); targs.u32(fd_ne2.sh);
+                            return launch_args(runtime, kname,
+                                               ty_tiles, tx_tiles, static_cast<uint32_t>(gz), 256, 1, 1, targs);
+                        }
                         const uint32_t tx_tiles = (ne0 + 31u) / 32u;
                         const uint32_t ty_tiles = (ne1 + 31u) / 32u;
-                        const uint64_t gz = static_cast<uint64_t>(ne2) * ne3;
                         if (gz <= 0xffffffffULL) {
                             ArgBuf targs;
                             targs.ptr(src0->data); targs.ptr(node->data);
@@ -4042,6 +4085,19 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
             if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32 &&
                 ggml_are_same_shape(src0, src1) && ggml_is_contiguous(src0) && ggml_is_contiguous(src1) &&
                 ggml_is_contiguous(node) && node->op != GGML_OP_DIV) {
+                if (total == 0) return true;
+                if (kfd_w12_lay_enabled() && total >= 65536ULL && total <= 0xffffffffULL &&
+                    (total & 3u) == 0 && registry->tuning.elem_mode != KfdTuning::ElemMode::Scalar &&
+                    aligned16(src0->data) && aligned16(src1->data) && aligned16(node->data)) {
+                    const uint32_t n4 = static_cast<uint32_t>(total >> 2);
+                    const bool use_nt = (total * 4ULL) >= (24ULL << 20);
+                    char kname[48];
+                    std::snprintf(kname, sizeof(kname), "k_w12_%s_f32_v4x4%s", opname, use_nt ? "_nt" : "");
+                    ArgBuf eargs;
+                    eargs.ptr(src0->data); eargs.ptr(src1->data); eargs.ptr(node->data);
+                    eargs.u32(n4);
+                    return launch_args(runtime, kname, grid_for(n4, 1024u), 1, 1, 256, 1, 1, eargs);
+                }
                 const uint32_t n = static_cast<uint32_t>(total);
                 char scalar_name[32], vec4_name[32];
                 std::snprintf(scalar_name, sizeof(scalar_name), "k_%s_f32", opname);
@@ -6332,6 +6388,93 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
             return launch_args(runtime, "k_count_equal_i32", 1, 1, 1, 256, 1, 1, args);
         }
         case GGML_OP_REPEAT: {
+            if (total == 0) return true;
+            if (kfd_w12_lay_enabled()) {
+                const uint32_t es = static_cast<uint32_t>(ggml_type_size(src0->type));
+                const uint32_t a_ne0 = static_cast<uint32_t>(src0->ne[0]);
+                const uint32_t a_ne1 = static_cast<uint32_t>(src0->ne[1]);
+                const uint32_t a_ne2 = static_cast<uint32_t>(src0->ne[2]);
+                const uint32_t a_ne3 = static_cast<uint32_t>(src0->ne[3]);
+                const uint64_t rows = static_cast<uint64_t>(ne1) * ne2 * ne3;
+                const bool use_nt_dst = (total * es) >= (24ULL << 20);
+                const bool d_al16 = aligned16(node->data) && ((node->nb[1] | node->nb[2] | node->nb[3]) & 15u) == 0u;
+                const bool s_al16 = aligned16(src0->data) && ((src0->nb[1] | src0->nb[2] | src0->nb[3]) & 15u) == 0u;
+                const bool s_ales = ((reinterpret_cast<uintptr_t>(src0->data) | src0->nb[1] | src0->nb[2] | src0->nb[3]) & (es - 1u)) == 0u;
+                const bool can_v4 = (es == 4u && src0->nb[0] == 4u && node->nb[0] == 4u && (ne0 & 3u) == 0u &&
+                                     d_al16 && ((a_ne0 == 1u && s_ales) || ((a_ne0 & 3u) == 0u && s_al16)));
+                const bool can_v8 = (es == 2u && src0->nb[0] == 2u && node->nb[0] == 2u && (ne0 & 7u) == 0u &&
+                                     d_al16 && ((a_ne0 == 1u && s_ales) || ((a_ne0 & 7u) == 0u && s_al16)));
+                if (can_v4 || can_v8) {
+                    const uint32_t sh_v = can_v4 ? 2u : 3u;
+                    const uint32_t nv = ne0 >> sh_v;
+                    const uint32_t av = (a_ne0 == 1u) ? 1u : (a_ne0 >> sh_v);
+                    const uint64_t total_v = static_cast<uint64_t>(nv) * rows;
+                    const KfdFastDiv32 fd_ne1 = kfd_make_fast_div32(ne1);
+                    const KfdFastDiv32 fd_ne2 = kfd_make_fast_div32(ne2);
+                    const KfdFastDiv32 fd_a0  = kfd_make_fast_div32(av);
+                    const KfdFastDiv32 fd_a1  = kfd_make_fast_div32(a_ne1);
+                    const KfdFastDiv32 fd_a2  = kfd_make_fast_div32(a_ne2);
+                    const KfdFastDiv32 fd_a3  = kfd_make_fast_div32(a_ne3);
+                    if (nv >= 64u && rows <= 0xffffffffULL) {
+                        const char* kn = can_v4
+                            ? (use_nt_dst ? "k_w12_repeat_contig0_u32_v4_nt" : "k_w12_repeat_contig0_u32_v4")
+                            : (use_nt_dst ? "k_w12_repeat_contig0_u16_v8_nt" : "k_w12_repeat_contig0_u16_v8");
+                        ArgBuf rargs;
+                        rargs.ptr(src0->data); rargs.ptr(node->data);
+                        rargs.u32(ne0); rargs.u32(ne1); rargs.u32(ne2); rargs.u32(ne3);
+                        rargs.u32(a_ne0); rargs.u32(a_ne1); rargs.u32(a_ne2); rargs.u32(a_ne3);
+                        rargs.u64(src0->nb[1]); rargs.u64(src0->nb[2]); rargs.u64(src0->nb[3]);
+                        rargs.u64(node->nb[1]); rargs.u64(node->nb[2]); rargs.u64(node->nb[3]);
+                        rargs.u32(fd_ne1.mul); rargs.u32(fd_ne1.sh); rargs.u32(fd_ne2.mul); rargs.u32(fd_ne2.sh);
+                        rargs.u32(fd_a0.mul);  rargs.u32(fd_a0.sh);  rargs.u32(fd_a1.mul);  rargs.u32(fd_a1.sh);
+                        rargs.u32(fd_a2.mul);  rargs.u32(fd_a2.sh);  rargs.u32(fd_a3.mul);  rargs.u32(fd_a3.sh);
+                        return launch_args(runtime, kn, grid_for(nv, 1024u), static_cast<uint32_t>(rows), 1, 256, 1, 1, rargs);
+                    }
+                    if (total_v <= 0xffffffffULL) {
+                        const KfdFastDiv32 fd_nv = kfd_make_fast_div32(nv);
+                        const char* kn = can_v4
+                            ? (use_nt_dst ? "k_w12_repeat_contig0_u32_v4_1d_nt" : "k_w12_repeat_contig0_u32_v4_1d")
+                            : (use_nt_dst ? "k_w12_repeat_contig0_u16_v8_1d_nt" : "k_w12_repeat_contig0_u16_v8_1d");
+                        ArgBuf rargs;
+                        rargs.ptr(src0->data); rargs.ptr(node->data);
+                        rargs.u32(ne0); rargs.u32(ne1); rargs.u32(ne2); rargs.u32(ne3);
+                        rargs.u32(a_ne0); rargs.u32(a_ne1); rargs.u32(a_ne2); rargs.u32(a_ne3);
+                        rargs.u64(src0->nb[1]); rargs.u64(src0->nb[2]); rargs.u64(src0->nb[3]);
+                        rargs.u64(node->nb[1]); rargs.u64(node->nb[2]); rargs.u64(node->nb[3]);
+                        rargs.u32(fd_nv.mul);  rargs.u32(fd_nv.sh);
+                        rargs.u32(fd_ne1.mul); rargs.u32(fd_ne1.sh); rargs.u32(fd_ne2.mul); rargs.u32(fd_ne2.sh);
+                        rargs.u32(fd_a0.mul);  rargs.u32(fd_a0.sh);  rargs.u32(fd_a1.mul);  rargs.u32(fd_a1.sh);
+                        rargs.u32(fd_a2.mul);  rargs.u32(fd_a2.sh);  rargs.u32(fd_a3.mul);  rargs.u32(fd_a3.sh);
+                        rargs.u32(static_cast<uint32_t>(total_v));
+                        rargs.u32(ggml_is_contiguous(node) ? 1u : 0u);
+                        return launch_args(runtime, kn, grid_for(total_v, 1024u), 1, 1, 256, 1, 1, rargs);
+                    }
+                }
+                if ((es == 4u || es == 2u) && total <= 0xffffffffULL &&
+                    ((reinterpret_cast<uintptr_t>(src0->data) | reinterpret_cast<uintptr_t>(node->data) |
+                      src0->nb[0] | src0->nb[1] | src0->nb[2] | src0->nb[3] |
+                      node->nb[0] | node->nb[1] | node->nb[2] | node->nb[3]) & (es - 1u)) == 0u) {
+                    const KfdFastDiv32 fd_ne0 = kfd_make_fast_div32(ne0);
+                    const KfdFastDiv32 fd_ne1 = kfd_make_fast_div32(ne1);
+                    const KfdFastDiv32 fd_ne2 = kfd_make_fast_div32(ne2);
+                    const KfdFastDiv32 fd_a0  = kfd_make_fast_div32(a_ne0);
+                    const KfdFastDiv32 fd_a1  = kfd_make_fast_div32(a_ne1);
+                    const KfdFastDiv32 fd_a2  = kfd_make_fast_div32(a_ne2);
+                    const KfdFastDiv32 fd_a3  = kfd_make_fast_div32(a_ne3);
+                    ArgBuf rargs;
+                    rargs.ptr(src0->data); rargs.ptr(node->data);
+                    rargs.u32(ne0); rargs.u32(ne1); rargs.u32(ne2); rargs.u32(ne3);
+                    rargs.u32(a_ne0); rargs.u32(a_ne1); rargs.u32(a_ne2); rargs.u32(a_ne3);
+                    rargs.u64(src0->nb[0]); rargs.u64(src0->nb[1]); rargs.u64(src0->nb[2]); rargs.u64(src0->nb[3]);
+                    rargs.u64(node->nb[0]); rargs.u64(node->nb[1]); rargs.u64(node->nb[2]); rargs.u64(node->nb[3]);
+                    rargs.u32(fd_ne0.mul); rargs.u32(fd_ne0.sh); rargs.u32(fd_ne1.mul); rargs.u32(fd_ne1.sh); rargs.u32(fd_ne2.mul); rargs.u32(fd_ne2.sh);
+                    rargs.u32(fd_a0.mul);  rargs.u32(fd_a0.sh);  rargs.u32(fd_a1.mul);  rargs.u32(fd_a1.sh);
+                    rargs.u32(fd_a2.mul);  rargs.u32(fd_a2.sh);  rargs.u32(fd_a3.mul);  rargs.u32(fd_a3.sh);
+                    rargs.u32(static_cast<uint32_t>(total));
+                    return launch_args(runtime, es == 4u ? "k_w12_repeat_fast_u32" : "k_w12_repeat_fast_u16",
+                                       grid_for(total, 1024u), 1, 1, 256, 1, 1, rargs);
+                }
+            }
             ArgBuf args;
             args.ptr(src0->data); args.ptr(node->data);
             args.u32(static_cast<uint32_t>(type_code(src0->type)));
@@ -6460,18 +6603,74 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
             return launch_args(runtime, "k_softmax_back_f32", rows, 1, 1, 32, 1, 1, args);
         }
         case GGML_OP_PAD: {
+            if (total == 0) return true;
             const int32_t lp0 = op_i32(node, 0), rp0 = op_i32(node, 1);
             const int32_t lp1 = op_i32(node, 2), rp1 = op_i32(node, 3);
             const int32_t lp2 = op_i32(node, 4), rp2 = op_i32(node, 5);
             const int32_t lp3 = op_i32(node, 6), rp3 = op_i32(node, 7);
+            const uint32_t circular = static_cast<uint32_t>(op_i32(node, 8));
             (void) rp0; (void) rp1; (void) rp2; (void) rp3;
+            if (kfd_w12_lay_enabled() && circular == 0u && src0->nb[0] == 4u && ggml_is_contiguous(node)) {
+                const uint32_t s_ne0 = static_cast<uint32_t>(src0->ne[0]);
+                const uint32_t s_ne1 = static_cast<uint32_t>(src0->ne[1]);
+                const uint32_t s_ne2 = static_cast<uint32_t>(src0->ne[2]);
+                const uint32_t s_ne3 = static_cast<uint32_t>(src0->ne[3]);
+                const uint64_t rows = static_cast<uint64_t>(ne1) * ne2 * ne3;
+                const KfdFastDiv32 fd_ne1 = kfd_make_fast_div32(ne1);
+                const KfdFastDiv32 fd_ne2 = kfd_make_fast_div32(ne2);
+                const bool vec4_ok = (lp0 >= 0) && ((lp0 & 3) == 0) && ((s_ne0 & 3u) == 0u) && ((ne0 & 3u) == 0u) &&
+                    aligned16(src0->data) && aligned16(node->data) &&
+                    ((src0->nb[1] | src0->nb[2] | src0->nb[3]) & 15u) == 0u;
+                const bool use_nt = (total * 4ULL) >= (24ULL << 20);
+                if (vec4_ok && (ne0 >> 2) >= 64u && rows <= 0xffffffffULL) {
+                    ArgBuf pargs;
+                    pargs.ptr(src0->data); pargs.ptr(node->data);
+                    pargs.u32(ne0); pargs.u32(ne1); pargs.u32(ne2); pargs.u32(ne3);
+                    pargs.u32(s_ne0); pargs.u32(s_ne1); pargs.u32(s_ne2); pargs.u32(s_ne3);
+                    pargs.i32(lp0); pargs.i32(lp1); pargs.i32(lp2); pargs.i32(lp3);
+                    pargs.u64(src0->nb[1]); pargs.u64(src0->nb[2]); pargs.u64(src0->nb[3]);
+                    pargs.u32(fd_ne1.mul); pargs.u32(fd_ne1.sh); pargs.u32(fd_ne2.mul); pargs.u32(fd_ne2.sh);
+                    return launch_args(runtime, use_nt ? "k_w12_pad_contig0_f32_v4_nt" : "k_w12_pad_contig0_f32_v4",
+                                       grid_for(ne0 >> 2, 1024u), static_cast<uint32_t>(rows), 1, 256, 1, 1, pargs);
+                }
+                if (vec4_ok && (total >> 2) <= 0xffffffffULL) {
+                    const uint32_t n4 = ne0 >> 2;
+                    const uint32_t total4 = static_cast<uint32_t>(total >> 2);
+                    const KfdFastDiv32 fd_n0 = kfd_make_fast_div32(n4);
+                    ArgBuf pargs;
+                    pargs.ptr(src0->data); pargs.ptr(node->data);
+                    pargs.u32(ne0); pargs.u32(ne1); pargs.u32(ne2); pargs.u32(ne3);
+                    pargs.u32(s_ne0); pargs.u32(s_ne1); pargs.u32(s_ne2); pargs.u32(s_ne3);
+                    pargs.i32(lp0); pargs.i32(lp1); pargs.i32(lp2); pargs.i32(lp3);
+                    pargs.u64(src0->nb[1]); pargs.u64(src0->nb[2]); pargs.u64(src0->nb[3]);
+                    pargs.u32(fd_n0.mul); pargs.u32(fd_n0.sh);
+                    pargs.u32(fd_ne1.mul); pargs.u32(fd_ne1.sh); pargs.u32(fd_ne2.mul); pargs.u32(fd_ne2.sh);
+                    pargs.u32(total4);
+                    return launch_args(runtime, use_nt ? "k_w12_pad_contig0_f32_v4_1d_nt" : "k_w12_pad_contig0_f32_v4_1d",
+                                       grid_for(total4, 1024u), 1, 1, 256, 1, 1, pargs);
+                }
+                if (total <= 0xffffffffULL) {
+                    const KfdFastDiv32 fd_n0 = kfd_make_fast_div32(ne0);
+                    ArgBuf pargs;
+                    pargs.ptr(src0->data); pargs.ptr(node->data);
+                    pargs.u32(ne0); pargs.u32(ne1); pargs.u32(ne2); pargs.u32(ne3);
+                    pargs.u32(s_ne0); pargs.u32(s_ne1); pargs.u32(s_ne2); pargs.u32(s_ne3);
+                    pargs.i32(lp0); pargs.i32(lp1); pargs.i32(lp2); pargs.i32(lp3);
+                    pargs.u64(src0->nb[1]); pargs.u64(src0->nb[2]); pargs.u64(src0->nb[3]);
+                    pargs.u32(fd_n0.mul); pargs.u32(fd_n0.sh);
+                    pargs.u32(fd_ne1.mul); pargs.u32(fd_ne1.sh); pargs.u32(fd_ne2.mul); pargs.u32(fd_ne2.sh);
+                    pargs.u32(static_cast<uint32_t>(total));
+                    return launch_args(runtime, "k_w12_pad_contig0_f32",
+                                       grid_for(total, 1024u), 1, 1, 256, 1, 1, pargs);
+                }
+            }
             ArgBuf args;
             args.ptr(src0->data); args.ptr(node->data);
             args.u32(ne0); args.u32(ne1); args.u32(ne2); args.u32(ne3);
             args.u32(static_cast<uint32_t>(src0->ne[0])); args.u32(static_cast<uint32_t>(src0->ne[1]));
             args.u32(static_cast<uint32_t>(src0->ne[2])); args.u32(static_cast<uint32_t>(src0->ne[3]));
             args.i32(lp0); args.i32(lp1); args.i32(lp2); args.i32(lp3);
-            args.u32(static_cast<uint32_t>(op_i32(node, 8)));
+            args.u32(circular);
             args.u64(src0->nb[0]); args.u64(src0->nb[1]); args.u64(src0->nb[2]); args.u64(src0->nb[3]);
             return launch_args(runtime, "k_pad_f32", grid_for(total, 256), 1, 1, 256, 1, 1, args);
         }
@@ -7920,6 +8119,22 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                 src0->nb[0] == 4u && residual->nb[0] == 4u && node->nb[0] == 4u &&
                 aligned16(src0->data) && aligned16(residual->data) && aligned16(node->data) &&
                 ((src0->nb[1] | residual->nb[1] | residual->nb[2] | node->nb[1] | node->nb[2]) & 15u) == 0) {
+                if (kfd_w12_hcp_enabled() && !comb && hc == 4u) {
+                    ArgBuf wargs;
+                    wargs.ptr(src0->data); wargs.ptr(residual->data); wargs.ptr(post->data); wargs.ptr(node->data);
+                    wargs.u32(n_embd); wargs.u32(nt);
+                    wargs.u64(src0->nb[1]); wargs.u64(residual->nb[1]); wargs.u64(residual->nb[2]);
+                    wargs.u64(post->nb[0]); wargs.u64(post->nb[1]);
+                    wargs.u64(node->nb[1]); wargs.u64(node->nb[2]);
+                    if (nt <= 8u) {
+                        return launch_args(runtime, "k_w12_dsv4_hc_post_hc4_small_f32",
+                                           grid_for(n_embd >> 2, 32u), nt, 1, 32u, 1, 1, wargs);
+                    }
+                    const uint64_t total_bytes = static_cast<uint64_t>(n_embd) * nt * (1u + 2u * hc) * 4u;
+                    const bool use_nt = (total_bytes > (30ULL << 20));
+                    return launch_args(runtime, use_nt ? "k_w12_dsv4_hc_post_hc4_f32_nt" : "k_w12_dsv4_hc_post_hc4_f32",
+                                       grid_for(n_embd >> 2, 512u), nt, 1, 256u, 1, 1, wargs);
+                }
                 const uint32_t bx = (nt <= 8u) ? 32u : 256u;
                 ArgBuf vargs;
                 vargs.ptr(src0->data); vargs.ptr(residual->data); vargs.ptr(post->data);
@@ -9197,6 +9412,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
         int fuse_end_idx;
         ggml_tensor* fuse_out;
         ggml_tensor* fuse_out2;
+        ggml_tensor* fuse_out3;
         const ggml_tensor* extra_srcs[8];
         uint32_t extra_cnt;
         int fuse_umode;
@@ -9205,7 +9421,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
         const ggml_tensor* f24_rope;
         const ggml_tensor* f24_set_rows;
         uint32_t f27_beta_first;
-        float fuse_f0, fuse_f1;
+        float fuse_f0, fuse_f1, fuse_f2, fuse_f3;
         int gdn_l2_idx;
         int conv_pf_idx;
         uint32_t moe_slot_idx;
@@ -9474,6 +9690,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
         const ggml_tensor* sw_ag = nullptr;
         const ggml_tensor* sw_au = nullptr;
         ggml_tensor* fuse_out2 = nullptr;
+        ggml_tensor* fuse_out3 = nullptr;
         if (conv_pf_map[i] >= 0) {
             const ConvPrefillFuseInfo& ci = conv_pf_infos[conv_pf_map[i]];
             fuse_kind = 37;
@@ -9484,7 +9701,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
         const ggml_tensor* f24_rope = nullptr;
         const ggml_tensor* f24_set_rows = nullptr;
         uint32_t f27_beta_first = 1u;
-        float fuse_f0 = 0.0f, fuse_f1 = 0.0f;
+        float fuse_f0 = 0.0f, fuse_f1 = 0.0f, fuse_f2 = 1.0f, fuse_f3 = 0.0f;
 
         const int i1 = next_real_idx(i);
         ggml_tensor* next_node = (i1 >= 0) ? cgraph->nodes[i1] : nullptr;
@@ -10681,6 +10898,96 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                                 extra_srcs[2] = rw;
                                 extra_cnt = 3;
                                 std::memcpy(&fuse_umode, n3->op_params, 4);
+
+                                // Wave-12: Upgrade to 6/8-in-1 Fusion 38 if dead norm_dst feeds MUL_MAT(hc_down Q8_0/BF16) [+ SCALE + SILU]!
+                                if (kfd_w12_hcp_enabled() && ggml_is_contiguous(n4)) {
+                                    const uint32_t nt38 = static_cast<uint32_t>(n2->ne[2]);
+                                    const uint32_t ne38 = static_cast<uint32_t>(n2->ne[0]);
+                                    const int i5 = next_real_idx(i4);
+                                    ggml_tensor* n5 = (i5 >= 0) ? cgraph->nodes[i5] : nullptr;
+                                    if (n5 && n5->op == GGML_OP_MUL_MAT && n5->src[0] && n5->src[1] && !n5->src[2] && !n5->src[3] &&
+                                        n5->type == GGML_TYPE_F32 && n5->nb[0] == 4u &&
+                                        same_or_view_of(n5->src[1], n4) && n5->src[1]->data == n4->data &&
+                                        ggml_is_contiguous(n5->src[1]) &&
+                                        n5->src[1]->ne[0] == n4->ne[0] * 4 && n5->src[1]->ne[1] == n4->ne[2] &&
+                                        n5->src[1]->ne[2] == 1 && n5->src[1]->ne[3] == 1 &&
+                                        n5->src[0]->ne[0] == n4->ne[0] * 4 && n5->src[0]->ne[1] > 0 &&
+                                        n5->src[0]->ne[2] == 1 && n5->src[0]->ne[3] == 1 &&
+                                        n5->ne[0] == n5->src[0]->ne[1] && n5->ne[1] == n4->ne[2] &&
+                                        n5->ne[2] == 1 && n5->ne[3] == 1 &&
+                                        is_dead_outside(n4, i4 + 1, i5)) {
+                                        const ggml_tensor* wd = n5->src[0];
+                                        const uint32_t n_out38 = static_cast<uint32_t>(wd->ne[1]);
+                                        const bool wd_q8_ok = (wd->type == GGML_TYPE_Q8_0) &&
+                                            (((reinterpret_cast<uintptr_t>(wd->data) | wd->nb[1]) & 1u) == 0u);
+                                        const bool wd_bf_ok = (wd->type == GGML_TYPE_BF16) &&
+                                            aligned16(wd->data) && ((wd->nb[1] & 15u) == 0u);
+                                        const bool shape_ok =
+                                            (nt38 == 1u && wd_q8_ok && (ne38 & 31u) == 0u && n_out38 <= 512u) ||
+                                            (nt38 >= 64u && nt38 < 1024u && (wd_q8_ok || wd_bf_ok) && (ne38 & 63u) == 0u && n_out38 <= 384u) ||
+                                            (nt38 >= 1024u && (wd_q8_ok || wd_bf_ok) && (ne38 & 63u) == 0u && n_out38 <= 320u);
+                                        if (shape_ok) {
+                                            ggml_tensor* s_dst = n5;
+                                            ggml_tensor* l_dst = nullptr;
+                                            int end38 = i5;
+                                            float dsc38 = 1.0f, dbias38 = 0.0f;
+                                            const int i6 = next_real_idx(i5);
+                                            const int i7 = (i6 >= 0) ? next_real_idx(i6) : -1;
+                                            if (i6 >= 0 && i7 >= 0 && can_skip_producer(n5)) {
+                                                ggml_tensor* n6 = cgraph->nodes[i6];
+                                                ggml_tensor* n7 = cgraph->nodes[i7];
+                                                if (n6 && n6->op == GGML_OP_SCALE && n6->src[0] == n5 &&
+                                                    n6->type == GGML_TYPE_F32 && n6->nb[0] == 4u &&
+                                                    n6->ne[0] == n5->ne[0] && n6->ne[1] == n5->ne[1] && n6->ne[2] == 1 && n6->ne[3] == 1 &&
+                                                    n7 && n7->op == GGML_OP_UNARY && op_i32(n7, 0) == GGML_UNARY_OP_SILU &&
+                                                    n7->src[0] && same_or_view_of(n7->src[0], n6) && n7->src[0]->data == n6->data &&
+                                                    n7->type == GGML_TYPE_F32 && n7->nb[0] == 4u &&
+                                                    n7->ne[1] == n6->ne[1] && n7->ne[2] == 1 && n7->ne[3] == 1 &&
+                                                    n7->ne[0] > 0 && n7->ne[0] <= n6->ne[0] &&
+                                                    n7->src[0]->ne[0] == n7->ne[0] && n7->src[0]->ne[1] == n7->ne[1] &&
+                                                    n7->src[0]->nb[0] == 4u && (nt38 == 1u || n7->src[0]->nb[1] == n6->nb[1])) {
+                                                    s_dst = n6;
+                                                    l_dst = n7;
+                                                    end38 = i7;
+                                                    dsc38 = op_f32(n6, 0);
+                                                    dbias38 = op_f32(n6, 1);
+                                                }
+                                            }
+                                            const MemRange r_h = tensor_range(n2);
+                                            const MemRange r_s = tensor_range(s_dst);
+                                            const MemRange r_l = l_dst ? tensor_range(l_dst) : MemRange{0, 0};
+                                            const MemRange r_x = tensor_range(n2->src[0]);
+                                            const MemRange r_r = tensor_range(n2->src[1]);
+                                            const MemRange r_p = tensor_range(node->src[0]);
+                                            const MemRange r_w = tensor_range(rw);
+                                            const MemRange r_wd = tensor_range(wd);
+                                            const bool h_res_ok = !ranges_overlap(r_h, r_r) ||
+                                                (nt38 >= 64u && n2->data == n2->src[1]->data &&
+                                                 n2->nb[1] == n2->src[1]->nb[1] && n2->nb[2] == n2->src[1]->nb[2]);
+                                            const bool alias_ok = h_res_ok &&
+                                                !ranges_overlap(r_h, r_x) && !ranges_overlap(r_h, r_p) &&
+                                                !ranges_overlap(r_h, r_w) && !ranges_overlap(r_h, r_wd) &&
+                                                !ranges_overlap(r_s, r_x) && !ranges_overlap(r_s, r_r) &&
+                                                !ranges_overlap(r_s, r_p) && !ranges_overlap(r_s, r_w) &&
+                                                !ranges_overlap(r_s, r_wd) && !ranges_overlap(r_s, r_h) &&
+                                                (!l_dst || (!ranges_overlap(r_l, r_x) && !ranges_overlap(r_l, r_r) &&
+                                                            !ranges_overlap(r_l, r_p) && !ranges_overlap(r_l, r_w) &&
+                                                            !ranges_overlap(r_l, r_wd) && !ranges_overlap(r_l, r_h) &&
+                                                            !ranges_overlap(r_l, r_s)));
+                                            if (alias_ok) {
+                                                fuse_kind = 38;
+                                                fuse_end_idx = end38;
+                                                fuse_out = s_dst;
+                                                fuse_out2 = n2;
+                                                fuse_out3 = l_dst;
+                                                fuse_f2 = dsc38;
+                                                fuse_f3 = dbias38;
+                                                extra_srcs[3] = wd;
+                                                extra_cnt = 4;
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -11063,6 +11370,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             u.fuse_end_idx = fuse_end_idx;
             u.fuse_out = fuse_out;
             u.fuse_out2 = fuse_out2;
+            u.fuse_out3 = fuse_out3;
             for (uint32_t e_ = 0; e_ < extra_cnt; ++e_) u.extra_srcs[e_] = extra_srcs[e_];
             u.extra_cnt = extra_cnt;
             u.fuse_umode = fuse_umode;
@@ -11073,6 +11381,8 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             u.f27_beta_first = f27_beta_first;
             u.fuse_f0 = fuse_f0;
             u.fuse_f1 = fuse_f1;
+            u.fuse_f2 = fuse_f2;
+            u.fuse_f3 = fuse_f3;
             u.gdn_l2_idx = (fuse_kind == 0 || fuse_kind == 11) ? gdn_l2_map[i] : -1;
             u.conv_pf_idx = (fuse_kind == 37) ? conv_pf_map[i] : -1;
             if (fuse_kind == 9) u.moe_slot_idx = cur_moe_swiglu_idx++;
@@ -11127,6 +11437,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             } else {
                 push_w(fuse_out);
                 if (fuse_out2) push_w(fuse_out2);
+                if (fuse_out3) push_w(fuse_out3);
                 if (fuse_kind == 11 || fuse_kind == 32 || fuse_kind == 34) push_w(node);
                 if (fuse_kind == 24 && f24_set_rows && f24_set_rows->src[2]) push_w(f24_set_rows->src[2]);
                 if (fuse_kind == 37) {
@@ -11553,6 +11864,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
         const int fuse_kind = unit.fuse_kind;
         ggml_tensor* fuse_out = unit.fuse_out;
         ggml_tensor* fuse_out2 = unit.fuse_out2;
+        ggml_tensor* fuse_out3 = unit.fuse_out3;
         const ggml_tensor* const* extra_srcs = unit.extra_srcs;
         const uint32_t extra_cnt = unit.extra_cnt;
         const int fuse_umode = unit.fuse_umode;
@@ -11562,6 +11874,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
         const ggml_tensor* f24_set_rows = unit.f24_set_rows;
         const uint32_t f27_beta_first = unit.f27_beta_first;
         const float fuse_f0 = unit.fuse_f0, fuse_f1 = unit.fuse_f1;
+        const float fuse_f2 = unit.fuse_f2, fuse_f3 = unit.fuse_f3;
         const int gdn_l2_idx = unit.gdn_l2_idx;
         const bool uses_scratch = unit.uses_scratch;
         const bool mutates_opt_srcs = unit.mutates_opt_srcs;
@@ -11632,19 +11945,37 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             const uint32_t ne3_ = static_cast<uint32_t>(fuse_out->ne[3]);
             const uint64_t rows = static_cast<uint64_t>(ne1_) * ne2_ * ne3_;
             if (rows > 0 && rows <= 0xffffffffULL) {
-                ArgBuf args;
-                args.ptr(x->data); args.ptr(w->data); args.ptr(fuse_out->data);
-                args.u32(ne0_); args.u32(ne1_); args.u32(ne2_); args.u32(ne3_);
-                args.u64(x->nb[1]); args.u64(x->nb[2]); args.u64(x->nb[3]);
-                args.u64(w->ne[1] > 1 ? w->nb[1] : 0u);
-                args.u64(w->ne[2] > 1 ? w->nb[2] : 0u);
-                args.u64(w->ne[3] > 1 ? w->nb[3] : 0u);
-                args.u64(fuse_out->nb[1]); args.u64(fuse_out->nb[2]); args.u64(fuse_out->nb[3]);
-                args.f32(op_f32(node, 0));
                 const bool use256 = (ne0_ >= 1024u) || (ne0_ >= 256u && rows <= 64u);
-                const char* kn = use256 ? "k_rms_norm_mul_f32_v4_256" : "k_rms_norm_mul_f32_v4_32";
-                const uint32_t gx_rn = use256 ? static_cast<uint32_t>(rows) : grid_for(rows, 8);
-                fused_ok = launch_args(runtime, kn, gx_rn, 1, 1, 256u, 1, 1, args);
+                if (kfd_w12_lay_enabled() && use256) {
+                    const KfdFastDiv32 fd_ne1 = kfd_make_fast_div32(ne1_);
+                    const KfdFastDiv32 fd_ne2 = kfd_make_fast_div32(ne2_);
+                    const bool use_nt = (rows * ne0_ * 4ULL) >= (24ULL << 20);
+                    ArgBuf args;
+                    args.ptr(x->data); args.ptr(w->data); args.ptr(fuse_out->data);
+                    args.u32(ne0_); args.u32(ne1_); args.u32(ne2_); args.u32(ne3_);
+                    args.u64(x->nb[1]); args.u64(x->nb[2]); args.u64(x->nb[3]);
+                    args.u64(w->ne[1] > 1 ? w->nb[1] : 0u);
+                    args.u64(w->ne[2] > 1 ? w->nb[2] : 0u);
+                    args.u64(w->ne[3] > 1 ? w->nb[3] : 0u);
+                    args.u64(fuse_out->nb[1]); args.u64(fuse_out->nb[2]); args.u64(fuse_out->nb[3]);
+                    args.f32(op_f32(node, 0)); args.f32(1.0f / static_cast<float>(ne0_));
+                    args.u32(fd_ne1.mul); args.u32(fd_ne1.sh); args.u32(fd_ne2.mul); args.u32(fd_ne2.sh);
+                    fused_ok = launch_args(runtime, use_nt ? "k_w12_rms_norm_mul_f32_v4_256_nt" : "k_w12_rms_norm_mul_f32_v4_256",
+                                           static_cast<uint32_t>(rows), 1, 1, 256u, 1, 1, args);
+                } else {
+                    ArgBuf args;
+                    args.ptr(x->data); args.ptr(w->data); args.ptr(fuse_out->data);
+                    args.u32(ne0_); args.u32(ne1_); args.u32(ne2_); args.u32(ne3_);
+                    args.u64(x->nb[1]); args.u64(x->nb[2]); args.u64(x->nb[3]);
+                    args.u64(w->ne[1] > 1 ? w->nb[1] : 0u);
+                    args.u64(w->ne[2] > 1 ? w->nb[2] : 0u);
+                    args.u64(w->ne[3] > 1 ? w->nb[3] : 0u);
+                    args.u64(fuse_out->nb[1]); args.u64(fuse_out->nb[2]); args.u64(fuse_out->nb[3]);
+                    args.f32(op_f32(node, 0));
+                    const char* kn = use256 ? "k_rms_norm_mul_f32_v4_256" : "k_rms_norm_mul_f32_v4_32";
+                    const uint32_t gx_rn = use256 ? static_cast<uint32_t>(rows) : grid_for(rows, 8);
+                    fused_ok = launch_args(runtime, kn, gx_rn, 1, 1, 256u, 1, 1, args);
+                }
             }
         } else if (fuse_kind == 24) {
             const ggml_tensor* x = node->src[0];
@@ -11684,26 +12015,71 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             const uint32_t ne3_ = static_cast<uint32_t>(rn->ne[3]);
             const uint32_t rows = ne1_ * ne2_ * ne3_;
             const ggml_tensor* sr = f24_set_rows;
-            ArgBuf fa;
-            fa.ptr(x->data); fa.ptr(w->data); fa.ptr(rn->data);
-            fa.ptr(pos->data); fa.ptr(freq ? freq->data : nullptr);
-            fa.ptr(sr ? sr->src[2]->data : nullptr);
-            fa.ptr(sr ? sr->src[1]->data : nullptr);
-            fa.u32(ne0_); fa.u32(ne1_); fa.u32(ne2_); fa.u32(ne3_);
-            fa.u32(static_cast<uint32_t>(n_dims)); fa.u32(static_cast<uint32_t>(mode)); fa.u32(static_cast<uint32_t>(n_offs));
-            fa.u32(static_cast<uint32_t>(s0)); fa.u32(static_cast<uint32_t>(s1));
-            fa.u32(static_cast<uint32_t>(s2)); fa.u32(static_cast<uint32_t>(s3));
-            fa.f32(op_f32(node, 0)); fa.f32(theta_scale); fa.f32(freq_scale);
-            fa.f32(ext_factor); fa.f32(mscale); fa.f32(corr0); fa.f32(corr1); fa.f32(1.0f);
-            fa.u32(sr && sr->src[1]->type == GGML_TYPE_I64 ? 1u : 0u);
-            fa.u64(x->nb[1]); fa.u64(x->nb[2]); fa.u64(x->nb[3]);
-            fa.u64(w->ne[1] > 1 ? w->nb[1] : 0u);
-            fa.u64(w->ne[2] > 1 ? w->nb[2] : 0u);
-            fa.u64(w->ne[3] > 1 ? w->nb[3] : 0u);
-            fa.u64(rn->nb[1]); fa.u64(rn->nb[2]); fa.u64(rn->nb[3]);
-            fa.u64(sr ? sr->src[2]->nb[1] : 0u);
-            fa.u64(sr ? sr->src[1]->nb[0] : 0u);
-            fused_ok = launch_args(runtime, "k_rms_norm_mul_rope_f32", rows, 1, 1, 32, 1, 1, fa);
+            if (kfd_w12_lay_enabled() && rows > 0u) {
+                const uint32_t npairs = static_cast<uint32_t>(n_dims) >> 1;
+                const bool rn_al16 = (sr != nullptr) ||
+                    (aligned16(rn->data) && ((rn->nb[1] | rn->nb[2] | rn->nb[3]) & 15u) == 0u);
+                const bool use_reg = rn_al16 && (ne0_ <= 256u) && (n_offs == 0) &&
+                    (mode == 0 || npairs == 16u || npairs == 32u || npairs == 64u || npairs == 128u);
+                const uint32_t h_chunk = (ne1_ >= 4u && rows >= 1280u) ? 4u : ((ne1_ >= 2u && rows >= 640u) ? 2u : 1u);
+                const uint32_t h_groups = (ne1_ + h_chunk - 1u) / h_chunk;
+                const uint32_t total_work = h_groups * ne2_ * ne3_;
+                const uint32_t wpw = (total_work <= 64u) ? 1u : 4u;
+                const uint32_t sect_dims_u = static_cast<uint32_t>(s0 + s1 + s2 + s3);
+                const KfdFastDiv32 fd_sect = kfd_make_fast_div32(sect_dims_u > 0u ? sect_dims_u : 1u);
+                const KfdFastDiv32 fd_hg   = kfd_make_fast_div32(h_groups);
+                const KfdFastDiv32 fd_ne2  = kfd_make_fast_div32(ne2_);
+                const float inv_corr = (ext_factor != 0.0f) ? (1.0f / std::max(0.001f, corr1 - corr0)) : 0.0f;
+                const bool use_nt = use_reg && (sr == nullptr) && (static_cast<uint64_t>(rows) * ne0_ * 4ULL >= (24ULL << 20));
+                const char* kn = use_reg
+                    ? (use_nt ? "k_w12_rms_norm_mul_rope_f32_reg_nt" : "k_w12_rms_norm_mul_rope_f32_reg")
+                    : "k_w12_rms_norm_mul_rope_f32_lds";
+                ArgBuf fa;
+                fa.ptr(x->data); fa.ptr(w->data); fa.ptr(rn->data);
+                fa.ptr(pos->data); fa.ptr(freq ? freq->data : nullptr);
+                fa.ptr(sr ? sr->src[2]->data : nullptr);
+                fa.ptr(sr ? sr->src[1]->data : nullptr);
+                fa.u32(ne0_); fa.u32(ne1_); fa.u32(ne2_); fa.u32(ne3_);
+                fa.u32(static_cast<uint32_t>(n_dims)); fa.u32(static_cast<uint32_t>(mode)); fa.u32(static_cast<uint32_t>(n_offs));
+                fa.u32(static_cast<uint32_t>(s0)); fa.u32(static_cast<uint32_t>(s1));
+                fa.u32(static_cast<uint32_t>(s2)); fa.u32(static_cast<uint32_t>(s3));
+                fa.u32(fd_sect.mul); fa.u32(fd_sect.sh);
+                fa.f32(op_f32(node, 0)); fa.f32(1.0f / static_cast<float>(ne0_));
+                fa.f32(std::log2(theta_scale)); fa.f32(freq_scale);
+                fa.f32(ext_factor); fa.f32(mscale); fa.f32(corr0); fa.f32(inv_corr); fa.f32(1.0f);
+                fa.u32(sr && sr->src[1]->type == GGML_TYPE_I64 ? 1u : 0u);
+                fa.u32(wpw); fa.u32(h_chunk); fa.u32(h_groups);
+                fa.u32(fd_hg.mul); fa.u32(fd_hg.sh); fa.u32(fd_ne2.mul); fa.u32(fd_ne2.sh);
+                fa.u64(x->nb[1]); fa.u64(x->nb[2]); fa.u64(x->nb[3]);
+                fa.u64(w->ne[1] > 1 ? w->nb[1] : 0u);
+                fa.u64(w->ne[2] > 1 ? w->nb[2] : 0u);
+                fa.u64(w->ne[3] > 1 ? w->nb[3] : 0u);
+                fa.u64(rn->nb[1]); fa.u64(rn->nb[2]); fa.u64(rn->nb[3]);
+                fa.u64(sr ? sr->src[2]->nb[1] : 0u);
+                fa.u64(sr ? sr->src[1]->nb[0] : 0u);
+                fused_ok = launch_args(runtime, kn, grid_for(total_work, wpw), 1, 1, wpw * 32u, 1, 1, fa);
+            } else {
+                ArgBuf fa;
+                fa.ptr(x->data); fa.ptr(w->data); fa.ptr(rn->data);
+                fa.ptr(pos->data); fa.ptr(freq ? freq->data : nullptr);
+                fa.ptr(sr ? sr->src[2]->data : nullptr);
+                fa.ptr(sr ? sr->src[1]->data : nullptr);
+                fa.u32(ne0_); fa.u32(ne1_); fa.u32(ne2_); fa.u32(ne3_);
+                fa.u32(static_cast<uint32_t>(n_dims)); fa.u32(static_cast<uint32_t>(mode)); fa.u32(static_cast<uint32_t>(n_offs));
+                fa.u32(static_cast<uint32_t>(s0)); fa.u32(static_cast<uint32_t>(s1));
+                fa.u32(static_cast<uint32_t>(s2)); fa.u32(static_cast<uint32_t>(s3));
+                fa.f32(op_f32(node, 0)); fa.f32(theta_scale); fa.f32(freq_scale);
+                fa.f32(ext_factor); fa.f32(mscale); fa.f32(corr0); fa.f32(corr1); fa.f32(1.0f);
+                fa.u32(sr && sr->src[1]->type == GGML_TYPE_I64 ? 1u : 0u);
+                fa.u64(x->nb[1]); fa.u64(x->nb[2]); fa.u64(x->nb[3]);
+                fa.u64(w->ne[1] > 1 ? w->nb[1] : 0u);
+                fa.u64(w->ne[2] > 1 ? w->nb[2] : 0u);
+                fa.u64(w->ne[3] > 1 ? w->nb[3] : 0u);
+                fa.u64(rn->nb[1]); fa.u64(rn->nb[2]); fa.u64(rn->nb[3]);
+                fa.u64(sr ? sr->src[2]->nb[1] : 0u);
+                fa.u64(sr ? sr->src[1]->nb[0] : 0u);
+                fused_ok = launch_args(runtime, "k_rms_norm_mul_rope_f32", rows, 1, 1, 32, 1, 1, fa);
+            }
         } else if (fuse_kind == 2 || fuse_kind == 4) {
             const ggml_tensor* ux = node->src[0];
             const uint32_t n = static_cast<uint32_t>(ggml_nelements(fuse_out));
@@ -11712,6 +12088,27 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 args.ptr(ux->data); args.ptr(extra_srcs[0]->data); args.ptr(fuse_out->data); args.u32(n);
                 fused_ok = launch_args(runtime, fuse_kind == 2 ? "k_silu_mul_f32_v4" : "k_sigmoid_mul_f32_v4",
                                        grid_for(n / 4u, 256), 1, 1, 256, 1, 1, args);
+            } else if (kfd_w12_lay_enabled() && n > 0u && ux->ne[0] >= 4) {
+                const uint32_t u_ne0 = static_cast<uint32_t>(ux->ne[0]);
+                const uint32_t u_ne1 = static_cast<uint32_t>(ux->ne[1]);
+                const uint32_t u_ne2 = static_cast<uint32_t>(ux->ne[2]);
+                const uint32_t u_ne3 = static_cast<uint32_t>(ux->ne[3]);
+                const uint32_t total4 = n >> 2;
+                const KfdFastDiv32 fd_n4  = kfd_make_fast_div32(u_ne0 >> 2);
+                const KfdFastDiv32 fd_ne1 = kfd_make_fast_div32(u_ne1);
+                const KfdFastDiv32 fd_ne2 = kfd_make_fast_div32(u_ne2);
+                const bool use_nt = (static_cast<uint64_t>(n) * 4ULL) >= (24ULL << 20);
+                const char* kn = (fuse_kind == 2)
+                    ? (use_nt ? "k_w12_silu_strided_mul_f32_v4_nt" : "k_w12_silu_strided_mul_f32_v4")
+                    : (use_nt ? "k_w12_sigmoid_strided_mul_f32_v4_nt" : "k_w12_sigmoid_strided_mul_f32_v4");
+                ArgBuf args;
+                args.ptr(ux->data); args.ptr(extra_srcs[0]->data); args.ptr(fuse_out->data);
+                args.u32(u_ne0); args.u32(u_ne1); args.u32(u_ne2); args.u32(u_ne3);
+                args.u64(ux->nb[1]); args.u64(ux->nb[2]); args.u64(ux->nb[3]);
+                args.u32(fd_n4.mul); args.u32(fd_n4.sh);
+                args.u32(fd_ne1.mul); args.u32(fd_ne1.sh); args.u32(fd_ne2.mul); args.u32(fd_ne2.sh);
+                args.u32(total4);
+                fused_ok = launch_args(runtime, kn, grid_for(total4, 1024u), 1, 1, 256, 1, 1, args);
             } else {
                 ArgBuf args;
                 args.ptr(ux->data); args.ptr(extra_srcs[0]->data); args.ptr(fuse_out->data);
@@ -11968,13 +12365,32 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             const uint32_t ne3_ = static_cast<uint32_t>(fuse_out->ne[3]);
             const uint64_t rows = static_cast<uint64_t>(ne1_) * ne2_ * ne3_;
             if (rows > 0 && rows <= 0xffffffffULL) {
-                ArgBuf fa;
-                fa.ptr(x->data); fa.ptr(fuse_out->data);
-                fa.u32(ne0_); fa.u32(ne1_); fa.u32(ne2_); fa.u32(ne3_);
-                fa.u64(x->nb[1]); fa.u64(x->nb[2]); fa.u64(x->nb[3]);
-                fa.u64(fuse_out->nb[1]); fa.u64(fuse_out->nb[2]); fa.u64(fuse_out->nb[3]);
-                fa.f32(op_f32(node, 0)); fa.f32(op_f32(fuse_out, 0)); fa.f32(op_f32(fuse_out, 1));
-                fused_ok = launch_args(runtime, "k_rms_norm_scale_f32_v4_32", grid_for(rows, 8), 1, 1, 256, 1, 1, fa);
+                if (kfd_w12_lay_enabled()) {
+                    const KfdFastDiv32 fd_ne1 = kfd_make_fast_div32(ne1_);
+                    const KfdFastDiv32 fd_ne2 = kfd_make_fast_div32(ne2_);
+                    const bool use_r4 = (ne0_ <= 128u) && (rows >= 256ULL);
+                    const bool use_nt = (rows * ne0_ * 4ULL) >= (24ULL << 20);
+                    const char* kn = use_r4
+                        ? (use_nt ? "k_w12_rms_norm_scale_f32_v4_r4_nt" : "k_w12_rms_norm_scale_f32_v4_r4")
+                        : (use_nt ? "k_w12_rms_norm_scale_f32_v4_32_nt" : "k_w12_rms_norm_scale_f32_v4_32");
+                    ArgBuf fa;
+                    fa.ptr(x->data); fa.ptr(fuse_out->data);
+                    fa.u32(ne0_); fa.u32(ne1_); fa.u32(ne2_); fa.u32(ne3_);
+                    fa.u64(x->nb[1]); fa.u64(x->nb[2]); fa.u64(x->nb[3]);
+                    fa.u64(fuse_out->nb[1]); fa.u64(fuse_out->nb[2]); fa.u64(fuse_out->nb[3]);
+                    fa.f32(op_f32(node, 0)); fa.f32(1.0f / static_cast<float>(ne0_));
+                    fa.f32(op_f32(fuse_out, 0)); fa.f32(op_f32(fuse_out, 1));
+                    fa.u32(fd_ne1.mul); fa.u32(fd_ne1.sh); fa.u32(fd_ne2.mul); fa.u32(fd_ne2.sh);
+                    fused_ok = launch_args(runtime, kn, grid_for(rows, use_r4 ? 32u : 8u), 1, 1, 256, 1, 1, fa);
+                } else {
+                    ArgBuf fa;
+                    fa.ptr(x->data); fa.ptr(fuse_out->data);
+                    fa.u32(ne0_); fa.u32(ne1_); fa.u32(ne2_); fa.u32(ne3_);
+                    fa.u64(x->nb[1]); fa.u64(x->nb[2]); fa.u64(x->nb[3]);
+                    fa.u64(fuse_out->nb[1]); fa.u64(fuse_out->nb[2]); fa.u64(fuse_out->nb[3]);
+                    fa.f32(op_f32(node, 0)); fa.f32(op_f32(fuse_out, 0)); fa.f32(op_f32(fuse_out, 1));
+                    fused_ok = launch_args(runtime, "k_rms_norm_scale_f32_v4_32", grid_for(rows, 8), 1, 1, 256, 1, 1, fa);
+                }
             }
         } else if (fuse_kind == 14) {
             const uint32_t n = static_cast<uint32_t>(ggml_nelements(fuse_out));
@@ -12333,7 +12749,52 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             const ggml_tensor* pin = node->src[0];
             float eps_ = 1e-6f;
             std::memcpy(&eps_, &fuse_umode, 4);
-            if (nt_p == 1u) {
+            if (kfd_w12_hcp_enabled() && hc == 4u) {
+                if (nt_p < 20u) {
+                    ArgBuf fa;
+                    fa.ptr(x->data); fa.ptr(res->data); fa.ptr(pin->data); fa.ptr(rw->data);
+                    fa.ptr(fuse_out2->data); fa.ptr(fuse_out->data);
+                    fa.u32(n_embd); fa.u32(nt_p); fa.f32(fuse_f0); fa.f32(fuse_f1); fa.f32(eps_);
+                    fa.u64(x->nb[1]); fa.u64(res->nb[1]); fa.u64(res->nb[2]);
+                    fa.u64(pin->nb[0]); fa.u64(pin->nb[1]);
+                    fa.u64(fuse_out2->nb[1]); fa.u64(fuse_out2->nb[2]);
+                    fa.u64(rw->nb[1]); fa.u64(fuse_out->nb[1]); fa.u64(fuse_out->nb[2]);
+                    fused_ok = launch_args(runtime, "k_w12_dsv4_hc_post_sig_rms_small_f32", hc, nt_p, 1, 256, 1, 1, fa);
+                } else {
+                    const MemRange rh = tensor_range(fuse_out2), rn = tensor_range(fuse_out);
+                    const MemRange rx = tensor_range(x), rr = tensor_range(res), rp = tensor_range(pin), rw_r = tensor_range(rw);
+                    const bool rh_rr_ok = !ranges_overlap(rh, rr) ||
+                                          (fuse_out2->data == res->data && fuse_out2->nb[1] == res->nb[1] && fuse_out2->nb[2] == res->nb[2]);
+                    const bool w12_safe = rh_rr_ok && !ranges_overlap(rh, rn) &&
+                                          !ranges_overlap(rh, rx) && !ranges_overlap(rh, rp) && !ranges_overlap(rh, rw_r) &&
+                                          !ranges_overlap(rn, rx) && !ranges_overlap(rn, rr) && !ranges_overlap(rn, rp) && !ranges_overlap(rn, rw_r);
+                    if (w12_safe) {
+                        const uint32_t gx = std::min<uint32_t>(nt_p, 80u);
+                        const bool use_nt = (static_cast<uint64_t>(n_embd) * 4u * nt_p * 4u >= (28ULL << 20));
+                        ArgBuf fa;
+                        fa.ptr(x->data); fa.ptr(res->data); fa.ptr(pin->data); fa.ptr(rw->data);
+                        fa.ptr(fuse_out2->data); fa.ptr(fuse_out->data);
+                        fa.u32(n_embd); fa.u32(nt_p); fa.u32(gx);
+                        fa.f32(fuse_f0); fa.f32(fuse_f1); fa.f32(eps_);
+                        fa.u64(x->nb[1]); fa.u64(res->nb[1]); fa.u64(res->nb[2]);
+                        fa.u64(pin->nb[0]); fa.u64(pin->nb[1]);
+                        fa.u64(fuse_out2->nb[1]); fa.u64(fuse_out2->nb[2]);
+                        fa.u64(rw->nb[1]); fa.u64(fuse_out->nb[1]); fa.u64(fuse_out->nb[2]);
+                        fused_ok = launch_args(runtime, use_nt ? "k_w12_dsv4_hc_post_sig_rms_f32_nt" : "k_w12_dsv4_hc_post_sig_rms_f32",
+                                               gx, 1, 1, 256, 1, 1, fa);
+                    } else {
+                        ArgBuf fa;
+                        fa.ptr(x->data); fa.ptr(res->data); fa.ptr(pin->data); fa.ptr(rw->data);
+                        fa.ptr(fuse_out2->data); fa.ptr(fuse_out->data);
+                        fa.u32(n_embd); fa.u32(nt_p); fa.f32(fuse_f0); fa.f32(fuse_f1); fa.f32(eps_);
+                        fa.u64(x->nb[1]); fa.u64(res->nb[1]); fa.u64(res->nb[2]);
+                        fa.u64(pin->nb[0]); fa.u64(pin->nb[1]);
+                        fa.u64(fuse_out2->nb[1]); fa.u64(fuse_out2->nb[2]);
+                        fa.u64(rw->nb[1]); fa.u64(fuse_out->nb[1]); fa.u64(fuse_out->nb[2]);
+                        fused_ok = launch_args(runtime, "k_w8b_dsv4_hc_post_sig_rms_f32", hc, nt_p, 1, 256, 1, 1, fa);
+                    }
+                }
+            } else if (nt_p == 1u) {
                 ArgBuf fa;
                 fa.ptr(x->data); fa.ptr(res->data); fa.ptr(pin->data); fa.ptr(rw->data);
                 fa.ptr(fuse_out2->data); fa.ptr(fuse_out->data);
@@ -12351,6 +12812,52 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 fa.u64(fuse_out2->nb[1]); fa.u64(fuse_out2->nb[2]);
                 fa.u64(rw->nb[1]); fa.u64(fuse_out->nb[1]); fa.u64(fuse_out->nb[2]);
                 fused_ok = launch_args(runtime, "k_w8b_dsv4_hc_post_sig_rms_f32", hc, nt_p, 1, 256, 1, 1, fa);
+            }
+        } else if (fuse_kind == 38) {
+            const uint32_t n_embd = static_cast<uint32_t>(fuse_out2->ne[0]);
+            const uint32_t nt_p   = static_cast<uint32_t>(fuse_out2->ne[2]);
+            const ggml_tensor* x   = extra_srcs[0];
+            const ggml_tensor* res = extra_srcs[1];
+            const ggml_tensor* rw  = extra_srcs[2];
+            const ggml_tensor* wd  = extra_srcs[3];
+            const ggml_tensor* pin = node->src[0];
+            const ggml_tensor* s_dst = fuse_out;
+            const ggml_tensor* l_dst = fuse_out3;
+            const uint32_t n_out  = static_cast<uint32_t>(wd->ne[1]);
+            const uint32_t silu_n = l_dst ? static_cast<uint32_t>(l_dst->ne[0]) : 0u;
+            float eps_ = 1e-6f;
+            std::memcpy(&eps_, &fuse_umode, 4);
+            if (nt_p == 1u) {
+                ArgBuf fa;
+                fa.ptr(x->data); fa.ptr(res->data); fa.ptr(pin->data); fa.ptr(rw->data);
+                fa.ptr(wd->data); fa.ptr(fuse_out2->data); fa.ptr(s_dst->data); fa.ptr(l_dst ? l_dst->data : nullptr);
+                fa.u32(n_embd); fa.u32(n_out); fa.u32(silu_n);
+                fa.f32(fuse_f0); fa.f32(fuse_f1); fa.f32(eps_); fa.f32(fuse_f2); fa.f32(fuse_f3);
+                fa.u64(res->nb[1]); fa.u64(pin->nb[0]); fa.u64(fuse_out2->nb[1]);
+                fa.u64(rw->nb[1]); fa.u64(wd->nb[1]);
+                fused_ok = launch_args(runtime, "k_w12_hc_post_sig_rms_down_q8_0_nt1",
+                                       grid_for(n_out, 4u), 1, 1, 256, 1, 1, fa);
+            } else {
+                const bool is_bf = (wd->type == GGML_TYPE_BF16);
+                const bool use_bn32 = (nt_p >= 1024u);
+                const bool use_nt = use_bn32 && (static_cast<uint64_t>(n_embd) * 4u * nt_p * 4u >= (28ULL << 20));
+                const uint32_t bn = use_bn32 ? 32u : 16u;
+                const char* kn = is_bf
+                    ? (use_bn32 ? (use_nt ? "k_w12_hc_post_sig_rms_down_bf16_bn32_nt" : "k_w12_hc_post_sig_rms_down_bf16_bn32")
+                                : "k_w12_hc_post_sig_rms_down_bf16_bn16")
+                    : (use_bn32 ? (use_nt ? "k_w12_hc_post_sig_rms_down_q8_0_bn32_nt" : "k_w12_hc_post_sig_rms_down_q8_0_bn32")
+                                : "k_w12_hc_post_sig_rms_down_q8_0_bn16");
+                ArgBuf fa;
+                fa.ptr(x->data); fa.ptr(res->data); fa.ptr(pin->data); fa.ptr(rw->data);
+                fa.ptr(wd->data); fa.ptr(fuse_out2->data); fa.ptr(s_dst->data); fa.ptr(l_dst ? l_dst->data : nullptr);
+                fa.u32(n_embd); fa.u32(n_out); fa.u32(silu_n); fa.u32(nt_p);
+                fa.f32(fuse_f0); fa.f32(fuse_f1); fa.f32(eps_); fa.f32(fuse_f2); fa.f32(fuse_f3);
+                fa.u64(x->nb[1]); fa.u64(res->nb[1]); fa.u64(res->nb[2]);
+                fa.u64(pin->nb[0]); fa.u64(pin->nb[1]);
+                fa.u64(fuse_out2->nb[1]); fa.u64(fuse_out2->nb[2]);
+                fa.u64(rw->nb[1]); fa.u64(wd->nb[1]);
+                fa.u64(s_dst->nb[1]); fa.u64(l_dst ? l_dst->nb[1] : 0u);
+                fused_ok = launch_args(runtime, kn, grid_for(nt_p, bn), 1, 1, 256, 1, 1, fa);
             }
         } else if (fuse_kind == 18) {
             const uint32_t n_embd = static_cast<uint32_t>(fuse_out->ne[0]);
@@ -12551,17 +13058,40 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             const uint32_t ne3_ = static_cast<uint32_t>(fuse_out->ne[3]);
             const uint64_t rows = static_cast<uint64_t>(ne1_) * ne2_ * ne3_;
             if (rows > 0 && rows <= 0xffffffffULL) {
-                ArgBuf fa;
-                fa.ptr(x->data); fa.ptr(w->data); fa.ptr(z->data); fa.ptr(fuse_out->data);
-                fa.u32(ne0_); fa.u32(ne1_); fa.u32(ne2_); fa.u32(ne3_);
-                fa.u64(x->nb[1]); fa.u64(x->nb[2]); fa.u64(x->nb[3]);
-                fa.u64(w->ne[1] > 1 ? w->nb[1] : 0u);
-                fa.u64(w->ne[2] > 1 ? w->nb[2] : 0u);
-                fa.u64(w->ne[3] > 1 ? w->nb[3] : 0u);
-                fa.u64(z->nb[1]); fa.u64(z->nb[2]); fa.u64(z->nb[3]);
-                fa.u64(fuse_out->nb[1]); fa.u64(fuse_out->nb[2]); fa.u64(fuse_out->nb[3]);
-                fa.f32(op_f32(node, 0)); fa.u32(static_cast<uint32_t>(fuse_umode));
-                fused_ok = launch_args(runtime, "k_rms_norm_mul_gate_f32_v4_32", grid_for(rows, 8), 1, 1, 256, 1, 1, fa);
+                if (kfd_w12_lay_enabled()) {
+                    const KfdFastDiv32 fd_ne1 = kfd_make_fast_div32(ne1_);
+                    const KfdFastDiv32 fd_ne2 = kfd_make_fast_div32(ne2_);
+                    const bool use_r4 = (ne0_ <= 128u) && (rows >= 256ULL);
+                    const bool use_nt = (rows * ne0_ * 4ULL) >= (24ULL << 20);
+                    const char* kn = use_r4
+                        ? (use_nt ? "k_w12_rms_norm_mul_gate_f32_v4_r4_nt" : "k_w12_rms_norm_mul_gate_f32_v4_r4")
+                        : (use_nt ? "k_w12_rms_norm_mul_gate_f32_v4_32_nt" : "k_w12_rms_norm_mul_gate_f32_v4_32");
+                    ArgBuf fa;
+                    fa.ptr(x->data); fa.ptr(w->data); fa.ptr(z->data); fa.ptr(fuse_out->data);
+                    fa.u32(ne0_); fa.u32(ne1_); fa.u32(ne2_); fa.u32(ne3_);
+                    fa.u64(x->nb[1]); fa.u64(x->nb[2]); fa.u64(x->nb[3]);
+                    fa.u64(w->ne[1] > 1 ? w->nb[1] : 0u);
+                    fa.u64(w->ne[2] > 1 ? w->nb[2] : 0u);
+                    fa.u64(w->ne[3] > 1 ? w->nb[3] : 0u);
+                    fa.u64(z->nb[1]); fa.u64(z->nb[2]); fa.u64(z->nb[3]);
+                    fa.u64(fuse_out->nb[1]); fa.u64(fuse_out->nb[2]); fa.u64(fuse_out->nb[3]);
+                    fa.f32(op_f32(node, 0)); fa.f32(1.0f / static_cast<float>(ne0_));
+                    fa.u32(static_cast<uint32_t>(fuse_umode));
+                    fa.u32(fd_ne1.mul); fa.u32(fd_ne1.sh); fa.u32(fd_ne2.mul); fa.u32(fd_ne2.sh);
+                    fused_ok = launch_args(runtime, kn, grid_for(rows, use_r4 ? 32u : 8u), 1, 1, 256, 1, 1, fa);
+                } else {
+                    ArgBuf fa;
+                    fa.ptr(x->data); fa.ptr(w->data); fa.ptr(z->data); fa.ptr(fuse_out->data);
+                    fa.u32(ne0_); fa.u32(ne1_); fa.u32(ne2_); fa.u32(ne3_);
+                    fa.u64(x->nb[1]); fa.u64(x->nb[2]); fa.u64(x->nb[3]);
+                    fa.u64(w->ne[1] > 1 ? w->nb[1] : 0u);
+                    fa.u64(w->ne[2] > 1 ? w->nb[2] : 0u);
+                    fa.u64(w->ne[3] > 1 ? w->nb[3] : 0u);
+                    fa.u64(z->nb[1]); fa.u64(z->nb[2]); fa.u64(z->nb[3]);
+                    fa.u64(fuse_out->nb[1]); fa.u64(fuse_out->nb[2]); fa.u64(fuse_out->nb[3]);
+                    fa.f32(op_f32(node, 0)); fa.u32(static_cast<uint32_t>(fuse_umode));
+                    fused_ok = launch_args(runtime, "k_rms_norm_mul_gate_f32_v4_32", grid_for(rows, 8), 1, 1, 256, 1, 1, fa);
+                }
             }
         } else if (fuse_kind == 30) {
             fused_ok = dispatch_conv2d_wmma_direct(runtime, ctx->registry,
@@ -12586,16 +13116,35 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                     fused_ok = false;
                 } else {
                     const ggml_tensor* gate = extra_srcs[0];
-                    const uint64_t total4 = static_cast<uint64_t>(fuse_out->ne[0] >> 2) * fuse_out->ne[1] * fuse_out->ne[2] * fuse_out->ne[3];
-                    ArgBuf ga;
-                    ga.ptr(gate->data); ga.ptr(node->data); ga.ptr(fuse_out->data);
-                    ga.u32(static_cast<uint32_t>(fuse_out->ne[0]));
-                    ga.u32(static_cast<uint32_t>(fuse_out->ne[1]));
-                    ga.u32(static_cast<uint32_t>(fuse_out->ne[2]));
-                    ga.u32(static_cast<uint32_t>(fuse_out->ne[3]));
-                    ga.u64(gate->nb[1]); ga.u64(gate->nb[2]); ga.u64(gate->nb[3]);
-                    fused_ok = launch_args(runtime, fuse_umode == 0 ? "k_sigmoid_strided_mul_f32_v4" : "k_silu_strided_mul_f32_v4",
-                                           grid_for(total4, 256), 1, 1, 256, 1, 1, ga);
+                    const uint32_t g_ne0 = static_cast<uint32_t>(fuse_out->ne[0]);
+                    const uint32_t g_ne1 = static_cast<uint32_t>(fuse_out->ne[1]);
+                    const uint32_t g_ne2 = static_cast<uint32_t>(fuse_out->ne[2]);
+                    const uint32_t g_ne3 = static_cast<uint32_t>(fuse_out->ne[3]);
+                    const uint64_t total4 = static_cast<uint64_t>(g_ne0 >> 2) * g_ne1 * g_ne2 * g_ne3;
+                    if (kfd_w12_lay_enabled() && g_ne0 >= 4u && total4 > 0 && total4 <= 0xffffffffULL) {
+                        const KfdFastDiv32 fd_n4  = kfd_make_fast_div32(g_ne0 >> 2);
+                        const KfdFastDiv32 fd_ne1 = kfd_make_fast_div32(g_ne1);
+                        const KfdFastDiv32 fd_ne2 = kfd_make_fast_div32(g_ne2);
+                        const bool use_nt = (total4 * 16ULL) >= (24ULL << 20);
+                        const char* kn = (fuse_umode == 0)
+                            ? (use_nt ? "k_w12_sigmoid_strided_mul_f32_v4_nt" : "k_w12_sigmoid_strided_mul_f32_v4")
+                            : (use_nt ? "k_w12_silu_strided_mul_f32_v4_nt"    : "k_w12_silu_strided_mul_f32_v4");
+                        ArgBuf ga;
+                        ga.ptr(gate->data); ga.ptr(node->data); ga.ptr(fuse_out->data);
+                        ga.u32(g_ne0); ga.u32(g_ne1); ga.u32(g_ne2); ga.u32(g_ne3);
+                        ga.u64(gate->nb[1]); ga.u64(gate->nb[2]); ga.u64(gate->nb[3]);
+                        ga.u32(fd_n4.mul); ga.u32(fd_n4.sh);
+                        ga.u32(fd_ne1.mul); ga.u32(fd_ne1.sh); ga.u32(fd_ne2.mul); ga.u32(fd_ne2.sh);
+                        ga.u32(static_cast<uint32_t>(total4));
+                        fused_ok = launch_args(runtime, kn, grid_for(total4, 1024u), 1, 1, 256, 1, 1, ga);
+                    } else {
+                        ArgBuf ga;
+                        ga.ptr(gate->data); ga.ptr(node->data); ga.ptr(fuse_out->data);
+                        ga.u32(g_ne0); ga.u32(g_ne1); ga.u32(g_ne2); ga.u32(g_ne3);
+                        ga.u64(gate->nb[1]); ga.u64(gate->nb[2]); ga.u64(gate->nb[3]);
+                        fused_ok = launch_args(runtime, fuse_umode == 0 ? "k_sigmoid_strided_mul_f32_v4" : "k_silu_strided_mul_f32_v4",
+                                               grid_for(total4, 256), 1, 1, 256, 1, 1, ga);
+                    }
                 }
             }
         } else if (fuse_kind == 33) {
