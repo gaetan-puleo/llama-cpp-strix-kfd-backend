@@ -134,6 +134,10 @@ static inline bool kfd_w12_mall_enabled() {
     static const bool en = kfd_w12_enabled() && (std::getenv("GGML_KFD_NO_W12_MALL") == nullptr);
     return en;
 }
+static inline bool kfd_w14b_enabled() {
+    static const bool en = (std::getenv("GGML_KFD_NO_W14B") == nullptr);
+    return en;
+}
 static inline bool kfd_w13b_enabled() {
     static const bool en = (std::getenv("GGML_KFD_NO_W13B") == nullptr);
     return en;
@@ -10030,6 +10034,128 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
             args.u64(dt->nb[1]); args.u64(dt->nb[2]);
             args.u64(B->nb[2]); args.u64(B->nb[3]);
             args.u64(C->nb[2]); args.u64(C->nb[3]);
+            if (K == 1u && kfd_w14b_enabled() && nc >= 1u && nr >= 1u &&
+                nh >= 1u && ng >= 1u && (nh % ng) == 0u && ns >= 1u) {
+                static const bool no_wmma_ssm = std::getenv("GGML_KFD_NO_WMMA") != nullptr;
+                const bool use_chunk_w14b = !no_wmma_ssm && A->ne[0] == 1 && nr >= 8u && registry &&
+                    ((nc > 128u && nt >= 16u) || (nc <= 128u && nt >= 64u));
+                if (use_chunk_w14b) {
+                    const uint32_t nc_pad   = (nc + 15u) & ~15u;
+                    const uint32_t c_tiles  = (nc_pad + 127u) / 128u;
+                    const uint32_t c_halves = (nc_pad + 63u) / 64u;
+                    const uint32_t M_tot    = (nt + 63u) / 64u;
+                    const uint32_t r_tiles  = (nr + 15u) / 16u;
+                    const uint32_t r_blks   = (nr + 63u) / 64u;
+                    const uint64_t h16_per_m = static_cast<uint64_t>(ns) * nh * nr * nc_pad * sizeof(uint16_t);
+                    const uint64_t g_per_m   = static_cast<uint64_t>(ns) * nh * sizeof(float);
+                    const uint64_t sc_per_m  = static_cast<uint64_t>(ns) * nh * c_tiles * r_tiles * sizeof(float);
+                    const uint64_t hsc_per_m = static_cast<uint64_t>(ns) * nh * c_halves * r_tiles * sizeof(float);
+                    const uint64_t cb_per_m  = static_cast<uint64_t>(ns) * ng * 4096u * sizeof(float);
+                    const uint64_t per_m     = h16_per_m + g_per_m + sc_per_m + hsc_per_m + cb_per_m + 1024u;
+                    const uint64_t mall_budget = (24ULL << 20);
+                    uint32_t M_seg = M_tot;
+                    if (per_m * M_seg > mall_budget) {
+                        M_seg = static_cast<uint32_t>(mall_budget / per_m);
+                        if (M_seg < 1u) M_seg = 1u;
+                        if (M_seg > M_tot) M_seg = M_tot;
+                    }
+                    const uint64_t h16_bytes = h16_per_m * M_seg;
+                    const uint64_t g_bytes   = g_per_m * M_seg;
+                    const uint64_t sc_bytes  = sc_per_m * M_seg;
+                    const uint64_t hsc_bytes = hsc_per_m * M_seg;
+                    const uint64_t cb_bytes  = cb_per_m * M_seg;
+                    const uint64_t g_off     = (h16_bytes + 255u) & ~uint64_t(255u);
+                    const uint64_t sc_off    = (g_off + g_bytes + 255u) & ~uint64_t(255u);
+                    const uint64_t hsc_off   = (sc_off + sc_bytes + 255u) & ~uint64_t(255u);
+                    const uint64_t cb_off    = (hsc_off + hsc_bytes + 255u) & ~uint64_t(255u);
+                    const uint64_t tot_scr   = cb_off + cb_bytes;
+                    if (tot_scr <= (64ULL << 20)) {
+                        void* scr_base = registry->ensure_scratch(static_cast<size_t>(tot_scr));
+                        if (scr_base) {
+                            uint8_t* sb   = static_cast<uint8_t*>(scr_base);
+                            void* scr_H16 = sb;
+                            void* scr_G   = sb + g_off;
+                            void* scr_sc  = sb + sc_off;
+                            void* scr_hsc = sb + hsc_off;
+                            void* scr_CB  = sb + cb_off;
+
+                            for (uint32_t c_start = 0u; c_start < M_tot; c_start += M_seg) {
+                                const uint32_t cur_M   = std::min(M_seg, M_tot - c_start);
+                                const uint32_t seg_t0  = c_start * 64u;
+                                const uint32_t use_ids = (c_start == 0u) ? 1u : 0u;
+                                if (c_start > 0u) {
+                                    if (!runtime.barrier()) return false;
+                                }
+
+                                ArgBuf s0_args;
+                                s0_args.ptr(B->data); s0_args.ptr(C->data); s0_args.ptr(scr_CB);
+                                s0_args.u32(nc); s0_args.u32(ng); s0_args.u32(nt); s0_args.u32(ns);
+                                s0_args.u32(cur_M); s0_args.u32(seg_t0);
+                                s0_args.u64(B->nb[2]); s0_args.u64(B->nb[3]);
+                                s0_args.u64(C->nb[2]); s0_args.u64(C->nb[3]);
+                                if (!launch_args(runtime, "k_w14b_ssm_chunk_cb_f32",
+                                                 10u, ng * ns, cur_M, 128, 1, 1, s0_args)) return false;
+
+                                ArgBuf s1_args;
+                                s1_args.ptr(x->data); s1_args.ptr(dt->data); s1_args.ptr(A->data); s1_args.ptr(B->data);
+                                s1_args.ptr(scr_H16); s1_args.ptr(scr_G); s1_args.ptr(scr_hsc);
+                                s1_args.u32(nc); s1_args.u32(nc_pad); s1_args.u32(nr); s1_args.u32(nh);
+                                s1_args.u32(ng); s1_args.u32(nt); s1_args.u32(ns);
+                                s1_args.u32(cur_M); s1_args.u32(seg_t0); s1_args.u32(r_blks);
+                                s1_args.u32(r_tiles); s1_args.u32(c_halves);
+                                s1_args.u64(x->nb[2]); s1_args.u64(x->nb[3]);
+                                s1_args.u64(dt->nb[1]); s1_args.u64(dt->nb[2]);
+                                s1_args.u64(B->nb[2]); s1_args.u64(B->nb[3]);
+                                if (!launch_args(runtime, "k_w14b_ssm_chunk_state_f32",
+                                                 r_blks * c_tiles, nh * ns, cur_M, 128, 1, 1, s1_args)) return false;
+                                if (!runtime.barrier()) return false;
+
+                                ArgBuf s2_args;
+                                s2_args.ptr(s_in->data); s2_args.ptr(ids->data); s2_args.ptr(node->data);
+                                s2_args.ptr(scr_H16); s2_args.ptr(scr_G); s2_args.ptr(scr_hsc); s2_args.ptr(scr_sc);
+                                s2_args.u32(nc); s2_args.u32(nc_pad); s2_args.u32(nr); s2_args.u32(nh);
+                                s2_args.u32(ns); s2_args.u32(cur_M); s2_args.u32(r_tiles); s2_args.u32(c_tiles);
+                                s2_args.u32(c_halves); s2_args.u32(use_ids);
+                                s2_args.u64(s_off); s2_args.u64(s_in->nb[2]); s2_args.u64(s_in->nb[3]);
+                                if (!launch_args(runtime, "k_w14b_ssm_chunk_scan_f32",
+                                                 r_tiles, c_tiles, nh * ns, 256, 1, 1, s2_args)) return false;
+                                if (!runtime.barrier()) return false;
+
+                                ArgBuf s3_args;
+                                s3_args.ptr(x->data); s3_args.ptr(dt->data); s3_args.ptr(A->data); s3_args.ptr(C->data);
+                                s3_args.ptr(scr_H16); s3_args.ptr(scr_sc); s3_args.ptr(scr_CB); s3_args.ptr(node->data);
+                                s3_args.u32(nc); s3_args.u32(nc_pad); s3_args.u32(nr); s3_args.u32(nh);
+                                s3_args.u32(ng); s3_args.u32(nt); s3_args.u32(ns);
+                                s3_args.u32(cur_M); s3_args.u32(seg_t0); s3_args.u32(r_tiles); s3_args.u32(c_tiles);
+                                s3_args.u64(x->nb[2]); s3_args.u64(x->nb[3]);
+                                s3_args.u64(dt->nb[1]); s3_args.u64(dt->nb[2]);
+                                s3_args.u64(C->nb[2]); s3_args.u64(C->nb[3]);
+                                if (!launch_args(runtime, "k_w14b_ssm_chunk_out_f32",
+                                                 r_blks, nh * ns, cur_M, 128, 1, 1, s3_args)) return false;
+                            }
+                            return true;
+                        }
+                    }
+                }
+                if (!(!no_wmma_ssm && A->ne[0] == 1 && nt >= 16u && nr >= 8u && nc <= 128u)) {
+                    ArgBuf fargs;
+                    fargs.ptr(s_in->data); fargs.ptr(x->data); fargs.ptr(dt->data);
+                    fargs.ptr(A->data); fargs.ptr(B->data); fargs.ptr(C->data);
+                    fargs.ptr(ids->data); fargs.ptr(node->data);
+                    fargs.u32(nc); fargs.u32(nr); fargs.u32(nh); fargs.u32(ng); fargs.u32(nt); fargs.u32(ns);
+                    fargs.u32(static_cast<uint32_t>(A->ne[0]));
+                    fargs.u64(s_off);
+                    fargs.u64(s_in->nb[2]); fargs.u64(s_in->nb[3]);
+                    fargs.u64(x->nb[2]); fargs.u64(x->nb[3]);
+                    fargs.u64(dt->nb[1]); fargs.u64(dt->nb[2]);
+                    fargs.u64(B->nb[2]); fargs.u64(B->nb[3]);
+                    fargs.u64(C->nb[2]); fargs.u64(C->nb[3]);
+                    if (nc <= 256u) {
+                        return launch_args(runtime, "k_w14b_ssm_scan_dec_f32", grid_for(nr, 4), nh, ns, 128, 1, 1, fargs);
+                    }
+                    return launch_args(runtime, "k_w14b_ssm_scan_dec_wide_f32", nr, nh, ns, 128, 1, 1, fargs);
+                }
+            }
             if (K == 1u && nc <= 128u) {
                 static const bool no_wmma_ssm = std::getenv("GGML_KFD_NO_WMMA") != nullptr;
                 if (!no_wmma_ssm && A->ne[0] == 1 && nt >= 16u && nr >= 8u) {
