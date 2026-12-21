@@ -177,6 +177,10 @@ static inline bool kfd_w13d_enabled() {
     static const bool en = (std::getenv("GGML_KFD_NO_W13D") == nullptr);
     return en;
 }
+static inline bool kfd_w14e_enabled() {
+    static const bool en = (std::getenv("GGML_KFD_NO_W14E") == nullptr);
+    return en;
+}
 static inline bool kfd_w13d_quant_ok(ggml_type t, uint32_t k, uint64_t addr_stride_or) {
     switch (t) {
         case GGML_TYPE_Q4_K:  return (k & 255u) == 0u && (addr_stride_or & 1u) == 0u &&
@@ -7531,6 +7535,124 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                 const bool use_wmma = use_w9b_wmma || (!no_fa_wmma && kv_is_float && (rows_group >= 16u && n_q >= 8u) &&
                                       (op_i32(node, 3) != GGML_PREC_F32 || k->type == GGML_TYPE_F16));
                 if (!kv_is_float && !use_w9b_wmma && rows_group >= 16u && n_q >= 8u) goto fa_tile_fallback;
+                const bool w14e_nb_u32 =
+                    q->nb[1] <= 0xffffffffULL && q->nb[2] <= 0xffffffffULL && q->nb[3] <= 0xffffffffULL &&
+                    k->nb[1] <= 0xffffffffULL && k->nb[2] <= 0xffffffffULL && k->nb[3] <= 0xffffffffULL &&
+                    v->nb[1] <= 0xffffffffULL && v->nb[2] <= 0xffffffffULL && v->nb[3] <= 0xffffffffULL &&
+                    node->nb[1] <= 0xffffffffULL && node->nb[2] <= 0xffffffffULL && node->nb[3] <= 0xffffffffULL &&
+                    (!mask || (mask->nb[1] <= 0xffffffffULL && mask->nb[2] <= 0xffffffffULL && mask->nb[3] <= 0xffffffffULL)) &&
+                    (!bias || (bias->nb[1] <= 0xffffffffULL && bias->nb[2] <= 0xffffffffULL)) &&
+                    (!bias_idxs || bias_idxs->nb[1] <= 0xffffffffULL) &&
+                    (!kv_rows || kv_rows->nb[1] <= 0xffffffffULL) &&
+                    (!fa_gate || (fa_gate->g_nb1 <= 0xffffffffULL && fa_gate->g_nb2 <= 0xffffffffULL && fa_gate->g_nb3 <= 0xffffffffULL &&
+                                  fa_gate->d_nb1 <= 0xffffffffULL && fa_gate->d_nb2 <= 0xffffffffULL && fa_gate->d_nb3 <= 0xffffffffULL));
+                // Wave 14E: Native D<=64 & Upgraded D<=128 Prefill WMMA (F16/Q8_0/Q4_0, zero Q-pack, 0-BC!)
+                if (use_wmma && kfd_w14e_enabled() && w14e_nb_u32 && q->type == GGML_TYPE_F32 &&
+                    (k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_Q8_0 || k->type == GGML_TYPE_Q4_0) &&
+                    v->type == k->type && dk_fa <= 128u && dv_fa <= 128u) {
+                    const bool is64 = (dk_fa <= 64u && dv_fa <= 64u);
+                    const uint32_t br_14e = 64u;
+                    const uint32_t bx_14e = is64 ? 128u : 256u;
+                    const uint32_t bc_14e = is64 ? 64u : 32u;
+                    const uint32_t row_tiles_14e = (rows_group + br_14e - 1u) / br_14e;
+                    const uint64_t base_wgs_14e = static_cast<uint64_t>(n_batch) * k_h * row_tiles_14e;
+                    uint32_t split_14e = 1u;
+                    uint32_t chunk_cols_14e = n_cols;
+                    const uint32_t min_chunk_14e = 256u;
+                    if (base_wgs_14e > 0 && base_wgs_14e < 80u && n_cols > min_chunk_14e) {
+                        uint64_t want = (160u + base_wgs_14e - 1u) / base_wgs_14e;
+                        const uint32_t max_split = (n_cols + min_chunk_14e - 1u) / min_chunk_14e;
+                        if (want > max_split) want = max_split;
+                        if (want > 128u) want = 128u;
+                        if (want > 1u) {
+                            split_14e = static_cast<uint32_t>(want);
+                            chunk_cols_14e = (n_cols + split_14e - 1u) / split_14e;
+                            chunk_cols_14e = (chunk_cols_14e + bc_14e - 1u) & ~(bc_14e - 1u);
+                            split_14e = (n_cols + chunk_cols_14e - 1u) / chunk_cols_14e;
+                        }
+                    }
+                    const uint64_t rows_total = static_cast<uint64_t>(n_batch) * n_h * n_q;
+                    void * scratch = nullptr;
+                    if (split_14e > 1u) {
+                        const uint64_t part_bytes = rows_total * split_14e * (2u + dv_fa) * 4u;
+                        scratch = registry->ensure_scratch(static_cast<size_t>(part_bytes));
+                        if (!scratch) return false;
+                    }
+                    const bool inline_gate = (fa_gate != nullptr && split_14e == 1u);
+                    const ggml_tensor* dst_t = inline_gate ? fa_gate->out : node;
+                    const uint32_t d_kv_14e = (dk_fa & 0xffffu) | (dv_fa << 16);
+                    const uint32_t flags_14e = (mask_type & 3u)
+                                             | ((inline_gate ? (fa_gate->umode & 3u) : 0u) << 4)
+                                             | ((split_14e > 1u ? 1u : 0u) << 8)
+                                             | (n_head_log2_of(n_h) << 12);
+                    ArgBuf fargs;
+                    fargs.ptr(q->data); fargs.ptr(k->data); fargs.ptr(v->data);
+                    fargs.ptr(mask ? mask->data : nullptr);
+                    fargs.ptr(sinks ? sinks->data : nullptr);
+                    fargs.ptr(kv_rows ? kv_rows->data : nullptr);
+                    fargs.ptr(bias ? bias->data : nullptr);
+                    fargs.ptr(bias_idxs ? bias_idxs->data : nullptr);
+                    fargs.ptr(inline_gate ? fa_gate->gate->data : nullptr);
+                    fargs.ptr(dst_t->data); fargs.ptr(scratch);
+                    fargs.u32(d_kv_14e); fargs.u32(flags_14e);
+                    fargs.u32(n_q); fargs.u32(n_h); fargs.u32(n_batch); fargs.u32(n_cols);
+                    fargs.u32(k_h); fargs.u32(k_b);
+                    fargs.u32(mask ? static_cast<uint32_t>(mask->ne[2]) : 1u);
+                    fargs.u32(mask ? static_cast<uint32_t>(mask->ne[3]) : 1u);
+                    fargs.u32(split_14e); fargs.u32(row_tiles_14e); fargs.u32(chunk_cols_14e);
+                    fargs.f32(op_f32(node, 0)); fargs.f32(op_f32(node, 1)); fargs.f32(op_f32(node, 2));
+                    fargs.u32(static_cast<uint32_t>(q->nb[1])); fargs.u32(static_cast<uint32_t>(q->nb[2])); fargs.u32(static_cast<uint32_t>(q->nb[3]));
+                    fargs.u32(static_cast<uint32_t>(k->nb[1])); fargs.u32(static_cast<uint32_t>(k->nb[2])); fargs.u32(static_cast<uint32_t>(k->nb[3]));
+                    fargs.u32(static_cast<uint32_t>(v->nb[1])); fargs.u32(static_cast<uint32_t>(v->nb[2])); fargs.u32(static_cast<uint32_t>(v->nb[3]));
+                    fargs.u32(static_cast<uint32_t>(inline_gate ? fa_gate->g_nb1 : 0u));
+                    fargs.u32(static_cast<uint32_t>(inline_gate ? fa_gate->g_nb2 : 0u));
+                    fargs.u32(static_cast<uint32_t>(inline_gate ? fa_gate->g_nb3 : 0u));
+                    fargs.u32(static_cast<uint32_t>(inline_gate ? fa_gate->d_nb1 : dst_t->nb[1]));
+                    fargs.u32(static_cast<uint32_t>(inline_gate ? fa_gate->d_nb2 : dst_t->nb[2]));
+                    fargs.u32(static_cast<uint32_t>(inline_gate ? fa_gate->d_nb3 : dst_t->nb[3]));
+                    fargs.u32(static_cast<uint32_t>(mask ? mask->nb[1] : 0u));
+                    fargs.u32(static_cast<uint32_t>(mask ? mask->nb[2] : 0u));
+                    fargs.u32(static_cast<uint32_t>(mask ? mask->nb[3] : 0u));
+                    fargs.u32(static_cast<uint32_t>(bias ? bias->nb[1] : 0u));
+                    fargs.u32(static_cast<uint32_t>(bias ? bias->nb[2] : 0u));
+                    fargs.u32(static_cast<uint32_t>(bias_idxs ? bias_idxs->nb[1] : 0u));
+                    fargs.u32(static_cast<uint32_t>(kv_rows ? kv_rows->nb[1] : 0u));
+                    const uint64_t grid = base_wgs_14e * split_14e;
+                    if (grid == 0 || grid > 0xffffffffULL) return grid == 0;
+                    char prename[64];
+                    std::snprintf(prename, sizeof(prename), "k_w14e_fa_wmma%u_%s", is64 ? 64u : 128u, kvsfx);
+                    if (!launch_args(runtime, prename, static_cast<uint32_t>(grid), 1, 1, bx_14e, 1, 1, fargs)) return false;
+                    if (inline_gate) fa_gate->applied = true;
+                    if (split_14e > 1u) {
+                        if (!runtime.barrier()) return false;
+                        if (rows_total == 0 || rows_total > 0xffffffffULL) return rows_total == 0;
+                        if (fa_gate) {
+                            ArgBuf rargs;
+                            rargs.ptr(scratch);
+                            rargs.ptr(sinks ? sinks->data : nullptr);
+                            rargs.ptr(fa_gate->gate->data);
+                            rargs.ptr(fa_gate->out->data);
+                            rargs.u32(dv_fa); rargs.u32(n_q); rargs.u32(n_h); rargs.u32(n_batch);
+                            rargs.u32(split_14e); rargs.u32(fa_gate->umode);
+                            rargs.u64(fa_gate->g_nb1); rargs.u64(fa_gate->g_nb2); rargs.u64(fa_gate->g_nb3);
+                            rargs.u64(fa_gate->d_nb1); rargs.u64(fa_gate->d_nb2); rargs.u64(fa_gate->d_nb3);
+                            if (!launch_args(runtime, "k_w14e_fa_reduce_gate",
+                                             static_cast<uint32_t>(rows_total), (dv_fa + 63u) / 64u, 1, 128, 1, 1, rargs)) return false;
+                            fa_gate->applied = true;
+                        } else {
+                            ArgBuf rargs;
+                            rargs.ptr(scratch);
+                            rargs.ptr(sinks ? sinks->data : nullptr);
+                            rargs.ptr(node->data);
+                            rargs.u32(dv_fa); rargs.u32(n_q); rargs.u32(n_h); rargs.u32(n_batch);
+                            rargs.u32(split_14e);
+                            rargs.u64(node->nb[1]); rargs.u64(node->nb[2]); rargs.u64(node->nb[3]);
+                            if (!launch_args(runtime, "k_w14e_fa_reduce",
+                                             static_cast<uint32_t>(rows_total), (dv_fa + 63u) / 64u, 1, 128, 1, 1, rargs)) return false;
+                        }
+                    }
+                    return true;
+                }
                 if (use_wmma && kfd_w8a_fa_enabled() && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 && q->type == GGML_TYPE_F32) {
                     const bool is128 = (dk_fa <= 128u && dv_fa <= 128u);
                     const bool use_w12_fa = kfd_w12_fa_enabled();
@@ -7782,6 +7904,119 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                                           !bias && op_f32(node, 1) == 0.0f && op_f32(node, 2) == 0.0f &&
                                           (!mask || mask->ne[2] == 1);
                 const bool any_dec_wmma = use_w9b_dec_wmma || use_w11_f16_dec_wmma || use_dec_wmma;
+                // Wave 14E: Universal Fast Split-KV Decode FA (GQA=1..3, ALiBi, softcap, bias, mask_ne2>1, D<=256, F16/Q8_0/Q4_0)
+                if (kfd_w14e_enabled() && w14e_nb_u32 && !use_wmma && !any_dec_wmma && q->type == GGML_TYPE_F32 &&
+                    (k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_Q8_0 || k->type == GGML_TYPE_Q4_0) &&
+                    v->type == k->type &&
+                    w9b_k_span <= 0x70000000ULL && w9b_v_span <= 0x70000000ULL) {
+                    const bool is_dec128 = (dk_fa <= 128u && dv_fa <= 128u);
+                    const bool is_g1 = (rows_group == 1u);
+                    const uint32_t br_d = is_g1 ? 1u : 3u;
+                    const uint32_t row_tiles_d = (rows_group + br_d - 1u) / br_d;
+                    const uint64_t base_wgs_d = static_cast<uint64_t>(n_batch) * k_h * row_tiles_d;
+                    uint32_t split_d = 1u;
+                    uint32_t chunk_cols_d = n_cols;
+                    const uint32_t min_chunk_d = (n_cols <= 256u) ? ((base_wgs_d >= 16u) ? 128u : 64u) : 32u;
+                    const uint32_t target_wgs_d = 160u;
+                    if (base_wgs_d > 0 && base_wgs_d < target_wgs_d && n_cols > min_chunk_d) {
+                        uint64_t want = (target_wgs_d + base_wgs_d - 1u) / base_wgs_d;
+                        const uint32_t max_split = (n_cols + min_chunk_d - 1u) / min_chunk_d;
+                        if (want > max_split) want = max_split;
+                        if (want > 128u) want = 128u;
+                        if (want > 1u) {
+                            split_d = static_cast<uint32_t>(want);
+                            chunk_cols_d = (n_cols + split_d - 1u) / split_d;
+                            if (n_cols >= 256u) {
+                                const uint32_t al = is_dec128 ? 16u : 8u;
+                                chunk_cols_d = (chunk_cols_d + al - 1u) & ~(al - 1u);
+                            }
+                            split_d = (n_cols + chunk_cols_d - 1u) / chunk_cols_d;
+                        }
+                    }
+                    const uint64_t rows_total = static_cast<uint64_t>(n_batch) * n_h * n_q;
+                    void * scratch = nullptr;
+                    if (split_d > 1u) {
+                        const uint64_t part_bytes = rows_total * split_d * (2u + dv_fa) * 4u;
+                        scratch = registry->ensure_scratch(static_cast<size_t>(part_bytes));
+                        if (!scratch) return false;
+                    }
+                    const bool inline_gate = (fa_gate != nullptr && split_d == 1u);
+                    const ggml_tensor* dst_t = inline_gate ? fa_gate->out : node;
+                    const bool use_kv_slc = kfd_nt_enabled() && g_nt_graph_large && g_kv_active_bytes > (24ULL << 20);
+                    char decname[64];
+                    std::snprintf(decname, sizeof(decname), "k_w14e_fa_dec%u_%s_%s%s",
+                                  is_dec128 ? 128u : 256u, is_g1 ? "g1" : "g3", kvsfx, use_kv_slc ? "_slc" : "");
+                    const uint32_t d_kv_d = (dk_fa & 0xffffu) | (dv_fa << 16);
+                    const uint32_t flags_d = (mask_type & 3u)
+                                           | ((inline_gate ? (fa_gate->umode & 3u) : 0u) << 4)
+                                           | ((split_d > 1u ? 1u : 0u) << 8)
+                                           | (n_head_log2_of(n_h) << 12);
+                    ArgBuf fargs;
+                    fargs.ptr(q->data); fargs.ptr(k->data); fargs.ptr(v->data);
+                    fargs.ptr(mask ? mask->data : nullptr);
+                    fargs.ptr(sinks ? sinks->data : nullptr);
+                    fargs.ptr(kv_rows ? kv_rows->data : nullptr);
+                    fargs.ptr(bias ? bias->data : nullptr);
+                    fargs.ptr(bias_idxs ? bias_idxs->data : nullptr);
+                    fargs.ptr(inline_gate ? fa_gate->gate->data : nullptr);
+                    fargs.ptr(dst_t->data); fargs.ptr(scratch);
+                    fargs.u32(d_kv_d); fargs.u32(flags_d);
+                    fargs.u32(n_q); fargs.u32(n_h); fargs.u32(n_batch); fargs.u32(n_cols);
+                    fargs.u32(k_h); fargs.u32(k_b);
+                    fargs.u32(mask ? static_cast<uint32_t>(mask->ne[2]) : 1u);
+                    fargs.u32(mask ? static_cast<uint32_t>(mask->ne[3]) : 1u);
+                    fargs.u32(split_d); fargs.u32(row_tiles_d); fargs.u32(chunk_cols_d);
+                    fargs.f32(op_f32(node, 0)); fargs.f32(op_f32(node, 1)); fargs.f32(op_f32(node, 2));
+                    fargs.u32(static_cast<uint32_t>(q->nb[1])); fargs.u32(static_cast<uint32_t>(q->nb[2])); fargs.u32(static_cast<uint32_t>(q->nb[3]));
+                    fargs.u32(static_cast<uint32_t>(k->nb[1])); fargs.u32(static_cast<uint32_t>(k->nb[2])); fargs.u32(static_cast<uint32_t>(k->nb[3]));
+                    fargs.u32(static_cast<uint32_t>(v->nb[1])); fargs.u32(static_cast<uint32_t>(v->nb[2])); fargs.u32(static_cast<uint32_t>(v->nb[3]));
+                    fargs.u32(static_cast<uint32_t>(inline_gate ? fa_gate->g_nb1 : 0u));
+                    fargs.u32(static_cast<uint32_t>(inline_gate ? fa_gate->g_nb2 : 0u));
+                    fargs.u32(static_cast<uint32_t>(inline_gate ? fa_gate->g_nb3 : 0u));
+                    fargs.u32(static_cast<uint32_t>(inline_gate ? fa_gate->d_nb1 : dst_t->nb[1]));
+                    fargs.u32(static_cast<uint32_t>(inline_gate ? fa_gate->d_nb2 : dst_t->nb[2]));
+                    fargs.u32(static_cast<uint32_t>(inline_gate ? fa_gate->d_nb3 : dst_t->nb[3]));
+                    fargs.u32(static_cast<uint32_t>(mask ? mask->nb[1] : 0u));
+                    fargs.u32(static_cast<uint32_t>(mask ? mask->nb[2] : 0u));
+                    fargs.u32(static_cast<uint32_t>(mask ? mask->nb[3] : 0u));
+                    fargs.u32(static_cast<uint32_t>(bias ? bias->nb[1] : 0u));
+                    fargs.u32(static_cast<uint32_t>(bias ? bias->nb[2] : 0u));
+                    fargs.u32(static_cast<uint32_t>(bias_idxs ? bias_idxs->nb[1] : 0u));
+                    fargs.u32(static_cast<uint32_t>(kv_rows ? kv_rows->nb[1] : 0u));
+                    const uint64_t grid = base_wgs_d * split_d;
+                    if (grid == 0 || grid > 0xffffffffULL) return grid == 0;
+                    if (!launch_args(runtime, decname, static_cast<uint32_t>(grid), 1, 1, 128, 1, 1, fargs)) return false;
+                    if (inline_gate) fa_gate->applied = true;
+                    if (split_d > 1u) {
+                        if (!runtime.barrier()) return false;
+                        if (rows_total == 0 || rows_total > 0xffffffffULL) return rows_total == 0;
+                        if (fa_gate) {
+                            ArgBuf rargs;
+                            rargs.ptr(scratch);
+                            rargs.ptr(sinks ? sinks->data : nullptr);
+                            rargs.ptr(fa_gate->gate->data);
+                            rargs.ptr(fa_gate->out->data);
+                            rargs.u32(dv_fa); rargs.u32(n_q); rargs.u32(n_h); rargs.u32(n_batch);
+                            rargs.u32(split_d); rargs.u32(fa_gate->umode);
+                            rargs.u64(fa_gate->g_nb1); rargs.u64(fa_gate->g_nb2); rargs.u64(fa_gate->g_nb3);
+                            rargs.u64(fa_gate->d_nb1); rargs.u64(fa_gate->d_nb2); rargs.u64(fa_gate->d_nb3);
+                            if (!launch_args(runtime, "k_w14e_fa_reduce_gate",
+                                             static_cast<uint32_t>(rows_total), (dv_fa + 63u) / 64u, 1, 128, 1, 1, rargs)) return false;
+                            fa_gate->applied = true;
+                        } else {
+                            ArgBuf rargs;
+                            rargs.ptr(scratch);
+                            rargs.ptr(sinks ? sinks->data : nullptr);
+                            rargs.ptr(node->data);
+                            rargs.u32(dv_fa); rargs.u32(n_q); rargs.u32(n_h); rargs.u32(n_batch);
+                            rargs.u32(split_d);
+                            rargs.u64(node->nb[1]); rargs.u64(node->nb[2]); rargs.u64(node->nb[3]);
+                            if (!launch_args(runtime, "k_w14e_fa_reduce",
+                                             static_cast<uint32_t>(rows_total), (dv_fa + 63u) / 64u, 1, 128, 1, 1, rargs)) return false;
+                        }
+                    }
+                    return true;
+                }
                 const bool use_w13b_dec256_g3 = kfd_w13b_enabled() && !use_wmma && !any_dec_wmma && n_q == 1u &&
                                                 (rows_group <= 3u) &&
                                                 (k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_Q8_0 || k->type == GGML_TYPE_Q4_0) &&
