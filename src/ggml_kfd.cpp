@@ -51,6 +51,62 @@ static void nt_memcpy_to_gtt(void* dst_p, const void* src_p, size_t n) {
     std::memcpy(dst_p, src_p, n);
 }
 
+
+// === WAVE-10A CPU HELPERS START ===
+static inline float w10a_fp16_to_f32(uint16_t h) {
+    const uint32_t s = static_cast<uint32_t>(h >> 15) << 31;
+    uint32_t e = (h >> 10) & 31u;
+    uint32_t m = h & 1023u;
+    uint32_t u = 0;
+    if (e == 0u) {
+        if (m == 0u) {
+            u = s;
+        } else {
+            e = 1u;
+            while ((m & 1024u) == 0u) { m <<= 1; --e; }
+            m &= 1023u;
+            u = s | ((e + 112u) << 23) | (m << 13);
+        }
+    } else if (e == 31u) {
+        u = s | 0x7f800000u | (m << 13);
+    } else {
+        u = s | ((e + 112u) << 23) | (m << 13);
+    }
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+static inline uint16_t w10a_f32_to_fp16(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, sizeof(u));
+    const uint32_t s = (u >> 16) & 0x8000u;
+    const uint32_t abs_u = u & 0x7fffffffu;
+    if (abs_u >= 0x47800000u) {
+        if (abs_u > 0x7f800000u) return static_cast<uint16_t>(s | 0x7e00u);
+        return static_cast<uint16_t>(s | 0x7c00u);
+    }
+    if (abs_u < 0x38800000u) {
+        if (abs_u < 0x33000000u) return static_cast<uint16_t>(s);
+        const uint32_t exp = abs_u >> 23;
+        const uint32_t mant = (abs_u & 0x007fffffu) | 0x00800000u;
+        const uint32_t shift = 113u - exp;
+        const uint32_t round_bit = 1u << (shift + 12u);
+        uint32_t sub = (mant + round_bit - 1u + ((mant >> (shift + 13u)) & 1u)) >> (shift + 13u);
+        return static_cast<uint16_t>(s | sub);
+    }
+    uint32_t r = abs_u - 0x38000000u;
+    r += 0x00000fffu + ((r >> 13) & 1u);
+    return static_cast<uint16_t>(s | (r >> 13));
+}
+static inline uint16_t w10a_f32_to_fp16_up(float f) {
+    if (f <= 0.0f) return 0u;
+    uint16_t h = w10a_f32_to_fp16(f);
+    if (h < 0x7bffu && w10a_fp16_to_f32(h) < f) ++h;
+    return h;
+}
+// === WAVE-10A CPU HELPERS END ===
+
 extern "C" ggml_backend_reg_t ggml_backend_init(void);
 
 namespace {
@@ -290,6 +346,28 @@ struct KfdRegistry {
     uintptr_t hc_max_hi = 0;
     size_t hc_total_bytes = 0;
 
+    // --- Wave-10A Exact Lossless Branch-and-Bound lm_head Cache (3-bit Lloyd-Max B=64) ---
+    struct BnbEntry {
+        const void* src_ptr = nullptr;
+        uintptr_t src_lo = 0, src_hi = 0;
+        uint32_t n = 0, k = 0;
+        uint64_t nb1 = 0;
+        int type = 0;
+        KfdAllocation alloc{};
+        void* cbuf_ptr = nullptr;
+        void* rnorm_ptr = nullptr;
+        uint64_t row_stride = 0;
+        size_t pack_bytes = 0;
+    };
+    std::mutex bnb_mutex;
+    std::vector<BnbEntry> bnb_entries;
+    std::unordered_map<const void*, size_t> bnb_by_ptr;
+    uintptr_t bnb_min_lo = UINTPTR_MAX;
+    uintptr_t bnb_max_hi = 0;
+    size_t bnb_total_bytes = 0;
+    KfdAllocation bnb_scratch{};
+    size_t bnb_scratch_bytes = 0;
+
     void drain_retired_scratch() {
         for (auto& a : retired_scratch) {
             if (a.va) runtime.release(a);
@@ -309,6 +387,16 @@ struct KfdRegistry {
         }
         hc_entries.clear();
         hc_by_ptr.clear();
+        for (auto& e : bnb_entries) {
+            if (e.alloc.va) runtime.release(e.alloc);
+        }
+        bnb_entries.clear();
+        bnb_by_ptr.clear();
+        if (bnb_scratch.va) {
+            runtime.release(bnb_scratch);
+            bnb_scratch = {};
+            bnb_scratch_bytes = 0;
+        }
     }
 
     void rebuild_zip_index_locked() {
@@ -325,6 +413,7 @@ struct KfdRegistry {
 
     void invalidate_zip_range(uintptr_t lo, uintptr_t hi) {
         if (lo >= hi) return;
+        invalidate_bnb_range(lo, hi);
         std::lock_guard<std::mutex> lk(zip_mutex);
         if (zip_entries.empty() || hi <= zip_min_lo || lo >= zip_max_hi) return;
         bool changed = false;
@@ -349,6 +438,276 @@ struct KfdRegistry {
             ++zip_epoch;
         }
         invalidate_hc_range(lo, hi);
+    }
+
+    void rebuild_bnb_index_locked() {
+        bnb_by_ptr.clear();
+        bnb_min_lo = UINTPTR_MAX;
+        bnb_max_hi = 0;
+        for (size_t i = 0; i < bnb_entries.size(); ++i) {
+            const auto& e = bnb_entries[i];
+            bnb_by_ptr[e.src_ptr] = i;
+            if (e.src_lo < bnb_min_lo) bnb_min_lo = e.src_lo;
+            if (e.src_hi > bnb_max_hi) bnb_max_hi = e.src_hi;
+        }
+    }
+
+    void invalidate_bnb_range(uintptr_t lo, uintptr_t hi) {
+        if (lo >= hi) return;
+        std::lock_guard<std::mutex> lk(bnb_mutex);
+        if (bnb_entries.empty() || hi <= bnb_min_lo || lo >= bnb_max_hi) return;
+        bool changed = false;
+        size_t w = 0;
+        for (size_t i = 0; i < bnb_entries.size(); ++i) {
+            auto& e = bnb_entries[i];
+            if (lo < e.src_hi && e.src_lo < hi) {
+                if (e.alloc.va) {
+                    runtime.release(e.alloc);
+                    if (bnb_total_bytes >= e.pack_bytes) bnb_total_bytes -= e.pack_bytes;
+                    else bnb_total_bytes = 0;
+                }
+                changed = true;
+            } else {
+                if (w != i) bnb_entries[w] = e;
+                ++w;
+            }
+        }
+        if (changed) {
+            bnb_entries.resize(w);
+            rebuild_bnb_index_locked();
+            ++zip_epoch;
+        }
+    }
+
+    static size_t w10a_bnb_scratch_need(uint32_t n) {
+        const size_t ub_sz = (static_cast<size_t>(n) * 4u + 255u) & ~size_t(255u);
+        return 8192u + ub_sz * 2u;
+    }
+
+    void* ensure_bnb_scratch(uint32_t n) {
+        const size_t need = w10a_bnb_scratch_need(n);
+        if (need > bnb_scratch_bytes) {
+            const size_t aligned = (need + 4095u) & ~size_t(4095u);
+            KfdAllocation next = runtime.alloc_vram(aligned);
+            if (!next.va) return nullptr;
+            if (bnb_scratch.va) retired_scratch.push_back(bnb_scratch);
+            bnb_scratch = next;
+            bnb_scratch_bytes = next.size;
+        }
+        return runtime.address(bnb_scratch);
+    }
+
+    void* bnb_scratch_ptr(uint32_t n) const {
+        if (!bnb_scratch.va || bnb_scratch_bytes < w10a_bnb_scratch_need(n)) return nullptr;
+        return runtime.address(bnb_scratch);
+    }
+
+    const BnbEntry* find_bnb_lmhead(const ggml_tensor* a) {
+        if (!a || !a->data) return nullptr;
+        std::lock_guard<std::mutex> lk(bnb_mutex);
+        auto it = bnb_by_ptr.find(a->data);
+        if (it == bnb_by_ptr.end()) return nullptr;
+        const BnbEntry& e = bnb_entries[it->second];
+        if (!e.cbuf_ptr || !e.rnorm_ptr) return nullptr;
+        if (e.n != static_cast<uint32_t>(a->ne[1]) ||
+            e.k != static_cast<uint32_t>(a->ne[0]) ||
+            e.nb1 != a->nb[1] ||
+            e.type != static_cast<int>(a->type)) return nullptr;
+        return &e;
+    }
+
+    bool ensure_bnb_lmhead(const ggml_tensor* a, bool& created_any) {
+        if (!a || !a->data) return false;
+        if (a->type != GGML_TYPE_Q8_0 && a->type != GGML_TYPE_Q6_K && a->type != GGML_TYPE_F16) return false;
+        const uint32_t k = static_cast<uint32_t>(a->ne[0]);
+        const uint32_t n = static_cast<uint32_t>(a->ne[1]);
+        if (n < 65536u || k < 256u || k > 16384u || (k & 255u) != 0u) return false;
+        const uintptr_t lo = reinterpret_cast<uintptr_t>(a->data);
+        const uint64_t nb1 = a->nb[1];
+        if (((lo | nb1) & 1u) != 0u) return false;
+        const size_t row_src_bytes =
+            (a->type == GGML_TYPE_Q8_0) ? (static_cast<size_t>(k >> 5) * 34u)
+          : (a->type == GGML_TYPE_Q6_K) ? (static_cast<size_t>(k >> 8) * 210u)
+                                        : (static_cast<size_t>(k) * 2u);
+        if (nb1 < row_src_bytes) return false;
+        const uintptr_t hi = lo + static_cast<size_t>(n - 1u) * nb1 + row_src_bytes;
+
+        const uint32_t nblk = k >> 6;
+        const uint64_t row_stride = ((static_cast<uint64_t>(nblk) * 34u) + 15u) & ~uint64_t(15u);
+        {
+            std::lock_guard<std::mutex> lk(bnb_mutex);
+            auto it = bnb_by_ptr.find(a->data);
+            if (it != bnb_by_ptr.end()) {
+                const auto& e = bnb_entries[it->second];
+                if (e.n == n && e.k == k && e.nb1 == nb1 && e.type == static_cast<int>(a->type)) {
+                    return e.cbuf_ptr != nullptr;
+                }
+                return false;
+            }
+            const size_t est_bytes = static_cast<size_t>(n) * static_cast<size_t>(row_stride + 4u) + 4096u;
+            if (bnb_total_bytes + est_bytes > (2048ULL << 20)) return false;
+        }
+
+        const size_t cbuf_bytes  = static_cast<size_t>(n) * static_cast<size_t>(row_stride);
+        const size_t rnorm_off   = (cbuf_bytes + 255u) & ~size_t(255u);
+        const size_t total_bytes = rnorm_off + static_cast<size_t>(n) * sizeof(float);
+        const size_t alloc_sz    = (total_bytes + 4095u) & ~size_t(4095u);
+
+        KfdAllocation alloc = runtime.alloc(alloc_sz, false);
+        if (!alloc.va) return false;
+        uint8_t* dst_base = static_cast<uint8_t*>(runtime.address(alloc));
+        float* rnorm_dst  = reinterpret_cast<float*>(dst_base + rnorm_off);
+
+        const uint8_t* src_base = static_cast<const uint8_t*>(a->data);
+        const int src_type = static_cast<int>(a->type);
+        const uint32_t sc_off = k >> 1;
+        const unsigned hw = std::thread::hardware_concurrency();
+        const unsigned nthr = std::max(1u, std::min(16u, hw ? hw : 8u));
+
+        auto pack_worker = [&](uint32_t r_beg, uint32_t r_end) {
+            std::vector<float> wrow(k);
+            const uint32_t chunk_rows = std::min<uint32_t>(r_end - r_beg, 256u);
+            std::vector<uint8_t> packed_chunk(static_cast<size_t>(chunk_rows) * static_cast<size_t>(row_stride));
+            std::vector<float> rnorm_chunk(chunk_rows);
+
+            for (uint32_t rb = r_beg; rb < r_end; rb += 256u) {
+                const uint32_t rc = std::min<uint32_t>(256u, r_end - rb);
+                for (uint32_t ri = 0u; ri < rc; ++ri) {
+                    const uint32_t row = rb + ri;
+                    const uint8_t* rp = src_base + static_cast<size_t>(row) * nb1;
+                    if (src_type == GGML_TYPE_Q8_0) {
+                        const uint32_t nb = k >> 5;
+                        for (uint32_t b = 0u; b < nb; ++b) {
+                            const uint8_t* bp = rp + static_cast<size_t>(b) * 34u;
+                            uint16_t dh = 0; std::memcpy(&dh, bp, 2u);
+                            const float d = w10a_fp16_to_f32(dh);
+                            float* wp = wrow.data() + static_cast<size_t>(b) * 32u;
+                            for (uint32_t j = 0u; j < 32u; ++j) {
+                                wp[j] = d * static_cast<float>(static_cast<int8_t>(bp[2u + j]));
+                            }
+                        }
+                    } else if (src_type == GGML_TYPE_Q6_K) {
+                        const uint32_t nb = k >> 8;
+                        for (uint32_t b = 0u; b < nb; ++b) {
+                            const uint8_t* bp = rp + static_cast<size_t>(b) * 210u;
+                            const uint8_t* ql = bp;
+                            const uint8_t* qh = bp + 128u;
+                            const int8_t*  sc = reinterpret_cast<const int8_t*>(bp + 192u);
+                            uint16_t dh = 0; std::memcpy(&dh, bp + 208u, 2u);
+                            const float d = w10a_fp16_to_f32(dh);
+                            float* y = wrow.data() + static_cast<size_t>(b) * 256u;
+                            for (int n128 = 0; n128 < 256; n128 += 128) {
+                                for (int l = 0; l < 32; ++l) {
+                                    const int is = l >> 4;
+                                    const int q1 = static_cast<int>((ql[l +  0] & 0x0Fu) | (((qh[l] >> 0) & 3u) << 4)) - 32;
+                                    const int q2 = static_cast<int>((ql[l + 32] & 0x0Fu) | (((qh[l] >> 2) & 3u) << 4)) - 32;
+                                    const int q3 = static_cast<int>((ql[l +  0] >> 4)    | (((qh[l] >> 4) & 3u) << 4)) - 32;
+                                    const int q4 = static_cast<int>((ql[l + 32] >> 4)    | (((qh[l] >> 6) & 3u) << 4)) - 32;
+                                    y[l +  0] = d * static_cast<float>(sc[is + 0]) * static_cast<float>(q1);
+                                    y[l + 32] = d * static_cast<float>(sc[is + 2]) * static_cast<float>(q2);
+                                    y[l + 64] = d * static_cast<float>(sc[is + 4]) * static_cast<float>(q3);
+                                    y[l + 96] = d * static_cast<float>(sc[is + 6]) * static_cast<float>(q4);
+                                }
+                                y += 128; ql += 64; qh += 32; sc += 8;
+                            }
+                        }
+                    } else {
+                        for (uint32_t j = 0u; j < k; ++j) {
+                            uint16_t h = 0; std::memcpy(&h, rp + static_cast<size_t>(j) * 2u, 2u);
+                            wrow[j] = w10a_fp16_to_f32(h);
+                        }
+                    }
+
+                    uint8_t* prow = packed_chunk.data() + static_cast<size_t>(ri) * static_cast<size_t>(row_stride);
+                    uint16_t* sc_dst = reinterpret_cast<uint16_t*>(prow + sc_off);
+                    double rss = 0.0, whss = 0.0;
+
+                    for (uint32_t blk = 0u; blk < nblk; ++blk) {
+                        const float* bw = wrow.data() + static_cast<size_t>(blk) * 64u;
+                        float mx = 0.0f;
+                        for (uint32_t j = 0u; j < 64u; ++j) {
+                            const float a_v = std::fabs(bw[j]);
+                            if (a_v > mx) mx = a_v;
+                        }
+                        uint16_t sh = w10a_f32_to_fp16_up(mx * (1.0f / 16.0f));
+                        float sf = w10a_fp16_to_f32(sh);
+                        while (sh < 0x7bffu && 16.0f * sf < mx) { ++sh; sf = w10a_fp16_to_f32(sh); }
+                        sc_dst[blk] = sh;
+
+                        const float inv2s = (sf > 0.0f) ? (1.0f / (2.0f * sf)) : 0.0f;
+                        uint8_t codes[64];
+                        for (uint32_t j = 0u; j < 64u; ++j) {
+                            int q = (sf > 0.0f) ? static_cast<int>(std::floor(bw[j] * inv2s + 8.0f)) : 7;
+                            if (q < 0) q = 0;
+                            if (q > 15) q = 15;
+                            codes[j] = static_cast<uint8_t>(q);
+                            const double wh = static_cast<double>(sf) * static_cast<double>(2 * q - 15);
+                            const double diff = static_cast<double>(bw[j]) - wh;
+                            rss += diff * diff;
+                            whss += wh * wh;
+                        }
+                        // Pack 2 halves of 32 weights: byte[i] = lo4(i) | (hi4(16+i) << 4)
+                        uint8_t* p0 = prow + static_cast<size_t>(blk) * 32u;
+                        uint8_t* p1 = p0 + 16u;
+                        for (uint32_t j = 0u; j < 16u; ++j) {
+                            p0[j] = static_cast<uint8_t>(codes[j] | (codes[16u + j] << 4));
+                            p1[j] = static_cast<uint8_t>(codes[32u + j] | (codes[48u + j] << 4));
+                        }
+                    }
+                    rnorm_chunk[ri] = static_cast<float>(1.0002 * std::sqrt(rss) + 1e-4 * std::sqrt(whss) + 1e-6);
+                }
+                nt_memcpy_to_gtt(dst_base + static_cast<size_t>(rb) * static_cast<size_t>(row_stride),
+                                 packed_chunk.data(),
+                                 static_cast<size_t>(rc) * static_cast<size_t>(row_stride));
+                nt_memcpy_to_gtt(rnorm_dst + rb, rnorm_chunk.data(), static_cast<size_t>(rc) * sizeof(float));
+            }
+        };
+
+        std::vector<std::thread> threads;
+        threads.reserve(nthr);
+        for (unsigned t = 0u; t < nthr; ++t) {
+            const uint32_t r0 = static_cast<uint32_t>((static_cast<uint64_t>(n) * t) / nthr);
+            const uint32_t r1 = static_cast<uint32_t>((static_cast<uint64_t>(n) * (t + 1u)) / nthr);
+            if (r0 < r1) threads.emplace_back(pack_worker, r0, r1);
+        }
+        for (auto& th : threads) th.join();
+
+#if defined(__x86_64__) && defined(__AVX2__)
+        for (size_t off_c = total_bytes & ~size_t(127u); off_c < total_bytes; off_c += 64u) {
+            _mm_clflush(dst_base + off_c);
+        }
+        _mm_clflush(dst_base);
+        _mm_clflush(dst_base + rnorm_off);
+        _mm_clflush(dst_base + total_bytes - 1u);
+        _mm_sfence();
+#endif
+
+        {
+            std::lock_guard<std::mutex> lk(bnb_mutex);
+            if (bnb_by_ptr.find(a->data) != bnb_by_ptr.end()) {
+                runtime.release(alloc);
+                return true;
+            }
+            BnbEntry e{};
+            e.src_ptr = a->data;
+            e.src_lo = lo;
+            e.src_hi = hi;
+            e.n = n;
+            e.k = k;
+            e.nb1 = nb1;
+            e.type = src_type;
+            e.alloc = alloc;
+            e.cbuf_ptr = dst_base;
+            e.rnorm_ptr = rnorm_dst;
+            e.row_stride = row_stride;
+            e.pack_bytes = alloc_sz;
+            bnb_entries.push_back(e);
+            bnb_total_bytes += alloc_sz;
+            rebuild_bnb_index_locked();
+            ++zip_epoch;
+        }
+        created_any = true;
+        return true;
     }
 
     void rebuild_hc_index_locked() {
@@ -2123,6 +2482,17 @@ static inline bool kfd_w9a_hc_enabled() {
 }
 static inline bool kfd_w9a_router_enabled() {
     static const bool en = kfd_w9a_enabled() && (std::getenv("GGML_KFD_NO_W9A_ROUTER") == nullptr);
+    return en;
+}
+static inline bool kfd_w10a_enabled() {
+    static const bool en = (std::getenv("GGML_KFD_NO_W10A") == nullptr);
+    return en;
+}
+static inline bool kfd_bnb_lmhead_enabled() {
+    static const bool en = []() {
+        const char* e = std::getenv("GGML_KFD_LM_HEAD_BNB");
+        return e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0;
+    }();
     return en;
 }
 static inline bool kfd_w7_moe_enabled() {
@@ -4126,6 +4496,43 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                     default: break;
                 }
                 if (mv_sfx && mv_ok) {
+                    // WAVE-10A: Exact Lossless Dual-Norm Branch-and-Bound lm_head (opt-in GGML_KFD_LM_HEAD_BNB=1)
+                    if (kfd_bnb_lmhead_enabled() && src0_readonly && registry &&
+                        n >= 65536u && k >= 256u && k <= 16384u && (k & 255u) == 0u &&
+                        (a->type == GGML_TYPE_Q8_0 || a->type == GGML_TYPE_Q6_K || a->type == GGML_TYPE_F16)) {
+                        if (const auto* be = registry->find_bnb_lmhead(a)) {
+                            if (void* sptr = registry->bnb_scratch_ptr(n)) {
+                                uint8_t* meta_p = static_cast<uint8_t*>(sptr);
+                                const size_t ub_off = 8192u;
+                                const size_t ub_sz  = (static_cast<size_t>(n) * 4u + 255u) & ~size_t(255u);
+                                void* ub_p          = meta_p + ub_off;
+                                void* surv_p        = meta_p + ub_off + ub_sz;
+                                const char* seed_k  = (a->type == GGML_TYPE_Q8_0) ? "k_w10a_bnb_seed_q8_0"
+                                                    : (a->type == GGML_TYPE_Q6_K) ? "k_w10a_bnb_seed_q6_k"
+                                                                                  : "k_w10a_bnb_seed_f16";
+                                const char* exact_k = (a->type == GGML_TYPE_Q8_0) ? "k_w10a_bnb_exact_q8_0"
+                                                    : (a->type == GGML_TYPE_Q6_K) ? "k_w10a_bnb_exact_q6_k"
+                                                                                  : "k_w10a_bnb_exact_f16";
+                                ArgBuf a1; a1.ptr(b->data); a1.ptr(meta_p); a1.u32(k);
+                                if (!launch_args_static(runtime, "k_w10a_bnb_prep_x", 1, 1, 1, 256, 1, 1, a1)) return false;
+                                if (!runtime.barrier()) return false;
+                                ArgBuf a2; a2.ptr(be->cbuf_ptr); a2.ptr(be->rnorm_ptr); a2.ptr(b->data);
+                                a2.ptr(meta_p); a2.ptr(ub_p); a2.u32(n); a2.u32(k); a2.u64(be->row_stride);
+                                if (!launch_args_static(runtime, "k_w10a_bnb_coarse_4b_slc", (n + 3u) / 4u, 1, 1, 128, 1, 1, a2)) return false;
+                                if (!runtime.barrier()) return false;
+                                ArgBuf a3; a3.ptr(a->data); a3.ptr(b->data); a3.ptr(meta_p); a3.u32(k); a3.u64(a->nb[1]);
+                                if (!launch_args_static(runtime, seed_k, 1, 1, 1, 32, 1, 1, a3)) return false;
+                                if (!runtime.barrier()) return false;
+                                ArgBuf a4; a4.ptr(ub_p); a4.ptr(meta_p); a4.ptr(surv_p); a4.ptr(node->data);
+                                a4.u32(n); a4.u64(node->nb[0]);
+                                if (!launch_args_static(runtime, "k_w10a_bnb_filter", (n + 1023u) / 1024u, 1, 1, 256, 1, 1, a4)) return false;
+                                if (!runtime.barrier()) return false;
+                                ArgBuf a5; a5.ptr(a->data); a5.ptr(b->data); a5.ptr(meta_p); a5.ptr(surv_p);
+                                a5.ptr(node->data); a5.u32(k); a5.u64(a->nb[1]); a5.u64(node->nb[0]);
+                                return launch_args_static(runtime, exact_k, 160, 1, 1, 128, 1, 1, a5);
+                            }
+                        }
+                    }
                     if (src0_readonly && a->type == GGML_TYPE_BF16 && !kfd_zip_disabled()) {
                         if (const auto* ze = registry->find_zip(a)) {
                             ArgBuf zargs;
@@ -7812,6 +8219,81 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             }
         }
     }
+    // WAVE-10A: Pre-pack Exact BnB lm_head coarse matrix + allocate VRAM scratch BEFORE begin_capture()!
+    if (kfd_bnb_lmhead_enabled() && cgraph->n_nodes >= 1) {
+        bool has_bnb_cand = false;
+        for (int j = 0; j < cgraph->n_nodes; ++j) {
+            const ggml_tensor* t = cgraph->nodes[j];
+            if (!t || t->op != GGML_OP_MUL_MAT || !t->src[0] || !t->src[1] || t->src[2] || t->src[3]) continue;
+            const ggml_tensor* a = t->src[0];
+            const ggml_tensor* b = t->src[1];
+            if (b->ne[1] == 1 && b->ne[2] == 1 && b->ne[3] == 1 &&
+                a->ne[2] == 1 && a->ne[3] == 1 && a->ne[1] >= 65536 &&
+                a->ne[0] >= 256 && (a->ne[0] & 255) == 0 &&
+                b->type == GGML_TYPE_F32 && t->type == GGML_TYPE_F32 &&
+                (a->type == GGML_TYPE_Q8_0 || a->type == GGML_TYPE_Q6_K || a->type == GGML_TYPE_F16)) {
+                has_bnb_cand = true;
+                break;
+            }
+        }
+        if (has_bnb_cand) {
+            static thread_local std::vector<MemRange> bnb_wr;
+            bnb_wr.clear();
+            bnb_wr.reserve(static_cast<size_t>(cgraph->n_nodes));
+            for (int j = 0; j < cgraph->n_nodes; ++j) {
+                const ggml_tensor* t = cgraph->nodes[j];
+                if (!t) continue;
+                const ggml_op op = t->op;
+                if (op == GGML_OP_NONE || op == GGML_OP_RESHAPE || op == GGML_OP_VIEW ||
+                    op == GGML_OP_PERMUTE || op == GGML_OP_TRANSPOSE) continue;
+                const MemRange wr = tensor_range(t);
+                if (wr.lo < wr.hi) bnb_wr.push_back(wr);
+                if (op == GGML_OP_SET_ROWS && t->src[2]) {
+                    const MemRange wr2 = tensor_range(t->src[2]);
+                    if (wr2.lo < wr2.hi) bnb_wr.push_back(wr2);
+                } else if (op == GGML_OP_SET || op == GGML_OP_ACC ||
+                           op == GGML_OP_OPT_STEP_ADAMW || op == GGML_OP_OPT_STEP_SGD) {
+                    for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                        if (t->src[s]) {
+                            const MemRange wr2 = tensor_range(t->src[s]);
+                            if (wr2.lo < wr2.hi) bnb_wr.push_back(wr2);
+                        }
+                    }
+                }
+            }
+            auto bnb_is_written = [&](const ggml_tensor* a) -> bool {
+                if (!a || !a->data || a->op != GGML_OP_NONE) return true;
+                const MemRange ar = tensor_range(a);
+                if (ar.lo >= ar.hi) return true;
+                for (const auto& wr : bnb_wr) {
+                    if (ar.lo < wr.hi && wr.lo < ar.hi) return true;
+                }
+                return false;
+            };
+            bool bnb_created = false;
+            for (int j = 0; j < cgraph->n_nodes; ++j) {
+                const ggml_tensor* t = cgraph->nodes[j];
+                if (!t || t->op != GGML_OP_MUL_MAT || !t->src[0] || !t->src[1] || t->src[2] || t->src[3]) continue;
+                const ggml_tensor* a = t->src[0];
+                const ggml_tensor* b = t->src[1];
+                if (b->ne[1] != 1 || b->ne[2] != 1 || b->ne[3] != 1 ||
+                    a->ne[2] != 1 || a->ne[3] != 1 || a->ne[1] < 65536 ||
+                    a->ne[0] < 256 || (a->ne[0] & 255) != 0 ||
+                    b->type != GGML_TYPE_F32 || t->type != GGML_TYPE_F32) continue;
+                if (a->type != GGML_TYPE_Q8_0 && a->type != GGML_TYPE_Q6_K && a->type != GGML_TYPE_F16) continue;
+                if (bnb_is_written(a)) continue;
+                if (ctx->registry->ensure_bnb_lmhead(a, bnb_created)) {
+                    ctx->registry->ensure_bnb_scratch(static_cast<uint32_t>(a->ne[1]));
+                }
+            }
+            if (bnb_created) {
+#if defined(__x86_64__) && defined(__AVX2__)
+                _mm_sfence();
+#endif
+                runtime.mark_host_written();
+            }
+        }
+    }
     const bool do_capture = allow_replay && !is_prefill_graph && cgraph->n_nodes >= 4 && runtime.begin_capture();
 
     // Build exact consumer counts for safe universal 2-op fusion (RMS_NORM+MUL, SILU+MUL, MUL_MAT(m=1)+ADD)
@@ -8021,7 +8503,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
         return false;
     };
     static const bool no_mega_moe_pre = std::getenv("GGML_KFD_NO_MEGA_MOE") != nullptr;
-    if (!kfd_zip_disabled()) {
+    if (!kfd_zip_disabled() || kfd_bnb_lmhead_enabled()) {
         graph_written_ranges.reserve(real_nodes.size());
         for (int idx_r : real_nodes) {
             const ggml_tensor* t = cgraph->nodes[idx_r];
@@ -8042,7 +8524,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             }
         }
         bool zip_created = false;
-        for (int idx_r : real_nodes) {
+        if (!kfd_zip_disabled()) for (int idx_r : real_nodes) {
             const ggml_tensor* t = cgraph->nodes[idx_r];
             if (!t || t->op != GGML_OP_MUL_MAT) continue;
             const ggml_tensor* a = t->src[0];
@@ -11083,7 +11565,9 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                     ma.u64(b->nb[1]); ma.u64(b->nb[2]);
                     ma.u64(fuse_out->nb[0]); ma.u64(fuse_out->nb[1]); ma.u64(fuse_out->nb[2]);
                     char kname9[64];
-                    if (k == 2048u && (sw_ag->type == GGML_TYPE_Q4_K || sw_ag->type == GGML_TYPE_Q5_K)) {
+                    if (k == 2048u && sw_ag->type == GGML_TYPE_Q8_0 && kfd_w10a_enabled()) {
+                        std::snprintf(kname9, sizeof(kname9), "k_w10a_moe_swiglu_k2048_q8_0_slc");
+                    } else if (k == 2048u && (sw_ag->type == GGML_TYPE_Q4_K || sw_ag->type == GGML_TYPE_Q5_K)) {
                         std::snprintf(kname9, sizeof(kname9), "k_w9a_moe_swiglu_k2048_%s_slc", type_suffix(sw_ag->type));
                     } else {
                         std::snprintf(kname9, sizeof(kname9), "k_w9a_moe_swiglu_%s_slc", type_suffix(sw_ag->type));
@@ -11226,7 +11710,10 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                     fa.u64(pr->nb[1]); fa.u64(pr->nb[2]);
                     fa.u64(fuse_out->nb[0]); fa.u64(fuse_out->nb[1]);
                     char kname15[64];
-                    if (k == 512u && (as->type == GGML_TYPE_Q5_K || as->type == GGML_TYPE_Q6_K)) {
+                    if (k == 512u && as->type == GGML_TYPE_Q8_0 && kfd_w10a_enabled()) {
+                        std::snprintf(kname15, sizeof(kname15), "k_w10a_moe_down_wsum_k512_q8_0_m%u_slc",
+                                      nt15_m <= 4u ? 4u : 8u);
+                    } else if (k == 512u && (as->type == GGML_TYPE_Q5_K || as->type == GGML_TYPE_Q6_K)) {
                         std::snprintf(kname15, sizeof(kname15), "k_w9a_moe_down_wsum_k512_%s_m%u_slc",
                                       type_suffix(as->type), nt15_m <= 4u ? 4u : 8u);
                     } else {
@@ -11316,8 +11803,10 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                         fa.f32(sm_sc_); fa.f32(fuse_f0); fa.f32(fuse_f1);
                         fa.u64(rze->row_stride); fa.u64(rze->esc_off_byte); fa.u64(rze->esc_dat_byte);
                         fa.u64(node->src[1]->nb[1]); fa.u64(node->nb[1]); fa.u64(fuse_out2->nb[1]); fa.u64(fuse_out->nb[1]);
-                        fused_ok = launch_args(runtime, mtier == 4u ? "k_w9a_mega_router_zip3_m4_slc" : "k_w9a_mega_router_zip3_m8_slc",
-                                               num_wgs, 1, 1, 128, 1, 1, fa);
+                        const char* rtz_k = (kfd_w10a_enabled() && k_in == 2048u)
+                            ? (mtier == 4u ? "k_w10a_mega_router_zip3_k2048_m4_slc" : "k_w10a_mega_router_zip3_k2048_m8_slc")
+                            : (mtier == 4u ? "k_w9a_mega_router_zip3_m4_slc" : "k_w9a_mega_router_zip3_m8_slc");
+                        fused_ok = launch_args(runtime, rtz_k, num_wgs, 1, 1, 128, 1, 1, fa);
                     } else if (rze && rze->fmt == 3) {
                         ArgBuf fa;
                         fa.ptr(rze->ptr); fa.ptr(node->src[1]->data); fa.ptr(node->data);
@@ -11426,7 +11915,10 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                     fa.u32(n_embd); fa.u32(nt_hc); fa.f32(op_f32(fuse_out, 0));
                     fa.u64(hp->esc_off_byte); fa.u64(hp->esc_dat_byte);
                     fa.u64(node->src[1]->nb[1]); fa.u64(extra_srcs[0]->nb[1]); fa.u64(extra_srcs[0]->nb[2]); fa.u64(fuse_out->nb[1]);
-                    fused_ok = launch_args_static(runtime, "k_w9a_hc_pre_packed_zip_bf16_m2_8_slc", grid_for(n_embd, 4), 1, 1, 128, 1, 1, fa);
+                    const char* hcz_k = kfd_w10a_enabled()
+                        ? (nt_hc <= 4u ? "k_w10a_hc_pre_packed_zip_bf16_m4_slc" : "k_w10a_hc_pre_packed_zip_bf16_m8_slc")
+                        : "k_w9a_hc_pre_packed_zip_bf16_m2_8_slc";
+                    fused_ok = launch_args_static(runtime, hcz_k, grid_for(n_embd, 4), 1, 1, 128, 1, 1, fa);
                 } else if (node->src[0]->type == GGML_TYPE_Q8_0) {
                     ArgBuf fa;
                     fa.ptr(node->src[0]->data); fa.ptr(node->src[1]->data); fa.ptr(extra_srcs[0]->data); fa.ptr(fuse_out->data);
