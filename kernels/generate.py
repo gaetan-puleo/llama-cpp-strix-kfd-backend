@@ -68836,9 +68836,9 @@ typedef const __attribute__((address_space(1))) i32 * __restrict__ w14b_ri32_cpt
     # -------------------------------------------------------------------------
     out.append(emit_kernel("k_w14b_ssm_chunk_state_f32",
         ["w14b_rcptr_t x", "w14b_rcptr_t dt", "w14b_rcptr_t A", "w14b_rcptr_t B",
-         "w14b_rf16_ptr_t scratch_H16", "w14b_rf32_ptr_t scratch_G", "w14b_rf32_ptr_t scratch_hsc",
+         "w14b_rf32_ptr_t scratch_H32", "w14b_rf32_ptr_t scratch_G",
          "u32 nc", "u32 nc_pad", "u32 nr", "u32 nh", "u32 ng", "u32 nt", "u32 ns",
-         "u32 M_seg", "u32 seg_t0", "u32 r_blks", "u32 r_tiles", "u32 c_halves",
+         "u32 M_seg", "u32 seg_t0", "u32 r_blks",
          "u64 x_nb2", "u64 x_nb3",
          "u64 dt_nb1", "u64 dt_nb2",
          "u64 b_nb2", "u64 b_nb3"], r"""
@@ -69086,31 +69086,9 @@ typedef const __attribute__((address_space(1))) i32 * __restrict__ w14b_ri32_cpt
     #undef W14B_STB_BK32S_
     #undef W14B_STATE_WMMA_KS_
 
-    // 4. Compact scaled FP16 store H_c -> scratch_H16 (2x less write bandwidth, 100% MALL-hot!)
+    // 4. Exact FP32 store H_c -> scratch_H32 (bit-accurate inter-chunk state -> final state!)
     if (c_base + w_d0 < nc_pad) {
         const float sc = x_scale * fast_expf_(lds_red[5]);
-        float ma = 0.0f, mb = 0.0f;
-        #pragma unroll
-        for (u32 ii = 0u; ii < 8u; ++ii) {
-            ma = fmaxf_(ma, fmaxf_(fmaxf_(fabsf(a00[ii]), fabsf(a01[ii])), fmaxf_(fabsf(a02[ii]), fabsf(a03[ii]))));
-            mb = fmaxf_(mb, fmaxf_(fmaxf_(fabsf(a10[ii]), fabsf(a11[ii])), fmaxf_(fabsf(a12[ii]), fabsf(a13[ii]))));
-        }
-        ma = warp_max_dpp_(ma) * sc;
-        mb = warp_max_dpp_(mb) * sc;
-        const float h_sc_a = (ma > 256.0f) ? (ma * 0.00390625f)
-                           : ((ma > 1e-11f && ma < 1e-2f) ? (ma * 16.0f) : 1.0f);
-        const float h_sc_b = (mb > 256.0f) ? (mb * 0.00390625f)
-                           : ((mb > 1e-11f && mb < 1e-2f) ? (mb * 16.0f) : 1.0f);
-        const float mul_a = sc * __builtin_amdgcn_rcpf(h_sc_a);
-        const float mul_b = sc * __builtin_amdgcn_rcpf(h_sc_b);
-        const u32 c_half = c_tile * 2u + wn;
-        const u32 rt_a   = r_blk * 4u + wm * 2u + 0u;
-        const u32 rt_b   = rt_a + 1u;
-        if (lane == 0u) {
-            const u64 hsc_base = (((u64)hs * M_seg + c) * c_halves + c_half) * r_tiles;
-            if (rt_a < r_tiles) scratch_hsc[hsc_base + rt_a] = h_sc_a;
-            if (rt_b < r_tiles) scratch_hsc[hsc_base + rt_b] = h_sc_b;
-        }
         const u64 h_row0 = ((u64)hs * M_seg + c) * (u64)nr;
         const u32 c0 = c_base + w_d0 +  0u + lrc;
         const u32 c1 = c_base + w_d0 + 16u + lrc;
@@ -69122,33 +69100,31 @@ typedef const __attribute__((address_space(1))) i32 * __restrict__ w14b_ri32_cpt
             const u32 rb = rbase + wm * 32u + 16u + lh + ii * 2u;
             if (ra < nr) {
                 const u64 off = (h_row0 + ra) * nc_pad;
-                if (c0 < nc_pad) scratch_H16[off + c0] = (f16)(a00[ii] * mul_a);
-                if (c1 < nc_pad) scratch_H16[off + c1] = (f16)(a01[ii] * mul_a);
-                if (c2 < nc_pad) scratch_H16[off + c2] = (f16)(a02[ii] * mul_a);
-                if (c3 < nc_pad) scratch_H16[off + c3] = (f16)(a03[ii] * mul_a);
+                if (c0 < nc_pad) scratch_H32[off + c0] = a00[ii] * sc;
+                if (c1 < nc_pad) scratch_H32[off + c1] = a01[ii] * sc;
+                if (c2 < nc_pad) scratch_H32[off + c2] = a02[ii] * sc;
+                if (c3 < nc_pad) scratch_H32[off + c3] = a03[ii] * sc;
             }
             if (rb < nr) {
                 const u64 off = (h_row0 + rb) * nc_pad;
-                if (c0 < nc_pad) scratch_H16[off + c0] = (f16)(a10[ii] * mul_b);
-                if (c1 < nc_pad) scratch_H16[off + c1] = (f16)(a11[ii] * mul_b);
-                if (c2 < nc_pad) scratch_H16[off + c2] = (f16)(a12[ii] * mul_b);
-                if (c3 < nc_pad) scratch_H16[off + c3] = (f16)(a13[ii] * mul_b);
+                if (c0 < nc_pad) scratch_H32[off + c0] = a10[ii] * sc;
+                if (c1 < nc_pad) scratch_H32[off + c1] = a11[ii] * sc;
+                if (c2 < nc_pad) scratch_H32[off + c2] = a12[ii] * sc;
+                if (c3 < nc_pad) scratch_H32[off + c3] = a13[ii] * sc;
             }
         }
     }
 """, attrs="amdgpu_flat_work_group_size(128, 128)"))
 
     # -------------------------------------------------------------------------
-    # 5. Stage 2: Tiled Inter-Chunk Parallel State Prefix Scan (Compact In-Place FP16!)
-    #    - Reads compact FP16 H_c (2x less read!), full FP32 recurrence, writes compact FP16 S^(c) in-place!
-    #    - Exact FP32 final state S^(M) to dst+s_off! ZERO dead holes, 100% MALL-hot!
+    # 5. Stage 2: Tiled Inter-Chunk Parallel State Prefix Scan (Exact FP32 H32 -> Compact FP16 S16 + Exact FP32 final!)
     # -------------------------------------------------------------------------
     out.append(emit_kernel("k_w14b_ssm_chunk_scan_f32",
         ["w14b_rcptr_t s_in", "w14b_ri32_cptr_t ids", "w14b_rptr_t dst",
-         "w14b_rf16_ptr_t scratch_H16", "w14b_rf32_cptr_t scratch_G",
-         "w14b_rf32_cptr_t scratch_hsc", "w14b_rf32_ptr_t scratch_sc",
+         "w14b_rf32_cptr_t scratch_H32", "w14b_rf16_ptr_t scratch_H16", "w14b_rf32_cptr_t scratch_G",
+         "w14b_rf32_ptr_t scratch_sc",
          "u32 nc", "u32 nc_pad", "u32 nr", "u32 nh", "u32 ns",
-         "u32 M_seg", "u32 r_tiles", "u32 c_tiles", "u32 c_halves", "u32 use_ids",
+         "u32 M_seg", "u32 r_tiles", "u32 c_tiles", "u32 use_ids",
          "u64 s_off", "u64 s_nb2", "u64 s_nb3"], r"""
     __attribute__((address_space(3), aligned(16))) static float lds_red[8];
 
@@ -69166,7 +69142,6 @@ typedef const __attribute__((address_space(1))) i32 * __restrict__ w14b_ri32_cpt
     const u32 r0     = r_tile * 16u + wid;
     const u32 r1     = r0 + 8u;
     const u32 c4     = c_base + lane * 4u;
-    const u32 c_half = c_tile * 2u + (lane >> 4);
     const bool ok0   = (r0 < nr) && (c4 < nc_pad);
     const bool ok1   = (r1 < nr) && (c4 < nc_pad);
 
@@ -69198,18 +69173,9 @@ typedef const __attribute__((address_space(1))) i32 * __restrict__ w14b_ri32_cpt
     #pragma clang loop unroll(disable)
     for (u32 c = 0u; c < M_seg; ++c) {
         const u64 c_off = hs_base + (u64)c * chunk_stride;
-        const float h_sc = (c_half < c_halves) ? scratch_hsc[(((u64)hs * M_seg + c) * c_halves + c_half) * r_tiles + r_tile] : 1.0f;
         f32x4 h0 = {0,0,0,0}, h1 = {0,0,0,0};
-        if (ok0) {
-            const u32x2 raw = *(const __attribute__((address_space(1))) u32x2 *)(scratch_H16 + c_off + (u64)r0 * nc_pad + c4);
-            h0 = (f32x4){fp16_to_f32((u16)raw[0]), fp16_to_f32((u16)(raw[0] >> 16)),
-                         fp16_to_f32((u16)raw[1]), fp16_to_f32((u16)(raw[1] >> 16))} * h_sc;
-        }
-        if (ok1) {
-            const u32x2 raw = *(const __attribute__((address_space(1))) u32x2 *)(scratch_H16 + c_off + (u64)r1 * nc_pad + c4);
-            h1 = (f32x4){fp16_to_f32((u16)raw[0]), fp16_to_f32((u16)(raw[0] >> 16)),
-                         fp16_to_f32((u16)raw[1]), fp16_to_f32((u16)(raw[1] >> 16))} * h_sc;
-        }
+        if (ok0) h0 = *(const __attribute__((address_space(1))) f32x4 *)(scratch_H32 + c_off + (u64)r0 * nc_pad + c4);
+        if (ok1) h1 = *(const __attribute__((address_space(1))) f32x4 *)(scratch_H32 + c_off + (u64)r1 * nc_pad + c4);
         const float dec = fast_expf_(scratch_G[(u64)hs * M_seg + c]);
 
         float sm = 0.0f;

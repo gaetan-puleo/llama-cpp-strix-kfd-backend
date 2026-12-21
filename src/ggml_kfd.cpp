@@ -10767,16 +10767,15 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                 if (use_chunk_w14b) {
                     const uint32_t nc_pad   = (nc + 15u) & ~15u;
                     const uint32_t c_tiles  = (nc_pad + 127u) / 128u;
-                    const uint32_t c_halves = (nc_pad + 63u) / 64u;
                     const uint32_t M_tot    = (nt + 63u) / 64u;
                     const uint32_t r_tiles  = (nr + 15u) / 16u;
                     const uint32_t r_blks   = (nr + 63u) / 64u;
+                    const uint64_t h32_per_m = static_cast<uint64_t>(ns) * nh * nr * nc_pad * sizeof(float);
                     const uint64_t h16_per_m = static_cast<uint64_t>(ns) * nh * nr * nc_pad * sizeof(uint16_t);
                     const uint64_t g_per_m   = static_cast<uint64_t>(ns) * nh * sizeof(float);
                     const uint64_t sc_per_m  = static_cast<uint64_t>(ns) * nh * c_tiles * r_tiles * sizeof(float);
-                    const uint64_t hsc_per_m = static_cast<uint64_t>(ns) * nh * c_halves * r_tiles * sizeof(float);
                     const uint64_t cb_per_m  = static_cast<uint64_t>(ns) * ng * 4096u * sizeof(float);
-                    const uint64_t per_m     = h16_per_m + g_per_m + sc_per_m + hsc_per_m + cb_per_m + 1024u;
+                    const uint64_t per_m     = h32_per_m + h16_per_m + g_per_m + sc_per_m + cb_per_m + 1024u;
                     const uint64_t mall_budget = (24ULL << 20);
                     uint32_t M_seg = M_tot;
                     if (per_m * M_seg > mall_budget) {
@@ -10784,24 +10783,24 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                         if (M_seg < 1u) M_seg = 1u;
                         if (M_seg > M_tot) M_seg = M_tot;
                     }
+                    const uint64_t h32_bytes = h32_per_m * M_seg;
                     const uint64_t h16_bytes = h16_per_m * M_seg;
                     const uint64_t g_bytes   = g_per_m * M_seg;
                     const uint64_t sc_bytes  = sc_per_m * M_seg;
-                    const uint64_t hsc_bytes = hsc_per_m * M_seg;
                     const uint64_t cb_bytes  = cb_per_m * M_seg;
-                    const uint64_t g_off     = (h16_bytes + 255u) & ~uint64_t(255u);
+                    const uint64_t h16_off   = (h32_bytes + 255u) & ~uint64_t(255u);
+                    const uint64_t g_off     = (h16_off + h16_bytes + 255u) & ~uint64_t(255u);
                     const uint64_t sc_off    = (g_off + g_bytes + 255u) & ~uint64_t(255u);
-                    const uint64_t hsc_off   = (sc_off + sc_bytes + 255u) & ~uint64_t(255u);
-                    const uint64_t cb_off    = (hsc_off + hsc_bytes + 255u) & ~uint64_t(255u);
+                    const uint64_t cb_off    = (sc_off + sc_bytes + 255u) & ~uint64_t(255u);
                     const uint64_t tot_scr   = cb_off + cb_bytes;
                     if (tot_scr <= (64ULL << 20)) {
                         void* scr_base = registry->ensure_scratch(static_cast<size_t>(tot_scr));
                         if (scr_base) {
                             uint8_t* sb   = static_cast<uint8_t*>(scr_base);
-                            void* scr_H16 = sb;
+                            void* scr_H32 = sb;
+                            void* scr_H16 = sb + h16_off;
                             void* scr_G   = sb + g_off;
                             void* scr_sc  = sb + sc_off;
-                            void* scr_hsc = sb + hsc_off;
                             void* scr_CB  = sb + cb_off;
 
                             for (uint32_t c_start = 0u; c_start < M_tot; c_start += M_seg) {
@@ -10823,11 +10822,10 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
 
                                 ArgBuf s1_args;
                                 s1_args.ptr(x->data); s1_args.ptr(dt->data); s1_args.ptr(A->data); s1_args.ptr(B->data);
-                                s1_args.ptr(scr_H16); s1_args.ptr(scr_G); s1_args.ptr(scr_hsc);
+                                s1_args.ptr(scr_H32); s1_args.ptr(scr_G);
                                 s1_args.u32(nc); s1_args.u32(nc_pad); s1_args.u32(nr); s1_args.u32(nh);
                                 s1_args.u32(ng); s1_args.u32(nt); s1_args.u32(ns);
                                 s1_args.u32(cur_M); s1_args.u32(seg_t0); s1_args.u32(r_blks);
-                                s1_args.u32(r_tiles); s1_args.u32(c_halves);
                                 s1_args.u64(x->nb[2]); s1_args.u64(x->nb[3]);
                                 s1_args.u64(dt->nb[1]); s1_args.u64(dt->nb[2]);
                                 s1_args.u64(B->nb[2]); s1_args.u64(B->nb[3]);
@@ -10837,10 +10835,10 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
 
                                 ArgBuf s2_args;
                                 s2_args.ptr(s_in->data); s2_args.ptr(ids->data); s2_args.ptr(node->data);
-                                s2_args.ptr(scr_H16); s2_args.ptr(scr_G); s2_args.ptr(scr_hsc); s2_args.ptr(scr_sc);
+                                s2_args.ptr(scr_H32); s2_args.ptr(scr_H16); s2_args.ptr(scr_G); s2_args.ptr(scr_sc);
                                 s2_args.u32(nc); s2_args.u32(nc_pad); s2_args.u32(nr); s2_args.u32(nh);
                                 s2_args.u32(ns); s2_args.u32(cur_M); s2_args.u32(r_tiles); s2_args.u32(c_tiles);
-                                s2_args.u32(c_halves); s2_args.u32(use_ids);
+                                s2_args.u32(use_ids);
                                 s2_args.u64(s_off); s2_args.u64(s_in->nb[2]); s2_args.u64(s_in->nb[3]);
                                 if (!launch_args(runtime, "k_w14b_ssm_chunk_scan_f32",
                                                  r_tiles, c_tiles, nh * ns, 256, 1, 1, s2_args)) return false;
@@ -12149,6 +12147,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
     auto can_skip_producer = [&](const ggml_tensor* prod) -> bool {
         if (no_fuse || !prod || use_mask == 0u) return false;
         if (prod->flags & GGML_TENSOR_FLAG_OUTPUT) return false;
+        if (prod->view_src != nullptr) return false;
         return get_use_cnt(prod) == 1u;
     };
     auto is_dead_outside = [&](const ggml_tensor* prod, int from_idx, int to_idx) -> bool {
