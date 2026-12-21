@@ -57,6 +57,7 @@ public:
                 const std::vector<uint8_t>& args);
     bool barrier();
     bool barrier_flush_only();
+    uint64_t barrier_count() const;
     void flush();
     void record_timestamp(uint64_t gpu_va);
     bool finish();

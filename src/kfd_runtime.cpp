@@ -201,6 +201,7 @@ struct KfdRuntime::Impl {
     uint64_t committed = 0;
     uint64_t cached_rptr = 0;
     uint64_t fence = 0;
+    uint64_t barrier_seq = 0;
     uint64_t fence_put = 0;
     size_t koff = 0;
     bool stream_is_open = false;
@@ -638,6 +639,7 @@ struct KfdRuntime::Impl {
             0, 0, 0, AM_BARRIER_INV
         };
         emit_raw(w, 10);
+        ++barrier_seq;
         return error.empty();
     }
 
@@ -1284,6 +1286,14 @@ bool KfdRuntime::barrier_flush_only() {
         last_error_ = impl_->error;
     }
     return result;
+}
+
+uint64_t KfdRuntime::barrier_count() const {
+    if (__builtin_expect(g_tl_batch_rt == this, 1)) {
+        return impl_ ? impl_->barrier_seq : 0u;
+    }
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    return impl_ ? impl_->barrier_seq : 0u;
 }
 
 void KfdRuntime::flush() {
