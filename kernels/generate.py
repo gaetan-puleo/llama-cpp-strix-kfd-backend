@@ -25658,10 +25658,10 @@ static inline i16x16 w8b_lds_load_i16x16_bk64_s_(const __attribute__((address_sp
         const f32x4 xc = *(const __attribute__((address_space(1))) f32x4 *)(s1_seq + (u64)t * s1_nb0 + (u64)c4 * 4u);
         const f32x4 sum = xm3 * k0 + xm2 * k1 + xm1 * k2 + xc * k3;
         const f32x4 outv = {
-            sum[0] / (1.0f + fast_expf_(-sum[0])),
-            sum[1] / (1.0f + fast_expf_(-sum[1])),
-            sum[2] / (1.0f + fast_expf_(-sum[2])),
-            sum[3] / (1.0f + fast_expf_(-sum[3]))
+            sum[0] / (1.0f + expf(-sum[0])),
+            sum[1] / (1.0f + expf(-sum[1])),
+            sum[2] / (1.0f + expf(-sum[2])),
+            sum[3] / (1.0f + expf(-sum[3]))
         };
         *(__attribute__((address_space(1))) f32x4 *)(d_seq + (u64)t * d_nb1 + (u64)c4 * 4u) = outv;
         xm3 = xm2;
@@ -25703,7 +25703,7 @@ static inline i16x16 w8b_lds_load_i16x16_bk64_s_(const __attribute__((address_sp
     for (u32 t = 0u; t < nt; ++t) {
         const float xc = *(const __attribute__((address_space(1))) float *)(s1_seq + (u64)t * s1_nb0);
         const float s = xm3 * k0 + xm2 * k1 + xm1 * k2 + xc * k3;
-        *(__attribute__((address_space(1))) float *)(d_seq + (u64)t * d_nb1) = s / (1.0f + fast_expf_(-s));
+        *(__attribute__((address_space(1))) float *)(d_seq + (u64)t * d_nb1) = s / (1.0f + expf(-s));
         xm3 = xm2;
         xm2 = xm1;
         xm1 = xc;
