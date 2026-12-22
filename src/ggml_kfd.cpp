@@ -15436,7 +15436,8 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                        u.fuse_out->ne[3] == 1 && ggml_is_contiguous(u.fuse_out)) {
                 prod_t = u.fuse_out; allow_bf16 = true;
                 exp_ne0 = prod_t->ne[0] * prod_t->ne[1]; exp_ne1 = prod_t->ne[2];
-            } else if (u.fuse_kind == 0 && un->op == GGML_OP_GLU && op_i32(un, 0) == GGML_GLU_OP_SWIGLU &&
+            } else if (u.fuse_kind == 0 && un->op == GGML_OP_GLU &&
+                       op_i32(un, 0) >= 0 && op_i32(un, 0) < GGML_GLU_OP_COUNT &&
                        un->src[0] && un->src[1] && un->src[0]->type == GGML_TYPE_F32 &&
                        un->ne[1] >= 24 && un->ne[2] == 1 && un->ne[3] == 1 && (un->ne[0] & 3) == 0 &&
                        ggml_is_contiguous(un->src[0]) && ggml_is_contiguous(un->src[1]) && ggml_is_contiguous(un) &&
@@ -17513,7 +17514,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 }
             }
         } else if (fuse_kind == 0 && node->op == GGML_OP_GLU &&
-                   op_i32(node, 0) == GGML_GLU_OP_SWIGLU &&
+                   op_i32(node, 0) >= 0 && op_i32(node, 0) < GGML_GLU_OP_COUNT &&
                    ((unit.pack_bf16_b != nullptr) != (unit.pack_f16_b != nullptr))) {
             const bool is_bf = (unit.pack_bf16_b != nullptr);
             const ggml_tensor* b_cons = is_bf ? unit.pack_bf16_b : unit.pack_f16_b;
@@ -17532,6 +17533,8 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 ArgBuf fa;
                 fa.ptr(ga->data); fa.ptr(gb->data); fa.ptr(elide_g ? nullptr : node->data); fa.ptr(p_pad);
                 fa.u32(nc_g); fa.u32(lay_g.k_pad); fa.u32(m_g);
+                fa.u32(static_cast<uint32_t>(op_i32(node, 0)));
+                fa.f32(op_f32(node, 2)); fa.f32(op_f32(node, 3));
                 fa.u64(ga->nb[1]); fa.u64(gb->nb[1]); fa.u64(node->nb[1]); fa.u64(lay_g.d_nb1);
                 fused_ok = launch_args(runtime, is_bf ? "k_glu_swiglu_pack_bf16" : "k_glu_swiglu_pack_f16",
                                        grid_for(lay_g.k_pad >> 2, 64), grid_for(m_g, 4), 1, 256, 1, 1, fa);

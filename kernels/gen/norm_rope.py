@@ -2969,7 +2969,8 @@ static inline float w12r_zip4_esc_fixup_(w8b_cptr_t zbuf, u64 esc_off_byte, u64 
     for ptag, pfn in (("bf16", "pack_bf16x2_"), ("f16", "pack_f16x2_")):
         out.append(emit_kernel(f"k_glu_swiglu_pack_{ptag}",
             ["w8b_cptr_t a", "w8b_cptr_t b", "w8b_ptr_t dst", "w8b_ptr_t b_pad",
-             "u32 nc", "u32 k_pad", "u32 m", "u64 a_nb1", "u64 b_nb1", "u64 d_nb1", "u64 pad_nb1"], f"""
+             "u32 nc", "u32 k_pad", "u32 m", "u32 glu_op", "float alpha", "float limit",
+             "u64 a_nb1", "u64 b_nb1", "u64 d_nb1", "u64 pad_nb1"], f"""
     const u32 col4 = WG_X() * 64u + (LID_X() & 63u);
     const u32 row  = WG_Y() * 4u  + (LID_X() >> 6);
     const u32 col  = col4 << 2;
@@ -2978,12 +2979,22 @@ static inline float w12r_zip4_esc_fixup_(w8b_cptr_t zbuf, u64 esc_off_byte, u64 
     if (col < nc) {{
         const f32x4 vx = ((const __attribute__((address_space(1))) f32x4 *)(a + (u64)row * a_nb1))[col4];
         const f32x4 vg = ((const __attribute__((address_space(1))) f32x4 *)(b + (u64)row * b_nb1))[col4];
-        const f32x4 vr = {{
-            vx[0] * fast_rcpf_(1.0f + fast_expf_(-vx[0])) * vg[0],
-            vx[1] * fast_rcpf_(1.0f + fast_expf_(-vx[1])) * vg[1],
-            vx[2] * fast_rcpf_(1.0f + fast_expf_(-vx[2])) * vg[2],
-            vx[3] * fast_rcpf_(1.0f + fast_expf_(-vx[3])) * vg[3]
-        }};
+        f32x4 vr;
+        if (__builtin_expect(glu_op == 2u, 1)) {{
+            vr = (f32x4){{
+                vx[0] * fast_rcpf_(1.0f + fast_expf_(-vx[0])) * vg[0],
+                vx[1] * fast_rcpf_(1.0f + fast_expf_(-vx[1])) * vg[1],
+                vx[2] * fast_rcpf_(1.0f + fast_expf_(-vx[2])) * vg[2],
+                vx[3] * fast_rcpf_(1.0f + fast_expf_(-vx[3])) * vg[3]
+            }};
+        }} else {{
+            vr = (f32x4){{
+                glu_eval_(vx[0], vg[0], glu_op, alpha, limit),
+                glu_eval_(vx[1], vg[1], glu_op, alpha, limit),
+                glu_eval_(vx[2], vg[2], glu_op, alpha, limit),
+                glu_eval_(vx[3], vg[3], glu_op, alpha, limit)
+            }};
+        }}
         if (dst) ((__attribute__((address_space(1))) f32x4 *)(dst + (u64)row * d_nb1))[col4] = vr;
         *bp = (u32x2){{{pfn}(vr[0], vr[1]), {pfn}(vr[2], vr[3])}};
     }} else {{
