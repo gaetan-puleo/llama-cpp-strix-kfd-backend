@@ -4653,8 +4653,10 @@ static bool moe_dispatch_mul_mat_id(
                 }
                 if (!ok_p) { *handled = true; return false; }
                 const uint32_t m_tiles = (n + 127u) / 128u;
-                const uint64_t wbytes_a = static_cast<uint64_t>(n_experts) * n * as->nb[1];
-                const uint32_t fl_w = (kfd_nt_enabled() && wbytes_a > (16ULL << 20) && !kfd_is_mall_pinned(as->data)) ? 1u : 0u;
+                const uint64_t exp_bytes_a = static_cast<uint64_t>(n) * as->nb[1];
+                const uint64_t wbytes_a = static_cast<uint64_t>(n_experts) * exp_bytes_a;
+                const bool multi_tile_a = (avg_tok * 4u >= tile_bn * 3u) && (exp_bytes_a <= (12ULL << 20));
+                const uint32_t fl_w = (kfd_nt_enabled() && !multi_tile_a && wbytes_a > (16ULL << 20) && !kfd_is_mall_pinned(as->data)) ? 1u : 0u;
                 ArgBuf wargs;
                 wargs.ptr(as->data); wargs.ptr(b->data); wargs.ptr(nullptr); wargs.ptr(out->data);
                 wargs.ptr(p_meta); wargs.ptr(p_pairs); wargs.ptr(p_desc);
@@ -6041,8 +6043,6 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                         char wname[48];
                         if (use_dbA64) {
                             std::snprintf(wname, sizeof(wname), "k_wmma_128x256_dbA64_%s", wsfx_eff);
-                        } else if ((is_256 || is_64) && w14d_wmma_sfx_ok(wsfx_eff)) {
-                            std::snprintf(wname, sizeof(wname), "k_wmma_%s_%s", cfg, wsfx_eff);
                         } else {
                             std::snprintf(wname, sizeof(wname), "k_wmma_%s_%s", cfg, wsfx_eff);
                         }
@@ -16566,15 +16566,13 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                             }
                             if (ok_p) {
                                 const uint32_t m_tiles = (n + 63u) / 64u;
-                                const uint64_t wbytes_sw = static_cast<uint64_t>(n_experts) * n * (sw_ag->nb[1] + sw_au->nb[1]);
-                                const uint64_t cbytes_sw = static_cast<uint64_t>(n) * P_tot * 4u;
+                                const uint64_t exp_bytes_sw = static_cast<uint64_t>(n) * (sw_ag->nb[1] + sw_au->nb[1]);
+                                const uint64_t wbytes_sw = static_cast<uint64_t>(n_experts) * exp_bytes_sw;
+                                const bool multi_tile_sw = (avg_t_10 * 4u >= tile_bn_04 * 3u) && (exp_bytes_sw <= (12ULL << 20));
                                 uint32_t sw_flags = 0u;
-                                if (kfd_nt_enabled() && wbytes_sw > (16ULL << 20) &&
+                                if (kfd_nt_enabled() && !multi_tile_sw && wbytes_sw > (16ULL << 20) &&
                                     !kfd_is_mall_pinned(sw_ag->data) && !kfd_is_mall_pinned(sw_au->data)) {
                                     sw_flags |= 1u;
-                                }
-                                if (kfd_nt_enabled() && cbytes_sw > (20ULL << 20)) {
-                                    sw_flags |= 2u;
                                 }
                                 ArgBuf wargs;
                                 wargs.ptr(sw_ag->data); wargs.ptr(sw_au->data);
@@ -16859,7 +16857,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                         const uint32_t m_tiles = (n + 127u) / 128u;
                         const uint64_t exp_bytes_dn = static_cast<uint64_t>(n) * as->nb[1];
                         const uint64_t wbytes_dn = static_cast<uint64_t>(n_experts) * exp_bytes_dn;
-                        const bool multi_tile_dn = (avg_t_29 > tile_bn_13c) && (exp_bytes_dn <= (16ULL << 20));
+                        const bool multi_tile_dn = (avg_t_29 * 4u >= tile_bn_13c * 3u) && (exp_bytes_dn <= (12ULL << 20));
                         const uint32_t dn_flags = (kfd_nt_enabled() && !multi_tile_dn && wbytes_dn > (16ULL << 20) && !kfd_is_mall_pinned(as->data)) ? 1u : 0u;
                         ArgBuf wargs;
                         wargs.ptr(as->data); wargs.ptr(b->data); wargs.ptr(probs_ptr); wargs.ptr(fuse_out->data);
@@ -16955,9 +16953,11 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                         }
                         if (ok_p) {
                             const uint32_t m_tiles = (n + 127u) / 128u;
-                            const uint64_t wbytes_dn = static_cast<uint64_t>(n_experts) * n * as->nb[1];
+                            const uint64_t exp_bytes_dn = static_cast<uint64_t>(n) * as->nb[1];
+                            const uint64_t wbytes_dn = static_cast<uint64_t>(n_experts) * exp_bytes_dn;
+                            const bool multi_tile_dn = (avg_t_29 * 4u >= tile_bn_04 * 3u) && (exp_bytes_dn <= (12ULL << 20));
                             const uint32_t dn_flags =
-                                (kfd_nt_enabled() && wbytes_dn > (16ULL << 20) && !kfd_is_mall_pinned(as->data)) ? 1u : 0u;
+                                (kfd_nt_enabled() && !multi_tile_dn && wbytes_dn > (16ULL << 20) && !kfd_is_mall_pinned(as->data)) ? 1u : 0u;
                             ArgBuf wargs;
                             wargs.ptr(as->data); wargs.ptr(b->data); wargs.ptr(probs->data); wargs.ptr(fuse_out->data);
                             wargs.ptr(p_meta); wargs.ptr(p_pairs); wargs.ptr(p_desc);
@@ -17283,9 +17283,12 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                     }
                     if (ok_p) {
                         const uint32_t m_tiles = (n + 63u) / 64u;
-                        const uint64_t wbytes_sw = static_cast<uint64_t>(n_experts) * n * (sw_ag->nb[1] + sw_au->nb[1]);
+                        const uint64_t exp_bytes_sw = static_cast<uint64_t>(n) * (sw_ag->nb[1] + sw_au->nb[1]);
+                        const uint64_t wbytes_sw = static_cast<uint64_t>(n_experts) * exp_bytes_sw;
+                        const uint32_t avg_t_glu = (n_experts > 0u) ? ((P_tot + n_experts - 1u) / n_experts) : 0u;
+                        const bool multi_tile_sw = (avg_t_glu * 4u >= tile_bn * 3u) && (exp_bytes_sw <= (12ULL << 20));
                         uint32_t fl = b_is_unique ? 4u : 0u;
-                        if (kfd_nt_enabled() && wbytes_sw > (16ULL << 20) &&
+                        if (kfd_nt_enabled() && !multi_tile_sw && wbytes_sw > (16ULL << 20) &&
                             !kfd_is_mall_pinned(sw_ag->data) && !kfd_is_mall_pinned(sw_au->data)) fl |= 1u;
                         ArgBuf wargs;
                         wargs.ptr(ag_ptr); wargs.ptr(au_ptr); wargs.ptr(b_f16_ptr); wargs.ptr(fuse_out->data);
@@ -17510,9 +17513,12 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                         const uint32_t bm = (tile_bn == 64u) ? 128u : 64u;
                         const uint32_t bx = (tile_bn == 64u) ? 256u : 128u;
                         const uint32_t m_tiles = (n + bm - 1u) / bm;
-                        const uint64_t wbytes_dn = static_cast<uint64_t>(n_experts) * n * as->nb[1];
+                        const uint64_t exp_bytes_dn = static_cast<uint64_t>(n) * as->nb[1];
+                        const uint64_t wbytes_dn = static_cast<uint64_t>(n_experts) * exp_bytes_dn;
+                        const uint32_t avg_t_dn = (n_experts > 0u) ? ((P_tot + n_experts - 1u) / n_experts) : 0u;
+                        const bool multi_tile_dn = (avg_t_dn * 4u >= tile_bn * 3u) && (exp_bytes_dn <= (12ULL << 20));
                         const uint32_t fl =
-                            (kfd_nt_enabled() && wbytes_dn > (16ULL << 20) && !kfd_is_mall_pinned(as->data)) ? 1u : 0u;
+                            (kfd_nt_enabled() && !multi_tile_dn && wbytes_dn > (16ULL << 20) && !kfd_is_mall_pinned(as->data)) ? 1u : 0u;
                         ArgBuf wargs;
                         wargs.ptr(as->data); wargs.ptr(b->data); wargs.ptr(probs_ptr); wargs.ptr(fuse_out->data);
                         wargs.ptr(p_meta); wargs.ptr(p_pairs); wargs.ptr(p_desc);

@@ -49628,20 +49628,28 @@ static inline u32x2 moe_pack_u8_sub_mul_f16_(u32 u, f16x2 dl2, f16x2 off2) {
 }
 
 static inline u32x2 moe_pack_u8_fma_f32_(u32 u, float d, float m) {
-    float f0 = (float)(u & 0xffu) * d + m;
-    float f1 = (float)((u >> 8) & 0xffu) * d + m;
-    float f2 = (float)((u >> 16) & 0xffu) * d + m;
-    float f3 = (float)(u >> 24) * d + m;
-    return (u32x2){pack_f16x2_(f0, f1), pack_f16x2_(f2, f3)};
+    const f16x2 off = {(f16)-1024.0f, (f16)-1024.0f};
+    const f16 dh = (f16)d, mh = (f16)m;
+    const f16x2 dl2 = {dh, dh}, ml2 = {mh, mh};
+    union { u32 u; f16x2 f; } ua, ub;
+    ua.u = __builtin_amdgcn_perm(0x64006400u, u, 0x05010500u);
+    ub.u = __builtin_amdgcn_perm(0x64006400u, u, 0x05030502u);
+    ua.f = (ua.f + off) * dl2 + ml2;
+    ub.f = (ub.f + off) * dl2 + ml2;
+    return (u32x2){ua.u, ub.u};
 }
 
 static inline u32x2 moe_pack_u8_sgn_f32_(u32 u, u32 s4, float d) {
-    float f0 = (float)(u & 0xffu) * d;
-    float f1 = (float)((u >> 8) & 0xffu) * d;
-    float f2 = (float)((u >> 16) & 0xffu) * d;
-    float f3 = (float)(u >> 24) * d;
-    u32 p0 = pack_f16x2_(f0, f1) ^ (((s4 & 1u) << 15) | ((s4 & 2u) << 30));
-    u32 p1 = pack_f16x2_(f2, f3) ^ (((s4 & 4u) << 13) | ((s4 & 8u) << 28));
+    const f16x2 off = {(f16)-1024.0f, (f16)-1024.0f};
+    const f16 dh = (f16)d;
+    const f16x2 dl2 = {dh, dh};
+    union { u32 u; f16x2 f; } ua, ub;
+    ua.u = __builtin_amdgcn_perm(0x64006400u, u, 0x05010500u);
+    ub.u = __builtin_amdgcn_perm(0x64006400u, u, 0x05030502u);
+    ua.f = (ua.f + off) * dl2;
+    ub.f = (ub.f + off) * dl2;
+    u32 p0 = ua.u ^ (((s4 & 1u) << 15) | ((s4 & 2u) << 30));
+    u32 p1 = ub.u ^ (((s4 & 4u) << 13) | ((s4 & 8u) << 28));
     return (u32x2){p0, p1};
 }
 
