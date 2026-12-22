@@ -184,10 +184,12 @@ static inline __attribute__((always_inline)) void w12z_zip3_ex24_ep_impl_(
     u32 lo = (u32)__builtin_amdgcn_ds_bpermute((int)w_lo, (int)ex_raw);
     u32 hi = (u32)__builtin_amdgcn_ds_bpermute((int)w_hi, (int)ex_raw);
     u32 ex24 = __builtin_amdgcn_alignbit(hi, lo, b_sh);
-    u32 sel0 = (ex24 & 7u) | ((ex24 << 5) & 0x0700u)
-             | ((ex24 << 10) & 0x00070000u) | ((ex24 << 15) & 0x07000000u);
-    u32 sel1 = ((ex24 >> 12) & 7u) | ((ex24 >> 7) & 0x0700u)
-             | ((ex24 >> 2) & 0x00070000u) | ((ex24 << 3) & 0x07000000u);
+    u32 lo12 = ex24 & 0x0fffu;
+    u32 hi12 = (ex24 >> 12) & 0x0fffu;
+    u32 u0   = lo12 | (lo12 << 10);
+    u32 u1   = hi12 | (hi12 << 10);
+    u32 sel0 = (u0 & 0x00070007u) | ((u0 << 5) & 0x07000700u);
+    u32 sel1 = (u1 & 0x00070007u) | ((u1 << 5) & 0x07000700u);
     u32 ep0 = __builtin_amdgcn_perm(pal_hi, pal_lo, sel0);
     u32 ep1 = __builtin_amdgcn_perm(pal_hi, pal_lo, sel1);
     if (__builtin_expect(n_esc != 0u, 0)) {
@@ -503,10 +505,12 @@ static inline __attribute__((always_inline)) float w12z_zip3_fp8_dot8_impl_(
     u32 lo = (u32)__builtin_amdgcn_ds_bpermute((int)w_lo, (int)ex_raw);
     u32 hi = (u32)__builtin_amdgcn_ds_bpermute((int)w_hi, (int)ex_raw);
     u32 ex24 = __builtin_amdgcn_alignbit(hi, lo, b_sh);
-    u32 sel0 = (ex24 & 7u) | ((ex24 << 5) & 0x0700u)
-             | ((ex24 << 10) & 0x00070000u) | ((ex24 << 15) & 0x07000000u);
-    u32 sel1 = ((ex24 >> 12) & 7u) | ((ex24 >> 7) & 0x0700u)
-             | ((ex24 >> 2) & 0x00070000u) | ((ex24 << 3) & 0x07000000u);
+    u32 lo12 = ex24 & 0x0fffu;
+    u32 hi12 = (ex24 >> 12) & 0x0fffu;
+    u32 u0   = lo12 | (lo12 << 10);
+    u32 u1   = hi12 | (hi12 << 10);
+    u32 sel0 = (u0 & 0x00070007u) | ((u0 << 5) & 0x07000700u);
+    u32 sel1 = (u1 & 0x00070007u) | ((u1 << 5) & 0x07000700u);
     u32 ep0 = __builtin_amdgcn_perm(pal_hi, pal_lo, sel0);
     u32 ep1 = __builtin_amdgcn_perm(pal_hi, pal_lo, sel1);
     if (__builtin_expect(n_esc != 0u, 0)) {
@@ -663,35 +667,66 @@ static inline i16x16 w12z_lds_load_i16x16_bk256_(const __attribute__((address_sp
         u32x2 mlo_c = {ld}_b64_(r_row, toff0 + mlo_off);
         u32   hi4_c = {ld}_b32_(r_row, toff0 + hi4_off);
         u32   mhi_c = (u32){ld}_b16_(r_row, toff0 + mhi_off);
-        u32 e0_t = e_cbeg;
-        #pragma clang loop unroll(disable)
-        for (u32 t = t_beg; t + 1u < t_end; ++t) {{
-            const u32 bi = (t * 32u + lane) * 2u;
-            const f32x4 ba = bv[bi];
-            const f32x4 bb = bv[bi + 1u];
-            const u32 e1_t = w12z_sload_u16_(rel_p32, t + 1u);
-            __builtin_amdgcn_sched_barrier(0);
-            const u32 toff_n = (t + 1u) * 448u;
-            const u32x2 mlo_n = {ld}_b64_(r_row, toff_n + mlo_off);
-            const u32   hi4_n = {ld}_b32_(r_row, toff_n + hi4_off);
-            const u32   mhi_n = (u32){ld}_b16_(r_row, toff_n + mhi_off);
-            __builtin_amdgcn_sched_barrier(0);
-            u32 h01, h23, h45, h67;
-            {up}(mlo_c, hi4_c, mhi_c, pal_lo, pal_hi,
-                 e1_t - e0_t, eb_ok, eb4, e0_t - e_al, r_row, esc_base + e0_t,
-                 &h01, &h23, &h45, &h67);
-            acc += w12z_f16x8_dot_(h01, h23, h45, h67, ba, bb);
-            mlo_c = mlo_n; hi4_c = hi4_n; mhi_c = mhi_n; e0_t = e1_t;
-        }}
-        {{
-            const u32 bi = ((t_end - 1u) * 32u + lane) * 2u;
-            const f32x4 ba = bv[bi];
-            const f32x4 bb = bv[bi + 1u];
-            u32 h01, h23, h45, h67;
-            {up}(mlo_c, hi4_c, mhi_c, pal_lo, pal_hi,
-                 e_cend - e0_t, eb_ok, eb4, e0_t - e_al, r_row, esc_base + e0_t,
-                 &h01, &h23, &h45, &h67);
-            acc += w12z_f16x8_dot_(h01, h23, h45, h67, ba, bb);
+        if (__builtin_expect(e_cend == e_cbeg, 1)) {{
+            #pragma clang loop unroll(disable)
+            for (u32 t = t_beg; t + 1u < t_end; ++t) {{
+                const u32 bi = (t * 32u + lane) * 2u;
+                const f32x4 ba = bv[bi];
+                const f32x4 bb = bv[bi + 1u];
+                __builtin_amdgcn_sched_barrier(0);
+                const u32 toff_n = (t + 1u) * 448u;
+                const u32x2 mlo_n = {ld}_b64_(r_row, toff_n + mlo_off);
+                const u32   hi4_n = {ld}_b32_(r_row, toff_n + hi4_off);
+                const u32   mhi_n = (u32){ld}_b16_(r_row, toff_n + mhi_off);
+                __builtin_amdgcn_sched_barrier(0);
+                u32 h01, h23, h45, h67;
+                {up}(mlo_c, hi4_c, mhi_c, pal_lo, pal_hi,
+                     0u, 1u, 0u, 0u, r_row, esc_base,
+                     &h01, &h23, &h45, &h67);
+                acc += w12z_f16x8_dot_(h01, h23, h45, h67, ba, bb);
+                mlo_c = mlo_n; hi4_c = hi4_n; mhi_c = mhi_n;
+            }}
+            {{
+                const u32 bi = ((t_end - 1u) * 32u + lane) * 2u;
+                const f32x4 ba = bv[bi];
+                const f32x4 bb = bv[bi + 1u];
+                u32 h01, h23, h45, h67;
+                {up}(mlo_c, hi4_c, mhi_c, pal_lo, pal_hi,
+                     0u, 1u, 0u, 0u, r_row, esc_base,
+                     &h01, &h23, &h45, &h67);
+                acc += w12z_f16x8_dot_(h01, h23, h45, h67, ba, bb);
+            }}
+        }} else {{
+            u32 e0_t = e_cbeg;
+            #pragma clang loop unroll(disable)
+            for (u32 t = t_beg; t + 1u < t_end; ++t) {{
+                const u32 bi = (t * 32u + lane) * 2u;
+                const f32x4 ba = bv[bi];
+                const f32x4 bb = bv[bi + 1u];
+                const u32 e1_t = w12z_sload_u16_(rel_p32, t + 1u);
+                __builtin_amdgcn_sched_barrier(0);
+                const u32 toff_n = (t + 1u) * 448u;
+                const u32x2 mlo_n = {ld}_b64_(r_row, toff_n + mlo_off);
+                const u32   hi4_n = {ld}_b32_(r_row, toff_n + hi4_off);
+                const u32   mhi_n = (u32){ld}_b16_(r_row, toff_n + mhi_off);
+                __builtin_amdgcn_sched_barrier(0);
+                u32 h01, h23, h45, h67;
+                {up}(mlo_c, hi4_c, mhi_c, pal_lo, pal_hi,
+                     e1_t - e0_t, eb_ok, eb4, e0_t - e_al, r_row, esc_base + e0_t,
+                     &h01, &h23, &h45, &h67);
+                acc += w12z_f16x8_dot_(h01, h23, h45, h67, ba, bb);
+                mlo_c = mlo_n; hi4_c = hi4_n; mhi_c = mhi_n; e0_t = e1_t;
+            }}
+            {{
+                const u32 bi = ((t_end - 1u) * 32u + lane) * 2u;
+                const f32x4 ba = bv[bi];
+                const f32x4 bb = bv[bi + 1u];
+                u32 h01, h23, h45, h67;
+                {up}(mlo_c, hi4_c, mhi_c, pal_lo, pal_hi,
+                     e_cend - e0_t, eb_ok, eb4, e0_t - e_al, r_row, esc_base + e0_t,
+                     &h01, &h23, &h45, &h67);
+                acc += w12z_f16x8_dot_(h01, h23, h45, h67, ba, bb);
+            }}
         }}
     }}
 """
@@ -740,39 +775,72 @@ static inline i16x16 w12z_lds_load_i16x16_bk256_(const __attribute__((address_sp
         u32x2 mlou_c = {ld}_b64_(r_u, toff0 + mlo_off);
         u32   hi4u_c = {ld}_b32_(r_u, toff0 + hi4_off);
         u32   mhiu_c = (u32){ld}_b16_(r_u, toff0 + mhi_off);
-        u32 eg0 = eg_b, eu0 = eu_b;
-        #pragma clang loop unroll(disable)
-        for (u32 t = t_beg; t + 1u < t_end; ++t) {{
-            const u32 bi = (t * 32u + lane) * 2u;
-            const f32x4 ba = bv[bi], bb = bv[bi + 1u];
-            const u32 eg1 = w12z_sload_u16_(rel_g, t + 1u);
-            const u32 eu1 = w12z_sload_u16_(rel_u, t + 1u);
-            __builtin_amdgcn_sched_barrier(0);
-            const u32 toff_n = (t + 1u) * 448u;
-            const u32x2 mlog_n = {ld}_b64_(r_g, toff_n + mlo_off);
-            const u32   hi4g_n = {ld}_b32_(r_g, toff_n + hi4_off);
-            const u32   mhig_n = (u32){ld}_b16_(r_g, toff_n + mhi_off);
-            const u32x2 mlou_n = {ld}_b64_(r_u, toff_n + mlo_off);
-            const u32   hi4u_n = {ld}_b32_(r_u, toff_n + hi4_off);
-            const u32   mhiu_n = (u32){ld}_b16_(r_u, toff_n + mhi_off);
-            __builtin_amdgcn_sched_barrier(0);
-            u32 h01, h23, h45, h67;
-            {up}(mlog_c, hi4g_c, mhig_c, pgl, pgh, eg1 - eg0, ebg_ok, eb4_g, eg0 - eg_al, r_g, esc_bg + eg0, &h01, &h23, &h45, &h67);
-            g0 += w12z_f16x8_dot_(h01, h23, h45, h67, ba, bb);
-            {up}(mlou_c, hi4u_c, mhiu_c, pul, puh, eu1 - eu0, ebu_ok, eb4_u, eu0 - eu_al, r_u, esc_bu + eu0, &h01, &h23, &h45, &h67);
-            u0 += w12z_f16x8_dot_(h01, h23, h45, h67, ba, bb);
-            mlog_c = mlog_n; hi4g_c = hi4g_n; mhig_c = mhig_n;
-            mlou_c = mlou_n; hi4u_c = hi4u_n; mhiu_c = mhiu_n;
-            eg0 = eg1; eu0 = eu1;
-        }}
-        {{
-            const u32 bi = ((t_end - 1u) * 32u + lane) * 2u;
-            const f32x4 ba = bv[bi], bb = bv[bi + 1u];
-            u32 h01, h23, h45, h67;
-            {up}(mlog_c, hi4g_c, mhig_c, pgl, pgh, eg_e - eg0, ebg_ok, eb4_g, eg0 - eg_al, r_g, esc_bg + eg0, &h01, &h23, &h45, &h67);
-            g0 += w12z_f16x8_dot_(h01, h23, h45, h67, ba, bb);
-            {up}(mlou_c, hi4u_c, mhiu_c, pul, puh, eu_e - eu0, ebu_ok, eb4_u, eu0 - eu_al, r_u, esc_bu + eu0, &h01, &h23, &h45, &h67);
-            u0 += w12z_f16x8_dot_(h01, h23, h45, h67, ba, bb);
+        if (__builtin_expect(eg_e == eg_b && eu_e == eu_b, 1)) {{
+            #pragma clang loop unroll(disable)
+            for (u32 t = t_beg; t + 1u < t_end; ++t) {{
+                const u32 bi = (t * 32u + lane) * 2u;
+                const f32x4 ba = bv[bi], bb = bv[bi + 1u];
+                __builtin_amdgcn_sched_barrier(0);
+                const u32 toff_n = (t + 1u) * 448u;
+                const u32x2 mlog_n = {ld}_b64_(r_g, toff_n + mlo_off);
+                const u32   hi4g_n = {ld}_b32_(r_g, toff_n + hi4_off);
+                const u32   mhig_n = (u32){ld}_b16_(r_g, toff_n + mhi_off);
+                const u32x2 mlou_n = {ld}_b64_(r_u, toff_n + mlo_off);
+                const u32   hi4u_n = {ld}_b32_(r_u, toff_n + hi4_off);
+                const u32   mhiu_n = (u32){ld}_b16_(r_u, toff_n + mhi_off);
+                __builtin_amdgcn_sched_barrier(0);
+                u32 h01, h23, h45, h67;
+                {up}(mlog_c, hi4g_c, mhig_c, pgl, pgh, 0u, 1u, 0u, 0u, r_g, esc_bg, &h01, &h23, &h45, &h67);
+                g0 += w12z_f16x8_dot_(h01, h23, h45, h67, ba, bb);
+                {up}(mlou_c, hi4u_c, mhiu_c, pul, puh, 0u, 1u, 0u, 0u, r_u, esc_bu, &h01, &h23, &h45, &h67);
+                u0 += w12z_f16x8_dot_(h01, h23, h45, h67, ba, bb);
+                mlog_c = mlog_n; hi4g_c = hi4g_n; mhig_c = mhig_n;
+                mlou_c = mlou_n; hi4u_c = hi4u_n; mhiu_c = mhiu_n;
+            }}
+            {{
+                const u32 bi = ((t_end - 1u) * 32u + lane) * 2u;
+                const f32x4 ba = bv[bi], bb = bv[bi + 1u];
+                u32 h01, h23, h45, h67;
+                {up}(mlog_c, hi4g_c, mhig_c, pgl, pgh, 0u, 1u, 0u, 0u, r_g, esc_bg, &h01, &h23, &h45, &h67);
+                g0 += w12z_f16x8_dot_(h01, h23, h45, h67, ba, bb);
+                {up}(mlou_c, hi4u_c, mhiu_c, pul, puh, 0u, 1u, 0u, 0u, r_u, esc_bu, &h01, &h23, &h45, &h67);
+                u0 += w12z_f16x8_dot_(h01, h23, h45, h67, ba, bb);
+            }}
+        }} else {{
+            u32 eg0 = eg_b, eu0 = eu_b;
+            #pragma clang loop unroll(disable)
+            for (u32 t = t_beg; t + 1u < t_end; ++t) {{
+                const u32 bi = (t * 32u + lane) * 2u;
+                const f32x4 ba = bv[bi], bb = bv[bi + 1u];
+                const u32 eg1 = w12z_sload_u16_(rel_g, t + 1u);
+                const u32 eu1 = w12z_sload_u16_(rel_u, t + 1u);
+                __builtin_amdgcn_sched_barrier(0);
+                const u32 toff_n = (t + 1u) * 448u;
+                const u32x2 mlog_n = {ld}_b64_(r_g, toff_n + mlo_off);
+                const u32   hi4g_n = {ld}_b32_(r_g, toff_n + hi4_off);
+                const u32   mhig_n = (u32){ld}_b16_(r_g, toff_n + mhi_off);
+                const u32x2 mlou_n = {ld}_b64_(r_u, toff_n + mlo_off);
+                const u32   hi4u_n = {ld}_b32_(r_u, toff_n + hi4_off);
+                const u32   mhiu_n = (u32){ld}_b16_(r_u, toff_n + mhi_off);
+                __builtin_amdgcn_sched_barrier(0);
+                u32 h01, h23, h45, h67;
+                {up}(mlog_c, hi4g_c, mhig_c, pgl, pgh, eg1 - eg0, ebg_ok, eb4_g, eg0 - eg_al, r_g, esc_bg + eg0, &h01, &h23, &h45, &h67);
+                g0 += w12z_f16x8_dot_(h01, h23, h45, h67, ba, bb);
+                {up}(mlou_c, hi4u_c, mhiu_c, pul, puh, eu1 - eu0, ebu_ok, eb4_u, eu0 - eu_al, r_u, esc_bu + eu0, &h01, &h23, &h45, &h67);
+                u0 += w12z_f16x8_dot_(h01, h23, h45, h67, ba, bb);
+                mlog_c = mlog_n; hi4g_c = hi4g_n; mhig_c = mhig_n;
+                mlou_c = mlou_n; hi4u_c = hi4u_n; mhiu_c = mhiu_n;
+                eg0 = eg1; eu0 = eu1;
+            }}
+            {{
+                const u32 bi = ((t_end - 1u) * 32u + lane) * 2u;
+                const f32x4 ba = bv[bi], bb = bv[bi + 1u];
+                u32 h01, h23, h45, h67;
+                {up}(mlog_c, hi4g_c, mhig_c, pgl, pgh, eg_e - eg0, ebg_ok, eb4_g, eg0 - eg_al, r_g, esc_bg + eg0, &h01, &h23, &h45, &h67);
+                g0 += w12z_f16x8_dot_(h01, h23, h45, h67, ba, bb);
+                {up}(mlou_c, hi4u_c, mhiu_c, pul, puh, eu_e - eu0, ebu_ok, eb4_u, eu0 - eu_al, r_u, esc_bu + eu0, &h01, &h23, &h45, &h67);
+                u0 += w12z_f16x8_dot_(h01, h23, h45, h67, ba, bb);
+            }}
         }}
     }}
 """
@@ -794,7 +862,7 @@ static inline i16x16 w12z_lds_load_i16x16_bk256_(const __attribute__((address_sp
     if (LID_X() == 0u) {{
         float tg = (lds_g[0] + lds_g[1]) + (lds_g[2] + lds_g[3]);
         float tu = (lds_u[0] + lds_u[1]) + (lds_u[2] + lds_u[3]);
-        *(w12z_f32_p)(c + (u64)row * c_nb0) = (tg / (1.0f + fast_expf_(-tg))) * tu;
+        *(w12z_f32_p)(c + (u64)row * c_nb0) = (tg * fast_rcpf_(1.0f + fast_expf_(-tg))) * tu;
     }}
 """
     out.append(emit_kernel("k_zip3c_mv_sk_swiglu_f16_slc", z_sw_params,
@@ -810,7 +878,7 @@ static inline i16x16 w12z_lds_load_i16x16_bk256_(const __attribute__((address_sp
 {core}
     float sg = warp_sum_dpp_(g0), su = warp_sum_dpp_(u0);
     if (lane == 0u) {{
-        *(w12z_f32_p)(c + (u64)row * c_nb0) = (sg / (1.0f + fast_expf_(-sg))) * su;
+        *(w12z_f32_p)(c + (u64)row * c_nb0) = (sg * fast_rcpf_(1.0f + fast_expf_(-sg))) * su;
     }}
 """
     out.append(emit_kernel("k_zip3c_mv_swiglu_f16_slc", z_sw_params,
@@ -859,33 +927,62 @@ static inline i16x16 w12z_lds_load_i16x16_bk256_(const __attribute__((address_sp
         u32x2 mlo_c = w12z_ld_slc_b64_(r_row, mlo_off);
         u32   hi4_c = w12z_ld_slc_b32_(r_row, hi4_off);
         u32   mhi_c = (u32)w12z_ld_slc_b16_(r_row, mhi_off);
-        u32 e0_t = 0u;
-        #pragma clang loop unroll(disable)
-        for (u32 t = 0u; t + 1u < nsteps; ++t) {{
-            const u32 bi = (t * 32u + lane) * 2u;
+        if (__builtin_expect(e_cend == 0u, 1)) {{
+            #pragma clang loop unroll(disable)
+            for (u32 t = 0u; t + 1u < nsteps; ++t) {{
+                const u32 bi = (t * 32u + lane) * 2u;
 {ld_b_m4}
-            const u32 e1_t = w12z_sload_u16_(rel_p32, t + 1u);
-            __builtin_amdgcn_sched_barrier(0);
-            const u32 toff_n = (t + 1u) * 448u;
-            const u32x2 mlo_n = w12z_ld_slc_b64_(r_row, toff_n + mlo_off);
-            const u32   hi4_n = w12z_ld_slc_b32_(r_row, toff_n + hi4_off);
-            const u32   mhi_n = (u32)w12z_ld_slc_b16_(r_row, toff_n + mhi_off);
-            __builtin_amdgcn_sched_barrier(0);
-            u32 h01, h23, h45, h67;
-            w12z_zip3_f16_unpack8_(mlo_c, hi4_c, mhi_c, pal_lo, pal_hi,
-                                   e1_t - e0_t, eb_ok, eb4, e0_t, r_row, esc_base + e0_t,
-                                   &h01, &h23, &h45, &h67);
+                __builtin_amdgcn_sched_barrier(0);
+                const u32 toff_n = (t + 1u) * 448u;
+                const u32x2 mlo_n = w12z_ld_slc_b64_(r_row, toff_n + mlo_off);
+                const u32   hi4_n = w12z_ld_slc_b32_(r_row, toff_n + hi4_off);
+                const u32   mhi_n = (u32)w12z_ld_slc_b16_(r_row, toff_n + mhi_off);
+                __builtin_amdgcn_sched_barrier(0);
+                u32 h01, h23, h45, h67;
+                w12z_zip3_f16_unpack8_(mlo_c, hi4_c, mhi_c, pal_lo, pal_hi,
+                                       0u, 1u, 0u, 0u, r_row, esc_base,
+                                       &h01, &h23, &h45, &h67);
 {fma_f16}
-            mlo_c = mlo_n; hi4_c = hi4_n; mhi_c = mhi_n; e0_t = e1_t;
-        }}
-        {{
-            const u32 bi = ((nsteps - 1u) * 32u + lane) * 2u;
+                mlo_c = mlo_n; hi4_c = hi4_n; mhi_c = mhi_n;
+            }}
+            {{
+                const u32 bi = ((nsteps - 1u) * 32u + lane) * 2u;
 {ld_b_m4}
-            u32 h01, h23, h45, h67;
-            w12z_zip3_f16_unpack8_(mlo_c, hi4_c, mhi_c, pal_lo, pal_hi,
-                                   e_cend - e0_t, eb_ok, eb4, e0_t, r_row, esc_base + e0_t,
-                                   &h01, &h23, &h45, &h67);
+                u32 h01, h23, h45, h67;
+                w12z_zip3_f16_unpack8_(mlo_c, hi4_c, mhi_c, pal_lo, pal_hi,
+                                       0u, 1u, 0u, 0u, r_row, esc_base,
+                                       &h01, &h23, &h45, &h67);
 {fma_f16}
+            }}
+        }} else {{
+            u32 e0_t = 0u;
+            #pragma clang loop unroll(disable)
+            for (u32 t = 0u; t + 1u < nsteps; ++t) {{
+                const u32 bi = (t * 32u + lane) * 2u;
+{ld_b_m4}
+                const u32 e1_t = w12z_sload_u16_(rel_p32, t + 1u);
+                __builtin_amdgcn_sched_barrier(0);
+                const u32 toff_n = (t + 1u) * 448u;
+                const u32x2 mlo_n = w12z_ld_slc_b64_(r_row, toff_n + mlo_off);
+                const u32   hi4_n = w12z_ld_slc_b32_(r_row, toff_n + hi4_off);
+                const u32   mhi_n = (u32)w12z_ld_slc_b16_(r_row, toff_n + mhi_off);
+                __builtin_amdgcn_sched_barrier(0);
+                u32 h01, h23, h45, h67;
+                w12z_zip3_f16_unpack8_(mlo_c, hi4_c, mhi_c, pal_lo, pal_hi,
+                                       e1_t - e0_t, eb_ok, eb4, e0_t, r_row, esc_base + e0_t,
+                                       &h01, &h23, &h45, &h67);
+{fma_f16}
+                mlo_c = mlo_n; hi4_c = hi4_n; mhi_c = mhi_n; e0_t = e1_t;
+            }}
+            {{
+                const u32 bi = ((nsteps - 1u) * 32u + lane) * 2u;
+{ld_b_m4}
+                u32 h01, h23, h45, h67;
+                w12z_zip3_f16_unpack8_(mlo_c, hi4_c, mhi_c, pal_lo, pal_hi,
+                                       e_cend - e0_t, eb_ok, eb4, e0_t, r_row, esc_base + e0_t,
+                                       &h01, &h23, &h45, &h67);
+{fma_f16}
+            }}
         }}
     }}
 {epi_m}
@@ -1015,33 +1112,62 @@ static inline i16x16 w12z_lds_load_i16x16_bk256_(const __attribute__((address_sp
         u32x4 lo_c = {ld}_b128_(r_row, toff0 + lo_off);
         u32x2 hi_c = {ld}_b64_(r_row, toff0 + hi_off);
         u32   ex_c = {ld}_b32_(r_row, toff0 + ex_off);
-        u32 e0_t = e_cbeg;
-        #pragma clang loop unroll(disable)
-        for (u32 t = t_beg; t + 1u < t_end; ++t) {{
-            const u32 bi = (t * 32u + lane) * 2u;
-            const f32x4 ba = bv[bi], bb = bv[bi + 1u];
-            const u32 e1_t = w12z_sload_u16_(rel_p32, t + 1u);
-            __builtin_amdgcn_sched_barrier(0);
-            const u32 toff_n = (t + 1u) * 864u;
-            const u32x4 lo_n = {ld}_b128_(r_row, toff_n + lo_off);
-            const u32x2 hi_n = {ld}_b64_(r_row, toff_n + hi_off);
-            const u32   ex_n = {ld}_b32_(r_row, toff_n + ex_off);
-            __builtin_amdgcn_sched_barrier(0);
-            f32x4 wa, wb;
-            {up}(lo_c, hi_c, ex_c, pal_lo, pal_hi, w_lo, w_hi, b_sh,
-                 e1_t - e0_t, eb_ok, eb4, e0_t - e_al, r_row, esc_base + e0_t, &wa, &wb);
-            acc += wa[0]*ba[0] + wa[1]*ba[1] + wa[2]*ba[2] + wa[3]*ba[3]
-                 + wb[0]*bb[0] + wb[1]*bb[1] + wb[2]*bb[2] + wb[3]*bb[3];
-            lo_c = lo_n; hi_c = hi_n; ex_c = ex_n; e0_t = e1_t;
-        }}
-        {{
-            const u32 bi = ((t_end - 1u) * 32u + lane) * 2u;
-            const f32x4 ba = bv[bi], bb = bv[bi + 1u];
-            f32x4 wa, wb;
-            {up}(lo_c, hi_c, ex_c, pal_lo, pal_hi, w_lo, w_hi, b_sh,
-                 e_cend - e0_t, eb_ok, eb4, e0_t - e_al, r_row, esc_base + e0_t, &wa, &wb);
-            acc += wa[0]*ba[0] + wa[1]*ba[1] + wa[2]*ba[2] + wa[3]*ba[3]
-                 + wb[0]*bb[0] + wb[1]*bb[1] + wb[2]*bb[2] + wb[3]*bb[3];
+        if (__builtin_expect(e_cend == e_cbeg, 1)) {{
+            #pragma clang loop unroll(disable)
+            for (u32 t = t_beg; t + 1u < t_end; ++t) {{
+                const u32 bi = (t * 32u + lane) * 2u;
+                const f32x4 ba = bv[bi], bb = bv[bi + 1u];
+                __builtin_amdgcn_sched_barrier(0);
+                const u32 toff_n = (t + 1u) * 864u;
+                const u32x4 lo_n = {ld}_b128_(r_row, toff_n + lo_off);
+                const u32x2 hi_n = {ld}_b64_(r_row, toff_n + hi_off);
+                const u32   ex_n = {ld}_b32_(r_row, toff_n + ex_off);
+                __builtin_amdgcn_sched_barrier(0);
+                f32x4 wa, wb;
+                {up}(lo_c, hi_c, ex_c, pal_lo, pal_hi, w_lo, w_hi, b_sh,
+                     0u, 1u, 0u, 0u, r_row, esc_base, &wa, &wb);
+                acc += wa[0]*ba[0] + wa[1]*ba[1] + wa[2]*ba[2] + wa[3]*ba[3]
+                     + wb[0]*bb[0] + wb[1]*bb[1] + wb[2]*bb[2] + wb[3]*bb[3];
+                lo_c = lo_n; hi_c = hi_n; ex_c = ex_n;
+            }}
+            {{
+                const u32 bi = ((t_end - 1u) * 32u + lane) * 2u;
+                const f32x4 ba = bv[bi], bb = bv[bi + 1u];
+                f32x4 wa, wb;
+                {up}(lo_c, hi_c, ex_c, pal_lo, pal_hi, w_lo, w_hi, b_sh,
+                     0u, 1u, 0u, 0u, r_row, esc_base, &wa, &wb);
+                acc += wa[0]*ba[0] + wa[1]*ba[1] + wa[2]*ba[2] + wa[3]*ba[3]
+                     + wb[0]*bb[0] + wb[1]*bb[1] + wb[2]*bb[2] + wb[3]*bb[3];
+            }}
+        }} else {{
+            u32 e0_t = e_cbeg;
+            #pragma clang loop unroll(disable)
+            for (u32 t = t_beg; t + 1u < t_end; ++t) {{
+                const u32 bi = (t * 32u + lane) * 2u;
+                const f32x4 ba = bv[bi], bb = bv[bi + 1u];
+                const u32 e1_t = w12z_sload_u16_(rel_p32, t + 1u);
+                __builtin_amdgcn_sched_barrier(0);
+                const u32 toff_n = (t + 1u) * 864u;
+                const u32x4 lo_n = {ld}_b128_(r_row, toff_n + lo_off);
+                const u32x2 hi_n = {ld}_b64_(r_row, toff_n + hi_off);
+                const u32   ex_n = {ld}_b32_(r_row, toff_n + ex_off);
+                __builtin_amdgcn_sched_barrier(0);
+                f32x4 wa, wb;
+                {up}(lo_c, hi_c, ex_c, pal_lo, pal_hi, w_lo, w_hi, b_sh,
+                     e1_t - e0_t, eb_ok, eb4, e0_t - e_al, r_row, esc_base + e0_t, &wa, &wb);
+                acc += wa[0]*ba[0] + wa[1]*ba[1] + wa[2]*ba[2] + wa[3]*ba[3]
+                     + wb[0]*bb[0] + wb[1]*bb[1] + wb[2]*bb[2] + wb[3]*bb[3];
+                lo_c = lo_n; hi_c = hi_n; ex_c = ex_n; e0_t = e1_t;
+            }}
+            {{
+                const u32 bi = ((t_end - 1u) * 32u + lane) * 2u;
+                const f32x4 ba = bv[bi], bb = bv[bi + 1u];
+                f32x4 wa, wb;
+                {up}(lo_c, hi_c, ex_c, pal_lo, pal_hi, w_lo, w_hi, b_sh,
+                     e_cend - e0_t, eb_ok, eb4, e0_t - e_al, r_row, esc_base + e0_t, &wa, &wb);
+                acc += wa[0]*ba[0] + wa[1]*ba[1] + wa[2]*ba[2] + wa[3]*ba[3]
+                     + wb[0]*bb[0] + wb[1]*bb[1] + wb[2]*bb[2] + wb[3]*bb[3];
+            }}
         }}
     }}
 """
@@ -1087,31 +1213,58 @@ static inline i16x16 w12z_lds_load_i16x16_bk256_(const __attribute__((address_sp
         u32x4 lo_c = w12z_ld_slc_b128_(r_row, lo_off);
         u32x2 hi_c = w12z_ld_slc_b64_(r_row, hi_off);
         u32   ex_c = w12z_ld_slc_b32_(r_row, ex_off);
-        u32 e0_t = 0u;
-        #pragma clang loop unroll(disable)
-        for (u32 t = 0u; t + 1u < nsteps; ++t) {{
-            const u32 bi = (t * 32u + lane) * 2u;
+        if (__builtin_expect(e_cend == 0u, 1)) {{
+            #pragma clang loop unroll(disable)
+            for (u32 t = 0u; t + 1u < nsteps; ++t) {{
+                const u32 bi = (t * 32u + lane) * 2u;
 {ld_b_m4}
-            const u32 e1_t = w12z_sload_u16_(rel_p32, t + 1u);
-            __builtin_amdgcn_sched_barrier(0);
-            const u32 toff_n = (t + 1u) * 864u;
-            const u32x4 lo_n = w12z_ld_slc_b128_(r_row, toff_n + lo_off);
-            const u32x2 hi_n = w12z_ld_slc_b64_(r_row, toff_n + hi_off);
-            const u32   ex_n = w12z_ld_slc_b32_(r_row, toff_n + ex_off);
-            __builtin_amdgcn_sched_barrier(0);
-            f32x4 wa, wb;
-            w12z_zip3_f32_unpack8_(lo_c, hi_c, ex_c, pal_lo, pal_hi, w_lo, w_hi, b_sh,
-                                   e1_t - e0_t, eb_ok, eb4, e0_t, r_row, esc_base + e0_t, &wa, &wb);
+                __builtin_amdgcn_sched_barrier(0);
+                const u32 toff_n = (t + 1u) * 864u;
+                const u32x4 lo_n = w12z_ld_slc_b128_(r_row, toff_n + lo_off);
+                const u32x2 hi_n = w12z_ld_slc_b64_(r_row, toff_n + hi_off);
+                const u32   ex_n = w12z_ld_slc_b32_(r_row, toff_n + ex_off);
+                __builtin_amdgcn_sched_barrier(0);
+                f32x4 wa, wb;
+                w12z_zip3_f32_unpack8_(lo_c, hi_c, ex_c, pal_lo, pal_hi, w_lo, w_hi, b_sh,
+                                       0u, 1u, 0u, 0u, r_row, esc_base, &wa, &wb);
 {fma_f32}
-            lo_c = lo_n; hi_c = hi_n; ex_c = ex_n; e0_t = e1_t;
-        }}
-        {{
-            const u32 bi = ((nsteps - 1u) * 32u + lane) * 2u;
+                lo_c = lo_n; hi_c = hi_n; ex_c = ex_n;
+            }}
+            {{
+                const u32 bi = ((nsteps - 1u) * 32u + lane) * 2u;
 {ld_b_m4}
-            f32x4 wa, wb;
-            w12z_zip3_f32_unpack8_(lo_c, hi_c, ex_c, pal_lo, pal_hi, w_lo, w_hi, b_sh,
-                                   e_cend - e0_t, eb_ok, eb4, e0_t, r_row, esc_base + e0_t, &wa, &wb);
+                f32x4 wa, wb;
+                w12z_zip3_f32_unpack8_(lo_c, hi_c, ex_c, pal_lo, pal_hi, w_lo, w_hi, b_sh,
+                                       0u, 1u, 0u, 0u, r_row, esc_base, &wa, &wb);
 {fma_f32}
+            }}
+        }} else {{
+            u32 e0_t = 0u;
+            #pragma clang loop unroll(disable)
+            for (u32 t = 0u; t + 1u < nsteps; ++t) {{
+                const u32 bi = (t * 32u + lane) * 2u;
+{ld_b_m4}
+                const u32 e1_t = w12z_sload_u16_(rel_p32, t + 1u);
+                __builtin_amdgcn_sched_barrier(0);
+                const u32 toff_n = (t + 1u) * 864u;
+                const u32x4 lo_n = w12z_ld_slc_b128_(r_row, toff_n + lo_off);
+                const u32x2 hi_n = w12z_ld_slc_b64_(r_row, toff_n + hi_off);
+                const u32   ex_n = w12z_ld_slc_b32_(r_row, toff_n + ex_off);
+                __builtin_amdgcn_sched_barrier(0);
+                f32x4 wa, wb;
+                w12z_zip3_f32_unpack8_(lo_c, hi_c, ex_c, pal_lo, pal_hi, w_lo, w_hi, b_sh,
+                                       e1_t - e0_t, eb_ok, eb4, e0_t, r_row, esc_base + e0_t, &wa, &wb);
+{fma_f32}
+                lo_c = lo_n; hi_c = hi_n; ex_c = ex_n; e0_t = e1_t;
+            }}
+            {{
+                const u32 bi = ((nsteps - 1u) * 32u + lane) * 2u;
+{ld_b_m4}
+                f32x4 wa, wb;
+                w12z_zip3_f32_unpack8_(lo_c, hi_c, ex_c, pal_lo, pal_hi, w_lo, w_hi, b_sh,
+                                       e_cend - e0_t, eb_ok, eb4, e0_t, r_row, esc_base + e0_t, &wa, &wb);
+{fma_f32}
+            }}
         }}
     }}
 {epi_m}
@@ -1177,26 +1330,48 @@ static inline i16x16 w12z_lds_load_i16x16_bk256_(const __attribute__((address_sp
         u32 toff0 = t_beg * 224u;
         u32 sm_c = {ld}_b32_(r_row, toff0 + sm_off);
         u32 ex_c = {ld}_b32_(r_row, toff0 + ex_off);
-        u32 e0_t = e_cbeg;
-        #pragma clang loop unroll(disable)
-        for (u32 t = t_beg; t + 1u < t_end; ++t) {{
-            const u32 bi = (t * 32u + lane) * 2u;
-            const f32x4 ba = bv[bi], bb = bv[bi + 1u];
-            const u32 e1_t = w12z_sload_u16_(rel_p32, t + 1u);
-            __builtin_amdgcn_sched_barrier(0);
-            const u32 toff_n = (t + 1u) * 224u;
-            const u32 sm_n = {ld}_b32_(r_row, toff_n + sm_off);
-            const u32 ex_n = {ld}_b32_(r_row, toff_n + ex_off);
-            __builtin_amdgcn_sched_barrier(0);
-            acc += {dot}(sm_c, ex_c, pal_lo, pal_hi, w_lo, w_hi, b_sh,
-                         e1_t - e0_t, eb_ok, eb4, e0_t - e_al_nib, r_row, esc_base, e0_t, ba, bb);
-            sm_c = sm_n; ex_c = ex_n; e0_t = e1_t;
-        }}
-        {{
-            const u32 bi = ((t_end - 1u) * 32u + lane) * 2u;
-            const f32x4 ba = bv[bi], bb = bv[bi + 1u];
-            acc += {dot}(sm_c, ex_c, pal_lo, pal_hi, w_lo, w_hi, b_sh,
-                         e_cend - e0_t, eb_ok, eb4, e0_t - e_al_nib, r_row, esc_base, e0_t, ba, bb);
+        if (__builtin_expect(e_cend == e_cbeg, 1)) {{
+            #pragma clang loop unroll(disable)
+            for (u32 t = t_beg; t + 1u < t_end; ++t) {{
+                const u32 bi = (t * 32u + lane) * 2u;
+                const f32x4 ba = bv[bi], bb = bv[bi + 1u];
+                __builtin_amdgcn_sched_barrier(0);
+                const u32 toff_n = (t + 1u) * 224u;
+                const u32 sm_n = {ld}_b32_(r_row, toff_n + sm_off);
+                const u32 ex_n = {ld}_b32_(r_row, toff_n + ex_off);
+                __builtin_amdgcn_sched_barrier(0);
+                acc += {dot}(sm_c, ex_c, pal_lo, pal_hi, w_lo, w_hi, b_sh,
+                             0u, 1u, 0u, 0u, r_row, esc_base, 0u, ba, bb);
+                sm_c = sm_n; ex_c = ex_n;
+            }}
+            {{
+                const u32 bi = ((t_end - 1u) * 32u + lane) * 2u;
+                const f32x4 ba = bv[bi], bb = bv[bi + 1u];
+                acc += {dot}(sm_c, ex_c, pal_lo, pal_hi, w_lo, w_hi, b_sh,
+                             0u, 1u, 0u, 0u, r_row, esc_base, 0u, ba, bb);
+            }}
+        }} else {{
+            u32 e0_t = e_cbeg;
+            #pragma clang loop unroll(disable)
+            for (u32 t = t_beg; t + 1u < t_end; ++t) {{
+                const u32 bi = (t * 32u + lane) * 2u;
+                const f32x4 ba = bv[bi], bb = bv[bi + 1u];
+                const u32 e1_t = w12z_sload_u16_(rel_p32, t + 1u);
+                __builtin_amdgcn_sched_barrier(0);
+                const u32 toff_n = (t + 1u) * 224u;
+                const u32 sm_n = {ld}_b32_(r_row, toff_n + sm_off);
+                const u32 ex_n = {ld}_b32_(r_row, toff_n + ex_off);
+                __builtin_amdgcn_sched_barrier(0);
+                acc += {dot}(sm_c, ex_c, pal_lo, pal_hi, w_lo, w_hi, b_sh,
+                             e1_t - e0_t, eb_ok, eb4, e0_t - e_al_nib, r_row, esc_base, e0_t, ba, bb);
+                sm_c = sm_n; ex_c = ex_n; e0_t = e1_t;
+            }}
+            {{
+                const u32 bi = ((t_end - 1u) * 32u + lane) * 2u;
+                const f32x4 ba = bv[bi], bb = bv[bi + 1u];
+                acc += {dot}(sm_c, ex_c, pal_lo, pal_hi, w_lo, w_hi, b_sh,
+                             e_cend - e0_t, eb_ok, eb4, e0_t - e_al_nib, r_row, esc_base, e0_t, ba, bb);
+            }}
         }}
     }}
 """
@@ -1390,6 +1565,97 @@ static inline u32 w12_mall_bfi_exp_(u32 exp_sh, u32 sm_perm) {
     return r;
 }
 
+static inline __attribute__((always_inline)) void w12_mall_u8x4_f32_(u32 u, float * f0, float * f1, float * f2, float * f3) {
+    __asm__("v_cvt_f32_ubyte0 %0, %1" : "=v"(*f0) : "v"(u));
+    __asm__("v_cvt_f32_ubyte1 %0, %1" : "=v"(*f1) : "v"(u));
+    __asm__("v_cvt_f32_ubyte2 %0, %1" : "=v"(*f2) : "v"(u));
+    __asm__("v_cvt_f32_ubyte3 %0, %1" : "=v"(*f3) : "v"(u));
+}
+
+static inline __attribute__((always_inline)) u32 w12_mall_sload_u16_(const __attribute__((address_space(1))) u32 * p32, u32 idx) {
+    u64 addr = (u64)uni_u32_((u32)(u64)p32) | ((u64)uni_u32_((u32)((u64)p32 >> 32)) << 32);
+    u32 w = ((const __attribute__((address_space(4))) u32 *)addr)[uni_u32_(idx) >> 1];
+    return (w >> ((idx & 1u) << 4)) & 0xffffu;
+}
+
+static inline __attribute__((always_inline)) void w12_mall_zip3_unpack8_bulk_(
+    u32x2 sm, u32 ex_raw, u32 pal_lo, u32 pal_hi,
+    u32 w_lo, u32 w_hi, u32 b_sh,
+    u32 n_esc, u32 eb_ok, u32 eb4, u32 eb_base,
+    __amdgpu_buffer_rsrc_t r_row, u32 esc_tile_off, u32 is_slc,
+    f32x4 * wa, f32x4 * wb)
+{
+    u32 lo = (u32)__builtin_amdgcn_ds_bpermute((int)w_lo, (int)ex_raw);
+    u32 hi = (u32)__builtin_amdgcn_ds_bpermute((int)w_hi, (int)ex_raw);
+    u32 ex24 = __builtin_amdgcn_alignbit(hi, lo, b_sh);
+    u32 lo12 = ex24 & 0x0fffu;
+    u32 hi12 = (ex24 >> 12) & 0x0fffu;
+    u32 u0   = lo12 | (lo12 << 10);
+    u32 u1   = hi12 | (hi12 << 10);
+    u32 sel0 = (u0 & 0x00070007u) | ((u0 << 5) & 0x07000700u);
+    u32 sel1 = (u1 & 0x00070007u) | ((u1 << 5) & 0x07000700u);
+    u32 ep0 = __builtin_amdgcn_perm(pal_hi, pal_lo, sel0);
+    u32 ep1 = __builtin_amdgcn_perm(pal_hi, pal_lo, sel1);
+    if (__builtin_expect(n_esc != 0u, 0)) {
+        u32 is7 = ex24 & (ex24 >> 1) & (ex24 >> 2) & 0x00249249u;
+        if (__builtin_expect(eb_ok != 0u, 1)) {
+            u32 cur = eb_base, m;
+            #define W12MB_PR_(BIT_, EP_, MSK_, SH_) do { \
+                m = (u32)__builtin_amdgcn_ballot_w32((is7 & (BIT_)) != 0u); \
+                if (m) { \
+                    u32 idx_ = __builtin_amdgcn_mbcnt_lo(m, cur); \
+                    u32 w_   = (u32)__builtin_amdgcn_ds_bpermute((int)(idx_ & 0x7cu), (int)eb4); \
+                    u32 r_   = (w_ >> ((idx_ & 3u) << 3)) & 0xffu; \
+                    if (is7 & (BIT_)) (EP_) = ((EP_) & (MSK_)) | (r_ << (SH_)); \
+                    cur += (u32)__builtin_popcount(m); \
+                } \
+            } while (0)
+            W12MB_PR_(0x000001u, ep0, 0xffffff00u,  0u);
+            W12MB_PR_(0x000008u, ep0, 0xffff00ffu,  8u);
+            W12MB_PR_(0x000040u, ep0, 0xff00ffffu, 16u);
+            W12MB_PR_(0x000200u, ep0, 0x00ffffffu, 24u);
+            W12MB_PR_(0x001000u, ep1, 0xffffff00u,  0u);
+            W12MB_PR_(0x008000u, ep1, 0xffff00ffu,  8u);
+            W12MB_PR_(0x040000u, ep1, 0xff00ffffu, 16u);
+            W12MB_PR_(0x200000u, ep1, 0x00ffffffu, 24u);
+            #undef W12MB_PR_
+        } else {
+            u32 cur = 0u, m;
+            #define W12MB_PM_(BIT_, EP_, MSK_, SH_) do { \
+                m = (u32)__builtin_amdgcn_ballot_w32((is7 & (BIT_)) != 0u); \
+                if (m) { \
+                    if (is7 & (BIT_)) { \
+                        u32 off_ = esc_tile_off + __builtin_amdgcn_mbcnt_lo(m, cur); \
+                        u32 r_ = is_slc ? (u32)w12_mall_ld_slc_b8_(r_row, off_) : (u32)w12_mall_ld_c_b8_(r_row, off_); \
+                        (EP_) = ((EP_) & (MSK_)) | (r_ << (SH_)); \
+                    } \
+                    cur += (u32)__builtin_popcount(m); \
+                } \
+            } while (0)
+            W12MB_PM_(0x000001u, ep0, 0xffffff00u,  0u);
+            W12MB_PM_(0x000008u, ep0, 0xffff00ffu,  8u);
+            W12MB_PM_(0x000040u, ep0, 0xff00ffffu, 16u);
+            W12MB_PM_(0x000200u, ep0, 0x00ffffffu, 24u);
+            W12MB_PM_(0x001000u, ep1, 0xffffff00u,  0u);
+            W12MB_PM_(0x008000u, ep1, 0xffff00ffu,  8u);
+            W12MB_PM_(0x040000u, ep1, 0xff00ffffu, 16u);
+            W12MB_PM_(0x200000u, ep1, 0x00ffffffu, 24u);
+            #undef W12MB_PM_
+        }
+    }
+    u32 s0 = sm[0], s1 = sm[1];
+    u32 f0 = w12_mall_bfi_exp_(ep0 << 23, __builtin_amdgcn_perm(0u, s0, 0x00000c0cu));
+    u32 f1 = w12_mall_bfi_exp_(ep0 << 15, __builtin_amdgcn_perm(0u, s0, 0x01010c0cu));
+    u32 f2 = w12_mall_bfi_exp_(ep0 <<  7, __builtin_amdgcn_perm(0u, s0, 0x02020c0cu));
+    u32 f3 = w12_mall_bfi_exp_(ep0 >>  1, __builtin_amdgcn_perm(0u, s0, 0x03030c0cu));
+    u32 f4 = w12_mall_bfi_exp_(ep1 << 23, __builtin_amdgcn_perm(0u, s1, 0x00000c0cu));
+    u32 f5 = w12_mall_bfi_exp_(ep1 << 15, __builtin_amdgcn_perm(0u, s1, 0x01010c0cu));
+    u32 f6 = w12_mall_bfi_exp_(ep1 <<  7, __builtin_amdgcn_perm(0u, s1, 0x02020c0cu));
+    u32 f7 = w12_mall_bfi_exp_(ep1 >>  1, __builtin_amdgcn_perm(0u, s1, 0x03030c0cu));
+    *wa = (f32x4){ u32_as_f32_(f0), u32_as_f32_(f1), u32_as_f32_(f2), u32_as_f32_(f3) };
+    *wb = (f32x4){ u32_as_f32_(f4), u32_as_f32_(f5), u32_as_f32_(f6), u32_as_f32_(f7) };
+}
+
 /* Zero-ds_bpermute ZipBF16-3c 8-weight unpacker using v_perm_b32 exponent palette + v_bfi_b32. */
 static inline __attribute__((always_inline)) void w12_mall_zip3_unpack8_(
     u32x2 sm, u32 ex_raw, u32 pal_lo, u32 pal_hi,
@@ -1400,10 +1666,12 @@ static inline __attribute__((always_inline)) void w12_mall_zip3_unpack8_(
     u32 lo = (u32)__builtin_amdgcn_ds_bpermute((int)w_lo, (int)ex_raw);
     u32 hi = (u32)__builtin_amdgcn_ds_bpermute((int)w_hi, (int)ex_raw);
     u32 ex24 = __builtin_amdgcn_alignbit(hi, lo, b_sh);
-    u32 sel0 = (ex24 & 7u) | ((ex24 << 5) & 0x0700u)
-             | ((ex24 << 10) & 0x00070000u) | ((ex24 << 15) & 0x07000000u);
-    u32 sel1 = ((ex24 >> 12) & 7u) | ((ex24 >> 7) & 0x0700u)
-             | ((ex24 >> 2) & 0x00070000u) | ((ex24 << 3) & 0x07000000u);
+    u32 lo12 = ex24 & 0x0fffu;
+    u32 hi12 = (ex24 >> 12) & 0x0fffu;
+    u32 u0   = lo12 | (lo12 << 10);
+    u32 u1   = hi12 | (hi12 << 10);
+    u32 sel0 = (u0 & 0x00070007u) | ((u0 << 5) & 0x07000700u);
+    u32 sel1 = (u1 & 0x00070007u) | ((u1 << 5) & 0x07000700u);
     u32 ep0 = __builtin_amdgcn_perm(pal_hi, pal_lo, sel0);
     u32 ep1 = __builtin_amdgcn_perm(pal_hi, pal_lo, sel1);
     if (__builtin_expect(n_esc != 0u, 0)) {
@@ -1629,20 +1897,15 @@ static inline __attribute__((always_inline)) void w12_mall_zip3_unpack8_(
         q40_m4_dot = """        #define W12_M4_Q40_ROW_(A0_, A1_, A2_, A3_, D_, Q_) do { \\
             float df_ = fp16_to_f32(D_); \\
             float n8_ = -8.0f * df_; \\
-            u32 ql_ = (Q_) & 0x0f0f0f0fu; \\
-            float f0_ = (float)(ql_ & 0xffu) * df_ + n8_; \\
-            float f1_ = (float)((ql_ >> 8) & 0xffu) * df_ + n8_; \\
-            float f2_ = (float)((ql_ >> 16) & 0xffu) * df_ + n8_; \\
-            float f3_ = (float)(ql_ >> 24) * df_ + n8_; \\
+            float f0_, f1_, f2_, f3_, g0_, g1_, g2_, g3_; \\
+            w12_mall_u8x4_f32_((Q_) & 0x0f0f0f0fu, &f0_, &f1_, &f2_, &f3_); \\
+            f0_ = f0_ * df_ + n8_; f1_ = f1_ * df_ + n8_; f2_ = f2_ * df_ + n8_; f3_ = f3_ * df_ + n8_; \\
             (A0_) += f0_*bl0[0] + f1_*bl0[1] + f2_*bl0[2] + f3_*bl0[3]; \\
             (A1_) += f0_*bl1[0] + f1_*bl1[1] + f2_*bl1[2] + f3_*bl1[3]; \\
             (A2_) += f0_*bl2[0] + f1_*bl2[1] + f2_*bl2[2] + f3_*bl2[3]; \\
             (A3_) += f0_*bl3[0] + f1_*bl3[1] + f2_*bl3[2] + f3_*bl3[3]; \\
-            u32 qh_ = ((Q_) >> 4) & 0x0f0f0f0fu; \\
-            float g0_ = (float)(qh_ & 0xffu) * df_ + n8_; \\
-            float g1_ = (float)((qh_ >> 8) & 0xffu) * df_ + n8_; \\
-            float g2_ = (float)((qh_ >> 16) & 0xffu) * df_ + n8_; \\
-            float g3_ = (float)(qh_ >> 24) * df_ + n8_; \\
+            w12_mall_u8x4_f32_(((Q_) >> 4) & 0x0f0f0f0fu, &g0_, &g1_, &g2_, &g3_); \\
+            g0_ = g0_ * df_ + n8_; g1_ = g1_ * df_ + n8_; g2_ = g2_ * df_ + n8_; g3_ = g3_ * df_ + n8_; \\
             (A0_) += g0_*bh0[0] + g1_*bh0[1] + g2_*bh0[2] + g3_*bh0[3]; \\
             (A1_) += g0_*bh1[0] + g1_*bh1[1] + g2_*bh1[2] + g3_*bh1[3]; \\
             (A2_) += g0_*bh2[0] + g1_*bh2[1] + g2_*bh2[2] + g3_*bh2[3]; \\
@@ -1801,20 +2064,15 @@ static inline __attribute__((always_inline)) void w12_mall_zip3_unpack8_(
         mxfp4_m4_dot = """        #define W12_M4_MXFP4_ROW_(A0_, A1_, A2_, A3_, E_, Q_) do { \\
             float df_ = e8m0_half(E_); \\
             float n12_ = -12.0f * df_; \\
-            u32 ul_ = w12_mall_fp4_u8x4_((Q_) & 0x0f0f0f0fu); \\
-            float f0_ = (float)(ul_ & 0xffu) * df_ + n12_; \\
-            float f1_ = (float)((ul_ >> 8) & 0xffu) * df_ + n12_; \\
-            float f2_ = (float)((ul_ >> 16) & 0xffu) * df_ + n12_; \\
-            float f3_ = (float)(ul_ >> 24) * df_ + n12_; \\
+            float f0_, f1_, f2_, f3_, g0_, g1_, g2_, g3_; \\
+            w12_mall_u8x4_f32_(w12_mall_fp4_u8x4_((Q_) & 0x0f0f0f0fu), &f0_, &f1_, &f2_, &f3_); \\
+            f0_ = f0_ * df_ + n12_; f1_ = f1_ * df_ + n12_; f2_ = f2_ * df_ + n12_; f3_ = f3_ * df_ + n12_; \\
             (A0_) += f0_*bl0[0] + f1_*bl0[1] + f2_*bl0[2] + f3_*bl0[3]; \\
             (A1_) += f0_*bl1[0] + f1_*bl1[1] + f2_*bl1[2] + f3_*bl1[3]; \\
             (A2_) += f0_*bl2[0] + f1_*bl2[1] + f2_*bl2[2] + f3_*bl2[3]; \\
             (A3_) += f0_*bl3[0] + f1_*bl3[1] + f2_*bl3[2] + f3_*bl3[3]; \\
-            u32 uh_ = w12_mall_fp4_u8x4_(((Q_) >> 4) & 0x0f0f0f0fu); \\
-            float g0_ = (float)(uh_ & 0xffu) * df_ + n12_; \\
-            float g1_ = (float)((uh_ >> 8) & 0xffu) * df_ + n12_; \\
-            float g2_ = (float)((uh_ >> 16) & 0xffu) * df_ + n12_; \\
-            float g3_ = (float)(uh_ >> 24) * df_ + n12_; \\
+            w12_mall_u8x4_f32_(w12_mall_fp4_u8x4_(((Q_) >> 4) & 0x0f0f0f0fu), &g0_, &g1_, &g2_, &g3_); \\
+            g0_ = g0_ * df_ + n12_; g1_ = g1_ * df_ + n12_; g2_ = g2_ * df_ + n12_; g3_ = g3_ * df_ + n12_; \\
             (A0_) += g0_*bh0[0] + g1_*bh0[1] + g2_*bh0[2] + g3_*bh0[3]; \\
             (A1_) += g0_*bh1[0] + g1_*bh1[1] + g2_*bh1[2] + g3_*bh1[3]; \\
             (A2_) += g0_*bh2[0] + g1_*bh2[1] + g2_*bh2[2] + g3_*bh2[3]; \\
@@ -1926,67 +2184,116 @@ static inline __attribute__((always_inline)) void w12_mall_zip3_unpack8_(
     __amdgpu_buffer_rsrc_t rr1 = w12_mall_buf_rsrc_(rp1, 0x7fffffffu);
     const u32 rel_base = nsteps * 352u;
     const u32 esc_base = rel_base + rel_pad;
-    const u8 * esc_r0 = rp0 + esc_base;
-    const u8 * esc_r1 = rp1 + esc_base;
     if (nsteps > 0u) {{
         const __attribute__((address_space(1))) u32 * rel_p0 = (const __attribute__((address_space(1))) u32 *)(rp0 + rel_base);
         const __attribute__((address_space(1))) u32 * rel_p1 = (const __attribute__((address_space(1))) u32 *)(rp1 + rel_base);
-        u32 rl0 = (nsteps <= 31u && lane <= nsteps) ? (u32){ld}_b16_(rr0, rel_base + lane * 2u) : 0u;
-        u32 rl1 = (nsteps <= 31u && lane <= nsteps) ? (u32){ld}_b16_(rr1, rel_base + lane * 2u) : 0u;
+        const u32 e0_end = w12_mall_sload_u16_(rel_p0, nsteps);
+        const u32 e1_end = w12_mall_sload_u16_(rel_p1, nsteps);
         u32x2 sm0_c = {ld}_b64_(rr0, sm_off), sm1_c = {ld}_b64_(rr1, sm_off);
         u32   ex0_c = {ld}_b32_(rr0, ex_off), ex1_c = {ld}_b32_(rr1, ex_off);
-        u32   e00_c = zip_rel_u16_(rl0, rel_p0, nsteps, 0u), ne0_c = zip_rel_u16_(rl0, rel_p0, nsteps, 1u) - e00_c;
-        u32   e01_c = zip_rel_u16_(rl1, rel_p1, nsteps, 0u), ne1_c = zip_rel_u16_(rl1, rel_p1, nsteps, 1u) - e01_c;
-        u32   eb0_c = ne0_c ? (u32){ld}_b8_(rr0, esc_base + ((lane < ne0_c) ? (e00_c + lane) : e00_c)) : 0u;
-        u32   eb1_c = ne1_c ? (u32){ld}_b8_(rr1, esc_base + ((lane < ne1_c) ? (e01_c + lane) : e01_c)) : 0u;
-        u32   s_c = 0u;
-        #pragma clang loop unroll(disable)
-        for (u32 s_n = 1u; s_n < nsteps; ++s_n) {{
-            u32 kb = (s_c * 32u + lane) * 8u;
-            f32x4 ba0 = *(const f32x4 *)(bp0 + kb), bb0 = *(const f32x4 *)(bp0 + kb + 4u);
-            f32x4 ba1 = *(const f32x4 *)(bp1 + kb), bb1 = *(const f32x4 *)(bp1 + kb + 4u);
-            f32x4 ba2 = *(const f32x4 *)(bp2 + kb), bb2 = *(const f32x4 *)(bp2 + kb + 4u);
-            f32x4 ba3 = *(const f32x4 *)(bp3 + kb), bb3 = *(const f32x4 *)(bp3 + kb + 4u);
-            __builtin_amdgcn_sched_barrier(0);
-            u32 tn = s_n * 352u;
-            u32 e00_n = zip_rel_u16_(rl0, rel_p0, nsteps, s_n), ne0_n = zip_rel_u16_(rl0, rel_p0, nsteps, s_n + 1u) - e00_n;
-            u32 e01_n = zip_rel_u16_(rl1, rel_p1, nsteps, s_n), ne1_n = zip_rel_u16_(rl1, rel_p1, nsteps, s_n + 1u) - e01_n;
-            u32x2 sm0_n = {ld}_b64_(rr0, tn + sm_off), sm1_n = {ld}_b64_(rr1, tn + sm_off);
-            u32   ex0_n = {ld}_b32_(rr0, tn + ex_off), ex1_n = {ld}_b32_(rr1, tn + ex_off);
-            u32   eb0_n = ne0_n ? (u32){ld}_b8_(rr0, esc_base + ((lane < ne0_n) ? (e00_n + lane) : e00_n)) : 0u;
-            u32   eb1_n = ne1_n ? (u32){ld}_b8_(rr1, esc_base + ((lane < ne1_n) ? (e01_n + lane) : e01_n)) : 0u;
-            __builtin_amdgcn_sched_barrier(0);
-            f32x4 wa0, wb0, wa1, wb1;
-            w12_mall_zip3_unpack8_(sm0_c, ex0_c, pal_lo, pal_hi, w_lo, w_hi, b_sh, ne0_c, eb0_c, esc_r0 + e00_c, &wa0, &wb0);
-            w12_mall_zip3_unpack8_(sm1_c, ex1_c, pal_lo, pal_hi, w_lo, w_hi, b_sh, ne1_c, eb1_c, esc_r1 + e01_c, &wa1, &wb1);
-            acc00 += wa0[0]*ba0[0] + wa0[1]*ba0[1] + wa0[2]*ba0[2] + wa0[3]*ba0[3] + wb0[0]*bb0[0] + wb0[1]*bb0[1] + wb0[2]*bb0[2] + wb0[3]*bb0[3];
-            acc01 += wa0[0]*ba1[0] + wa0[1]*ba1[1] + wa0[2]*ba1[2] + wa0[3]*ba1[3] + wb0[0]*bb1[0] + wb0[1]*bb1[1] + wb0[2]*bb1[2] + wb0[3]*bb1[3];
-            acc02 += wa0[0]*ba2[0] + wa0[1]*ba2[1] + wa0[2]*ba2[2] + wa0[3]*ba2[3] + wb0[0]*bb2[0] + wb0[1]*bb2[1] + wb0[2]*bb2[2] + wb0[3]*bb2[3];
-            acc03 += wa0[0]*ba3[0] + wa0[1]*ba3[1] + wa0[2]*ba3[2] + wa0[3]*ba3[3] + wb0[0]*bb3[0] + wb0[1]*bb3[1] + wb0[2]*bb3[2] + wb0[3]*bb3[3];
-            acc10 += wa1[0]*ba0[0] + wa1[1]*ba0[1] + wa1[2]*ba0[2] + wa1[3]*ba0[3] + wb1[0]*bb0[0] + wb1[1]*bb0[1] + wb1[2]*bb0[2] + wb1[3]*bb0[3];
-            acc11 += wa1[0]*ba1[0] + wa1[1]*ba1[1] + wa1[2]*ba1[2] + wa1[3]*ba1[3] + wb1[0]*bb1[0] + wb1[1]*bb1[1] + wb1[2]*bb1[2] + wb1[3]*bb1[3];
-            acc12 += wa1[0]*ba2[0] + wa1[1]*ba2[1] + wa1[2]*ba2[2] + wa1[3]*ba2[3] + wb1[0]*bb2[0] + wb1[1]*bb2[1] + wb1[2]*bb2[2] + wb1[3]*bb2[3];
-            acc13 += wa1[0]*ba3[0] + wa1[1]*ba3[1] + wa1[2]*ba3[2] + wa1[3]*ba3[3] + wb1[0]*bb3[0] + wb1[1]*bb3[1] + wb1[2]*bb3[2] + wb1[3]*bb3[3];
-            s_c = s_n; sm0_c = sm0_n; sm1_c = sm1_n; ex0_c = ex0_n; ex1_c = ex1_n;
-            e00_c = e00_n; ne0_c = ne0_n; e01_c = e01_n; ne1_c = ne1_n; eb0_c = eb0_n; eb1_c = eb1_n;
-        }}
-        {{
-            u32 kb = (s_c * 32u + lane) * 8u;
-            f32x4 ba0 = *(const f32x4 *)(bp0 + kb), bb0 = *(const f32x4 *)(bp0 + kb + 4u);
-            f32x4 ba1 = *(const f32x4 *)(bp1 + kb), bb1 = *(const f32x4 *)(bp1 + kb + 4u);
-            f32x4 ba2 = *(const f32x4 *)(bp2 + kb), bb2 = *(const f32x4 *)(bp2 + kb + 4u);
-            f32x4 ba3 = *(const f32x4 *)(bp3 + kb), bb3 = *(const f32x4 *)(bp3 + kb + 4u);
-            f32x4 wa0, wb0, wa1, wb1;
-            w12_mall_zip3_unpack8_(sm0_c, ex0_c, pal_lo, pal_hi, w_lo, w_hi, b_sh, ne0_c, eb0_c, esc_r0 + e00_c, &wa0, &wb0);
-            w12_mall_zip3_unpack8_(sm1_c, ex1_c, pal_lo, pal_hi, w_lo, w_hi, b_sh, ne1_c, eb1_c, esc_r1 + e01_c, &wa1, &wb1);
-            acc00 += wa0[0]*ba0[0] + wa0[1]*ba0[1] + wa0[2]*ba0[2] + wa0[3]*ba0[3] + wb0[0]*bb0[0] + wb0[1]*bb0[1] + wb0[2]*bb0[2] + wb0[3]*bb0[3];
-            acc01 += wa0[0]*ba1[0] + wa0[1]*ba1[1] + wa0[2]*ba1[2] + wa0[3]*ba1[3] + wb0[0]*bb1[0] + wb0[1]*bb1[1] + wb0[2]*bb1[2] + wb0[3]*bb1[3];
-            acc02 += wa0[0]*ba2[0] + wa0[1]*ba2[1] + wa0[2]*ba2[2] + wa0[3]*ba2[3] + wb0[0]*bb2[0] + wb0[1]*bb2[1] + wb0[2]*bb2[2] + wb0[3]*bb2[3];
-            acc03 += wa0[0]*ba3[0] + wa0[1]*ba3[1] + wa0[2]*ba3[2] + wa0[3]*ba3[3] + wb0[0]*bb3[0] + wb0[1]*bb3[1] + wb0[2]*bb3[2] + wb0[3]*bb3[3];
-            acc10 += wa1[0]*ba0[0] + wa1[1]*ba0[1] + wa1[2]*ba0[2] + wa1[3]*ba0[3] + wb1[0]*bb0[0] + wb1[1]*bb0[1] + wb1[2]*bb0[2] + wb1[3]*bb0[3];
-            acc11 += wa1[0]*ba1[0] + wa1[1]*ba1[1] + wa1[2]*ba1[2] + wa1[3]*ba1[3] + wb1[0]*bb1[0] + wb1[1]*bb1[1] + wb1[2]*bb1[2] + wb1[3]*bb1[3];
-            acc12 += wa1[0]*ba2[0] + wa1[1]*ba2[1] + wa1[2]*ba2[2] + wa1[3]*ba2[3] + wb1[0]*bb2[0] + wb1[1]*bb2[1] + wb1[2]*bb2[2] + wb1[3]*bb2[3];
-            acc13 += wa1[0]*ba3[0] + wa1[1]*ba3[1] + wa1[2]*ba3[2] + wa1[3]*ba3[3] + wb1[0]*bb3[0] + wb1[1]*bb3[1] + wb1[2]*bb3[2] + wb1[3]*bb3[3];
+        if (__builtin_expect((e0_end | e1_end) == 0u, 1)) {{
+            #pragma clang loop unroll(disable)
+            for (u32 s_c = 0u; s_c + 1u < nsteps; ++s_c) {{
+                u32 kb = (s_c * 32u + lane) * 8u;
+                f32x4 ba0 = *(const f32x4 *)(bp0 + kb), bb0 = *(const f32x4 *)(bp0 + kb + 4u);
+                f32x4 ba1 = *(const f32x4 *)(bp1 + kb), bb1 = *(const f32x4 *)(bp1 + kb + 4u);
+                f32x4 ba2 = *(const f32x4 *)(bp2 + kb), bb2 = *(const f32x4 *)(bp2 + kb + 4u);
+                f32x4 ba3 = *(const f32x4 *)(bp3 + kb), bb3 = *(const f32x4 *)(bp3 + kb + 4u);
+                __builtin_amdgcn_sched_barrier(0);
+                u32 tn = (s_c + 1u) * 352u;
+                u32x2 sm0_n = {ld}_b64_(rr0, tn + sm_off), sm1_n = {ld}_b64_(rr1, tn + sm_off);
+                u32   ex0_n = {ld}_b32_(rr0, tn + ex_off), ex1_n = {ld}_b32_(rr1, tn + ex_off);
+                __builtin_amdgcn_sched_barrier(0);
+                f32x4 wa0, wb0, wa1, wb1;
+                w12_mall_zip3_unpack8_bulk_(sm0_c, ex0_c, pal_lo, pal_hi, w_lo, w_hi, b_sh, 0u, 1u, 0u, 0u, rr0, esc_base, 1u, &wa0, &wb0);
+                w12_mall_zip3_unpack8_bulk_(sm1_c, ex1_c, pal_lo, pal_hi, w_lo, w_hi, b_sh, 0u, 1u, 0u, 0u, rr1, esc_base, 1u, &wa1, &wb1);
+                acc00 += wa0[0]*ba0[0] + wa0[1]*ba0[1] + wa0[2]*ba0[2] + wa0[3]*ba0[3] + wb0[0]*bb0[0] + wb0[1]*bb0[1] + wb0[2]*bb0[2] + wb0[3]*bb0[3];
+                acc01 += wa0[0]*ba1[0] + wa0[1]*ba1[1] + wa0[2]*ba1[2] + wa0[3]*ba1[3] + wb0[0]*bb1[0] + wb0[1]*bb1[1] + wb0[2]*bb1[2] + wb0[3]*bb1[3];
+                acc02 += wa0[0]*ba2[0] + wa0[1]*ba2[1] + wa0[2]*ba2[2] + wa0[3]*ba2[3] + wb0[0]*bb2[0] + wb0[1]*bb2[1] + wb0[2]*bb2[2] + wb0[3]*bb2[3];
+                acc03 += wa0[0]*ba3[0] + wa0[1]*ba3[1] + wa0[2]*ba3[2] + wa0[3]*ba3[3] + wb0[0]*bb3[0] + wb0[1]*bb3[1] + wb0[2]*bb3[2] + wb0[3]*bb3[3];
+                acc10 += wa1[0]*ba0[0] + wa1[1]*ba0[1] + wa1[2]*ba0[2] + wa1[3]*ba0[3] + wb1[0]*bb0[0] + wb1[1]*bb0[1] + wb1[2]*bb0[2] + wb1[3]*bb0[3];
+                acc11 += wa1[0]*ba1[0] + wa1[1]*ba1[1] + wa1[2]*ba1[2] + wa1[3]*ba1[3] + wb1[0]*bb1[0] + wb1[1]*bb1[1] + wb1[2]*bb1[2] + wb1[3]*bb1[3];
+                acc12 += wa1[0]*ba2[0] + wa1[1]*ba2[1] + wa1[2]*ba2[2] + wa1[3]*ba2[3] + wb1[0]*bb2[0] + wb1[1]*bb2[1] + wb1[2]*bb2[2] + wb1[3]*bb2[3];
+                acc13 += wa1[0]*ba3[0] + wa1[1]*ba3[1] + wa1[2]*ba3[2] + wa1[3]*ba3[3] + wb1[0]*bb3[0] + wb1[1]*bb3[1] + wb1[2]*bb3[2] + wb1[3]*bb3[3];
+                sm0_c = sm0_n; sm1_c = sm1_n; ex0_c = ex0_n; ex1_c = ex1_n;
+            }}
+            {{
+                u32 kb = ((nsteps - 1u) * 32u + lane) * 8u;
+                f32x4 ba0 = *(const f32x4 *)(bp0 + kb), bb0 = *(const f32x4 *)(bp0 + kb + 4u);
+                f32x4 ba1 = *(const f32x4 *)(bp1 + kb), bb1 = *(const f32x4 *)(bp1 + kb + 4u);
+                f32x4 ba2 = *(const f32x4 *)(bp2 + kb), bb2 = *(const f32x4 *)(bp2 + kb + 4u);
+                f32x4 ba3 = *(const f32x4 *)(bp3 + kb), bb3 = *(const f32x4 *)(bp3 + kb + 4u);
+                f32x4 wa0, wb0, wa1, wb1;
+                w12_mall_zip3_unpack8_bulk_(sm0_c, ex0_c, pal_lo, pal_hi, w_lo, w_hi, b_sh, 0u, 1u, 0u, 0u, rr0, esc_base, 1u, &wa0, &wb0);
+                w12_mall_zip3_unpack8_bulk_(sm1_c, ex1_c, pal_lo, pal_hi, w_lo, w_hi, b_sh, 0u, 1u, 0u, 0u, rr1, esc_base, 1u, &wa1, &wb1);
+                acc00 += wa0[0]*ba0[0] + wa0[1]*ba0[1] + wa0[2]*ba0[2] + wa0[3]*ba0[3] + wb0[0]*bb0[0] + wb0[1]*bb0[1] + wb0[2]*bb0[2] + wb0[3]*bb0[3];
+                acc01 += wa0[0]*ba1[0] + wa0[1]*ba1[1] + wa0[2]*ba1[2] + wa0[3]*ba1[3] + wb0[0]*bb1[0] + wb0[1]*bb1[1] + wb0[2]*bb1[2] + wb0[3]*bb1[3];
+                acc02 += wa0[0]*ba2[0] + wa0[1]*ba2[1] + wa0[2]*ba2[2] + wa0[3]*ba2[3] + wb0[0]*bb2[0] + wb0[1]*bb2[1] + wb0[2]*bb2[2] + wb0[3]*bb2[3];
+                acc03 += wa0[0]*ba3[0] + wa0[1]*ba3[1] + wa0[2]*ba3[2] + wa0[3]*ba3[3] + wb0[0]*bb3[0] + wb0[1]*bb3[1] + wb0[2]*bb3[2] + wb0[3]*bb3[3];
+                acc10 += wa1[0]*ba0[0] + wa1[1]*ba0[1] + wa1[2]*ba0[2] + wa1[3]*ba0[3] + wb1[0]*bb0[0] + wb1[1]*bb0[1] + wb1[2]*bb0[2] + wb1[3]*bb0[3];
+                acc11 += wa1[0]*ba1[0] + wa1[1]*ba1[1] + wa1[2]*ba1[2] + wa1[3]*ba1[3] + wb1[0]*bb1[0] + wb1[1]*bb1[1] + wb1[2]*bb1[2] + wb1[3]*bb1[3];
+                acc12 += wa1[0]*ba2[0] + wa1[1]*ba2[1] + wa1[2]*ba2[2] + wa1[3]*ba2[3] + wb1[0]*bb2[0] + wb1[1]*bb2[1] + wb1[2]*bb2[2] + wb1[3]*bb2[3];
+                acc13 += wa1[0]*ba3[0] + wa1[1]*ba3[1] + wa1[2]*ba3[2] + wa1[3]*ba3[3] + wb1[0]*bb3[0] + wb1[1]*bb3[1] + wb1[2]*bb3[2] + wb1[3]*bb3[3];
+            }}
+        }} else {{
+            const u32 eb0_ok = (e0_end <= 128u) ? 1u : 0u;
+            const u32 eb1_ok = (e1_end <= 128u) ? 1u : 0u;
+            u32 eb4_0 = 0u, eb4_1 = 0u;
+            if (e0_end != 0u && eb0_ok != 0u) {{
+                const u32 nw0 = (e0_end + 3u) >> 2;
+                eb4_0 = {ld}_b32_(rr0, esc_base + ((lane < nw0) ? lane : 0u) * 4u);
+            }}
+            if (e1_end != 0u && eb1_ok != 0u) {{
+                const u32 nw1 = (e1_end + 3u) >> 2;
+                eb4_1 = {ld}_b32_(rr1, esc_base + ((lane < nw1) ? lane : 0u) * 4u);
+            }}
+            const u32 is_slc_u = (kfd_slc != 0u) ? 1u : 0u;
+            u32 e00_t = 0u, e01_t = 0u;
+            #pragma clang loop unroll(disable)
+            for (u32 s_c = 0u; s_c + 1u < nsteps; ++s_c) {{
+                u32 kb = (s_c * 32u + lane) * 8u;
+                f32x4 ba0 = *(const f32x4 *)(bp0 + kb), bb0 = *(const f32x4 *)(bp0 + kb + 4u);
+                f32x4 ba1 = *(const f32x4 *)(bp1 + kb), bb1 = *(const f32x4 *)(bp1 + kb + 4u);
+                f32x4 ba2 = *(const f32x4 *)(bp2 + kb), bb2 = *(const f32x4 *)(bp2 + kb + 4u);
+                f32x4 ba3 = *(const f32x4 *)(bp3 + kb), bb3 = *(const f32x4 *)(bp3 + kb + 4u);
+                const u32 e10_t = w12_mall_sload_u16_(rel_p0, s_c + 1u);
+                const u32 e11_t = w12_mall_sload_u16_(rel_p1, s_c + 1u);
+                __builtin_amdgcn_sched_barrier(0);
+                u32 tn = (s_c + 1u) * 352u;
+                u32x2 sm0_n = {ld}_b64_(rr0, tn + sm_off), sm1_n = {ld}_b64_(rr1, tn + sm_off);
+                u32   ex0_n = {ld}_b32_(rr0, tn + ex_off), ex1_n = {ld}_b32_(rr1, tn + ex_off);
+                __builtin_amdgcn_sched_barrier(0);
+                f32x4 wa0, wb0, wa1, wb1;
+                w12_mall_zip3_unpack8_bulk_(sm0_c, ex0_c, pal_lo, pal_hi, w_lo, w_hi, b_sh, e10_t - e00_t, eb0_ok, eb4_0, e00_t, rr0, esc_base + e00_t, is_slc_u, &wa0, &wb0);
+                w12_mall_zip3_unpack8_bulk_(sm1_c, ex1_c, pal_lo, pal_hi, w_lo, w_hi, b_sh, e11_t - e01_t, eb1_ok, eb4_1, e01_t, rr1, esc_base + e01_t, is_slc_u, &wa1, &wb1);
+                acc00 += wa0[0]*ba0[0] + wa0[1]*ba0[1] + wa0[2]*ba0[2] + wa0[3]*ba0[3] + wb0[0]*bb0[0] + wb0[1]*bb0[1] + wb0[2]*bb0[2] + wb0[3]*bb0[3];
+                acc01 += wa0[0]*ba1[0] + wa0[1]*ba1[1] + wa0[2]*ba1[2] + wa0[3]*ba1[3] + wb0[0]*bb1[0] + wb0[1]*bb1[1] + wb0[2]*bb1[2] + wb0[3]*bb1[3];
+                acc02 += wa0[0]*ba2[0] + wa0[1]*ba2[1] + wa0[2]*ba2[2] + wa0[3]*ba2[3] + wb0[0]*bb2[0] + wb0[1]*bb2[1] + wb0[2]*bb2[2] + wb0[3]*bb2[3];
+                acc03 += wa0[0]*ba3[0] + wa0[1]*ba3[1] + wa0[2]*ba3[2] + wa0[3]*ba3[3] + wb0[0]*bb3[0] + wb0[1]*bb3[1] + wb0[2]*bb3[2] + wb0[3]*bb3[3];
+                acc10 += wa1[0]*ba0[0] + wa1[1]*ba0[1] + wa1[2]*ba0[2] + wa1[3]*ba0[3] + wb1[0]*bb0[0] + wb1[1]*bb0[1] + wb1[2]*bb0[2] + wb1[3]*bb0[3];
+                acc11 += wa1[0]*ba1[0] + wa1[1]*ba1[1] + wa1[2]*ba1[2] + wa1[3]*ba1[3] + wb1[0]*bb1[0] + wb1[1]*bb1[1] + wb1[2]*bb1[2] + wb1[3]*bb1[3];
+                acc12 += wa1[0]*ba2[0] + wa1[1]*ba2[1] + wa1[2]*ba2[2] + wa1[3]*ba2[3] + wb1[0]*bb2[0] + wb1[1]*bb2[1] + wb1[2]*bb2[2] + wb1[3]*bb2[3];
+                acc13 += wa1[0]*ba3[0] + wa1[1]*ba3[1] + wa1[2]*ba3[2] + wa1[3]*ba3[3] + wb1[0]*bb3[0] + wb1[1]*bb3[1] + wb1[2]*bb3[2] + wb1[3]*bb3[3];
+                sm0_c = sm0_n; sm1_c = sm1_n; ex0_c = ex0_n; ex1_c = ex1_n; e00_t = e10_t; e01_t = e11_t;
+            }}
+            {{
+                u32 kb = ((nsteps - 1u) * 32u + lane) * 8u;
+                f32x4 ba0 = *(const f32x4 *)(bp0 + kb), bb0 = *(const f32x4 *)(bp0 + kb + 4u);
+                f32x4 ba1 = *(const f32x4 *)(bp1 + kb), bb1 = *(const f32x4 *)(bp1 + kb + 4u);
+                f32x4 ba2 = *(const f32x4 *)(bp2 + kb), bb2 = *(const f32x4 *)(bp2 + kb + 4u);
+                f32x4 ba3 = *(const f32x4 *)(bp3 + kb), bb3 = *(const f32x4 *)(bp3 + kb + 4u);
+                f32x4 wa0, wb0, wa1, wb1;
+                w12_mall_zip3_unpack8_bulk_(sm0_c, ex0_c, pal_lo, pal_hi, w_lo, w_hi, b_sh, e0_end - e00_t, eb0_ok, eb4_0, e00_t, rr0, esc_base + e00_t, is_slc_u, &wa0, &wb0);
+                w12_mall_zip3_unpack8_bulk_(sm1_c, ex1_c, pal_lo, pal_hi, w_lo, w_hi, b_sh, e1_end - e01_t, eb1_ok, eb4_1, e01_t, rr1, esc_base + e01_t, is_slc_u, &wa1, &wb1);
+                acc00 += wa0[0]*ba0[0] + wa0[1]*ba0[1] + wa0[2]*ba0[2] + wa0[3]*ba0[3] + wb0[0]*bb0[0] + wb0[1]*bb0[1] + wb0[2]*bb0[2] + wb0[3]*bb0[3];
+                acc01 += wa0[0]*ba1[0] + wa0[1]*ba1[1] + wa0[2]*ba1[2] + wa0[3]*ba1[3] + wb0[0]*bb1[0] + wb0[1]*bb1[1] + wb0[2]*bb1[2] + wb0[3]*bb1[3];
+                acc02 += wa0[0]*ba2[0] + wa0[1]*ba2[1] + wa0[2]*ba2[2] + wa0[3]*ba2[3] + wb0[0]*bb2[0] + wb0[1]*bb2[1] + wb0[2]*bb2[2] + wb0[3]*bb2[3];
+                acc03 += wa0[0]*ba3[0] + wa0[1]*ba3[1] + wa0[2]*ba3[2] + wa0[3]*ba3[3] + wb0[0]*bb3[0] + wb0[1]*bb3[1] + wb0[2]*bb3[2] + wb0[3]*bb3[3];
+                acc10 += wa1[0]*ba0[0] + wa1[1]*ba0[1] + wa1[2]*ba0[2] + wa1[3]*ba0[3] + wb1[0]*bb0[0] + wb1[1]*bb0[1] + wb1[2]*bb0[2] + wb1[3]*bb0[3];
+                acc11 += wa1[0]*ba1[0] + wa1[1]*ba1[1] + wa1[2]*ba1[2] + wa1[3]*ba1[3] + wb1[0]*bb1[0] + wb1[1]*bb1[1] + wb1[2]*bb1[2] + wb1[3]*bb1[3];
+                acc12 += wa1[0]*ba2[0] + wa1[1]*ba2[1] + wa1[2]*ba2[2] + wa1[3]*ba2[3] + wb1[0]*bb2[0] + wb1[1]*bb2[1] + wb1[2]*bb2[2] + wb1[3]*bb2[3];
+                acc13 += wa1[0]*ba3[0] + wa1[1]*ba3[1] + wa1[2]*ba3[2] + wa1[3]*ba3[3] + wb1[0]*bb3[0] + wb1[1]*bb3[1] + wb1[2]*bb3[2] + wb1[3]*bb3[3];
+            }}
         }}
     }}
     float s00, s01, s02, s03, s10, s11, s12, s13;

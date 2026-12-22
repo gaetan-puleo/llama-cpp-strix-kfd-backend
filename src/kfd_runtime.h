@@ -13,6 +13,24 @@ struct KfdAllocation {
     bool uncached = false;
 };
 
+struct KfdCaptureEvent {
+    enum Kind : uint8_t { Launch = 0, Barrier = 1, BarrierFlush = 2 };
+    Kind kind = Launch;
+    bool dispatch_ptr = false;
+    uint32_t gx = 0, gy = 0, gz = 0;
+    uint32_t bx = 0, by = 0, bz = 0;
+    uint32_t karg_off = 0;
+    uint32_t args_size = 0;
+    uint32_t kernel_args_size = 0;
+    const void* kernel = nullptr;
+};
+
+struct KfdKargPatch {
+    uint32_t offset = 0;
+    uint32_t size = 0;
+    uint32_t data_off = 0;
+};
+
 class KfdRuntime {
 public:
     KfdRuntime() = default;
@@ -81,12 +99,28 @@ public:
 
     // PM4 ring-image graph capture & replay (zero-overhead repeated decode graphs).
     bool begin_capture();
-    bool end_capture(std::vector<uint32_t>& out_pm4, std::vector<uint8_t>& out_karg, uint64_t& out_karg_gen);
+    bool end_capture(std::vector<uint32_t>& out_pm4, std::vector<uint8_t>& out_karg, uint64_t& out_karg_gen,
+                     std::vector<KfdCaptureEvent>* out_events = nullptr);
     void abort_capture();
+    size_t capture_event_count() const;
     bool replay(const std::vector<uint32_t>& pm4_words,
                 const std::vector<uint8_t>& karg_backup,
                 uint64_t expected_karg_gen,
                 uint64_t& out_karg_gen);
+    bool replay_patched(const std::vector<uint32_t>& pm4_words,
+                        std::vector<uint8_t>& karg_backup,
+                        const std::vector<KfdKargPatch>& patches,
+                        const std::vector<uint8_t>& patch_bytes,
+                        uint64_t expected_karg_gen,
+                        uint64_t& out_karg_gen);
+
+    // Parameterized replay karg patch recording (validates identical PM4 launch/barrier stream).
+    bool begin_patch(const KfdCaptureEvent* events, size_t event_count,
+                     std::vector<KfdKargPatch>* out_patches,
+                     std::vector<uint8_t>* out_patch_bytes);
+    void set_patch_range(size_t begin_idx, size_t end_idx);
+    bool finish_patch_range();
+    void end_patch();
 
     const std::string& last_error() const { return last_error_; }
 

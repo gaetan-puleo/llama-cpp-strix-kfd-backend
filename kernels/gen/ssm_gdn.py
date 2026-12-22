@@ -46,7 +46,13 @@ def emit_recurrent_kernels():
     const float * cp = (const float *) (coef + (u64) i0 * c_nb1);
     float sum = 0.0f;
     if (nc == 4u) {
-        sum = sp[0] * cp[0] + sp[1] * cp[1] + sp[2] * cp[2] + sp[3] * cp[3];
+        if ((((u64)sp | (u64)cp) & 15u) == 0u) {
+            f32x4 sv = *(const f32x4 *)sp;
+            f32x4 cv = *(const f32x4 *)cp;
+            sum = sv[0]*cv[0] + sv[1]*cv[1] + sv[2]*cv[2] + sv[3]*cv[3];
+        } else {
+            sum = sp[0] * cp[0] + sp[1] * cp[1] + sp[2] * cp[2] + sp[3] * cp[3];
+        }
     } else {
         for (u32 k = 0u; k < nc; ++k) sum += sp[k] * cp[k];
     }
@@ -64,11 +70,17 @@ def emit_recurrent_kernels():
     const float * cp = (const float *) (coef + (u64) i0 * c_nb1);
     float sum = 0.0f;
     if (nc == 4u) {
-        sum = sp[0] * cp[0] + sp[1] * cp[1] + sp[2] * cp[2] + sp[3] * cp[3];
+        if ((((u64)sp | (u64)cp) & 15u) == 0u) {
+            f32x4 sv = *(const f32x4 *)sp;
+            f32x4 cv = *(const f32x4 *)cp;
+            sum = sv[0]*cv[0] + sv[1]*cv[1] + sv[2]*cv[2] + sv[3]*cv[3];
+        } else {
+            sum = sp[0] * cp[0] + sp[1] * cp[1] + sp[2] * cp[2] + sp[3] * cp[3];
+        }
     } else {
         for (u32 k = 0u; k < nc; ++k) sum += sp[k] * cp[k];
     }
-    ((float *) (dst + (u64) i3 * d_nb2))[i0] = sum / (1.0f + fast_expf_(-sum));
+    ((float *) (dst + (u64) i3 * d_nb2))[i0] = sum * fast_rcpf_(1.0f + fast_expf_(-sum));
 """))
     # 4-in-1 Fused Decode ConvState Update + SSM_CONV + SILU (eliminates CONCAT + CPY + conv_input scratch! -90 barriers on Qwen4, -54 on 0.8B!)
     # k_conv_state_ssm_silu_f32_nt1 unified into k_conv_state_ssm_bias_silu_f32_nt1 (bias=nullptr)
@@ -926,7 +938,7 @@ def emit_gdn_fast_kernel():
                     terms = " + ".join(f"s{r}{c} * k{c}" for c in range(C))
                     lines.append(f"        float pk{r} = {terms};")
                 lines.append("        float sk0, sk1, sk2, sk3;")
-                lines.append("        warp_sum4_(&sk0, &sk1, &sk2, &sk3, pk0, pk1, pk2, pk3, lane);")
+                lines.append("        warp_sum4_dpp_(&sk0, &sk1, &sk2, &sk3, pk0, pk1, pk2, pk3);")
                 lines.append("        const f32x4 vv = *(const f32x4 *) (v_t + jbase);")
                 for r in range(R):
                     lines.append(f"        const float d{r} = (vv[{r}] - sk{r}) * bv;")
@@ -937,7 +949,7 @@ def emit_gdn_fast_kernel():
                     terms = " + ".join(f"s{r}{c} * q{c}" for c in range(C))
                     lines.append(f"        float pq{r} = {terms};")
                 lines.append("        float sq0, sq1, sq2, sq3;")
-                lines.append("        warp_sum4_(&sq0, &sq1, &sq2, &sq3, pq0, pq1, pq2, pq3, lane);")
+                lines.append("        warp_sum4_dpp_(&sq0, &sq1, &sq2, &sq3, pq0, pq1, pq2, pq3);")
                 lines.append("        if (lane == 0u) {")
                 lines.append(f"            float * y_t = out_p + (((u64) seq * nt + t) * H + h) * {S_val}u + jbase;")
                 lines.append("            *(f32x4 *) y_t = (f32x4){sq0 * scale, sq1 * scale, sq2 * scale, sq3 * scale};")
@@ -966,6 +978,10 @@ def emit_gdn_fast_kernel():
                 l2_params = params + ["float q_eps", "float q_sc", "float k_eps", "float k_sc", "u32 kfd_slc"]
                 l2_inject = """        f32x4 qv = *(const f32x4 *)(q_seq + (u64) t * q_nb2 + c4 * 4u);
         f32x4 kv = *(const f32x4 *)(k_seq + (u64) t * k_nb2 + c4 * 4u);
+        const f32x4 vv = *(const f32x4 *)(v_seq + (u64) t * v_nb2 + jbase * 4u);
+        const float gv = *(const float *)(g_seq + (u64) t * g_nb2);
+        const float bv = *(const float *)(b_seq + (u64) t * b_nb2);
+        const float gsc = fast_expf_(gv);
         if (q_sc != 0.0f) {
             float qsq = qv[0]*qv[0] + qv[1]*qv[1] + qv[2]*qv[2] + qv[3]*qv[3];
             qv *= q_sc * fast_rsqrtf_(warp_sum_dpp_(qsq) * (1.0f / 128.0f) + q_eps);
@@ -975,7 +991,11 @@ def emit_gdn_fast_kernel():
             kv *= k_sc * fast_rsqrtf_(warp_sum_dpp_(ksq) * (1.0f / 128.0f) + k_eps);
         }"""
                 l2_orig = """        const f32x4 qv = *(const f32x4 *)(q_seq + (u64) t * q_nb2 + c4 * 4u);
-        const f32x4 kv = *(const f32x4 *)(k_seq + (u64) t * k_nb2 + c4 * 4u);"""
+        const f32x4 kv = *(const f32x4 *)(k_seq + (u64) t * k_nb2 + c4 * 4u);
+        const f32x4 vv = *(const f32x4 *)(v_seq + (u64) t * v_nb2 + jbase * 4u);
+        const float gv = *(const float *)(g_seq + (u64) t * g_nb2);
+        const float bv = *(const float *)(b_seq + (u64) t * b_nb2);
+        const float gsc = fast_expf_(gv);"""
                 assert l2_orig in rt_gdn
                 l2_rt_body = rt_gdn.replace(l2_orig, l2_inject, 1)
                 out.append(emit_kernel("k_gated_delta_net_fast_s128_l2", l2_params, l2_rt_body))
@@ -1146,11 +1166,14 @@ static inline f32x4 ssm_gdn_ld_dlc_f32x4_(__amdgpu_buffer_rsrc_t rs, u32 voff) {
 static inline f32x4 ld_glc_g_f32x4_(const __attribute__((address_space(1))) f32x4 * p) {
     f32x4 r;
     __asm__ volatile(
-        "global_load_b128 %0, %1, off glc dlc\n\t"
+        "global_load_b128 %0, %1, off glc\n\t"
         "s_waitcnt vmcnt(0)"
         : "=&v"(r) : "v"(p) : "memory"
     );
     return r;
+}
+static inline float ssm_gdn_fast_silu_(float x) {
+    return x * fast_rcpf_(1.0f + fast_expf_(-x));
 }
 static inline void wait_vscnt0_(void) {
     __asm__ volatile("s_waitcnt_vscnt null, 0" ::: "memory");
@@ -1200,8 +1223,10 @@ static inline void wait_vscnt0_(void) {
             float ntot = warp_sum_dpp_(nsum);
             float nsc = fast_rsqrtf_(ntot * (1.0f / 128.0f) + norm_eps);
             f32x4 gv_f = (umode == 0u)
-                ? (f32x4){sigmoid_f32_(zv[0]), sigmoid_f32_(zv[1]), sigmoid_f32_(zv[2]), sigmoid_f32_(zv[3])}
-                : (f32x4){silu_f32_(zv[0]), silu_f32_(zv[1]), silu_f32_(zv[2]), silu_f32_(zv[3])};
+                ? (f32x4){fast_rcpf_(1.0f + fast_expf_(-zv[0])), fast_rcpf_(1.0f + fast_expf_(-zv[1])),
+                          fast_rcpf_(1.0f + fast_expf_(-zv[2])), fast_rcpf_(1.0f + fast_expf_(-zv[3]))}
+                : (f32x4){ssm_gdn_fast_silu_(zv[0]), ssm_gdn_fast_silu_(zv[1]),
+                          ssm_gdn_fast_silu_(zv[2]), ssm_gdn_fast_silu_(zv[3])};
             *(__attribute__((address_space(1))) f32x4 *)(norm_dst + (u64)h * d_nb1 + c4 * 4u) = (f32x4){
                 ov[0]*nsc*wv[0]*gv_f[0], ov[1]*nsc*wv[1]*gv_f[1],
                 ov[2]*nsc*wv[2]*gv_f[2], ov[3]*nsc*wv[3]*gv_f[3]
@@ -1387,7 +1412,7 @@ static inline void wait_vscnt0_(void) {
     const float gv_s = *(const __attribute__((address_space(1))) float *)(g + (u64)h * g_nb1);
     const float bv_s = *(const __attribute__((address_space(1))) float *)(beta + (u64)h * b_nb1);
 
-    // 1. V conv + silu + immediate exclusive conv_state update
+    // 1. V conv + fast silu + immediate exclusive conv_state update
     float v_lane = 0.0f;
     if (lane < 4u) {{
         u32 ch = v_ch_base + h * 128u + jbase + lane;
@@ -1401,7 +1426,7 @@ static inline void wait_vscnt0_(void) {
         *(__attribute__((address_space(1))) float *)(sdp + 4u) = cs2;
         *(__attribute__((address_space(1))) float *)(sdp + 8u) = cs3;
         const __attribute__((address_space(1))) float * cp = (const __attribute__((address_space(1))) float *)(conv_coef + (u64)ch * coef_nb1);
-        v_lane = silu_f32_(cs0 * cp[0] + cs1 * cp[1] + cs2 * cp[2] + cs3 * cp[3]);
+        v_lane = ssm_gdn_fast_silu_(cs0 * cp[0] + cs1 * cp[1] + cs2 * cp[2] + cs3 * cp[3]);
     }}
     union {{ float f; u32 u; }} vu_;
     vu_.f = v_lane;
@@ -1412,7 +1437,7 @@ static inline void wait_vscnt0_(void) {
         u32_as_f32_(shfl_u32_(vu_.u, 3u))
     }};
 
-    // 2. Non-unrolled Q/K conv writing straight to LDS (keeps VGPR=40 while S is in flight)
+    // 2. Non-unrolled Q/K conv writing straight to LDS (keeps VGPR=40 while S is in flight, fuses scale into q_sc)
     if (wid == 0u || wid == 1u) {{
         const u32 is_k = wid;
         const u32 head_idx = is_k ? ik1 : iq1;
@@ -1428,16 +1453,20 @@ static inline void wait_vscnt0_(void) {
             float c2_ = *(const __attribute__((address_space(1))) float *)(sip_ + 2u * si_nb0);
             float c3_ = *(const __attribute__((address_space(1))) float *)(qkv_in + (u64)ch_ * qkv_nb1);
             const __attribute__((address_space(1))) float * cp_ = (const __attribute__((address_space(1))) float *)(conv_coef + (u64)ch_ * coef_nb1);
-            float o_ = silu_f32_(c0_*cp_[0] + c1_*cp_[1] + c2_*cp_[2] + c3_*cp_[3]);
+            float o_ = ssm_gdn_fast_silu_(c0_*cp_[0] + c1_*cp_[1] + c2_*cp_[2] + c3_*cp_[3]);
             lds_qk[lbase + c4 + m] = o_;
             sq_ += o_ * o_;
         }}
         float sc_ = is_k ? k_sc : q_sc;
         float ep_ = is_k ? k_eps : q_eps;
+        const float q_mul = is_k ? 1.0f : 0.08838834764831845f;
         if (sc_ != 0.0f) {{
-            float mult = sc_ * fast_rsqrtf_(warp_sum_dpp_(sq_) * (1.0f / 128.0f) + ep_);
+            float mult = (sc_ * q_mul) * fast_rsqrtf_(warp_sum_dpp_(sq_) * (1.0f / 128.0f) + ep_);
             __attribute__((address_space(3))) f32x4 * lp = (__attribute__((address_space(3))) f32x4 *)(lds_qk + lbase + c4);
             *lp = (*lp) * mult;
+        }} else if (!is_k) {{
+            __attribute__((address_space(3))) f32x4 * lp = (__attribute__((address_space(3))) f32x4 *)(lds_qk + c4);
+            *lp = (*lp) * q_mul;
         }}
         const u32 w_tot = 4u * (H / (is_k ? nek1 : neq1));
         __attribute__((address_space(1))) u32 * ctr = sync_buf + (is_k ? 64u : 0u) + head_idx;
@@ -1465,7 +1494,6 @@ static inline void wait_vscnt0_(void) {
     const f32x4 qv = *(const __attribute__((address_space(3))) f32x4 *)(lds_qk + c4);
     const f32x4 kv = *(const __attribute__((address_space(3))) f32x4 *)(lds_qk + 128u + c4);
     const float gsc = fast_expf_(gv_s);
-    const float scale = 0.08838834764831845f;
     s0 *= gsc; s1 *= gsc; s2 *= gsc; s3 *= gsc;
     float pk0 = s0[0]*kv[0] + s0[1]*kv[1] + s0[2]*kv[2] + s0[3]*kv[3];
     float pk1 = s1[0]*kv[0] + s1[1]*kv[1] + s1[2]*kv[2] + s1[3]*kv[3];
@@ -1486,7 +1514,7 @@ static inline void wait_vscnt0_(void) {
     warp_sum4_dpp_(&sq0, &sq1, &sq2, &sq3, pq0, pq1, pq2, pq3);
     if (lane == 0u) {{
         *(__attribute__((address_space(1))) f32x4 *)(out_p + (u64)h * 128u + jbase) = (f32x4){{
-            sq0 * scale, sq1 * scale, sq2 * scale, sq3 * scale
+            sq0, sq1, sq2, sq3
         }};
     }}
     *(__attribute__((address_space(1))) f32x4 *)(s_out + (u64)(jbase + 0u) * 128u + c4) = s0;
@@ -1581,7 +1609,7 @@ static inline float w14b_softplusf_(float x) {
             st0 = *(const __attribute__((address_space(1))) f32x4 *)(sp_in_b + (u64)c4 * 4u);
             st1 = *(const __attribute__((address_space(1))) f32x4 *)(sp_in_b + (u64)(c4 + 128u) * 4u);
         }
-        const float ah = Ap[h];
+        const float ah_l2 = Ap[h] * 1.4426950408889634f;
         const u64 b_g = (u64)g * 256u * 4u;
         const __attribute__((address_space(1))) u8 * x_row = x  + (u64)seq * x_nb3 + (u64)ii * 4u;
         const __attribute__((address_space(1))) u8 * dt_h  = dt + (u64)seq * dt_nb2 + (u64)h * 4u;
@@ -1591,7 +1619,7 @@ static inline float w14b_softplusf_(float x) {
             const float xv    = *(const __attribute__((address_space(1))) float *)(x_row + (u64)i2 * x_nb2);
             const float dt_sp = w14b_softplusf_(*(const __attribute__((address_space(1))) float *)(dt_h + (u64)i2 * dt_nb1));
             const float x_dt  = xv * dt_sp;
-            const float dA    = fast_expf_(dt_sp * ah);
+            const float dA    = exp2f_hw_(dt_sp * ah_l2);
             const __attribute__((address_space(1))) u8 * bp = b_g0 + (u64)i2 * b_nb2;
             const __attribute__((address_space(1))) u8 * cp = c_g0 + (u64)i2 * c_nb2;
             const f32x4 bv0 = *(const __attribute__((address_space(1))) f32x4 *)(bp + (u64)c4 * 4u);
@@ -1628,7 +1656,7 @@ static inline float w14b_softplusf_(float x) {
         } else {
             st = *(const __attribute__((address_space(1))) f32x4 *)(sp_in_b + (u64)c4 * 4u);
         }
-        const float ah = Ap[h];
+        const float ah_l2 = Ap[h] * 1.4426950408889634f;
         const u64 b_g = (u64)g * 128u * 4u;
         const __attribute__((address_space(1))) u8 * x_row = x  + (u64)seq * x_nb3 + (u64)ii * 4u;
         const __attribute__((address_space(1))) u8 * dt_h  = dt + (u64)seq * dt_nb2 + (u64)h * 4u;
@@ -1638,7 +1666,7 @@ static inline float w14b_softplusf_(float x) {
             const float xv    = *(const __attribute__((address_space(1))) float *)(x_row + (u64)i2 * x_nb2);
             const float dt_sp = w14b_softplusf_(*(const __attribute__((address_space(1))) float *)(dt_h + (u64)i2 * dt_nb1));
             const float x_dt  = xv * dt_sp;
-            const float dA    = fast_expf_(dt_sp * ah);
+            const float dA    = exp2f_hw_(dt_sp * ah_l2);
             const f32x4 bv = *(const __attribute__((address_space(1))) f32x4 *)(b_g0 + (u64)i2 * b_nb2 + (u64)c4 * 4u);
             const f32x4 cv = *(const __attribute__((address_space(1))) f32x4 *)(c_g0 + (u64)i2 * c_nb2 + (u64)c4 * 4u);
             st = st * dA + bv * x_dt;
@@ -1650,6 +1678,47 @@ static inline float w14b_softplusf_(float x) {
             }
         }
         *(__attribute__((address_space(1))) f32x4 *)(sp_out_b + (u64)c4 * 4u) = st;
+        return;
+    }
+
+    if (nc == 64u && a_ne0 == 1u &&
+        ((((u64)sp_in_b | (u64)sp_out_b | (u64)B | (u64)C | b_nb2 | b_nb3 | c_nb2 | c_nb3) & 7u) == 0u)) {
+        const u32 c2 = lane * 2u;
+        f32x2 st;
+        if (kfd_slc) {
+            const u32 wg_rows = (nr - WG_X() * 4u < 4u) ? (nr - WG_X() * 4u) : 4u;
+            const __attribute__((address_space(1))) u8 * sp_wg = s_in + (u64)(u32)slot_in * s_nb3 + (u64)h * s_nb2 + (u64)(WG_X() * 4u) * 256u;
+            const u32 vbase = uni_u32_(wid) * 256u + c2 * 4u;
+            __amdgpu_buffer_rsrc_t rs = __builtin_amdgcn_make_buffer_rsrc((__attribute__((address_space(1))) void *)(u64)sp_wg, (short)0, (int)(wg_rows * 256u), 0x31004000u);
+            typedef int w14b_i32x2_t __attribute__((ext_vector_type(2)));
+            union { w14b_i32x2_t iv; f32x2 fv; } u0;
+            u0.iv = __builtin_amdgcn_raw_buffer_load_b64(rs, (int)vbase, 0, 4);
+            st = u0.fv;
+        } else {
+            st = *(const __attribute__((address_space(1))) f32x2 *)(sp_in_b + (u64)c2 * 4u);
+        }
+        const float ah_l2 = Ap[h] * 1.4426950408889634f;
+        const u64 b_g = (u64)g * 64u * 4u;
+        const __attribute__((address_space(1))) u8 * x_row = x  + (u64)seq * x_nb3 + (u64)ii * 4u;
+        const __attribute__((address_space(1))) u8 * dt_h  = dt + (u64)seq * dt_nb2 + (u64)h * 4u;
+        const __attribute__((address_space(1))) u8 * b_g0  = B  + (u64)seq * b_nb3 + b_g;
+        const __attribute__((address_space(1))) u8 * c_g0  = C  + (u64)seq * c_nb3 + b_g;
+        for (u32 i2 = 0u; i2 < nt; ++i2) {
+            const float xv    = *(const __attribute__((address_space(1))) float *)(x_row + (u64)i2 * x_nb2);
+            const float dt_sp = w14b_softplusf_(*(const __attribute__((address_space(1))) float *)(dt_h + (u64)i2 * dt_nb1));
+            const float x_dt  = xv * dt_sp;
+            const float dA    = exp2f_hw_(dt_sp * ah_l2);
+            const f32x2 bv = *(const __attribute__((address_space(1))) f32x2 *)(b_g0 + (u64)i2 * b_nb2 + (u64)c2 * 4u);
+            const f32x2 cv = *(const __attribute__((address_space(1))) f32x2 *)(c_g0 + (u64)i2 * c_nb2 + (u64)c2 * 4u);
+            st = st * dA + bv * x_dt;
+            const float psum = st[0]*cv[0] + st[1]*cv[1];
+            const float yv = warp_sum_dpp_(psum);
+            if (lane == 0u) {
+                const u64 yoff = (((u64)seq * nt + i2) * (u64)nh * nr + (u64)h * nr + i1) * 4u;
+                *(__attribute__((address_space(1))) float *)(dst + yoff) = yv;
+            }
+        }
+        *(__attribute__((address_space(1))) f32x2 *)(sp_out_b + (u64)c2 * 4u) = st;
         return;
     }
 
@@ -2019,8 +2088,8 @@ static inline float w14b_softplusf_(float x) {
         const float dt1 = (i1 < clen) ? w14b_softplusf_(*(const __attribute__((address_space(1))) float *)(dt_seq + (u64)(t0 + i1) * dt_nb1)) : 0.0f;
         lds_dt[i0] = dt0;
         lds_dt[i1] = dt1;
-        const float g0 = dt0 * ah;
-        const float g1 = dt1 * ah;
+        const float g0 = dt0 * ah * 1.4426950408889634f;
+        const float g1 = dt1 * ah * 1.4426950408889634f;
         float psum = g0 + g1;
         #pragma unroll
         for (u32 off = 1u; off < 32u; off <<= 1) {
@@ -2042,12 +2111,12 @@ static inline float w14b_softplusf_(float x) {
         const float gend = ge.f;
         const float gmin = -warp_max_dpp_(-fminf_(gam0, gam1));
         const float gdshift = fmaxf_(0.0f, gend - gmin);
-        lds_eg[i0] = (i0 < clen) ? fast_expf_(gend - gam0 - gdshift) : 0.0f;
-        lds_eg[i1] = (i1 < clen) ? fast_expf_(gend - gam1 - gdshift) : 0.0f;
+        lds_eg[i0] = (i0 < clen) ? exp2f_hw_(gend - gam0 - gdshift) : 0.0f;
+        lds_eg[i1] = (i1 < clen) ? exp2f_hw_(gend - gam1 - gdshift) : 0.0f;
         if (lane == 0u) {
             lds_red[4] = gend;
             lds_red[5] = gdshift;
-            if (wg_x == 0u) scratch_G[(u64)hs * M_seg + c] = gend;
+            if (wg_x == 0u) scratch_G[(u64)hs * M_seg + c] = gend * 0.6931471805599453f;
         }
     }
 
@@ -2226,7 +2295,7 @@ static inline float w14b_softplusf_(float x) {
 
     // 4. Exact FP32 store H_c -> scratch_H32 (bit-accurate inter-chunk state -> final state!)
     if (c_base + w_d0 < nc_pad) {
-        const float sc = x_scale * fast_expf_(lds_red[5]);
+        const float sc = x_scale * exp2f_hw_(lds_red[5]);
         const u64 h_row0 = ((u64)hs * M_seg + c) * (u64)nr;
         const u32 c0 = c_base + w_d0 +  0u + lrc;
         const u32 c1 = c_base + w_d0 + 16u + lrc;
@@ -2425,8 +2494,8 @@ static inline float w14b_softplusf_(float x) {
         const float dt1 = (i1 < clen) ? w14b_softplusf_(*(const __attribute__((address_space(1))) float *)(dt_seq + (u64)(t0 + i1) * dt_nb1)) : 0.0f;
         lds_dt[i0] = dt0;
         lds_dt[i1] = dt1;
-        const float g0 = dt0 * ah;
-        const float g1 = dt1 * ah;
+        const float g0 = dt0 * ah * 1.4426950408889634f;
+        const float g1 = dt1 * ah * 1.4426950408889634f;
         float psum = g0 + g1;
         #pragma unroll
         for (u32 off = 1u; off < 32u; off <<= 1) {
@@ -2633,7 +2702,7 @@ static inline float w14b_softplusf_(float x) {
     #pragma unroll
     for (u32 ii = 0u; ii < 8u; ++ii) {
         const u32 r = wid * 16u + lh + ii * 2u;
-        const float eg = (r < clen) ? fast_expf_(lds_gam[r]) : 0.0f;
+        const float eg = (r < clen) ? exp2f_hw_(lds_gam[r]) : 0.0f;
         ys0[ii] *= eg; ys1[ii] *= eg; ys2[ii] *= eg; ys3[ii] *= eg;
     }
 
@@ -2669,7 +2738,7 @@ static inline float w14b_softplusf_(float x) {
             const u32 m = b * 16u + lh + ii * 2u;
             float v = 0.0f;
             if (my_r_tok >= m && my_r_tok < clen) {
-                v = cb_base[(u64)m * 64u + my_r_tok] * fast_expf_(gam_r - lds_gam[m]);
+                v = cb_base[(u64)m * 64u + my_r_tok] * exp2f_hw_(gam_r - lds_gam[m]);
             }
             cb[ii] = v;
             lm = fmaxf_(lm, fabsf(v));

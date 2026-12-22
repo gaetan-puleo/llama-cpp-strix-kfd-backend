@@ -683,23 +683,34 @@ def emit_conv_pool_kernels():
         lds_t[lx * 72u + kr] = val;
     }
     BARRIER();
-    const u32 grp = tid >> 4;
-    const u32 lane16 = tid & 15u;
-    const u32 k_off = k_base + lane16 * 4u;
-    if (k_off < k_pad) {
-        #pragma unroll
-        for (u32 r = 0u; r < 2u; ++r) {
-            u32 ml_l = grp + r * 16u;
-            u32 ml_w = ml_base + ml_l;
-            if (ml_w < mc) {
-                const __attribute__((address_space(3))) u64 * lp = (const __attribute__((address_space(3))) u64 *)(lds_t + ml_l * 72u + lane16 * 4u);
-                *(u64 *)(dst + (u64)ml_w * d_nb1 + (u64)k_off * 2u) = *lp;
+    if (__builtin_expect((k_pad & 7u) == 0u && ((((u64)dst) | d_nb1) & 15u) == 0u, 1)) {
+        const u32 ml_l = tid >> 3;
+        const u32 lane8 = tid & 7u;
+        const u32 k_off8 = k_base + lane8 * 8u;
+        const u32 ml_w = ml_base + ml_l;
+        if (k_off8 < k_pad && ml_w < mc) {
+            const __attribute__((address_space(3))) u32x4 * lp = (const __attribute__((address_space(3))) u32x4 *)(lds_t + ml_l * 72u + lane8 * 8u);
+            *(u32x4 *)(dst + (u64)ml_w * d_nb1 + (u64)k_off8 * 2u) = *lp;
+        }
+    } else {
+        const u32 grp = tid >> 4;
+        const u32 lane16 = tid & 15u;
+        const u32 k_off = k_base + lane16 * 4u;
+        if (k_off < k_pad) {
+            #pragma unroll
+            for (u32 r = 0u; r < 2u; ++r) {
+                u32 ml_l = grp + r * 16u;
+                u32 ml_w = ml_base + ml_l;
+                if (ml_w < mc) {
+                    const __attribute__((address_space(3))) u64 * lp = (const __attribute__((address_space(3))) u64 *)(lds_t + ml_l * 72u + lane16 * 4u);
+                    *(u64 *)(dst + (u64)ml_w * d_nb1 + (u64)k_off * 2u) = *lp;
+                }
             }
         }
     }
 """))
 
-    # Chunked 3D IM2COL -> padded F16 MALL scratch: 32-M x 64-K (FULL 128B coalesced reads + 128B u64 writes!)
+    # Chunked 3D IM2COL -> padded F16 MALL scratch: 32-M x 64-K (FULL 128B coalesced reads + 128-bit u32x4 writes!)
     out.append(emit_kernel("k_im2col_3d_f16_pad",
         ["const u8 * src", "u8 * dst",
          "u32 IC", "u32 KW", "u32 KH", "u32 KD", "u32 IW", "u32 IH", "u32 ID",
@@ -748,17 +759,28 @@ def emit_conv_pool_kernels():
         lds_t[lx * 72u + kr] = val;
     }
     BARRIER();
-    const u32 grp = tid >> 4;
-    const u32 lane16 = tid & 15u;
-    const u32 k_off = k_base + lane16 * 4u;
-    if (k_off < k_pad) {
-        #pragma unroll
-        for (u32 r = 0u; r < 2u; ++r) {
-            u32 ml_l = grp + r * 16u;
-            u32 ml_w = ml_base + ml_l;
-            if (ml_w < mc) {
-                const __attribute__((address_space(3))) u64 * lp = (const __attribute__((address_space(3))) u64 *)(lds_t + ml_l * 72u + lane16 * 4u);
-                *(u64 *)(dst + (u64)ml_w * d_nb1 + (u64)k_off * 2u) = *lp;
+    if (__builtin_expect((k_pad & 7u) == 0u && ((((u64)dst) | d_nb1) & 15u) == 0u, 1)) {
+        const u32 ml_l = tid >> 3;
+        const u32 lane8 = tid & 7u;
+        const u32 k_off8 = k_base + lane8 * 8u;
+        const u32 ml_w = ml_base + ml_l;
+        if (k_off8 < k_pad && ml_w < mc) {
+            const __attribute__((address_space(3))) u32x4 * lp = (const __attribute__((address_space(3))) u32x4 *)(lds_t + ml_l * 72u + lane8 * 8u);
+            *(u32x4 *)(dst + (u64)ml_w * d_nb1 + (u64)k_off8 * 2u) = *lp;
+        }
+    } else {
+        const u32 grp = tid >> 4;
+        const u32 lane16 = tid & 15u;
+        const u32 k_off = k_base + lane16 * 4u;
+        if (k_off < k_pad) {
+            #pragma unroll
+            for (u32 r = 0u; r < 2u; ++r) {
+                u32 ml_l = grp + r * 16u;
+                u32 ml_w = ml_base + ml_l;
+                if (ml_w < mc) {
+                    const __attribute__((address_space(3))) u64 * lp = (const __attribute__((address_space(3))) u64 *)(lds_t + ml_l * 72u + lane16 * 4u);
+                    *(u64 *)(dst + (u64)ml_w * d_nb1 + (u64)k_off * 2u) = *lp;
+                }
             }
         }
     }
@@ -809,18 +831,30 @@ def emit_conv_pool_kernels():
         lds_t[lx * 72u + cr] = val;
     }
     BARRIER();
-    const u32 grp = tid >> 4;
-    const u32 lane16 = tid & 15u;
-    const u32 c_off = c_base + lane16 * 4u;
-    if (c_off < k_stride) {
-        #pragma unroll
-        for (u32 r = 0u; r < 2u; ++r) {
-            u32 ix_l = grp + r * 16u;
-            u32 ix_w = ix_base + ix_l;
-            if (ix_w < sw) {
-                const u64 m_idx = (u64)iy_loc * sw + ix_w;
-                const __attribute__((address_space(3))) u64 * lp = (const __attribute__((address_space(3))) u64 *)(lds_t + ix_l * 72u + lane16 * 4u);
-                *(u64 *)(b_f16 + m_idx * (u64)k_stride * 2u + (u64)c_off * 2u) = *lp;
+    if (__builtin_expect((k_stride & 7u) == 0u && (((u64)b_f16) & 15u) == 0u, 1)) {
+        const u32 ix_l = tid >> 3;
+        const u32 lane8 = tid & 7u;
+        const u32 c_off8 = c_base + lane8 * 8u;
+        const u32 ix_w = ix_base + ix_l;
+        if (c_off8 < k_stride && ix_w < sw) {
+            const u64 m_idx = (u64)iy_loc * sw + ix_w;
+            const __attribute__((address_space(3))) u32x4 * lp = (const __attribute__((address_space(3))) u32x4 *)(lds_t + ix_l * 72u + lane8 * 8u);
+            *(u32x4 *)(b_f16 + m_idx * (u64)k_stride * 2u + (u64)c_off8 * 2u) = *lp;
+        }
+    } else {
+        const u32 grp = tid >> 4;
+        const u32 lane16 = tid & 15u;
+        const u32 c_off = c_base + lane16 * 4u;
+        if (c_off < k_stride) {
+            #pragma unroll
+            for (u32 r = 0u; r < 2u; ++r) {
+                u32 ix_l = grp + r * 16u;
+                u32 ix_w = ix_base + ix_l;
+                if (ix_w < sw) {
+                    const u64 m_idx = (u64)iy_loc * sw + ix_w;
+                    const __attribute__((address_space(3))) u64 * lp = (const __attribute__((address_space(3))) u64 *)(lds_t + ix_l * 72u + lane16 * 4u);
+                    *(u64 *)(b_f16 + m_idx * (u64)k_stride * 2u + (u64)c_off * 2u) = *lp;
+                }
             }
         }
     }
@@ -1361,8 +1395,13 @@ static inline f32x4 w12_ct_im2col_ld_v4_(
                         f"{indent}    const u32 lo_ = pack_f16x2_(pf{p_s}[0], pf{p_s}[1]);\n"
                         f"{indent}    const u32 hi_ = pack_f16x2_(pf{p_s}[2], pf{p_s}[3]);\n"
                         f"{indent}    const u32 b_  = ({slot_expr}) * {slot_elems}u + ({p_s * 32}u + ch_in) * {lds_st}u + sx_vec_off;\n"
-                        f"{indent}    lds_in[b_ + 0u] = (u16)(lo_ & 0xffffu); lds_in[b_ + 1u] = (u16)(lo_ >> 16);\n"
-                        f"{indent}    lds_in[b_ + 2u] = (u16)(hi_ & 0xffffu); lds_in[b_ + 3u] = (u16)(hi_ >> 16);\n"
+                        f"{indent}    if ((sx_vec_off & 1u) == 0u) {{\n"
+                        f"{indent}        *(__attribute__((address_space(3))) u32 *)(lds_in + b_ + 0u) = lo_;\n"
+                        f"{indent}        *(__attribute__((address_space(3))) u32 *)(lds_in + b_ + 2u) = hi_;\n"
+                        f"{indent}    }} else {{\n"
+                        f"{indent}        lds_in[b_ + 0u] = (u16)(lo_ & 0xffffu); lds_in[b_ + 1u] = (u16)(lo_ >> 16);\n"
+                        f"{indent}        lds_in[b_ + 2u] = (u16)(hi_ & 0xffffu); lds_in[b_ + 3u] = (u16)(hi_ >> 16);\n"
+                        f"{indent}    }}\n"
                         f"{indent}}}"
                     )
                 else:

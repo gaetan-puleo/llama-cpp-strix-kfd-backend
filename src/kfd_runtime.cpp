@@ -210,6 +210,15 @@ struct KfdRuntime::Impl {
     uint64_t karg_gen = 0;
     uint64_t next_karg_gen = 1;
     std::vector<uint32_t> capture_words;
+    std::vector<KfdCaptureEvent> capture_events;
+    bool patching = false;
+    bool patch_failed = false;
+    const KfdCaptureEvent* patch_events = nullptr;
+    size_t patch_event_count = 0;
+    size_t patch_cursor = 0;
+    size_t patch_end = 0;
+    std::vector<KfdKargPatch>* patch_out = nullptr;
+    std::vector<uint8_t>* patch_bytes = nullptr;
     QueueState state;
     std::deque<std::string> kernel_names;
     std::deque<KfdKernelInfo> kernel_infos;
@@ -647,6 +656,15 @@ struct KfdRuntime::Impl {
     }
 
     bool barrier() {
+        if (__builtin_expect(patching, 0)) {
+            if (patch_failed || patch_cursor >= patch_end ||
+                patch_events[patch_cursor].kind != KfdCaptureEvent::Barrier) {
+                patch_failed = true;
+                return false;
+            }
+            ++patch_cursor;
+            return true;
+        }
         if (__builtin_expect(!error.empty(), 0)) error.clear();
         open_stream();
         const uint32_t w[10] = {
@@ -656,15 +674,37 @@ struct KfdRuntime::Impl {
             0, 0, 0, AM_BARRIER_INV
         };
         emit_raw(w, 10);
+        if (capturing && !capture_overflow && error.empty()) {
+            KfdCaptureEvent ev{};
+            ev.kind = KfdCaptureEvent::Barrier;
+            capture_events.push_back(ev);
+        }
         ++barrier_seq;
         return error.empty();
     }
 
     bool barrier_flush_only() {
-        error.clear();
+        if (__builtin_expect(patching, 0)) {
+            if (patch_failed || patch_cursor >= patch_end ||
+                patch_events[patch_cursor].kind != KfdCaptureEvent::BarrierFlush) {
+                patch_failed = true;
+                return false;
+            }
+            ++patch_cursor;
+            return true;
+        }
+        if (__builtin_expect(!error.empty(), 0)) error.clear();
         open_stream();
-        emit({pkt3(PKT3_EVENT_WRITE, 0),
-              EV_CS_PARTIAL_FLUSH | (EV_INDEX_PARTIAL_FLUSH << 8)});
+        const uint32_t w[2] = {
+            pkt3(PKT3_EVENT_WRITE, 0),
+            EV_CS_PARTIAL_FLUSH | (EV_INDEX_PARTIAL_FLUSH << 8)
+        };
+        emit_raw(w, 2);
+        if (capturing && !capture_overflow && error.empty()) {
+            KfdCaptureEvent ev{};
+            ev.kind = KfdCaptureEvent::BarrierFlush;
+            capture_events.push_back(ev);
+        }
         return error.empty();
     }
 
@@ -914,11 +954,35 @@ struct KfdRuntime::Impl {
         if (__builtin_expect(gx == 0 || gy == 0 || gz == 0, 0)) {
             return true;
         }
+        const bool dispatch_ptr = (kernel.kcp & KCP_DISPATCH_PTR) != 0;
+        const size_t kernel_args_size = kernel.kernarg_size > args_size ? kernel.kernarg_size : args_size;
+        if (__builtin_expect(patching, 0)) {
+            if (patch_failed || patch_cursor >= patch_end) {
+                patch_failed = true;
+                return false;
+            }
+            const KfdCaptureEvent& ev = patch_events[patch_cursor++];
+            if (ev.kind != KfdCaptureEvent::Launch ||
+                ev.kernel != static_cast<const void*>(&kernel) ||
+                ev.gx != gx || ev.gy != gy || ev.gz != gz ||
+                ev.bx != bx || ev.by != by || ev.bz != bz ||
+                ev.args_size != args_size ||
+                ev.kernel_args_size != kernel_args_size ||
+                ev.dispatch_ptr != dispatch_ptr) {
+                patch_failed = true;
+                return false;
+            }
+            if (args_size > 0 && args_ptr != nullptr) {
+                const uint32_t data_off = static_cast<uint32_t>(patch_bytes->size());
+                const uint8_t* src = static_cast<const uint8_t*>(args_ptr);
+                patch_bytes->insert(patch_bytes->end(), src, src + args_size);
+                patch_out->push_back({ev.karg_off, static_cast<uint32_t>(args_size), data_off});
+            }
+            return true;
+        }
         if (__builtin_expect(!error.empty(), 0)) error.clear();
         open_stream();
 
-        const bool dispatch_ptr = (kernel.kcp & KCP_DISPATCH_PTR) != 0;
-        const size_t kernel_args_size = kernel.kernarg_size > args_size ? kernel.kernarg_size : args_size;
         const size_t allocation_size = rup(rup(kernel_args_size, 64) + (dispatch_ptr ? 64 : 0), 128);
         if (__builtin_expect(koff + allocation_size > karg_size, 0)) {
             if (capturing) capture_overflow = true;
@@ -932,7 +996,8 @@ struct KfdRuntime::Impl {
             karg_gen = 0; // non-captured launch mutated karg_va
         }
 
-        const uint64_t kernel_args = karg_va + koff;
+        const size_t koff_this = koff;
+        const uint64_t kernel_args = karg_va + koff_this;
         koff += allocation_size;
         uint8_t* kernarg = reinterpret_cast<uint8_t*>(kernel_args);
         if (__builtin_expect(args_size > 0 && args_ptr != nullptr, 1)) {
@@ -1026,6 +1091,18 @@ struct KfdRuntime::Impl {
         gl2_clean = false;
         if (!emit_raw(words, nw)) {
             return false;
+        }
+        if (capturing && !capture_overflow) {
+            KfdCaptureEvent ev{};
+            ev.kind = KfdCaptureEvent::Launch;
+            ev.dispatch_ptr = dispatch_ptr;
+            ev.gx = gx; ev.gy = gy; ev.gz = gz;
+            ev.bx = bx; ev.by = by; ev.bz = bz;
+            ev.karg_off = static_cast<uint32_t>(koff_this);
+            ev.args_size = static_cast<uint32_t>(args_size);
+            ev.kernel_args_size = static_cast<uint32_t>(kernel_args_size);
+            ev.kernel = static_cast<const void*>(&kernel);
+            capture_events.push_back(ev);
         }
 
         state.pgm = kernel.pgm;
@@ -1477,7 +1554,7 @@ bool KfdRuntime::mark_host_written() {
 
 bool KfdRuntime::begin_capture() {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
-    if (!impl_) return false;
+    if (!impl_ || impl_->patching) return false;
     if (impl_->put != impl_->fence_put || impl_->stream_is_open || impl_->koff != 0 || impl_->code_dirty) {
         return false;
     }
@@ -1485,13 +1562,16 @@ bool KfdRuntime::begin_capture() {
     impl_->capture_overflow = false;
     impl_->capture_words.clear();
     impl_->capture_words.reserve(16384);
+    impl_->capture_events.clear();
+    impl_->capture_events.reserve(1024);
     impl_->karg_gen = 0;
     return true;
 }
 
 bool KfdRuntime::end_capture(std::vector<uint32_t>& out_pm4,
                              std::vector<uint8_t>& out_karg,
-                             uint64_t& out_karg_gen) {
+                             uint64_t& out_karg_gen,
+                             std::vector<KfdCaptureEvent>* out_events) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (!impl_ || !impl_->capturing) return false;
     impl_->capturing = false;
@@ -1499,10 +1579,16 @@ bool KfdRuntime::end_capture(std::vector<uint32_t>& out_pm4,
     if (impl_->capture_overflow || impl_->capture_words.empty() ||
         impl_->capture_words.size() > max_ring_words || impl_->koff > impl_->karg_size) {
         impl_->capture_words.clear();
+        impl_->capture_events.clear();
         impl_->karg_gen = 0;
         return false;
     }
     out_pm4 = std::move(impl_->capture_words);
+    if (out_events) {
+        *out_events = std::move(impl_->capture_events);
+    } else {
+        impl_->capture_events.clear();
+    }
     out_karg.resize(impl_->koff);
     if (impl_->koff > 0) {
         std::memcpy(out_karg.data(), reinterpret_cast<const void*>(impl_->karg_va), impl_->koff);
@@ -1518,7 +1604,172 @@ void KfdRuntime::abort_capture() {
     impl_->capturing = false;
     impl_->capture_overflow = false;
     impl_->capture_words.clear();
+    impl_->capture_events.clear();
     impl_->karg_gen = 0;
+}
+
+size_t KfdRuntime::capture_event_count() const {
+    if (__builtin_expect(g_tl_batch_rt == this, 1)) {
+        return impl_ ? impl_->capture_events.size() : 0u;
+    }
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    return impl_ ? impl_->capture_events.size() : 0u;
+}
+
+bool KfdRuntime::begin_patch(const KfdCaptureEvent* events, size_t event_count,
+                             std::vector<KfdKargPatch>* out_patches,
+                             std::vector<uint8_t>* out_patch_bytes) {
+    std::unique_lock<std::recursive_mutex> lock(mutex_, std::defer_lock);
+    if (__builtin_expect(g_tl_batch_rt != this, 0)) {
+        lock.lock();
+    }
+    if (!impl_ || impl_->capturing || !events || !out_patches || !out_patch_bytes) {
+        return false;
+    }
+    impl_->patching = true;
+    impl_->patch_failed = false;
+    impl_->patch_events = events;
+    impl_->patch_event_count = event_count;
+    impl_->patch_cursor = 0;
+    impl_->patch_end = 0;
+    impl_->patch_out = out_patches;
+    impl_->patch_bytes = out_patch_bytes;
+    out_patches->clear();
+    out_patch_bytes->clear();
+    return true;
+}
+
+void KfdRuntime::set_patch_range(size_t begin_idx, size_t end_idx) {
+    if (__builtin_expect(g_tl_batch_rt == this, 1)) {
+        if (!impl_ || !impl_->patching) return;
+        if (begin_idx > end_idx || end_idx > impl_->patch_event_count) {
+            impl_->patch_failed = true;
+            return;
+        }
+        impl_->patch_cursor = begin_idx;
+        impl_->patch_end = end_idx;
+        return;
+    }
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (!impl_ || !impl_->patching) return;
+    if (begin_idx > end_idx || end_idx > impl_->patch_event_count) {
+        impl_->patch_failed = true;
+        return;
+    }
+    impl_->patch_cursor = begin_idx;
+    impl_->patch_end = end_idx;
+}
+
+bool KfdRuntime::finish_patch_range() {
+    if (__builtin_expect(g_tl_batch_rt == this, 1)) {
+        return impl_ && impl_->patching && !impl_->patch_failed && impl_->patch_cursor == impl_->patch_end;
+    }
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    return impl_ && impl_->patching && !impl_->patch_failed && impl_->patch_cursor == impl_->patch_end;
+}
+
+void KfdRuntime::end_patch() {
+    if (__builtin_expect(g_tl_batch_rt == this, 1)) {
+        if (!impl_) return;
+        impl_->patching = false;
+        impl_->patch_failed = false;
+        impl_->patch_events = nullptr;
+        impl_->patch_event_count = 0;
+        impl_->patch_cursor = 0;
+        impl_->patch_end = 0;
+        impl_->patch_out = nullptr;
+        impl_->patch_bytes = nullptr;
+        return;
+    }
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (!impl_) return;
+    impl_->patching = false;
+    impl_->patch_failed = false;
+    impl_->patch_events = nullptr;
+    impl_->patch_event_count = 0;
+    impl_->patch_cursor = 0;
+    impl_->patch_end = 0;
+    impl_->patch_out = nullptr;
+    impl_->patch_bytes = nullptr;
+}
+
+bool KfdRuntime::replay_patched(const std::vector<uint32_t>& pm4_words,
+                                std::vector<uint8_t>& karg_backup,
+                                const std::vector<KfdKargPatch>& patches,
+                                const std::vector<uint8_t>& patch_bytes,
+                                uint64_t expected_karg_gen,
+                                uint64_t& out_karg_gen) {
+    std::unique_lock<std::recursive_mutex> lock(mutex_, std::defer_lock);
+    if (__builtin_expect(g_tl_batch_rt != this, 0)) {
+        lock.lock();
+    }
+    if (!impl_ || impl_->capturing || impl_->patching) {
+        last_error_ = !impl_ ? "KFD runtime is not initialized" : "replay_patched invalid state";
+        return false;
+    }
+    constexpr size_t max_ring_words = (RING_BYTES / sizeof(uint32_t)) - 128u;
+    if (impl_->code_dirty || pm4_words.empty() || pm4_words.size() > max_ring_words ||
+        karg_backup.size() > impl_->karg_size) {
+        return false;
+    }
+    for (const auto& p : patches) {
+        if (p.offset > karg_backup.size() || p.size > karg_backup.size() - p.offset ||
+            p.data_off > patch_bytes.size() || p.size > patch_bytes.size() - p.data_off) {
+            return false;
+        }
+    }
+    if (impl_->put != impl_->fence_put) {
+        if (!impl_->wait(impl_->submit())) {
+            last_error_ = impl_->error;
+            return false;
+        }
+    }
+    const bool delta_only = (impl_->karg_gen == expected_karg_gen && impl_->koff == 0);
+    for (const auto& p : patches) {
+        if (p.size > 0) {
+            std::memcpy(karg_backup.data() + p.offset, patch_bytes.data() + p.data_off, p.size);
+        }
+    }
+    if (delta_only) {
+        uint8_t* karg_dst = reinterpret_cast<uint8_t*>(impl_->karg_va);
+        for (const auto& p : patches) {
+            if (p.size > 0) {
+                std::memcpy(karg_dst + p.offset, patch_bytes.data() + p.data_off, p.size);
+            }
+        }
+    } else {
+        if (!karg_backup.empty()) {
+            std::memcpy(reinterpret_cast<void*>(impl_->karg_va), karg_backup.data(), karg_backup.size());
+        }
+        impl_->karg_gen = ++impl_->next_karg_gen;
+    }
+    out_karg_gen = impl_->karg_gen;
+    impl_->koff = karg_backup.size();
+    impl_->stream_is_open = true;
+    impl_->state.valid = false;
+    impl_->error.clear();
+    if (impl_->host_dirty) {
+        impl_->host_dirty = false;
+        if (!impl_->gl2_clean) {
+            const uint32_t inv_w[8] = {pkt3(PKT3_ACQUIRE_MEM, 6), 0, 0xffffffff, 0xffffff,
+                                       0, 0, 0, AM_READ_INV | AM_GL2_INV};
+            if (!impl_->emit_raw(inv_w, 8)) {
+                last_error_ = impl_->error;
+                return false;
+            }
+        }
+    }
+
+    impl_->gl2_clean = false;
+    impl_->emit_raw(pm4_words.data(), pm4_words.size());
+    if (!impl_->error.empty()) {
+        impl_->koff = 0;
+        impl_->stream_is_open = false;
+        impl_->karg_gen = 0;
+        last_error_ = impl_->error;
+        return false;
+    }
+    return true;
 }
 
 bool KfdRuntime::replay(const std::vector<uint32_t>& pm4_words,
