@@ -339,6 +339,8 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
         bool mall_kv_all_fit = true;
         size_t mall_kv_active_bytes = 0;
         size_t mall_kv_budget = 0;
+        size_t mall_base_gdn_ws = 0;
+        size_t mall_tier3_pinned_bytes = 0;
         std::vector<const void*> mall_pinned_ptrs;
         std::vector<MetaSnap> meta;
         std::vector<ComputeSnap> comp;
@@ -583,9 +585,17 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                     if (kv_regime_ok) {
                         if (kfd_kv_mall_pin_enabled()) {
                             if (cg.mall_kv_all_fit) {
-                                if (new_kv_active > cg.mall_kv_budget) kv_regime_ok = false;
+                                if (new_kv_active > cg.mall_kv_budget ||
+                                    (cg.mall_tier3_pinned_bytes > 0 &&
+                                     cg.mall_base_gdn_ws + new_kv_active + cg.mall_tier3_pinned_bytes > (26ULL << 20))) {
+                                    kv_regime_ok = false;
+                                }
                             } else {
-                                if (new_kv_active <= cg.mall_kv_budget || new_kv_pinned > cg.mall_kv_budget) kv_regime_ok = false;
+                                if (new_kv_active <= cg.mall_kv_budget || new_kv_pinned > cg.mall_kv_budget ||
+                                    (cg.mall_tier3_pinned_bytes > 0 &&
+                                     cg.mall_base_gdn_ws + new_kv_pinned + cg.mall_tier3_pinned_bytes > (26ULL << 20))) {
+                                    kv_regime_ok = false;
+                                }
                             }
                         } else {
                             if ((new_kv_active > (24ULL << 20)) != (cg.mall_kv_active_bytes > (24ULL << 20))) kv_regime_ok = false;
@@ -969,6 +979,8 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
         }
     }
     size_t cur_mall_kv_budget = (24ULL << 20);
+    size_t cur_mall_base_gdn_ws = 0;
+    size_t cur_mall_tier3_pinned_bytes = 0;
     static thread_local std::vector<int32_t> cur_fa_node_indices;
     cur_fa_node_indices.clear();
     {
@@ -1151,6 +1163,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
         }
         g_nt_graph_large = (decode_wbytes + kv_res + gdn_res + ssm_res + conv_res > (30ULL << 20));
         g_nt_m8_graph_large = (spec_m8_wbytes + kv_res + gdn_res + ssm_res + conv_res > (30ULL << 20));
+        cur_mall_base_gdn_ws = base_ws + gdn_res;
 
         // Tier 3 (1x DRAM ROI: hot reusable weights — shared experts, Zip3c streams, small dense/MoE weights)
         if (kfd_nt_enabled() && kfd_mall_pin_enabled() && (g_nt_graph_large || g_nt_m8_graph_large)) {
@@ -1173,6 +1186,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                     pinned_bytes += c.bytes;
                 }
             }
+            cur_mall_tier3_pinned_bytes = pinned_bytes;
         }
         if (!g_mall_pinned_ptrs.empty()) {
             std::sort(g_mall_pinned_ptrs.begin(), g_mall_pinned_ptrs.end());
@@ -9518,6 +9532,8 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             cg.mall_kv_all_fit = g_kv_all_fit;
             cg.mall_kv_active_bytes = g_kv_active_bytes;
             cg.mall_kv_budget = cur_mall_kv_budget;
+            cg.mall_base_gdn_ws = cur_mall_base_gdn_ws;
+            cg.mall_tier3_pinned_bytes = cur_mall_tier3_pinned_bytes;
             cg.mall_pinned_ptrs = g_mall_pinned_ptrs;
             cg.pm4 = std::move(pm4_tmp);
             cg.karg = std::move(karg_tmp);
