@@ -229,11 +229,17 @@ static inline bool moe_is_ext15_type(ggml_type t) {
 }
 static inline bool moe_std_m1_ok(ggml_type t, uint32_t k) {
     if (moe_ext15_quant_ok(t, k)) return true;
-    return t == GGML_TYPE_Q5_1 && k > 0u && (k & 31u) == 0u && static_cast<uint64_t>(k >> 5) * 24u <= 0x7fffffffULL;
+    if (k == 0u) return false;
+    switch (t) {
+        case GGML_TYPE_Q5_1: return (k & 31u)  == 0u && static_cast<uint64_t>(k >> 5) * 24u  <= 0x7fffffffULL;
+        case GGML_TYPE_Q8_0: return (k & 31u)  == 0u && static_cast<uint64_t>(k >> 5) * 34u  <= 0x7fffffffULL;
+        case GGML_TYPE_Q4_0: return (k & 31u)  == 0u && static_cast<uint64_t>(k >> 5) * 18u  <= 0x7fffffffULL;
+        case GGML_TYPE_Q4_K: return (k & 255u) == 0u && static_cast<uint64_t>(k >> 8) * 144u <= 0x7fffffffULL;
+        default: return false;
+    }
 }
 static inline bool moe_std_m4_ok(ggml_type t, uint32_t k) {
-    if (moe_std_m1_ok(t, k)) return true;
-    return t == GGML_TYPE_Q4_0 && k > 0u && (k & 31u) == 0u && static_cast<uint64_t>(k >> 5) * 18u <= 0x7fffffffULL;
+    return moe_std_m1_ok(t, k);
 }
 static inline bool moe_span_ok(ggml_type t, uint32_t k, uint64_t nb1, uint32_t nrows) {
     const uint64_t rbytes = static_cast<uint64_t>(k / ggml_blck_size(t)) * ggml_type_size(t);
@@ -4097,30 +4103,7 @@ bool dispatch_conv2d_wmma_direct(KfdRuntime& runtime, KfdRegistry* registry,
             }
         }
     }
-    const uint32_t ic_pad = (cin + 15u) & ~15u;
-    const uint64_t w_bytes = static_cast<uint64_t>(kh) * kw * cout * ic_pad * 2u;
-    if (w_bytes > (64ULL << 20)) return false;
-    void* w_pk = registry->ensure_scratch(static_cast<size_t>(w_bytes));
-    if (!w_pk) return false;
-    ArgBuf pa;
-    pa.ptr(ker->data); pa.ptr(w_pk);
-    pa.u32(ker->type == GGML_TYPE_F16 ? 1u : 0u);
-    pa.u32(kw); pa.u32(kh); pa.u32(cin); pa.u32(cout); pa.u32(ic_pad);
-    pa.u64(ker->nb[0]); pa.u64(ker->nb[1]); pa.u64(ker->nb[2]); pa.u64(ker->nb[3]);
-    if (!launch_args(runtime, "k_conv2d_pack_w_f16", grid_for(ic_pad, 32), cout, kh * kw, 32, 1, 1, pa)) return false;
-    if (!runtime.barrier()) return false;
-    const uint32_t n_oc_t = (cout + 127u) / 128u;
-    const uint32_t n_ow_t = (ow + 31u) / 32u;
-    const uint32_t n_oh_t = (oh + 3u) / 4u;
-    ArgBuf wa;
-    wa.ptr(w_pk); wa.ptr(inp->data); wa.ptr(dst->data);
-    wa.u32(kw); wa.u32(kh); wa.u32(cin); wa.u32(cout); wa.u32(ic_pad);
-    wa.u32(iw); wa.u32(ih); wa.u32(ow); wa.u32(oh); wa.i32(p0); wa.i32(p1);
-    wa.u32(n_oc_t); wa.u32(n_ow_t);
-    wa.u64(inp->nb[1]); wa.u64(inp->nb[2]); wa.u64(inp->nb[3]);
-    wa.u64(dst->nb[1]); wa.u64(dst->nb[2]); wa.u64(dst->nb[3]);
-    return launch_args(runtime, "k_conv2d_wmma_128x128_f16",
-                       n_oc_t * n_ow_t * n_oh_t, 1, nbatch, 256, 1, 1, wa);
+    return false;
 }
 
 bool dispatch_conv3d_wmma_direct(KfdRuntime& runtime, KfdRegistry* registry,
@@ -4177,35 +4160,7 @@ bool dispatch_conv3d_wmma_direct(KfdRuntime& runtime, KfdRegistry* registry,
             }
         }
     }
-    const uint32_t ic_pad = (IC + 15u) & ~15u;
-    const uint64_t w_bytes = static_cast<uint64_t>(kd) * kh * kw * OC * ic_pad * 2u;
-    if (w_bytes > (64ULL << 20)) return false;
-    void* w_pk = registry->ensure_scratch(static_cast<size_t>(w_bytes));
-    if (!w_pk) return false;
-    ArgBuf pa;
-    pa.ptr(ker->data); pa.ptr(w_pk);
-    pa.u32(ker->type == GGML_TYPE_F16 ? 1u : 0u);
-    pa.u32(kw); pa.u32(kh); pa.u32(kd); pa.u32(IC); pa.u32(OC); pa.u32(ic_pad);
-    pa.u64(ker->nb[0]); pa.u64(ker->nb[1]); pa.u64(ker->nb[2]); pa.u64(ker->nb[3]);
-    if (!launch_args(runtime, "k_conv3d_pack_w_f16", grid_for(ic_pad, 32), OC, kd * kh * kw, 32, 1, 1, pa)) return false;
-    if (!runtime.barrier()) return false;
-    const uint32_t n_oc_t = (OC + 127u) / 128u;
-    const uint32_t n_ow_t = (ow + 15u) / 16u;
-    const uint32_t n_oh_t = (oh + 3u) / 4u;
-    const uint32_t n_od_t = (od + 1u) / 2u;
-    const uint64_t d_nb1 = static_cast<uint64_t>(ow) * 4u;
-    const uint64_t d_nb2 = d_nb1 * oh;
-    const uint64_t d_nb3 = d_nb2 * od;
-    ArgBuf wa;
-    wa.ptr(w_pk); wa.ptr(inp->data); wa.ptr(dst->data);
-    wa.u32(kw); wa.u32(kh); wa.u32(kd); wa.u32(IC); wa.u32(OC); wa.u32(ic_pad);
-    wa.u32(iw); wa.u32(ih); wa.u32(id); wa.u32(ow); wa.u32(oh); wa.u32(od);
-    wa.i32(p0); wa.i32(p1); wa.i32(p2);
-    wa.u32(n_oc_t); wa.u32(n_ow_t); wa.u32(n_oh_t);
-    wa.u64(inp->nb[1]); wa.u64(inp->nb[2]); wa.u64(inp->nb[3]);
-    wa.u64(d_nb1); wa.u64(d_nb2); wa.u64(d_nb3);
-    return launch_args(runtime, "k_conv3d_wmma_128x128_f16",
-                       n_oc_t * n_ow_t * n_oh_t * n_od_t, 1, nbatch, 256, 1, 1, wa);
+    return false;
 }
 
 struct PackBLayout {
@@ -4525,31 +4480,7 @@ static bool kfd_w13c_dispatch_mxfp4_mul_mat_id(
             grid_for(n, 8), n_slots, 1, 64, 1, 1, margs);
     }
 
-    // 2. Small-Batch M=2..8: Expert-Deduplicated 4-row/wave MXFP4 (reads each unique expert ONCE!)
     const uint32_t avg_tok = static_cast<uint32_t>((P_tot64 + n_experts - 1ULL) / n_experts);
-    const bool prefer_wmma_m8 = (n_tokens == 8u && moe_allow_wmma && n >= 32u && n_experts <= 512u && avg_tok >= 8u);
-    if (n_tokens >= 2u && n_tokens <= 8u && !prefer_wmma_m8 && !sa && f32_b_al16 && row_buf_ok &&
-        n_slots <= 16u && P_tot64 <= 128ULL && registry) {
-        void* tbuf = w9a_ensure_moe_tasks(runtime, registry, ids);
-        if (tbuf) {
-            const uint32_t P_tot = static_cast<uint32_t>(P_tot64);
-            const size_t est_w = static_cast<size_t>(n) * as->nb[1] * std::min(P_tot, n_experts);
-            const bool slc = kfd_use_slc_m4(est_w, as->data);
-            ArgBuf ma;
-            ma.ptr(as->data); ma.ptr(b->data); ma.ptr(out->data); ma.ptr(tbuf); ma.ptr(bias_ptr);
-            ma.u32(n); ma.u32(k); ma.u32(b_ne1_u);
-            ma.u64(as->nb[1]); ma.u64(as->nb[2]);
-            ma.u64(b->nb[1]); ma.u64(b->nb[2]);
-            ma.u64(out->nb[0]); ma.u64(out->nb[1]); ma.u64(out->nb[2]);
-            ma.u64(b_nb0); ma.u64(b_nb1);
-            ma.u32(slc ? 1u : 0u);
-            *handled = true;
-            if (!launch_args_static(runtime, "k_moe_m4_dedup_mxfp4",
-                    grid_for(n, 8), P_tot, 1, 64, 1, 1, ma)) return false;
-            registry->moe_buf_in_use = true;
-            return true;
-        }
-    }
 
     // 3. Prefill WMMA (n_tokens >= 8): Direct-Reg-A 4-block coalesced + DB lds_b + Direct-Gather B
     if (moe_allow_wmma && n_tokens >= 8u && n_tokens < 65536u && n_slots < 65536u &&
@@ -4616,7 +4547,7 @@ static bool kfd_w13c_dispatch_mxfp4_mul_mat_id(
                         gargs.ptr(ids->data); gargs.ptr(p_meta); gargs.ptr(p_pairs); gargs.ptr(p_desc);
                         gargs.u32(n_experts); gargs.u32(n_slots); gargs.u32(n_tokens); gargs.u32(tile_bn);
                         gargs.u64(ids->nb[0]); gargs.u64(ids->nb[1]);
-                        ok_g = launch_args(runtime, "k_moe_group_pairs", 1, 1, 1, 256, 1, 1, gargs);
+                        ok_g = launch_args(runtime, "k_moe_group_single", 1, 1, 1, 256, 1, 1, gargs);
                     }
                     if (!ok_g || !runtime.barrier()) { *handled = true; return false; }
                     registry->clear_in_use();
@@ -4764,9 +4695,9 @@ static bool moe_dispatch_mul_mat_id(
     }
 
     // 3. Prefill M>=8: unified k_moe_wmma_64_down_wsum_* with probs=nullptr (direct F32 B, zero B-pack!)
-    const bool defer_w12_q56 = (as->type == GGML_TYPE_Q5_K || as->type == GGML_TYPE_Q6_K) &&
-                               avg_tok <= 32u && ggml_nbytes(b) <= (24ULL << 20);
-    if (moe_allow_wmma && !defer_w12_q56 && moe_std_m1_ok(as->type, k) && registry &&
+    const bool defer_bn128 = ((as->type == GGML_TYPE_Q8_0 || as->type == GGML_TYPE_Q4_0) && avg_tok >= 48u && n >= 128u) ||
+                             (as->type == GGML_TYPE_Q4_K && avg_tok > 28u);
+    if (moe_allow_wmma && !defer_bn128 && moe_std_m1_ok(as->type, k) && registry &&
         n_tokens >= 8u && n_tokens < 65536u && n_slots < 65536u &&
         n_experts <= 512u && n >= 16u && k >= 32u &&
         b->type == GGML_TYPE_F32 && b->nb[0] == 4u) {
@@ -5103,20 +5034,16 @@ static bool dispatch_fast_mv_mm(
     }
 
     const uint64_t a_al = a_addr | a->nb[1] | (batch2 > 1u ? a->nb[2] : 0ULL) | (batch3 > 1u ? a->nb[3] : 0ULL);
-    const bool q4k_mall_m4 = (a->type == GGML_TYPE_Q4_K && m <= 4u && !use_sk && n >= 256u &&
-                              (k & 255u) == 0u && (a_al & 1u) == 0u &&
-                              static_cast<uint64_t>(k >> 8) * 144u <= 0x7fffffffULL);
-    if (w14d_prec_ok(mm) && w14d_type_ok(a->type, k, false, false) && !q4k_mall_m4) {
+    if (w14d_prec_ok(mm) && w14d_type_ok(a->type, k, false, false)) {
         *handled = true;
         return launch_w14d_mm(runtime, a, b, dst, add_ptr, add_sm, n, m, k, batch2, r2, r3, bz);
     }
-    if (m <= 4u && (q4k_mall_m4 || a->type == GGML_TYPE_Q4_0 || a->type == GGML_TYPE_MXFP4)) {
+    if (m <= 4u && (a->type == GGML_TYPE_Q4_0 || a->type == GGML_TYPE_MXFP4)) {
         const char* m4_sfx = nullptr;
         bool m4_ok = false;
         switch (a->type) {
             case GGML_TYPE_Q4_0:  m4_sfx = "q4_0";  m4_ok = (k & 31u) == 0 && (a_al & 1u) == 0 && static_cast<uint64_t>(k >> 5) * 18u <= 0x7fffffffULL; break;
             case GGML_TYPE_MXFP4: m4_sfx = "mxfp4"; m4_ok = (k & 31u) == 0 && static_cast<uint64_t>(k >> 5) * 17u <= 0x7fffffffULL; break;
-            case GGML_TYPE_Q4_K:  m4_sfx = "q4_k";  m4_ok = q4k_mall_m4; break;
             default: break;
         }
         if (m4_ok) {
@@ -5380,15 +5307,16 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
             if (ggml_is_contiguous(src0) && ggml_is_contiguous(node) && total <= 0xffffffffULL && (total & 3u) == 0) {
                 const uintptr_t sa = reinterpret_cast<uintptr_t>(src0->data);
                 const uintptr_t da = reinterpret_cast<uintptr_t>(node->data);
-                const char* cvt = nullptr;
-                if (src0->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F16 && (sa & 15u) == 0 && (da & 7u) == 0) cvt = "k_copy_f32_to_f16_v4";
-                else if (src0->type == GGML_TYPE_F16 && node->type == GGML_TYPE_F32 && (sa & 7u) == 0 && (da & 15u) == 0) cvt = "k_copy_f16_to_f32_v4";
-                else if (src0->type == GGML_TYPE_F32 && node->type == GGML_TYPE_BF16 && (sa & 15u) == 0 && (da & 7u) == 0) cvt = "k_copy_f32_to_bf16_v4";
-                else if (src0->type == GGML_TYPE_BF16 && node->type == GGML_TYPE_F32 && (sa & 7u) == 0 && (da & 15u) == 0) cvt = "k_copy_bf16_to_f32_v4";
-                if (cvt) {
+                int cvt_mode = -1;
+                if (src0->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F16 && (sa & 15u) == 0 && (da & 7u) == 0) cvt_mode = 0;
+                else if (src0->type == GGML_TYPE_F16 && node->type == GGML_TYPE_F32 && (sa & 7u) == 0 && (da & 15u) == 0) cvt_mode = 1;
+                else if (src0->type == GGML_TYPE_F32 && node->type == GGML_TYPE_BF16 && (sa & 15u) == 0 && (da & 7u) == 0) cvt_mode = 2;
+                else if (src0->type == GGML_TYPE_BF16 && node->type == GGML_TYPE_F32 && (sa & 7u) == 0 && (da & 15u) == 0) cvt_mode = 3;
+                if (cvt_mode >= 0) {
                     ArgBuf cargs;
-                    cargs.ptr(src0->data); cargs.ptr(node->data); cargs.u32(static_cast<uint32_t>(total));
-                    return launch_args(runtime, cvt, grid_for(total / 4u, 256), 1, 1, 256, 1, 1, cargs);
+                    cargs.ptr(src0->data); cargs.ptr(node->data);
+                    cargs.u32(static_cast<uint32_t>(total)); cargs.u32(static_cast<uint32_t>(cvt_mode));
+                    return launch_args(runtime, "k_copy_cvt_v4", grid_for(total / 4u, 256), 1, 1, 256, 1, 1, cargs);
                 }
             }
             ArgBuf args;
@@ -5521,9 +5449,10 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
             const float value = op_f32(node, 0);
             const uint32_t n = static_cast<uint32_t>(total);
             if (src0->type == GGML_TYPE_F32) return launch_fill_f32(runtime, node->data, value, n);
-            const char* fn = (src0->type == GGML_TYPE_F16) ? "k_fill_f16" : "k_fill_bf16";
+            const char* fn = (src0->type == GGML_TYPE_F16) ? "k_unary_contig_f16" : "k_unary_contig_bf16";
             ArgBuf args;
-            args.ptr(node->data); args.f32(value); args.u32(n);
+            args.ptr(node->data); args.ptr(node->data);
+            args.u32(30u); args.f32(value); args.f32(0.0f); args.f32(0.0f); args.f32(0.0f); args.u32(n);
             return launch_args(runtime, fn, grid_for(n, 256), 1, 1, 256, 1, 1, args);
         }
         case GGML_OP_CLAMP: {
@@ -5624,9 +5553,8 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
             args.u64(src1 ? src1->nb[2] : src0->nb[2]);
             args.u64(src1 ? src1->nb[3] : src0->nb[3]);
             args.u64(node->nb[1]); args.u64(node->nb[2]); args.u64(node->nb[3]);
-            const char* gn = (src0->type == GGML_TYPE_F32) ? "k_glu_any_f32"
-                           : ((src0->type == GGML_TYPE_F16) ? "k_glu_any_f16" : "k_glu_any_bf16");
-            return launch_args(runtime, gn, grid_for(nc, 256), rows, 1, 256, 1, 1, args);
+            args.u32(static_cast<uint32_t>(type_code(src0->type)));
+            return launch_args(runtime, "k_glu_any", grid_for(nc, 256), rows, 1, 256, 1, 1, args);
         }
         case GGML_OP_GET_ROWS: {
             const uint32_t nc = static_cast<uint32_t>(src0->ne[0]);
@@ -6338,8 +6266,6 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                 const char* w9msfx = nullptr;
                 bool w9mok = false;
                 switch (as->type) {
-                    case GGML_TYPE_Q4_K: w9msfx = "q4_k"; w9mok = (k & 255u) == 0 && (aa_w9 & 1u) == 0; break;
-                    case GGML_TYPE_Q8_0: w9msfx = "q8_0"; w9mok = (k & 31u)  == 0 && (aa_w9 & 1u) == 0; break;
                     case GGML_TYPE_BF16: w9msfx = "bf16"; w9mok = (aa_w9 & 15u) == 0; break;
                     case GGML_TYPE_F16:  w9msfx = "f16";  w9mok = (aa_w9 & 15u) == 0; break;
                     default: break;
@@ -6367,93 +6293,6 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                 n_tokens >= 8u && n_experts > 0u && n_experts <= 512u && n_tokens < 65536u && n_slots < 65536u &&
                 n >= 32u && k >= 32u && b->nb[0] == ggml_type_size(b->type)) {
                 const uint64_t aa = reinterpret_cast<uintptr_t>(as->data) | as->nb[1] | as->nb[2];
-                const uint32_t avg_tok_w12 = (P_tot + n_experts - 1u) / n_experts;
-                const uint32_t b_ne1_w12 = static_cast<uint32_t>(b->ne[1]);
-                const uintptr_t out_lo_m = reinterpret_cast<uintptr_t>(node->data);
-                const uintptr_t out_hi_m = out_lo_m + ggml_nbytes(node);
-                auto overlaps_out_m = [&](const ggml_tensor* t) -> bool {
-                    if (!t || !t->data) return false;
-                    const uintptr_t t_lo = reinterpret_cast<uintptr_t>(t->data);
-                    const uintptr_t t_hi = t_lo + ggml_nbytes(t);
-                    return t_lo < out_hi_m && out_lo_m < t_hi;
-                };
-                // WAVE-12 (#03): Direct-Gather-B + SLC=1 + Shared-LDS MoE for avg_tok <= 32 (Q4_K/Q5_K/Q6_K/Q4_0)
-                const char* moe3_sfx = nullptr;
-                if ((aa & 1u) == 0) {
-                    if      (as->type == GGML_TYPE_Q4_K && (k & 255u) == 0) moe3_sfx = "q4_k";
-                    else if (as->type == GGML_TYPE_Q5_K && (k & 255u) == 0) moe3_sfx = "q5_k";
-                    else if (as->type == GGML_TYPE_Q6_K && (k & 255u) == 0) moe3_sfx = "q6_k";
-                    else if (as->type == GGML_TYPE_Q4_0 && (k & 31u)  == 0) moe3_sfx = "q4_0";
-                }
-                if (moe3_sfx && (avg_tok_w12 <= 32u || (as->type == GGML_TYPE_Q4_K && avg_tok_w12 < 48u)) &&
-                    b_ne1_w12 > 0u && n_slots > 0u &&
-                    (as->type == GGML_TYPE_Q4_K || ggml_nbytes(b) <= (24ULL << 20)) &&
-                    !overlaps_out_m(b) && !overlaps_out_m(ids)) {
-                    const uint32_t tile_bn_03 = 64u;
-                    const uint32_t T_max_03 = (P_tot / tile_bn_03) + std::min(P_tot, n_experts);
-                    const uint64_t meta_sz_03  = 256ULL;
-                    const uint64_t pairs_sz_03 = (static_cast<uint64_t>(P_tot) * 4u + 255ULL) & ~255ULL;
-                    const uint64_t desc_sz_03  = (static_cast<uint64_t>(T_max_03) * 12u + 255ULL) & ~255ULL;
-                    const uint64_t total_moe_sz_03 = meta_sz_03 + pairs_sz_03 + desc_sz_03;
-                    auto& mc = registry->moe_cache;
-                    const bool ids_hit = mc.valid && mc.p_tokpos == nullptr &&
-                                         mc.ids_ptr == ids->data &&
-                                         mc.n_experts == n_experts && mc.n_slots == n_slots &&
-                                         mc.n_tokens == n_tokens && mc.tile_bn == tile_bn_03 &&
-                                         mc.ids_nb0 == ids->nb[0] && mc.ids_nb1 == ids->nb[1] &&
-                                         total_moe_sz_03 <= registry->moe_buf_bytes;
-                    void* buf = ids_hit ? static_cast<void*>(mc.p_meta)
-                                        : registry->ensure_moe_buf(static_cast<size_t>(total_moe_sz_03));
-                    if (buf) {
-                        uint8_t* p_meta  = static_cast<uint8_t*>(buf);
-                        uint8_t* p_pairs = p_meta + meta_sz_03;
-                        uint8_t* p_desc  = p_pairs + pairs_sz_03;
-                        if (!ids_hit) {
-                            if (registry->moe_buf_in_use) {
-                                if (!runtime.barrier()) return false;
-                                registry->clear_in_use();
-                            }
-                            ArgBuf gargs;
-                            gargs.ptr(ids->data); gargs.ptr(p_meta); gargs.ptr(p_pairs); gargs.ptr(p_desc);
-                            gargs.u32(n_experts); gargs.u32(n_slots); gargs.u32(n_tokens); gargs.u32(tile_bn_03);
-                            gargs.u64(ids->nb[0]); gargs.u64(ids->nb[1]);
-                            registry->w9a_moe_cache.valid = false;
-                            if (!launch_args(runtime, "k_moe_group_pairs", 1, 1, 1, 256, 1, 1, gargs)) return false;
-                            if (!runtime.barrier()) return false;
-                            registry->clear_in_use();
-                            const uintptr_t ilo = reinterpret_cast<uintptr_t>(ids->data);
-                            mc = {true, false, ids->data, ilo, ilo + ggml_nbytes(ids),
-                                  nullptr, 0u, 0u, -1,
-                                  n_experts, n_slots, n_tokens, tile_bn_03, 0u, 0u,
-                                  ids->nb[0], ids->nb[1], 0u, 0u,
-                                  p_meta, p_pairs, p_desc, nullptr, nullptr, false};
-                        }
-                        if (!skip_moe_zero_neg) {
-                            ArgBuf zargs;
-                            zargs.ptr(ids->data); zargs.ptr(p_meta); zargs.ptr(node->data);
-                            zargs.u32(n); zargs.u32(n_slots); zargs.u32(n_tokens); zargs.u32(n_experts);
-                            zargs.u64(ids->nb[0]); zargs.u64(ids->nb[1]);
-                            zargs.u64(node->nb[0]); zargs.u64(node->nb[1]); zargs.u64(node->nb[2]);
-                            if (!launch_args(runtime, "k_moe_zero_neg", std::min(P_tot, 80u), 1, 1, 256, 1, 1, zargs)) return false;
-                        }
-                        const uint32_t m_tiles = (n + 127u) / 128u;
-                        char mname[48];
-                        std::snprintf(mname, sizeof(mname), "k_wmma_moe_direct_%u_%s", tile_bn_03, moe3_sfx);
-                        ArgBuf wargs;
-                        wargs.ptr(as->data); wargs.ptr(b->data); wargs.ptr(node->data);
-                        wargs.ptr(p_meta); wargs.ptr(p_pairs); wargs.ptr(p_desc);
-                        wargs.ptr(sa ? sa->data : nullptr);
-                        wargs.u32(n); wargs.u32(k); wargs.u32(m_tiles); wargs.u32(sa_mode);
-                        wargs.u32(b_ne1_w12); wargs.u32(static_cast<uint32_t>(type_code(b->type)));
-                        wargs.u64(as->nb[1]); wargs.u64(as->nb[2]);
-                        wargs.u64(b->nb[1]); wargs.u64(b->nb[2]);
-                        wargs.u64(node->nb[0]); wargs.u64(node->nb[1]); wargs.u64(node->nb[2]);
-                        wargs.u64(sa ? sa->nb[0] : 0u); wargs.u64(sa ? sa->nb[1] : 0u);
-                        if (!launch_args(runtime, mname, m_tiles * T_max_03, 1, 1, 256, 1, 1, wargs)) return false;
-                        registry->moe_buf_in_use = true;
-                        return true;
-                    }
-                }
                 const char* wsfx = nullptr;
                 bool wok = false;
                 switch (as->type) {
@@ -6470,15 +6309,12 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                     const uint32_t k_pad = (k + 63u) & ~63u;
                     const uint32_t k_stride = k_pad + 64u;
                     const uint64_t d_nb1 = static_cast<uint64_t>(k_stride) * 2u;
-                    const bool has_sub_bn = (as->type == GGML_TYPE_F16 || as->type == GGML_TYPE_BF16 ||
-                                             as->type == GGML_TYPE_F32 || as->type == GGML_TYPE_Q8_0 ||
-                                             as->type == GGML_TYPE_Q4_0 || as->type == GGML_TYPE_Q4_K);
                     const bool has_bn128 = (as->type == GGML_TYPE_Q8_0 || as->type == GGML_TYPE_BF16 ||
                                             as->type == GGML_TYPE_F16 || as->type == GGML_TYPE_Q4_K ||
                                             as->type == GGML_TYPE_Q4_0);
                     const uint32_t avg_tok = (P_tot + n_experts - 1u) / n_experts;
-                    const uint32_t tile_bn = (has_bn128 && ((avg_tok >= 48u && n >= 128u) || (as->type == GGML_TYPE_Q4_K && avg_tok > 28u))) ? 128u
-                                           : (!has_sub_bn ? 64u : (avg_tok <= 20u ? 16u : 64u));
+                    const uint32_t tile_bn = (has_bn128 && ((avg_tok >= 48u && n >= 128u) || (as->type == GGML_TYPE_Q4_K && avg_tok > 28u))) ? 128u : 64u;
+                    if (as->type == GGML_TYPE_Q4_K && tile_bn != 128u) wok = false;
                     const bool w10b_bn64 = false;
                     const bool use_w10b_moe = false;
                     const uint32_t T_max = (P_tot / tile_bn) + std::min(P_tot, n_experts);
@@ -6489,7 +6325,7 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                     const uint64_t bpad_sz   = static_cast<uint64_t>(P_tot) * d_nb1;
                     const uint64_t moe_sz_cap = (1024ULL << 20);
                     const uint64_t total_moe_sz = meta_sz + pairs_sz + tokpos_sz + desc_sz + bpad_sz;
-                    if ((!w10b_bn64 || use_w10b_moe) && total_moe_sz <= moe_sz_cap) {
+                    if (wok && (!w10b_bn64 || use_w10b_moe) && total_moe_sz <= moe_sz_cap) {
                         const bool moe_bf16 = (as->type == GGML_TYPE_BF16);
                         auto& mc = registry->moe_cache;
                         const uint32_t b_ne1_u = static_cast<uint32_t>(b->ne[1]);
@@ -6589,9 +6425,7 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                         const uint64_t n4_moe = static_cast<uint64_t>((n + 3u) >> 2);
                         const uint64_t w_moe  = n4_moe * n_slots;
                         const char* moe_sfx = nullptr;
-                        if (as->type == GGML_TYPE_Q4_0 && static_cast<uint64_t>(k >> 5) * 18u <= 0x7fffffffULL) moe_sfx = "q4_0";
-                        else if (as->type == GGML_TYPE_Q4_K && static_cast<uint64_t>(k >> 8) * 144u <= 0x7fffffffULL) moe_sfx = "q4_k";
-                        else if (as->type == GGML_TYPE_BF16 && n >= 64u && !slc_moe && static_cast<uint64_t>(k) * 2u <= 0x7fffffffULL) moe_sfx = "bf16";
+                        if (as->type == GGML_TYPE_BF16 && n >= 64u && !slc_moe && static_cast<uint64_t>(k) * 2u <= 0x7fffffffULL) moe_sfx = "bf16";
                         if (moe_sfx && w_moe > 0 && w_moe <= 0xffffffffULL) {
                             ArgBuf margs;
                             margs.ptr(as->data); margs.ptr(b->data); margs.ptr(node->data); margs.ptr(ids->data);
@@ -6639,10 +6473,9 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                                                       grid_for(w_moe, 2), 1, 1, 64, 1, 1, margs);
                         }
                     }
-                    if (as->type == GGML_TYPE_Q8_0 || as->type == GGML_TYPE_F16 || as->type == GGML_TYPE_BF16) {
-                        const bool use_f2 = (as->type == GGML_TYPE_Q8_0);
-                        const char* mname = use_f2 ? "k_mm_id_fast2_q8_0"
-                                                   : (as->type == GGML_TYPE_F16 ? "k_mm_id_fast_f16" : "k_mm_id_fast_bf16");
+                    if (as->type == GGML_TYPE_F16 || as->type == GGML_TYPE_BF16) {
+                        const bool use_f2 = false;
+                        const char* mname = (as->type == GGML_TYPE_F16) ? "k_mm_id_fast_f16" : "k_mm_id_fast_bf16";
                         ArgBuf margs;
                         margs.ptr(as->data); margs.ptr(b->data); margs.ptr(node->data); margs.ptr(ids->data);
                         margs.u32(n); margs.u32(k); margs.u32(n_slots); margs.u32(n_tokens);
@@ -6788,7 +6621,6 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
             const uint32_t rows = ne1 * ne2 * ne3;
             if (rows == 0) return true;
             if (mode == 24) {
-                std::string name = std::string("k_rope_vision_") + type_suffix(src0->type);
                 ArgBuf args;
                 args.ptr(src0->data); args.ptr(node->data); args.ptr(pos->data);
                 args.ptr(freq ? freq->data : nullptr);
@@ -6802,11 +6634,11 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                 args.f32(node->op == GGML_OP_ROPE_BACK ? -1.0f : 1.0f);
                 args.u64(src0->nb[1]); args.u64(src0->nb[2]); args.u64(src0->nb[3]);
                 args.u64(node->nb[1]); args.u64(node->nb[2]); args.u64(node->nb[3]);
-                return launch_args(runtime, name.c_str(), rows, 1, 1, 32, 1, 1, args);
+                args.u32(static_cast<uint32_t>(type_code(src0->type)));
+                return launch_args(runtime, "k_rope_vision", rows, 1, 1, 32, 1, 1, args);
             }
             const float log2_ts = std::log2(theta_scale);
             const uint32_t wpw = (rows <= 64u) ? 1u : 4u;
-            std::string name = std::string("k_rope_") + type_suffix(src0->type);
             ArgBuf args;
             args.ptr(src0->data); args.ptr(node->data); args.ptr(pos->data);
             args.ptr(freq ? freq->data : nullptr);
@@ -6821,7 +6653,11 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
             args.u32(wpw);
             args.u64(src0->nb[1]); args.u64(src0->nb[2]); args.u64(src0->nb[3]);
             args.u64(node->nb[1]); args.u64(node->nb[2]); args.u64(node->nb[3]);
-            return launch_args(runtime, name.c_str(), grid_for(rows, wpw), 1, 1, wpw * 32u, 1, 1, args);
+            if (src0->type == GGML_TYPE_F32) {
+                return launch_args(runtime, "k_rope_f32", grid_for(rows, wpw), 1, 1, wpw * 32u, 1, 1, args);
+            }
+            args.u32(src0->type == GGML_TYPE_BF16 ? 1u : 0u);
+            return launch_args(runtime, "k_rope_fp16", grid_for(rows, wpw), 1, 1, wpw * 32u, 1, 1, args);
         }
         case GGML_OP_FLASH_ATTN_BACK: {
             const ggml_tensor* q = src0;
@@ -7634,15 +7470,14 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
             const uint32_t rows = ne1 * ne2 * ne3;
             const uint32_t s_ne0 = static_cast<uint32_t>(src0->ne[0]);
             const bool use256 = (s_ne0 >= 256u);
-            const char* name = node->op == GGML_OP_SUM_ROWS
-                ? (use256 ? "k_sum_rows_f32_256" : "k_sum_rows_f32")
-                : (use256 ? "k_mean_f32_256" : "k_mean_f32");
+            const char* name = use256 ? "k_row_reduce_f32_256" : "k_row_reduce_f32";
             ArgBuf args;
             args.ptr(src0->data); args.ptr(node->data);
             args.u32(s_ne0);
             args.u32(ne1); args.u32(ne2); args.u32(ne3);
             args.u64(src0->nb[1]); args.u64(src0->nb[2]); args.u64(src0->nb[3]);
             args.u64(node->nb[1]); args.u64(node->nb[2]); args.u64(node->nb[3]);
+            args.u32(node->op == GGML_OP_MEAN ? 1u : 0u);
             return launch_args(runtime, name, rows, 1, 1, use256 ? 256u : 32u, 1, 1, args);
         }
         case GGML_OP_ARGMAX: {
@@ -7963,7 +7798,8 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
             args.u64(src0->nb[0]); args.u64(src0->nb[1]); args.u64(src0->nb[2]); args.u64(src0->nb[3]);
             args.u64(src1->nb[0]); args.u64(src1->nb[1]); args.u64(src1->nb[2]); args.u64(src1->nb[3]);
             args.u64(node->nb[0]); args.u64(node->nb[1]); args.u64(node->nb[2]); args.u64(node->nb[3]);
-            return launch_args(runtime, node->op == GGML_OP_SILU_BACK ? "k_silu_back" : "k_sigmoid_back",
+            args.u32(node->op == GGML_OP_SILU_BACK ? 1u : 0u);
+            return launch_args(runtime, "k_act_back_f32",
                                grid_for(total, 256), 1, 1, 256, 1, 1, args);
         }
         case GGML_OP_RMS_NORM_BACK: {
@@ -8354,8 +8190,7 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                         if (!launch_args(runtime, "k_ct2d_pack_w_f16", grid_for(ic_pad, 32), cout, kh * kw, 32, 1, 1, pa)) return false;
                         if (!runtime.barrier()) return false;
                         const uint32_t n_oc_t = (cout + 15u) / 16u;
-                        const bool use_w8b_ct2d = ow >= 64u && (n_oc_t * ((ow + 63u) / 64u) * ((oh + 7u) / 8u) * nbatch >= 40u);
-                        const uint32_t n_ow_t = use_w8b_ct2d ? ((ow + 63u) / 64u) : ((ow + 31u) / 32u);
+                        const uint32_t n_ow_t = (ow + 63u) / 64u;
                         const uint32_t n_oh_t = (oh + 7u) / 8u;
                         ArgBuf wa;
                         wa.ptr(w_pk); wa.ptr(src1->data); wa.ptr(node->data);
@@ -8364,7 +8199,7 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                         wa.u32(n_oc_t); wa.u32(n_ow_t);
                         wa.u64(src1->nb[1]); wa.u64(src1->nb[2]); wa.u64(src1->nb[3]);
                         wa.u64(node->nb[1]); wa.u64(node->nb[2]); wa.u64(node->nb[3]);
-                        return launch_args(runtime, use_w8b_ct2d ? "k_ct2d_wmma_16x512_f16" : "k_ct2d_wmma_16x256_f16",
+                        return launch_args(runtime, "k_ct2d_wmma_16x512_f16",
                                            n_oc_t * n_ow_t * n_oh_t, 1, nbatch, 256, 1, 1, wa);
                     }
                 }
@@ -8658,10 +8493,6 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                     fargs.u32(ne0); fargs.u32(ne1); fargs.u32(ne2); fargs.u32(ne3);
                     fargs.u64(src1->nb[0]); fargs.u64(src1->nb[1]); fargs.u64(src1->nb[2]); fargs.u64(src1->nb[3]);
                     fargs.u64(node->nb[1]); fargs.u64(node->nb[2]); fargs.u64(node->nb[3]);
-                    if (ne1 >= 8u && ne0 >= 32u && static_cast<uint64_t>(ne2) * ne3 <= 0xffffffffULL) {
-                        return launch_args(runtime, "k_im2col_2d_tiled_f32",
-                                           grid_for(ne0, 64), grid_for(ne1, 32), ne2 * ne3, 256, 1, 1, fargs);
-                    }
                     return launch_args(runtime, "k_im2col_2d_f32", grid_for(ne0, 256), static_cast<uint32_t>(rows), 1, 256, 1, 1, fargs);
                 }
             }
@@ -9651,39 +9482,19 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                 (!score || (score->nb[0] == 4u && aligned16(score->data) && ((score->nb[1] | score->nb[2] | score->nb[3]) & 15u) == 0)) &&
                 (mask->type == GGML_TYPE_F16 || (aligned16(node->data) && ((node->nb[1] | node->nb[2] | node->nb[3]) & 15u) == 0));
             if (fast_tkm && n_kv_u <= 131072u) {
-                if (n_rows_tk > 4u) {
-                    uint32_t kv_splits = 1u;
-                    if (n_rows_tk <= 16u && n_kv_u >= 2048u) kv_splits = 4u;
-                    while ((n_kv_u + kv_splits - 1u) / kv_splits > 32768u) kv_splits *= 2u;
-                    const uint32_t chunk_kv = (((n_kv_u + kv_splits - 1u) / kv_splits) + 31u) & ~31u;
-                    const uint32_t gy = (n_kv_u + chunk_kv - 1u) / chunk_kv;
-                    const uint64_t elem_b = (mask->type == GGML_TYPE_F16) ? 2ULL : 4ULL;
-                    const uint64_t m_rows = static_cast<uint64_t>(mask->ne[1]) * mask->ne[2] * mask->ne[3];
-                    const uint64_t foot_b = (m_rows * n_kv_u * elem_b)
-                                          + (n_rows_tk * n_kv_u * elem_b)
-                                          + (n_rows_tk * static_cast<uint64_t>(top_k->ne[0]) * 4ULL)
-                                          + (score ? (n_rows_tk * n_pick * 4ULL) : 0ULL);
-                    const uint32_t use_nt_dst = (foot_b > (28ULL << 20)) ? 1u : 0u;
-                    ArgBuf fa;
-                    fa.ptr(mask->data); fa.ptr(top_k->data); fa.ptr(score ? score->data : dummy); fa.ptr(node->data);
-                    fa.u32(mask->type == GGML_TYPE_F16 ? 1u : 0u);
-                    fa.u32(n_kv_u); fa.u32(chunk_kv);
-                    fa.u32(ne1); fa.u32(ne2); fa.u32(ne3);
-                    fa.u32(static_cast<uint32_t>(mask->ne[1])); fa.u32(static_cast<uint32_t>(mask->ne[2]));
-                    fa.u32(static_cast<uint32_t>(mask->ne[3]));
-                    fa.u32(static_cast<uint32_t>(top_k->ne[0])); fa.u32(n_pick);
-                    fa.u32(score ? 1u : 0u); fa.u32(use_nt_dst);
-                    fa.u64(mask->nb[1]); fa.u64(mask->nb[2]); fa.u64(mask->nb[3]);
-                    fa.u64(node->nb[1]); fa.u64(node->nb[2]); fa.u64(node->nb[3]);
-                    fa.u64(top_k->nb[1]); fa.u64(top_k->nb[2]); fa.u64(top_k->nb[3]);
-                    fa.u64(score ? score->nb[1] : 0); fa.u64(score ? score->nb[2] : 0); fa.u64(score ? score->nb[3] : 0);
-                    return launch_args_static(runtime, "k_top_k_mask_fast_vec",
-                                              static_cast<uint32_t>(n_rows_tk), gy, 1, 256, 1, 1, fa);
-                }
-                uint32_t kv_splits = (n_kv_u >= 2048u) ? 8u : 1u;
+                uint32_t kv_splits = 1u;
+                if (n_rows_tk <= 4u && n_kv_u >= 2048u) kv_splits = 8u;
+                else if (n_rows_tk <= 16u && n_kv_u >= 2048u) kv_splits = 4u;
                 while ((n_kv_u + kv_splits - 1u) / kv_splits > 32768u) kv_splits *= 2u;
                 const uint32_t chunk_kv = (((n_kv_u + kv_splits - 1u) / kv_splits) + 31u) & ~31u;
                 const uint32_t gy = (n_kv_u + chunk_kv - 1u) / chunk_kv;
+                const uint64_t elem_b = (mask->type == GGML_TYPE_F16) ? 2ULL : 4ULL;
+                const uint64_t m_rows = static_cast<uint64_t>(mask->ne[1]) * mask->ne[2] * mask->ne[3];
+                const uint64_t foot_b = (m_rows * n_kv_u * elem_b)
+                                      + (n_rows_tk * n_kv_u * elem_b)
+                                      + (n_rows_tk * static_cast<uint64_t>(top_k->ne[0]) * 4ULL)
+                                      + (score ? (n_rows_tk * n_pick * 4ULL) : 0ULL);
+                const uint32_t use_nt_dst = (n_rows_tk > 4u && foot_b > (28ULL << 20)) ? 1u : 0u;
                 ArgBuf fa;
                 fa.ptr(mask->data); fa.ptr(top_k->data); fa.ptr(score ? score->data : dummy); fa.ptr(node->data);
                 fa.u32(mask->type == GGML_TYPE_F16 ? 1u : 0u);
@@ -9692,13 +9503,13 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                 fa.u32(static_cast<uint32_t>(mask->ne[1])); fa.u32(static_cast<uint32_t>(mask->ne[2]));
                 fa.u32(static_cast<uint32_t>(mask->ne[3]));
                 fa.u32(static_cast<uint32_t>(top_k->ne[0])); fa.u32(n_pick);
-                fa.u32(score ? 1u : 0u);
+                fa.u32(score ? 1u : 0u); fa.u32(use_nt_dst);
                 fa.u64(mask->nb[1]); fa.u64(mask->nb[2]); fa.u64(mask->nb[3]);
                 fa.u64(node->nb[1]); fa.u64(node->nb[2]); fa.u64(node->nb[3]);
                 fa.u64(top_k->nb[1]); fa.u64(top_k->nb[2]); fa.u64(top_k->nb[3]);
                 fa.u64(score ? score->nb[1] : 0); fa.u64(score ? score->nb[2] : 0); fa.u64(score ? score->nb[3] : 0);
-                return launch_args(runtime, "k_top_k_mask_fast",
-                                   static_cast<uint32_t>(n_rows_tk), gy, 1, 256, 1, 1, fa);
+                return launch_args_static(runtime, "k_top_k_mask_fast_vec",
+                                          static_cast<uint32_t>(n_rows_tk), gy, 1, 256, 1, 1, fa);
             }
             ArgBuf args;
             args.ptr(mask->data); args.ptr(top_k->data); args.ptr(score ? score->data : dummy);
@@ -11417,7 +11228,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                         const bool f10_mem_ok = (bpad_10 + static_cast<uint64_t>(P_t) * 32ULL + 65536ULL <= f10_cap_);
                         const bool kq_f10 = kfd_moe_wmma_kquant(g_mm->src[0]->type);
                         const bool f10_ok = (n_tok_ >= 9u && avg_t >= 2u) || avg_t >= 9u;
-                        if (f10_ok && (kq_f10 || f10_mem_ok)) {
+                        if (f10_ok && (kq_f10 ? (avg_t > 64u && node->src[1]->type == GGML_TYPE_F32) : f10_mem_ok)) {
                             fuse_kind = 10;
                             fuse_end_idx = i2;
                             fuse_out = third_node;
@@ -12548,7 +12359,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 const bool kq_f29 = !node->src[3] && kfd_moe_wmma_kquant(node->src[0]->type);
                 const bool f29_ok_ = (nt_ >= 9u && avg_t_ >= 2u) || avg_t_ >= 9u;
                 const bool f29_q51_ = (node->src[0]->type == GGML_TYPE_Q5_1);
-                if ((kq_f29 && f29_ok_) || (!kq_f29 && f29_mem_ok_ && (f29_q51_ ? (avg_t_ >= 9u) : f29_ok_))) {
+                if ((kq_f29 && avg_t_ > 64u && node->src[1]->type == GGML_TYPE_F32) || (!kq_f29 && f29_mem_ok_ && (f29_q51_ ? (avg_t_ >= 9u) : f29_ok_))) {
                     const uintptr_t mul_base = reinterpret_cast<uintptr_t>(next_node->data);
                     const size_t slice_stride = next_node->nb[1];
                     const size_t tok_stride = next_node->nb[2];
@@ -15257,8 +15068,9 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             const uint32_t n = static_cast<uint32_t>(ggml_nelements(fuse_out));
             if (ggml_is_contiguous(ux)) {
                 ArgBuf args;
-                args.ptr(ux->data); args.ptr(extra_srcs[0]->data); args.ptr(fuse_out->data); args.u32(n);
-                fused_ok = launch_args(runtime, fuse_kind == 2 ? "k_silu_mul_f32_v4" : "k_sigmoid_mul_f32_v4",
+                args.ptr(ux->data); args.ptr(extra_srcs[0]->data); args.ptr(fuse_out->data);
+                args.u32(n); args.u32(fuse_kind == 2 ? 1u : 0u);
+                fused_ok = launch_args(runtime, "k_act_mul_f32_v4",
                                        grid_for(n / 4u, 256), 1, 1, 256, 1, 1, args);
             } else if (n > 0u && ux->ne[0] >= 4) {
                 const uint32_t u_ne0 = static_cast<uint32_t>(ux->ne[0]);
@@ -15287,13 +15099,13 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             const uint32_t n = static_cast<uint32_t>(ggml_nelements(fuse_out));
             ArgBuf args;
             args.ptr(node->src[0]->data); args.ptr(fuse_out->data); args.u32(n);
-            args.f32(op_f32(node, 0)); args.f32(op_f32(node, 1)); args.u32(static_cast<uint32_t>(fuse_umode));
-            fused_ok = launch_args(runtime, "k_scale_unary_f32_v4", grid_for(n / 4u, 256), 1, 1, 256, 1, 1, args);
+            args.f32(op_f32(node, 0)); args.f32(op_f32(node, 1)); args.u32(static_cast<uint32_t>(fuse_umode)); args.u32(1u);
+            fused_ok = launch_args(runtime, "k_unary_scale_f32_v4", grid_for(n / 4u, 256), 1, 1, 256, 1, 1, args);
         } else if (fuse_kind == 6) {
             const uint32_t n = static_cast<uint32_t>(ggml_nelements(fuse_out));
             ArgBuf args;
             args.ptr(node->src[0]->data); args.ptr(fuse_out->data); args.u32(n);
-            args.f32(op_f32(fuse_out, 0)); args.f32(op_f32(fuse_out, 1)); args.u32(static_cast<uint32_t>(fuse_umode));
+            args.f32(op_f32(fuse_out, 0)); args.f32(op_f32(fuse_out, 1)); args.u32(static_cast<uint32_t>(fuse_umode)); args.u32(0u);
             fused_ok = launch_args(runtime, "k_unary_scale_f32_v4", grid_for(n / 4u, 256), 1, 1, 256, 1, 1, args);
         } else if (fuse_kind == 7) {
             const uint32_t n = static_cast<uint32_t>(ggml_nelements(fuse_out));
@@ -16859,76 +16671,6 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                         }
                     }
                 }
-                if (!fused_ok) {
-                    const uint32_t tile_bn_03 = 64u;
-                    const uint32_t T_max_03 = (P_tot / tile_bn_03) + std::min(P_tot, n_experts);
-                    const uint64_t meta_sz_03  = 256ULL;
-                    const uint64_t pairs_sz_03 = (static_cast<uint64_t>(P_tot) * 4u + 255ULL) & ~255ULL;
-                    const uint64_t desc_sz_03  = (static_cast<uint64_t>(T_max_03) * 12u + 255ULL) & ~255ULL;
-                    const uint64_t total_moe_sz_03 = meta_sz_03 + pairs_sz_03 + desc_sz_03;
-                    auto& mc = ctx->registry->moe_cache;
-                    const bool ids_hit = mc.valid && mc.p_tokpos == nullptr &&
-                                         mc.ids_ptr == ids->data &&
-                                         mc.n_experts == n_experts && mc.n_slots == n_slots &&
-                                         mc.n_tokens == n_tokens && mc.tile_bn == tile_bn_03 &&
-                                         mc.ids_nb0 == ids->nb[0] && mc.ids_nb1 == ids->nb[1] &&
-                                         total_moe_sz_03 <= ctx->registry->moe_buf_bytes;
-                    void* buf = ids_hit ? static_cast<void*>(mc.p_meta)
-                                        : ctx->registry->ensure_moe_buf(static_cast<size_t>(total_moe_sz_03));
-                    if (buf) {
-                        uint8_t* p_meta  = static_cast<uint8_t*>(buf);
-                        uint8_t* p_pairs = p_meta + meta_sz_03;
-                        uint8_t* p_desc  = p_pairs + pairs_sz_03;
-                        bool ok_p = true;
-                        if (!ids_hit) {
-                            if (ctx->registry->moe_buf_in_use) {
-                                ok_p = runtime.barrier();
-                                if (ok_p) ctx->registry->clear_in_use();
-                            }
-                            if (ok_p) {
-                                ArgBuf gargs;
-                                gargs.ptr(ids->data); gargs.ptr(p_meta); gargs.ptr(p_pairs); gargs.ptr(p_desc);
-                                gargs.u32(n_experts); gargs.u32(n_slots); gargs.u32(n_tokens); gargs.u32(tile_bn_03);
-                                gargs.u64(ids->nb[0]); gargs.u64(ids->nb[1]);
-                                ctx->registry->w9a_moe_cache.valid = false;
-                                ok_p = launch_args(runtime, "k_moe_group_pairs", 1, 1, 1, 256, 1, 1, gargs) && runtime.barrier();
-                                if (ok_p) {
-                                    ctx->registry->clear_in_use();
-                                    const uintptr_t ilo = reinterpret_cast<uintptr_t>(ids->data);
-                                    mc = {true, false, ids->data, ilo, ilo + ggml_nbytes(ids),
-                                          nullptr, 0u, 0u, -1,
-                                          n_experts, n_slots, n_tokens, tile_bn_03, 0u, 0u,
-                                          ids->nb[0], ids->nb[1], 0u, 0u,
-                                          p_meta, p_pairs, p_desc, nullptr, nullptr, false};
-                                }
-                            }
-                        }
-                        if (ok_p) {
-                            ArgBuf zargs;
-                            zargs.ptr(ids->data); zargs.ptr(p_meta); zargs.ptr(fuse_out->data);
-                            zargs.u32(n); zargs.u32(n_slots); zargs.u32(n_tokens); zargs.u32(n_experts);
-                            zargs.u64(ids->nb[0]); zargs.u64(ids->nb[1]);
-                            zargs.u64(fuse_out->nb[0]); zargs.u64(fuse_out->nb[1]); zargs.u64(fuse_out->nb[2]);
-                            ok_p = launch_args(runtime, "k_moe_zero_neg", std::min(P_tot, 80u), 1, 1, 256, 1, 1, zargs);
-                        }
-                        if (ok_p) {
-                            const uint32_t m_tiles = (n + 127u) / 128u;
-                            ArgBuf wargs;
-                            wargs.ptr(sw_ag->data); wargs.ptr(sw_au->data); wargs.ptr(b->data); wargs.ptr(fuse_out->data);
-                            wargs.ptr(p_meta); wargs.ptr(p_pairs); wargs.ptr(p_desc);
-                            wargs.u32(n); wargs.u32(k); wargs.u32(m_tiles);
-                            wargs.u32(b_ne1_10); wargs.u32(static_cast<uint32_t>(type_code(b->type)));
-                            wargs.u64(sw_ag->nb[1]); wargs.u64(sw_ag->nb[2]);
-                            wargs.u64(sw_au->nb[1]); wargs.u64(sw_au->nb[2]);
-                            wargs.u64(b->nb[1]); wargs.u64(b->nb[2]);
-                            wargs.u64(fuse_out->nb[0]); wargs.u64(fuse_out->nb[1]); wargs.u64(fuse_out->nb[2]);
-                            char swname[56];
-                            std::snprintf(swname, sizeof(swname), "k_wmma_moe_direct_swiglu_%u_%s", tile_bn_03, type_suffix(sw_ag->type));
-                            fused_ok = launch_args(runtime, swname, m_tiles * T_max_03, 1, 1, 256, 1, 1, wargs);
-                            if (fused_ok) ctx->registry->moe_buf_in_use = true;
-                        }
-                    }
-                }
             } else {
             // Empirical Strix Halo winner for Q8_0, BF16, F16, Q4_0: W11 Shared-LDS BK=64 (BN=64 for avg_t<=64, BN=128 for avg_t>64)
             const uint32_t tile_bn = (avg_t_10 > 64u) ? 128u : 64u;
@@ -17157,7 +16899,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                             gargs.ptr(ids->data); gargs.ptr(p_meta); gargs.ptr(p_pairs); gargs.ptr(p_desc);
                             gargs.u32(n_experts); gargs.u32(n_slots); gargs.u32(n_tokens); gargs.u32(tile_bn_13c);
                             gargs.u64(ids->nb[0]); gargs.u64(ids->nb[1]);
-                            ok_p = launch_args(runtime, "k_moe_group_pairs", 1, 1, 1, 256, 1, 1, gargs);
+                            ok_p = launch_args(runtime, "k_moe_group_single", 1, 1, 1, 256, 1, 1, gargs);
                         }
                         if (ok_p) {
                             const uintptr_t ilo = reinterpret_cast<uintptr_t>(ids->data);
@@ -17301,74 +17043,6 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                             char f29_name[56];
                             std::snprintf(f29_name, sizeof(f29_name), "k_moe_down_wsum_%u_%s", tile_bn_04, type_suffix(as->type));
                             fused_ok = launch_args(runtime, f29_name, m_tiles * T_max_w12, 1, 1, 256, 1, 1, wargs);
-                            if (fused_ok) ctx->registry->moe_buf_in_use = true;
-                        }
-                    }
-                }
-                if (!fused_ok) {
-                    const uint32_t tile_bn_12 = 64u;
-                    const uint32_t T_max_12 = (P_tot / tile_bn_12) + std::min(P_tot, n_experts);
-                    const uint64_t desc_sz_12 = (static_cast<uint64_t>(T_max_12) * 12u + 255ULL) & ~255ULL;
-                    const uint64_t total_moe_sz_12 = meta_sz + pairs_sz + desc_sz_12;
-                    auto& mc = ctx->registry->moe_cache;
-                    const bool ids_hit = mc.valid && mc.p_tokpos == nullptr &&
-                                         mc.ids_ptr == ids->data &&
-                                         mc.n_experts == n_experts && mc.n_slots == n_slots &&
-                                         mc.n_tokens == n_tokens && mc.tile_bn == tile_bn_12 &&
-                                         mc.ids_nb0 == ids->nb[0] && mc.ids_nb1 == ids->nb[1] &&
-                                         total_moe_sz_12 <= ctx->registry->moe_buf_bytes;
-                    void* buf = ids_hit ? static_cast<void*>(mc.p_meta)
-                                        : ctx->registry->ensure_moe_buf(static_cast<size_t>(total_moe_sz_12));
-                    if (buf) {
-                        uint8_t* p_meta  = static_cast<uint8_t*>(buf);
-                        uint8_t* p_pairs = p_meta + meta_sz;
-                        uint8_t* p_desc  = p_pairs + pairs_sz;
-                        bool ok_p = true;
-                        if (!ids_hit) {
-                            if (ctx->registry->moe_buf_in_use) {
-                                ok_p = runtime.barrier();
-                                if (ok_p) ctx->registry->clear_in_use();
-                            }
-                            if (ok_p) {
-                                ArgBuf gargs;
-                                gargs.ptr(ids->data); gargs.ptr(p_meta); gargs.ptr(p_pairs); gargs.ptr(p_desc);
-                                gargs.u32(n_experts); gargs.u32(n_slots); gargs.u32(n_tokens); gargs.u32(tile_bn_12);
-                                gargs.u64(ids->nb[0]); gargs.u64(ids->nb[1]);
-                                ctx->registry->w9a_moe_cache.valid = false;
-                                ok_p = launch_args(runtime, "k_moe_group_pairs", 1, 1, 1, 256, 1, 1, gargs);
-                                if (ok_p) {
-                                    const uintptr_t ilo = reinterpret_cast<uintptr_t>(ids->data);
-                                    mc = {true, false, ids->data, ilo, ilo + ggml_nbytes(ids),
-                                          nullptr, 0u, 0u, -1,
-                                          n_experts, n_slots, n_tokens, tile_bn_12, 0u, 0u,
-                                          ids->nb[0], ids->nb[1], 0u, 0u,
-                                          p_meta, p_pairs, p_desc, nullptr, nullptr, false};
-                                }
-                            }
-                        }
-                        if (ok_p) {
-                            const uint64_t n_elems64 = static_cast<uint64_t>(n) * n_tokens;
-                            ok_p = (n_elems64 <= 0xffffffffULL) &&
-                                   launch_fill_f32(runtime, fuse_out->data, 0.0f, static_cast<uint32_t>(n_elems64));
-                        }
-                        if (ok_p) {
-                            ok_p = runtime.barrier();
-                            if (ok_p) ctx->registry->clear_in_use();
-                        }
-                        if (ok_p) {
-                            const uint32_t m_tiles = (n + 127u) / 128u;
-                            ArgBuf wargs;
-                            wargs.ptr(as->data); wargs.ptr(b->data); wargs.ptr(probs->data); wargs.ptr(fuse_out->data);
-                            wargs.ptr(p_meta); wargs.ptr(p_pairs); wargs.ptr(p_desc);
-                            wargs.u32(n); wargs.u32(k); wargs.u32(m_tiles);
-                            wargs.u32(b_ne1_29); wargs.u32(static_cast<uint32_t>(type_code(b->type)));
-                            wargs.u64(as->nb[1]); wargs.u64(as->nb[2]);
-                            wargs.u64(b->nb[1]); wargs.u64(b->nb[2]);
-                            wargs.u64(probs->nb[1]); wargs.u64(probs->nb[2]);
-                            wargs.u64(fuse_out->nb[0]); wargs.u64(fuse_out->nb[1]);
-                            char f29_name[56];
-                            std::snprintf(f29_name, sizeof(f29_name), "k_wmma_moe_direct_%u_down_wsum_%s", tile_bn_12, type_suffix(as->type));
-                            fused_ok = launch_args(runtime, f29_name, m_tiles * T_max_12, 1, 1, 256, 1, 1, wargs);
                             if (fused_ok) ctx->registry->moe_buf_in_use = true;
                         }
                     }
