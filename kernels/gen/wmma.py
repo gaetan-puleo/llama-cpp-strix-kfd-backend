@@ -2472,19 +2472,29 @@ static inline void w8b_pack_f32x8_hi_lo_(f32x8 reg, float inv_sc, u32 lane, f16x
             if (lane == 0u) lds_exp_end[0] = fast_expf_(G_end);
         }
 
-        // 2. ALL 8 warps load Q -> lds_A (bk128) & K -> lds_B (bk128) directly as f16 (ZERO warp_max_!)
+        // 2. ALL 8 warps load Q -> lds_A (bk128) & K -> lds_B (bk128) directly as f16 (bursted global loads -> ZERO serial vmcnt(0)!)
         {
             const u32 cg = lane >> 1;
             const u32 ch_half = lane & 1u;
+            f32x4 vq_a[4], vk_a[4];
             #pragma unroll
             for (u32 p = 0u; p < 4u; ++p) {
                 const u32 r = wid * 4u + p;
-                f32x4 vq = {0.0f, 0.0f, 0.0f, 0.0f};
-                f32x4 vk = {0.0f, 0.0f, 0.0f, 0.0f};
+                if (r < clen) {
+                    vq_a[p] = *(const __attribute__((address_space(1))) f32x4 *)(q_seq + (u64)(t0 + r) * q_nb2 + (u64)lane * 16u);
+                    vk_a[p] = *(const __attribute__((address_space(1))) f32x4 *)(k_seq + (u64)(t0 + r) * k_nb2 + (u64)lane * 16u);
+                } else {
+                    vq_a[p] = (f32x4){0.0f, 0.0f, 0.0f, 0.0f};
+                    vk_a[p] = (f32x4){0.0f, 0.0f, 0.0f, 0.0f};
+                }
+            }
+            #pragma unroll
+            for (u32 p = 0u; p < 4u; ++p) {
+                const u32 r = wid * 4u + p;
+                f32x4 vq = vq_a[p];
+                f32x4 vk = vk_a[p];
                 float kl2 = 1.0f;
                 if (r < clen) {
-                    vq = *(const __attribute__((address_space(1))) f32x4 *)(q_seq + (u64)(t0 + r) * q_nb2 + (u64)lane * 16u);
-                    vk = *(const __attribute__((address_space(1))) f32x4 *)(k_seq + (u64)(t0 + r) * k_nb2 + (u64)lane * 16u);
                     if (q_eps > 0.0f) {
                         const float ss = warp_sum_dpp_(vq[0]*vq[0] + vq[1]*vq[1] + vq[2]*vq[2] + vq[3]*vq[3]);
                         const float inv = fast_rsqrtf_(ss * (1.0f / 128.0f) + q_eps) * q_sc_l2;
@@ -2508,7 +2518,7 @@ static inline void w8b_pack_f32x8_hi_lo_(f32x8 reg, float inv_sc, u32 lane, f16x
         }
         BARRIER();
 
-        // 3. Warps 0..5 compute A -> lds_R[0..1023] and M -> lds_M16 DIRECTLY as f16 (NO M pack pass!)
+        // 3. Warps 0..5 compute A -> lds_R[0..1023] and M -> lds_M16 DIRECTLY as f16 (upper-right A/M never read!)
         if (wid < 6u) {
             const u32 is_m = (wid >= 3u) ? 1u : 0u;
             const u32 sub  = is_m ? (wid - 3u) : wid;
@@ -2544,23 +2554,17 @@ static inline void w8b_pack_f32x8_hi_lo_(f32x8 reg, float inv_sc, u32 lane, f16x
                     lds_M16_lo[r * 32u + c8 * 8u + (u & 7u)] = (f16)((val - (float)mh) * 2048.0f);
                 }
             }
-        } else if (wid == 6u) {
-            const u32 u1 = 16u + lrc;
-            #pragma unroll
-            for (u32 ii = 0u; ii < 8u; ++ii) {
-                const u32 r = lh + ii * 2u;
-                lds_R[r * 32u + u1] = 0.0f;
-                const u32 c8 = (u1 >> 3) ^ ((r >> 2) & 3u);
-                lds_M16[r * 32u + c8 * 8u + (u1 & 7u)] = (f16)0.0f;
-                lds_M16_lo[r * 32u + c8 * 8u + (u1 & 7u)] = (f16)0.0f;
-            }
         }
         BARRIER();
 
-        // 4a. Exact F32 Block Inverse T = (I + A)^{-1} into lds_R[1024..2047]
+        // 4a+4b+4c fused:
+        //  - Warps 0..2 compute exact F32 diagonal block inverses T_00, T_11 -> lds_R & directly pack T_00/T_11/T_01 -> lds_T16 (-1 BARRIER!)
+        //  - Warps 4..7 simultaneously pack K_be_T from L1-hot k_seq into dead lds_B (-1 BARRIER, overlapped with T_00/T_11!)
         if (wid == 0u) {
             if (lane < 16u) {
-                lds_R[1024u + 0u * 32u + lane] = (lane == 0u) ? 1.0f : 0.0f;
+                const float v0 = (lane == 0u) ? 1.0f : 0.0f;
+                lds_R[1024u + 0u * 32u + lane] = v0;
+                lds_T16[0u * 32u + ((lane >> 3) << 3) + (lane & 7u)] = (lane == 0u) ? (f16)16.0f : (f16)0.0f;
                 #pragma clang loop unroll(disable)
                 for (u32 r = 1u; r < 16u; ++r) {
                     float val = (lane == r) ? 1.0f : 0.0f;
@@ -2570,11 +2574,14 @@ static inline void w8b_pack_f32x8_hi_lo_(f32x8 reg, float inv_sc, u32 lane, f16x
                         val = acc;
                     }
                     lds_R[1024u + r * 32u + lane] = val;
+                    lds_T16[r * 32u + (((lane >> 3) ^ ((r >> 2) & 3u)) << 3) + (lane & 7u)] = (f16)(val * 16.0f);
                 }
             }
         } else if (wid == 1u) {
             if (lane < 16u) {
-                lds_R[1024u + 16u * 32u + 16u + lane] = (lane == 0u) ? 1.0f : 0.0f;
+                const float v0 = (lane == 0u) ? 1.0f : 0.0f;
+                lds_R[1024u + 16u * 32u + 16u + lane] = v0;
+                lds_T16[16u * 32u + ((2u + (lane >> 3)) << 3) + (lane & 7u)] = (lane == 0u) ? (f16)16.0f : (f16)0.0f;
                 #pragma clang loop unroll(disable)
                 for (u32 r = 1u; r < 16u; ++r) {
                     float val = (lane == r) ? 1.0f : 0.0f;
@@ -2584,12 +2591,37 @@ static inline void w8b_pack_f32x8_hi_lo_(f32x8 reg, float inv_sc, u32 lane, f16x
                         val = acc;
                     }
                     lds_R[1024u + (16u + r) * 32u + (16u + lane)] = val;
+                    lds_T16[(16u + r) * 32u + (((2u + (lane >> 3)) ^ ((r >> 2) & 3u)) << 3) + (lane & 7u)] = (f16)(val * 16.0f);
                 }
             }
         } else if (wid == 2u) {
             if (lane < 16u) {
+                const u32 c_hi = 2u + (lane >> 3);
+                const u32 c_lo = lane & 7u;
                 #pragma unroll
-                for (u32 r = 0u; r < 16u; ++r) lds_R[1024u + r * 32u + 16u + lane] = 0.0f;
+                for (u32 r = 0u; r < 16u; ++r) {
+                    lds_T16[r * 32u + ((c_hi ^ ((r >> 2) & 3u)) << 3) + c_lo] = (f16)0.0f;
+                }
+            }
+        } else if (wid >= 4u) {
+            // Overlapped Step 4c: Warps 4..7 (128 threads, 1 per ki=0..127) pack K_be_T into dead lds_B!
+            const u32 ki   = tid - 128u;
+            const u32 sw_b = (ki >> 2) & 3u;
+            w8b_cptr_t kp_base = k_seq + (u64)t0 * k_nb2 + (u64)ki * 4u;
+            #pragma clang loop unroll(disable)
+            for (u32 r4 = 0u; r4 < 4u; ++r4) {
+                const u32 rb = r4 * 8u;
+                u32 pb[4];
+                #pragma unroll
+                for (u32 q = 0u; q < 4u; ++q) {
+                    const u32 r0 = rb + 2u * q, r1 = rb + 2u * q + 1u;
+                    const u32 s0 = (r0 < clen) ? r0 : 0u;
+                    const u32 s1 = (r1 < clen) ? r1 : 0u;
+                    const float k0 = *(const __attribute__((address_space(1))) float *)(kp_base + (u64)s0 * k_nb2) * (lds_kl2[r0] * lds_b[r0] * lds_eg[r0] * 64.0f);
+                    const float k1 = *(const __attribute__((address_space(1))) float *)(kp_base + (u64)s1 * k_nb2) * (lds_kl2[r1] * lds_b[r1] * lds_eg[r1] * 64.0f);
+                    pb[q] = pack_f16x2_(k0, k1);
+                }
+                *(__attribute__((address_space(3))) u32x4 *)(lds_B + ki * 32u + (r4 ^ sw_b) * 8u) = (u32x4){pb[0], pb[1], pb[2], pb[3]};
             }
         }
         BARRIER();
@@ -2606,55 +2638,19 @@ static inline void w8b_pack_f32x8_hi_lo_(f32x8 reg, float inv_sc, u32 lane, f16x
             const u32 col = tid & 15u;
             float s = 0.0f;
             for (u32 m = 0u; m <= r; ++m) s += lds_R[1024u + (16u + r) * 32u + (16u + m)] * lds_R[m * 32u + col];
-            lds_R[1024u + (16u + r) * 32u + col] = -s;
+            lds_T16[(16u + r) * 32u + (((col >> 3) ^ ((r >> 2) & 3u)) << 3) + (col & 7u)] = (f16)((-s) * 16.0f);
         }
         BARRIER();
 
-        // 4b. Pack T -> lds_T16 (ZERO warp_max_!)
-        {
-            #pragma unroll
-            for (u32 p = 0u; p < 4u; ++p) {
-                const u32 r = wid * 4u + p;
-                const u32 c8 = (lane >> 3) ^ ((r >> 2) & 3u);
-                lds_T16[r * 32u + c8 * 8u + (lane & 7u)] = (f16)(lds_R[1024u + r * 32u + lane] * 16.0f);
-            }
-        }
-        BARRIER();
-
-        // 4c. Pack K_be_T from exact F32 L1-hot k_seq -> (f16*)lds_R (ZERO double-quant, 64x shift!)
+        // 5. Compute W = T @ K_be_T (reading K_be_T from lds_B!) -> write W directly to dead lds_Rh ((f16*)lds_R)
         __attribute__((address_space(3))) f16 * lds_Rh = (__attribute__((address_space(3))) f16 *)lds_R;
-        {
-            const u32 ki   = tid & 127u;
-            const u32 half = tid >> 7;
-            const u32 sw_b = (ki >> 2) & 3u;
-            w8b_cptr_t kp_base = k_seq + (u64)t0 * k_nb2 + (u64)ki * 4u;
-            #pragma clang loop unroll(disable)
-            for (u32 r8 = 0u; r8 < 2u; ++r8) {
-                const u32 r4 = half * 2u + r8;
-                const u32 rb = r4 * 8u;
-                u32 pb[4];
-                #pragma unroll
-                for (u32 q = 0u; q < 4u; ++q) {
-                    const u32 r0 = rb + 2u * q, r1 = rb + 2u * q + 1u;
-                    const u32 s0 = (r0 < clen) ? r0 : 0u;
-                    const u32 s1 = (r1 < clen) ? r1 : 0u;
-                    const float k0 = *(const __attribute__((address_space(1))) float *)(kp_base + (u64)s0 * k_nb2) * (lds_kl2[r0] * lds_b[r0] * lds_eg[r0] * 64.0f);
-                    const float k1 = *(const __attribute__((address_space(1))) float *)(kp_base + (u64)s1 * k_nb2) * (lds_kl2[r1] * lds_b[r1] * lds_eg[r1] * 64.0f);
-                    pb[q] = pack_f16x2_(k0, k1);
-                }
-                *(__attribute__((address_space(3))) u32x4 *)(lds_Rh + ki * 32u + (r4 ^ sw_b) * 8u) = (u32x4){pb[0], pb[1], pb[2], pb[3]};
-            }
-        }
-        BARRIER();
-
-        // 5. Compute W = T @ K_be_T (reading K_be_T from lds_Rh!) -> write W directly to lds_B (ZERO barrier in between!)
         {
             const u32 col = wid * 16u + lrc;
             f32x8 w0 = {0,0,0,0,0,0,0,0}, w1 = {0,0,0,0,0,0,0,0};
             __builtin_amdgcn_s_setprio(1);
             {
-                const f16x16 fb0 = lds_load_f16x16_bk32_(lds_Rh, col,  0u);
-                const f16x16 fb1 = lds_load_f16x16_bk32_(lds_Rh, col, 16u);
+                const f16x16 fb0 = lds_load_f16x16_bk32_(lds_B, col,  0u);
+                const f16x16 fb1 = lds_load_f16x16_bk32_(lds_B, col, 16u);
                 w0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(lds_load_f16x16_bk32_(lds_T16,  0u + lrc,  0u), fb0, w0);
                 w0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(lds_load_f16x16_bk32_(lds_T16,  0u + lrc, 16u), fb1, w0);
                 w1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(lds_load_f16x16_bk32_(lds_T16, 16u + lrc,  0u), fb0, w1);
@@ -2665,13 +2661,13 @@ static inline void w8b_pack_f32x8_hi_lo_(f32x8 reg, float inv_sc, u32 lane, f16x
             for (u32 ii = 0u; ii < 8u; ++ii) {
                 const u32 r0 =  0u + lh + ii * 2u;
                 const u32 r1 = 16u + lh + ii * 2u;
-                lds_B[r0 * 128u + (((col >> 3) ^ (r0 & 15u)) << 3) + (col & 7u)] = (f16)(w0[ii] * (1.0f / 16.0f));
-                lds_B[r1 * 128u + (((col >> 3) ^ (r1 & 15u)) << 3) + (col & 7u)] = (f16)(w1[ii] * (1.0f / 16.0f));
+                lds_Rh[r0 * 128u + (((col >> 3) ^ (r0 & 15u)) << 3) + (col & 7u)] = (f16)(w0[ii] * (1.0f / 16.0f));
+                lds_Rh[r1 * 128u + (((col >> 3) ^ (r1 & 15u)) << 3) + (col & 7u)] = (f16)(w1[ii] * (1.0f / 16.0f));
             }
         }
         BARRIER();
 
-        // 6a. Compute ws = W @ S^T (S_hi+S_lo) AND qs = Q @ S^T (S_hi+S_lo -> 104/104 PASS!)
+        // 6a. Compute ws = W @ S^T (W in lds_Rh, S_hi+S_lo) AND qs = Q @ S^T (Q in lds_A, S_hi+S_lo)
         //     Keep only own-half ws_own / qs_own via 1-BARRIER cross-half exchange (-2 barriers/chunk!)
         f32x8 qs_own;
         {
@@ -2687,7 +2683,7 @@ static inline void w8b_pack_f32x8_hi_lo_(f32x8 reg, float inv_sc, u32 lane, f16x
                 smx = fmaxf_(smx, b.f);
             }
             const float s_sc  = (smx > 1e-25f) ? (smx * (1.0f / 256.0f)) : 1.0f;
-            const float s_inv = (smx > 1e-25f) ? (256.0f / smx) : 0.0f;
+            const float s_inv = (smx > 1e-25f) ? (256.0f * fast_rcp_nr_(smx)) : 0.0f;
             const u32 kb = wn * 64u;
             f32x8 ws0_hi = {0,0,0,0,0,0,0,0}, ws1_hi = {0,0,0,0,0,0,0,0};
             f32x8 ws0_lo = {0,0,0,0,0,0,0,0}, ws1_lo = {0,0,0,0,0,0,0,0};
@@ -2697,10 +2693,10 @@ static inline void w8b_pack_f32x8_hi_lo_(f32x8 reg, float inv_sc, u32 lane, f16x
             {
                 f16x16 s_hi, s_lo;
                 w8b_pack_f32x8_hi_lo_(st_0, s_inv, lane, &s_hi, &s_lo);
-                const f16x16 fw0 = lds_load_f16x16_bk128_(lds_B,  0u + lrc, kb +  0u);
-                const f16x16 fw1 = lds_load_f16x16_bk128_(lds_B, 16u + lrc, kb +  0u);
-                const f16x16 fq0 = lds_load_f16x16_bk128_(lds_A,  0u + lrc, kb +  0u);
-                const f16x16 fq1 = lds_load_f16x16_bk128_(lds_A, 16u + lrc, kb +  0u);
+                const f16x16 fw0 = lds_load_f16x16_bk128_(lds_Rh,  0u + lrc, kb +  0u);
+                const f16x16 fw1 = lds_load_f16x16_bk128_(lds_Rh, 16u + lrc, kb +  0u);
+                const f16x16 fq0 = lds_load_f16x16_bk128_(lds_A,   0u + lrc, kb +  0u);
+                const f16x16 fq1 = lds_load_f16x16_bk128_(lds_A,  16u + lrc, kb +  0u);
                 ws0_hi = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fw0, s_hi, ws0_hi);
                 ws1_hi = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fw1, s_hi, ws1_hi);
                 ws0_lo = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fw0, s_lo, ws0_lo);
@@ -2713,10 +2709,10 @@ static inline void w8b_pack_f32x8_hi_lo_(f32x8 reg, float inv_sc, u32 lane, f16x
             {
                 f16x16 s_hi, s_lo;
                 w8b_pack_f32x8_hi_lo_(st_1, s_inv, lane, &s_hi, &s_lo);
-                const f16x16 fw0 = lds_load_f16x16_bk128_(lds_B,  0u + lrc, kb + 16u);
-                const f16x16 fw1 = lds_load_f16x16_bk128_(lds_B, 16u + lrc, kb + 16u);
-                const f16x16 fq0 = lds_load_f16x16_bk128_(lds_A,  0u + lrc, kb + 16u);
-                const f16x16 fq1 = lds_load_f16x16_bk128_(lds_A, 16u + lrc, kb + 16u);
+                const f16x16 fw0 = lds_load_f16x16_bk128_(lds_Rh,  0u + lrc, kb + 16u);
+                const f16x16 fw1 = lds_load_f16x16_bk128_(lds_Rh, 16u + lrc, kb + 16u);
+                const f16x16 fq0 = lds_load_f16x16_bk128_(lds_A,   0u + lrc, kb + 16u);
+                const f16x16 fq1 = lds_load_f16x16_bk128_(lds_A,  16u + lrc, kb + 16u);
                 ws0_hi = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fw0, s_hi, ws0_hi);
                 ws1_hi = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fw1, s_hi, ws1_hi);
                 ws0_lo = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fw0, s_lo, ws0_lo);
@@ -2729,10 +2725,10 @@ static inline void w8b_pack_f32x8_hi_lo_(f32x8 reg, float inv_sc, u32 lane, f16x
             {
                 f16x16 s_hi, s_lo;
                 w8b_pack_f32x8_hi_lo_(st_2, s_inv, lane, &s_hi, &s_lo);
-                const f16x16 fw0 = lds_load_f16x16_bk128_(lds_B,  0u + lrc, kb + 32u);
-                const f16x16 fw1 = lds_load_f16x16_bk128_(lds_B, 16u + lrc, kb + 32u);
-                const f16x16 fq0 = lds_load_f16x16_bk128_(lds_A,  0u + lrc, kb + 32u);
-                const f16x16 fq1 = lds_load_f16x16_bk128_(lds_A, 16u + lrc, kb + 32u);
+                const f16x16 fw0 = lds_load_f16x16_bk128_(lds_Rh,  0u + lrc, kb + 32u);
+                const f16x16 fw1 = lds_load_f16x16_bk128_(lds_Rh, 16u + lrc, kb + 32u);
+                const f16x16 fq0 = lds_load_f16x16_bk128_(lds_A,   0u + lrc, kb + 32u);
+                const f16x16 fq1 = lds_load_f16x16_bk128_(lds_A,  16u + lrc, kb + 32u);
                 ws0_hi = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fw0, s_hi, ws0_hi);
                 ws1_hi = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fw1, s_hi, ws1_hi);
                 ws0_lo = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fw0, s_lo, ws0_lo);
@@ -2745,10 +2741,10 @@ static inline void w8b_pack_f32x8_hi_lo_(f32x8 reg, float inv_sc, u32 lane, f16x
             {
                 f16x16 s_hi, s_lo;
                 w8b_pack_f32x8_hi_lo_(st_3, s_inv, lane, &s_hi, &s_lo);
-                const f16x16 fw0 = lds_load_f16x16_bk128_(lds_B,  0u + lrc, kb + 48u);
-                const f16x16 fw1 = lds_load_f16x16_bk128_(lds_B, 16u + lrc, kb + 48u);
-                const f16x16 fq0 = lds_load_f16x16_bk128_(lds_A,  0u + lrc, kb + 48u);
-                const f16x16 fq1 = lds_load_f16x16_bk128_(lds_A, 16u + lrc, kb + 48u);
+                const f16x16 fw0 = lds_load_f16x16_bk128_(lds_Rh,  0u + lrc, kb + 48u);
+                const f16x16 fw1 = lds_load_f16x16_bk128_(lds_Rh, 16u + lrc, kb + 48u);
+                const f16x16 fq0 = lds_load_f16x16_bk128_(lds_A,   0u + lrc, kb + 48u);
+                const f16x16 fq1 = lds_load_f16x16_bk128_(lds_A,  16u + lrc, kb + 48u);
                 ws0_hi = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fw0, s_hi, ws0_hi);
                 ws1_hi = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fw1, s_hi, ws1_hi);
                 ws0_lo = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fw0, s_lo, ws0_lo);
@@ -2848,7 +2844,7 @@ static inline void w8b_pack_f32x8_hi_lo_(f32x8 reg, float inv_sc, u32 lane, f16x
                 dmx = fmaxf_(dmx, b.f);
             }
             d_sc = (dmx > 1e-25f) ? (dmx * (1.0f / 256.0f)) : 1.0f;
-            const float d_inv = (dmx > 1e-25f) ? (256.0f / dmx) : 0.0f;
+            const float d_inv = (dmx > 1e-25f) ? (256.0f * fast_rcp_nr_(dmx)) : 0.0f;
             w8b_pack_f32x8_hi_lo_(d0, d_inv, lane, &d0_hi, &d0_lo);
             w8b_pack_f32x8_hi_lo_(d1, d_inv, lane, &d1_hi, &d1_lo);
         }

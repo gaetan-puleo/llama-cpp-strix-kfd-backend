@@ -288,35 +288,79 @@ def emit_strided_generic_kernels():
     {ctype} * dp = ({ctype} *) (dst + (u64) i1 * d_nb1 + (u64) i2 * d_nb2 + (u64) i3 * d_nb3);
     dp[col] = sp[col];
 """))
-    # Fast contiguous F32 <-> F16 / BF16 v4 conversion kernels
-    out.append(emit_kernel("k_copy_cvt_v4", ["const u8 * src", "u8 * dst", "u32 n", "u32 mode"], """
-    u64 i = ((u64)WG_X() * 256ull + LID_X()) * 4ull;
-    if (i < (u64)n) {
-        if (mode == 0u || mode == 2u) {
-            f32x4 v = *(const f32x4 *) ((const float *)src + i);
-            u32 p0, p1;
-            if (mode == 0u) {
-                p0 = (u32) f32_to_fp16(v[0]) | ((u32) f32_to_fp16(v[1]) << 16);
-                p1 = (u32) f32_to_fp16(v[2]) | ((u32) f32_to_fp16(v[3]) << 16);
-            } else {
-                p0 = (u32) f32_to_bf16(v[0]) | ((u32) f32_to_bf16(v[1]) << 16);
-                p1 = (u32) f32_to_bf16(v[2]) | ((u32) f32_to_bf16(v[3]) << 16);
-            }
-            u32 * dp = (u32 *) ((u16 *)dst + i);
-            dp[0] = p0; dp[1] = p1;
+    # Vectorized 128-bit (8-elem) and 64/128-bit (4-elem) F32 <-> F16/BF16 conversion helpers
+    out.append(r"""
+static inline void elem_cvt8_f32_16_(const u8 * sp, u8 * dp, u32 stype, u32 dtype) {
+    if (stype == 0u) {
+        const f32x4 v0 = *(const f32x4 *) sp;
+        const f32x4 v1 = *(const f32x4 *) (sp + 16u);
+        u32x4 pk;
+        if (dtype == 1u) {
+            pk = (u32x4){pack_f16x2_(v0[0], v0[1]), pack_f16x2_(v0[2], v0[3]),
+                         pack_f16x2_(v1[0], v1[1]), pack_f16x2_(v1[2], v1[3])};
         } else {
-            const u32 * sp = (const u32 *) ((const u16 *)src + i);
-            u32 p0 = sp[0], p1 = sp[1];
-            f32x4 v;
-            if (mode == 1u) {
-                v[0] = fp16_to_f32((u16) p0);         v[1] = fp16_to_f32((u16) (p0 >> 16));
-                v[2] = fp16_to_f32((u16) p1);         v[3] = fp16_to_f32((u16) (p1 >> 16));
-            } else {
-                v[0] = bf16_to_f32((u16) p0);         v[1] = bf16_to_f32((u16) (p0 >> 16));
-                v[2] = bf16_to_f32((u16) p1);         v[3] = bf16_to_f32((u16) (p1 >> 16));
-            }
-            *(f32x4 *) ((float *)dst + i) = v;
+            pk = (u32x4){pack_bf16x2_(v0[0], v0[1]), pack_bf16x2_(v0[2], v0[3]),
+                         pack_bf16x2_(v1[0], v1[1]), pack_bf16x2_(v1[2], v1[3])};
         }
+        *(u32x4 *) dp = pk;
+    } else {
+        const u32x4 pk = *(const u32x4 *) sp;
+        f32x4 v0, v1;
+        if (stype == 1u) {
+            v0 = (f32x4){fp16_to_f32((u16)pk[0]), fp16_to_f32((u16)(pk[0] >> 16)),
+                         fp16_to_f32((u16)pk[1]), fp16_to_f32((u16)(pk[1] >> 16))};
+            v1 = (f32x4){fp16_to_f32((u16)pk[2]), fp16_to_f32((u16)(pk[2] >> 16)),
+                         fp16_to_f32((u16)pk[3]), fp16_to_f32((u16)(pk[3] >> 16))};
+        } else {
+            v0 = (f32x4){bf16_to_f32((u16)pk[0]), bf16_to_f32((u16)(pk[0] >> 16)),
+                         bf16_to_f32((u16)pk[1]), bf16_to_f32((u16)(pk[1] >> 16))};
+            v1 = (f32x4){bf16_to_f32((u16)pk[2]), bf16_to_f32((u16)(pk[2] >> 16)),
+                         bf16_to_f32((u16)pk[3]), bf16_to_f32((u16)(pk[3] >> 16))};
+        }
+        *(f32x4 *) dp = v0;
+        *(f32x4 *) (dp + 16u) = v1;
+    }
+}
+static inline void elem_cvt4_f32_16_(const u8 * sp, u8 * dp, u32 stype, u32 dtype) {
+    if (stype == 0u) {
+        const f32x4 v = *(const f32x4 *) sp;
+        u32x2 pk = (dtype == 1u)
+            ? (u32x2){pack_f16x2_(v[0], v[1]), pack_f16x2_(v[2], v[3])}
+            : (u32x2){pack_bf16x2_(v[0], v[1]), pack_bf16x2_(v[2], v[3])};
+        *(u32x2 *) dp = pk;
+    } else {
+        const u32x2 pk = *(const u32x2 *) sp;
+        f32x4 v;
+        if (stype == 1u) {
+            v = (f32x4){fp16_to_f32((u16)pk[0]), fp16_to_f32((u16)(pk[0] >> 16)),
+                        fp16_to_f32((u16)pk[1]), fp16_to_f32((u16)(pk[1] >> 16))};
+        } else {
+            v = (f32x4){bf16_to_f32((u16)pk[0]), bf16_to_f32((u16)(pk[0] >> 16)),
+                        bf16_to_f32((u16)pk[1]), bf16_to_f32((u16)(pk[1] >> 16))};
+        }
+        *(f32x4 *) dp = v;
+    }
+}
+""")
+    # Fast contiguous F32 <-> F16 / BF16 v4/v8 conversion kernel
+    out.append(emit_kernel("k_copy_cvt_v4", ["const u8 * src", "u8 * dst", "u32 n", "u32 mode"], """
+    const u64 tid_g = (u64)WG_X() * 256ull + LID_X();
+    const u32 stype = (mode == 0u || mode == 2u) ? 0u : ((mode == 1u) ? 1u : 2u);
+    const u32 dtype = (mode == 0u) ? 1u : ((mode == 2u) ? 2u : 0u);
+    if (n >= 131072u && (n & 7u) == 0u && ((((u64)src) | ((u64)dst)) & 15u) == 0u) {
+        const u64 i8 = tid_g * 8ull;
+        if (i8 < (u64)n) {
+            const u32 es_s = (stype == 0u) ? 4u : 2u;
+            const u32 es_d = (dtype == 0u) ? 4u : 2u;
+            elem_cvt8_f32_16_(src + i8 * es_s, dst + i8 * es_d, stype, dtype);
+        }
+        return;
+    }
+    const u64 i = tid_g * 4ull;
+    if (i < (u64)n) {
+        const u32 es_s = (stype == 0u) ? 4u : 2u;
+        const u32 es_d = (dtype == 0u) ? 4u : 2u;
+        elem_cvt4_f32_16_(src + i * es_s, dst + i * es_d, stype, dtype);
     }
 """))
     out.append(emit_kernel("k_copy_convert",
@@ -325,19 +369,139 @@ def emit_strided_generic_kernels():
          "u32 d_ne0", "u32 d_ne1", "u32 d_ne2", "u32 d_ne3",
          "u64 s_nb0", "u64 s_nb1", "u64 s_nb2", "u64 s_nb3",
          "u64 d_nb0", "u64 d_nb1", "u64 d_nb2", "u64 d_nb3"], """
-    u64 i = (u64) WG_X() * 256u + LID_X();
-    u64 total = (u64) s_ne0 * s_ne1 * s_ne2 * s_ne3;
+    const u64 i = (u64) WG_X() * 256u + LID_X();
+    const u64 total = (u64) s_ne0 * s_ne1 * s_ne2 * s_ne3;
     if (i >= total) return;
-    u64 t = i;
-    u32 s0 = (u32) (t % s_ne0); t /= s_ne0;
-    u32 s1 = (u32) (t % s_ne1); t /= s_ne1;
-    u32 s2 = (u32) (t % s_ne2); t /= s_ne2;
-    u32 s3 = (u32) t;
-    t = i;
-    u32 d0 = (u32) (t % d_ne0); t /= d_ne0;
-    u32 d1 = (u32) (t % d_ne1); t /= d_ne1;
-    u32 d2 = (u32) (t % d_ne2); t /= d_ne2;
-    u32 d3 = (u32) t;
+
+    // Vectorized u32x4 / f32x4 fast paths for aligned F32 <-> F16/BF16 copies (contiguous or dim0-contiguous strided!)
+    const bool f32_to_16 = (stype == 0u) && (dtype == 1u || dtype == 2u);
+    const bool f16_to_32 = (dtype == 0u) && (stype == 1u || stype == 2u);
+    if (f32_to_16 || f16_to_32) {
+        const u32 es_s = f32_to_16 ? 4u : 2u;
+        const u32 es_d = f32_to_16 ? 2u : 4u;
+        if (s_nb0 == es_s && d_nb0 == es_d) {
+            // Fast path 1: fully contiguous (including reshaped views)
+            const bool s_contig = (s_ne1 == 1u || s_nb1 == (u64)s_ne0 * es_s)
+                && (s_ne2 == 1u || s_nb2 == (u64)s_ne0 * s_ne1 * es_s)
+                && (s_ne3 == 1u || s_nb3 == (u64)s_ne0 * s_ne1 * s_ne2 * es_s);
+            const bool d_contig = (d_ne1 == 1u || d_nb1 == (u64)d_ne0 * es_d)
+                && (d_ne2 == 1u || d_nb2 == (u64)d_ne0 * d_ne1 * es_d)
+                && (d_ne3 == 1u || d_nb3 == (u64)d_ne0 * d_ne1 * d_ne2 * es_d);
+            if (s_contig && d_contig) {
+                if (((((u64)src) | ((u64)dst)) & 15u) == 0u) {
+                    const u64 base = i * 8ull;
+                    if (base >= total) return;
+                    if (base + 8ull <= total) {
+                        elem_cvt8_f32_16_(src + base * es_s, dst + base * es_d, stype, dtype);
+                    } else {
+                        for (u64 k = base; k < total; ++k) {
+                            store_float_type(dst, k * es_d, dtype, load_float_type(src, k * es_s, stype));
+                        }
+                    }
+                    return;
+                }
+                const bool al4 = f32_to_16 ? ((((u64)src) & 15u) == 0u && (((u64)dst) & 7u) == 0u)
+                                           : ((((u64)src) & 7u) == 0u && (((u64)dst) & 15u) == 0u);
+                if (al4) {
+                    const u64 base = i * 4ull;
+                    if (base >= total) return;
+                    if (base + 4ull <= total) {
+                        elem_cvt4_f32_16_(src + base * es_s, dst + base * es_d, stype, dtype);
+                    } else {
+                        for (u64 k = base; k < total; ++k) {
+                            store_float_type(dst, k * es_d, dtype, load_float_type(src, k * es_s, stype));
+                        }
+                    }
+                    return;
+                }
+            }
+            // Fast path 2: dim0-contiguous with matching shapes (e.g. KV cache F32->F16/BF16 writes!)
+            if (s_ne0 == d_ne0 && s_ne1 == d_ne1 && s_ne2 == d_ne2 && s_ne3 == d_ne3) {
+                const u64 s_al = (u64)src | (s_ne1 > 1u ? s_nb1 : 0ull) | (s_ne2 > 1u ? s_nb2 : 0ull) | (s_ne3 > 1u ? s_nb3 : 0ull);
+                const u64 d_al = (u64)dst | (d_ne1 > 1u ? d_nb1 : 0ull) | (d_ne2 > 1u ? d_nb2 : 0ull) | (d_ne3 > 1u ? d_nb3 : 0ull);
+                if ((s_ne0 & 7u) == 0u && ((s_al | d_al) & 15u) == 0u) {
+                    const u64 total8 = total >> 3;
+                    if (i >= total8) return;
+                    const u32 n8 = s_ne0 >> 3;
+                    u32 c8, i1, i2, i3;
+                    if (total8 <= 0xffffffffull) {
+                        u32 t = (u32) i;
+                        if ((n8 & (n8 - 1u)) == 0u) { c8 = t & (n8 - 1u); t >>= __builtin_ctz(n8); }
+                        else { c8 = t % n8; t /= n8; }
+                        i1 = (s_ne1 == 1u) ? 0u : (t % s_ne1); t = (s_ne1 == 1u) ? t : (t / s_ne1);
+                        i2 = (s_ne2 == 1u) ? 0u : (t % s_ne2);
+                        i3 = (s_ne2 == 1u) ? t : (t / s_ne2);
+                    } else {
+                        u64 t = i;
+                        c8 = (u32)(t % n8); t /= n8;
+                        i1 = (u32)(t % s_ne1); t /= s_ne1;
+                        i2 = (u32)(t % s_ne2);
+                        i3 = (u32)(t / s_ne2);
+                    }
+                    const u8 * sp = src + (u64)i1 * s_nb1 + (u64)i2 * s_nb2 + (u64)i3 * s_nb3 + (u64)c8 * (8u * es_s);
+                    u8 * dp       = dst + (u64)i1 * d_nb1 + (u64)i2 * d_nb2 + (u64)i3 * d_nb3 + (u64)c8 * (8u * es_d);
+                    elem_cvt8_f32_16_(sp, dp, stype, dtype);
+                    return;
+                }
+                const bool al4 = f32_to_16 ? ((s_al & 15u) == 0u && (d_al & 7u) == 0u)
+                                           : ((s_al & 7u) == 0u && (d_al & 15u) == 0u);
+                if ((s_ne0 & 3u) == 0u && al4) {
+                    const u64 total4 = total >> 2;
+                    if (i >= total4) return;
+                    const u32 n4 = s_ne0 >> 2;
+                    u32 c4, i1, i2, i3;
+                    if (total4 <= 0xffffffffull) {
+                        u32 t = (u32) i;
+                        if ((n4 & (n4 - 1u)) == 0u) { c4 = t & (n4 - 1u); t >>= __builtin_ctz(n4); }
+                        else { c4 = t % n4; t /= n4; }
+                        i1 = (s_ne1 == 1u) ? 0u : (t % s_ne1); t = (s_ne1 == 1u) ? t : (t / s_ne1);
+                        i2 = (s_ne2 == 1u) ? 0u : (t % s_ne2);
+                        i3 = (s_ne2 == 1u) ? t : (t / s_ne2);
+                    } else {
+                        u64 t = i;
+                        c4 = (u32)(t % n4); t /= n4;
+                        i1 = (u32)(t % s_ne1); t /= s_ne1;
+                        i2 = (u32)(t % s_ne2);
+                        i3 = (u32)(t / s_ne2);
+                    }
+                    const u8 * sp = src + (u64)i1 * s_nb1 + (u64)i2 * s_nb2 + (u64)i3 * s_nb3 + (u64)c4 * (4u * es_s);
+                    u8 * dp       = dst + (u64)i1 * d_nb1 + (u64)i2 * d_nb2 + (u64)i3 * d_nb3 + (u64)c4 * (4u * es_d);
+                    elem_cvt4_f32_16_(sp, dp, stype, dtype);
+                    return;
+                }
+            }
+        }
+    }
+
+    u32 s0, s1, s2, s3, d0, d1, d2, d3;
+    const bool same_shape = (s_ne0 == d_ne0 && s_ne1 == d_ne1 && s_ne2 == d_ne2);
+    if (total <= 0xffffffffull) {
+        u32 t = (u32) i;
+        s0 = t % s_ne0; t /= s_ne0;
+        s1 = t % s_ne1; t /= s_ne1;
+        s2 = t % s_ne2; s3 = t / s_ne2;
+        if (same_shape) {
+            d0 = s0; d1 = s1; d2 = s2; d3 = s3;
+        } else {
+            t = (u32) i;
+            d0 = t % d_ne0; t /= d_ne0;
+            d1 = t % d_ne1; t /= d_ne1;
+            d2 = t % d_ne2; d3 = t / d_ne2;
+        }
+    } else {
+        u64 t = i;
+        s0 = (u32) (t % s_ne0); t /= s_ne0;
+        s1 = (u32) (t % s_ne1); t /= s_ne1;
+        s2 = (u32) (t % s_ne2); s3 = (u32) (t / s_ne2);
+        if (same_shape) {
+            d0 = s0; d1 = s1; d2 = s2; d3 = s3;
+        } else {
+            t = i;
+            d0 = (u32) (t % d_ne0); t /= d_ne0;
+            d1 = (u32) (t % d_ne1); t /= d_ne1;
+            d2 = (u32) (t % d_ne2); d3 = (u32) (t / d_ne2);
+        }
+    }
     u64 so = (u64) s0 * s_nb0 + (u64) s1 * s_nb1 + (u64) s2 * s_nb2 + (u64) s3 * s_nb3;
     u64 doff = (u64) d0 * d_nb0 + (u64) d1 * d_nb1 + (u64) d2 * d_nb2 + (u64) d3 * d_nb3;
     float v = load_float_type(src, so, stype);
