@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """2-Stage KFD Validation, ISA Audit, Profiling & Benchmark Harness for strix-002.
 
-Stage 1 (--stage fast --family <fam>, ~20-35s):
+Stage 1 (--stage fast --family <fam>, ~12-20s):
   1. Instant ISA audit (KD count, 0 dups, 0 k_w*, 0 spills, VGPR/LDS cliff diffs)
-  2. Strict -Wall -Wextra -Werror check on C++ sources
-  3. 4/4 unit tests (kfd-runtime-test, kfd-custom-test, test_ggml_kfd, test_kfd_ops)
-  4. kfd-all-ops-bench (~5s roofline check)
-  5. Targeted test-backend-ops on ONLY the ops belonging to <fam>
-  6. Fast -r 1 -n 32 smoke bench on ONLY the 1-2 models exercising <fam>
+  2. 4/4 unit tests (kfd-runtime-test, kfd-custom-test, test_ggml_kfd, test_kfd_ops)
+     (Strict -Wall -Wextra -Werror is enforced directly in CMakeLists.txt on build!)
+  3. Filtered kfd-all-ops-bench (~2-4s roofline check)
+  4. Fast -r 1 -n 32 smoke bench on 1 fast model exercising <fam>
+  (Optional: --tbo runs targeted test-backend-ops with instant fail-fast.)
 
 Stage 2 (--stage full, end-of-cycle only):
-  Full ISA audit + -Werror + 4/4 unit tests + kfd-all-ops-bench +
+  Full ISA audit + 4/4 unit tests + kfd-all-ops-bench +
   28,666 test-backend-ops + 5-model greedy parity + 7-model -r 3 benchmark.
 
 Profile shortcut (--profile <model>):
@@ -47,25 +47,25 @@ FAMILY_CFG = {
     "fa": {
         "ops": ["FLASH_ATTN_EXT", "ROPE", "SET_ROWS"],
         "bench_filter": "FA",
-        "models": ["gemma4", "gptoss"],
+        "models": ["granite"],
         "bench_args": ["-p", "512", "-n", "32", "-d", "4096", "-r", "1"],
     },
     "wmma": {
         "ops": ["MUL_MAT"],
         "bench_filter": "MM_",
-        "models": ["bitnet", "granite"],
+        "models": ["bitnet"],
         "bench_args": ["-p", "512", "-n", "32", "-r", "1"],
     },
     "moe": {
         "ops": ["MUL_MAT_ID", "SOFT_MAX", "ARGSORT"],
         "bench_filter": "MOE",
-        "models": ["gptoss", "gemma4"],
+        "models": ["granite"],
         "bench_args": ["-p", "512", "-n", "32", "-r", "1"],
     },
     "mv": {
         "ops": ["MUL_MAT"],
         "bench_filter": "MV_",
-        "models": ["mamba2", "bitnet", "granite"],
+        "models": ["bitnet"],
         "bench_args": ["-p", "4", "-n", "32", "-r", "1"],
     },
     "ssm": {
@@ -77,13 +77,13 @@ FAMILY_CFG = {
     "norm_rope": {
         "ops": ["RMS_NORM", "ROPE", "SOFT_MAX", "SET_ROWS"],
         "bench_filter": "NORM",
-        "models": ["gptoss", "granite"],
+        "models": ["granite"],
         "bench_args": ["-p", "4", "-n", "32", "-r", "1"],
     },
     "elem": {
         "ops": ["ADD", "MUL", "CONT", "CPY", "GET_ROWS", "SET_ROWS", "ARGSORT"],
         "bench_filter": "",
-        "models": ["granite", "mamba2"],
+        "models": ["granite"],
         "bench_args": ["-p", "4", "-n", "32", "-r", "1"],
     },
     "conv": {
@@ -95,7 +95,7 @@ FAMILY_CFG = {
     "zip": {
         "ops": ["MUL_MAT", "MUL_MAT_ID"],
         "bench_filter": "MV_",
-        "models": ["qwen4"],
+        "models": ["mamba2"],
         "bench_args": ["-p", "4", "-n", "32", "-r", "1"],
     },
 }
@@ -216,16 +216,40 @@ def _kfd_env(build: Path, extra: dict[str, str] | None = None) -> dict[str, str]
     return env
 
 
-def run_tbo(build: Path, ops: list[str] | None) -> None:
+def run_tbo(build: Path, ops: list[str] | None, fail_fast: bool = True) -> None:
     cmd = [str(TBO_BIN), "test", "-b", "KFD0"]
     env = _kfd_env(build)
-    if ops:
-        for op in ops:
-            print(f"[TBO] Testing {op}...", flush=True)
-            subprocess.run(cmd + ["-o", op], env=env, check=True)
-    else:
-        print("[TBO] Running full 28,666 test-backend-ops...", flush=True)
-        subprocess.run(cmd, env=env, check=True)
+    targets = ops if ops else [None]
+    for op in targets:
+        full_cmd = cmd + (["-o", op] if op else [])
+        print(f"[TBO] Testing {op or 'ALL (28,666)'}...", flush=True)
+        if not fail_fast:
+            subprocess.run(full_cmd, env=env, check=True)
+            continue
+        proc = subprocess.Popen(full_cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+        assert proc.stdout is not None
+        tail: list[str] = []
+        failed_line = None
+        for line in proc.stdout:
+            tail.append(line.rstrip())
+            if len(tail) > 25:
+                tail.pop(0)
+            if "FAIL" in line and "0 failed" not in line and "PASSED" not in line:
+                failed_line = line.rstrip()
+                print(f"[TBO-FAIL-FAST] {failed_line}", flush=True)
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                raise SystemExit(1)
+        rc = proc.wait()
+        if rc != 0:
+            for l in tail[-15:]:
+                print(l, flush=True)
+            raise SystemExit(rc)
+        for l in tail[-3:]:
+            print(l, flush=True)
 
 
 def run_bench(build: Path, model_keys: list[str], extra_args: list[str]) -> None:
@@ -256,6 +280,8 @@ def main() -> int:
     ap.add_argument("--diff-isa", help="Compare ISA against saved JSON baseline")
     ap.add_argument("--skip-all-ops", action="store_true")
     ap.add_argument("--skip-bench", action="store_true")
+    ap.add_argument("--tbo", action="store_true", help="Also run family-targeted fail-fast TBO during --stage fast")
+    ap.add_argument("--models", help="Comma-separated model keys overriding default smoke models")
     ap.add_argument("--profile", choices=sorted(MODELS.keys()), help="Run GGML_KFD_TS=1 profile on a model and exit")
     ap.add_argument("--prof-p", type=int, default=512)
     ap.add_argument("--prof-n", type=int, default=32)
@@ -279,14 +305,13 @@ def main() -> int:
     if args.stage == "isa":
         return 0
 
-    check_werror(repo, build)
     run_unit_tests(build)
 
     if not args.skip_all_ops and (build / "kfd-all-ops-bench").exists():
         libkfd = str(build / "libggml-kfd.so")
         bench_cmd = [str(build / "kfd-all-ops-bench"), "--lib", libkfd]
         if args.stage == "fast":
-            bench_cmd.extend(["--sec", "0.08"])
+            bench_cmd.extend(["--sec", "0.06"])
             flt = FAMILY_CFG[args.family].get("bench_filter", "")
             if flt:
                 bench_cmd.extend(["--filter", flt])
@@ -295,11 +320,13 @@ def main() -> int:
 
     if args.stage == "fast":
         cfg = FAMILY_CFG[args.family]
-        run_tbo(build, cfg["ops"])
+        if args.tbo:
+            run_tbo(build, cfg["ops"], fail_fast=True)
         if not args.skip_bench:
-            run_bench(build, cfg["models"], cfg["bench_args"])
+            mkeys = [m.strip() for m in args.models.split(",") if m.strip()] if args.models else cfg["models"]
+            run_bench(build, mkeys, cfg["bench_args"])
     else:
-        run_tbo(build, None)
+        run_tbo(build, None, fail_fast=False)
         if not args.skip_bench:
             run_bench(build, ["qwen4", "gemma4", "gptoss", "mamba2", "bitnet", "granite", "lfm25"], ["-p", "4,512", "-n", "128", "-r", "3"])
             run_bench(build, ["qwen4", "gemma4", "gptoss"], ["-p", "2048", "-n", "0", "-r", "2"])

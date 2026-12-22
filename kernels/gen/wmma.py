@@ -1334,31 +1334,37 @@ def emit_wmma_gemm_kernels():
             return f"            u32x4 {dst_var} = *(const u32x4 *)(b_b + (u64)(n_tile*256u + sr0 + {row_off}u) * b_nb1 + (u64)(({kb_expr}) + g4*8u) * 2u);"
         return f"            u32x4 {dst_var} = (n_tile*256u + sr0 + {row_off}u < m) ? *(const u32x4 *)(b_b + (u64)(n_tile*256u + sr0 + {row_off}u) * b_nb1 + (u64)(({kb_expr}) + g4*8u) * 2u) : (u32x4){{0,0,0,0}};"
 
-    def run_slice_pad40(la_nm, lb_nm, ks_val, is_bf16=False):
+    def run_slice_bk32(la_nm, lb_nm, ks_val, is_bf16=False):
         vt = "i16x16" if is_bf16 else "f16x16"
-        lf = "lds_load_i16x16_pad40_" if is_bf16 else "lds_load_f16x16_pad40_"
+        lf = "lds_ld2_i16_" if is_bf16 else "lds_ld2_f16_"
         wi = "__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32" if is_bf16 else "__builtin_amdgcn_wmma_f32_16x16x16_f16_w32"
+        c0 = f"(({ks_val // 8}u ^ sw_r) * 8u)"
+        c1 = f"(({ks_val // 8 + 1}u ^ sw_r) * 8u)"
         return f"""            {{
-                {vt} fa0 = {lf}({la_nm} + a_r_off +  0u*40u, {ks_val}u);
-                {vt} fa1 = {lf}({la_nm} + a_r_off + 16u*40u, {ks_val}u);
-                {vt} fa2 = {lf}({la_nm} + a_r_off + 32u*40u, {ks_val}u);
-                {vt} fa3 = {lf}({la_nm} + a_r_off + 48u*40u, {ks_val}u);
-                {vt} fb_c = {lf}({lb_nm} + b_r_off, {ks_val}u);
-                {vt} fb_n = {lf}({lb_nm} + b_r_off + 16u*40u, {ks_val}u);
+                const __attribute__((address_space(3))) f16 * ap0 = {la_nm} + a_r_off + {c0};
+                const __attribute__((address_space(3))) f16 * ap1 = {la_nm} + a_r_off + {c1};
+                const __attribute__((address_space(3))) f16 * bp0 = {lb_nm} + b_r_off + {c0};
+                const __attribute__((address_space(3))) f16 * bp1 = {lb_nm} + b_r_off + {c1};
+                {vt} fa0 = {lf}(ap0,           ap1);
+                {vt} fa1 = {lf}(ap0 + 16u*32u, ap1 + 16u*32u);
+                {vt} fa2 = {lf}(ap0 + 32u*32u, ap1 + 32u*32u);
+                {vt} fa3 = {lf}(ap0 + 48u*32u, ap1 + 48u*32u);
+                {vt} fb_c = {lf}(bp0,           bp1);
+                {vt} fb_n = {lf}(bp0 + 16u*32u, bp1 + 16u*32u);
                 __builtin_amdgcn_s_setprio(1);
                 acc_0_0 = {wi}(fb_c, fa0, acc_0_0);
                 acc_0_1 = {wi}(fb_c, fa1, acc_0_1);
                 acc_0_2 = {wi}(fb_c, fa2, acc_0_2);
                 acc_0_3 = {wi}(fb_c, fa3, acc_0_3);
                 __builtin_amdgcn_s_setprio(0);
-                fb_c = {lf}({lb_nm} + b_r_off + 32u*40u, {ks_val}u);
+                fb_c = {lf}(bp0 + 32u*32u, bp1 + 32u*32u);
                 __builtin_amdgcn_s_setprio(1);
                 acc_1_0 = {wi}(fb_n, fa0, acc_1_0);
                 acc_1_1 = {wi}(fb_n, fa1, acc_1_1);
                 acc_1_2 = {wi}(fb_n, fa2, acc_1_2);
                 acc_1_3 = {wi}(fb_n, fa3, acc_1_3);
                 __builtin_amdgcn_s_setprio(0);
-                fb_n = {lf}({lb_nm} + b_r_off + 48u*40u, {ks_val}u);
+                fb_n = {lf}(bp0 + 48u*32u, bp1 + 48u*32u);
                 __builtin_amdgcn_s_setprio(1);
                 acc_2_0 = {wi}(fb_c, fa0, acc_2_0);
                 acc_2_1 = {wi}(fb_c, fa1, acc_2_1);
@@ -1460,7 +1466,7 @@ def emit_wmma_gemm_kernels():
     const u32 s_off_b = sr4 * 32u + (g4 ^ ((sr4 >> 1) & 3u)) * 8u;
     const u32 wg = WG_X();
     const u32 m_tiles = (n + 127u) / 128u;
-    const u32 grp_sz = (n_tiles <= 2u) ? 20u : 16u;
+    const u32 grp_sz = (n_tiles <= 2u) ? 20u : ((n_tiles >= 4u) ? 8u : 16u);
     const u32 grp_wgs = grp_sz * n_tiles;
     const u32 grp_id = wg / grp_wgs;
     const u32 first_m = grp_id * grp_sz;
@@ -1483,7 +1489,7 @@ def emit_wmma_gemm_kernels():
     const bool n_full = (n_tile * 256u + 256u <= m);
 {acc_init_128x256}
     const u32 nk = (k + 63u) >> 6;
-    if (m_full && n_full && (k & 63u) == 0u && nk >= 2u) {{
+    if (m_full && n_full && (k & 63u) == 0u && nk >= 2u && ((((u64)a_b | a_nb1 | (u64)b_b | b_nb1) & 15u) == 0u)) {{
         const u8 * a_row_base = a_b + (u64)(m_tile * 128u + sr8) * a_nb1;
         const u8 * b_row_base = b_b + (u64)(n_tile * 256u + sr4) * b_nb1;
         const u32 k_off = (nk >= 64u) ? ((m_tile * 7u) & 63u) : ((nk >= 32u) ? ((m_tile * 7u) & 31u) : 0u);
@@ -1577,12 +1583,12 @@ def emit_wmma_gemm_kernels():
                 const u32 row = m_tile * 128u + sr8 + p * 32u;
                 const u32 k0 = kb + g8 * 8u;
                 u32x4 va = {{0,0,0,0}};
-                if (row < n && k0 + 8u <= k) {{ va = *(const u32x4 *)(a_b + (u64)row * a_nb1 + (u64)k0 * 2u); }}
-                else if (row < n) {{
-                    const u16 * rp = (const u16 *)(a_b + (u64)row * a_nb1);
+                if (row < n && k0 + 8u <= k) {{ va = *(const u32x4_u *)(a_b + (u64)row * a_nb1 + (u64)k0 * 2u); }}
+                else if (row < n && k0 < k) {{
+                    const u8 * rp = a_b + (u64)row * a_nb1;
                     u16 t[8];
                     #pragma unroll
-                    for (u32 j = 0u; j < 8u; ++j) t[j] = (k0 + j < k) ? rp[k0 + j] : (u16)0u;
+                    for (u32 j = 0u; j < 8u; ++j) t[j] = (k0 + j < k) ? *(const u16_u *)(rp + (u64)(k0 + j) * 2u) : (u16)0u;
                     va = (u32x4){{(u32)t[0]|((u32)t[1]<<16),(u32)t[2]|((u32)t[3]<<16),(u32)t[4]|((u32)t[5]<<16),(u32)t[6]|((u32)t[7]<<16)}};
                 }}
                 *(__attribute__((address_space(3))) u32x4 *)(la + s_off_a + p * 32u * 64u) = va;
@@ -1590,10 +1596,28 @@ def emit_wmma_gemm_kernels():
             #pragma unroll
             for (u32 p = 0u; p < 4u; ++p) {{
                 const u32 tok = n_tile * 256u + sr4 + p * 64u;
-                *(__attribute__((address_space(3))) u32x4 *)(lb0 + s_off_b + p * 64u * 32u) =
-                    (tok < m) ? *(const u32x4 *)(b_b + (u64)tok * b_nb1 + (u64)(kb + g4 * 8u) * 2u) : (u32x4){{0,0,0,0}};
-                *(__attribute__((address_space(3))) u32x4 *)(lb1 + s_off_b + p * 64u * 32u) =
-                    (tok < m) ? *(const u32x4 *)(b_b + (u64)tok * b_nb1 + (u64)(kb + 32u + g4 * 8u) * 2u) : (u32x4){{0,0,0,0}};
+                const u32 k0_0 = kb + g4 * 8u;
+                const u32 k0_1 = k0_0 + 32u;
+                u32x4 vb0 = {{0,0,0,0}}, vb1 = {{0,0,0,0}};
+                if (tok < m) {{
+                    const u8 * bp = b_b + (u64)tok * b_nb1;
+                    if (k0_0 + 8u <= k) {{ vb0 = *(const u32x4_u *)(bp + (u64)k0_0 * 2u); }}
+                    else if (k0_0 < k) {{
+                        u16 t[8];
+                        #pragma unroll
+                        for (u32 j = 0u; j < 8u; ++j) t[j] = (k0_0 + j < k) ? *(const u16_u *)(bp + (u64)(k0_0 + j) * 2u) : (u16)0u;
+                        vb0 = (u32x4){{(u32)t[0]|((u32)t[1]<<16),(u32)t[2]|((u32)t[3]<<16),(u32)t[4]|((u32)t[5]<<16),(u32)t[6]|((u32)t[7]<<16)}};
+                    }}
+                    if (k0_1 + 8u <= k) {{ vb1 = *(const u32x4_u *)(bp + (u64)k0_1 * 2u); }}
+                    else if (k0_1 < k) {{
+                        u16 t[8];
+                        #pragma unroll
+                        for (u32 j = 0u; j < 8u; ++j) t[j] = (k0_1 + j < k) ? *(const u16_u *)(bp + (u64)(k0_1 + j) * 2u) : (u16)0u;
+                        vb1 = (u32x4){{(u32)t[0]|((u32)t[1]<<16),(u32)t[2]|((u32)t[3]<<16),(u32)t[4]|((u32)t[5]<<16),(u32)t[6]|((u32)t[7]<<16)}};
+                    }}
+                }}
+                *(__attribute__((address_space(3))) u32x4 *)(lb0 + s_off_b + p * 64u * 32u) = vb0;
+                *(__attribute__((address_space(3))) u32x4 *)(lb1 + s_off_b + p * 64u * 32u) = vb1;
             }}
             BARRIER();
 {slice_db64("la", "lb0", 0, 0)}
@@ -1609,18 +1633,19 @@ def emit_wmma_gemm_kernels():
             "__attribute__((amdgpu_kernel))",
             "__attribute__((amdgpu_kernel, amdgpu_flat_work_group_size(256, 256)))"))
 
-    DB256_PIPE_TYPES = ("f16", "bf16", "f32", "q8_0", "q4_0", "q4_1", "q5_0", "q5_1", "q3_k", "q4_k", "q5_k", "q6_k", "mxfp4", "iq4_nl", "iq4_xs", "nvfp4", "tq1_0")
-    DB256_DIRECT_A_TYPES = tuple(t for t in WMMA_TYPES if t not in DB256_PIPE_TYPES and t not in W14D_REPLACED_WMMA_TYPES)
+    # f16/bf16 pruned (-2 kernels): unified into universal k_wmma_128x256_dbA64_{f16,bf16}!
+    DB256_PIPE_TYPES = ("f32", "q8_0", "q4_0", "q4_1", "q5_0", "q5_1", "q3_k", "q4_k", "q5_k", "q6_k", "mxfp4", "iq4_nl", "iq4_xs", "nvfp4", "tq1_0")
+    DB256_DIRECT_A_TYPES = tuple(t for t in WMMA_TYPES if t not in ("f16", "bf16") and t not in DB256_PIPE_TYPES and t not in W14D_REPLACED_WMMA_TYPES)
     for tname in DB256_PIPE_TYPES + DB256_DIRECT_A_TYPES:
         direct_a = (tname in DB256_DIRECT_A_TYPES)
         def commit_a(la_nm):
             return f"""            *(__attribute__((address_space(3))) u32x4 *)(({la_nm}) + s_off)           = ta0;
-            *(__attribute__((address_space(3))) u32x4 *)(({la_nm}) + s_off +  64u*40u) = ta1;"""
+            *(__attribute__((address_space(3))) u32x4 *)(({la_nm}) + s_off +  64u*32u) = ta1;"""
         def commit_b(lb_nm):
             return f"""            *(__attribute__((address_space(3))) u32x4 *)(({lb_nm}) + s_off)           = tb0;
-            *(__attribute__((address_space(3))) u32x4 *)(({lb_nm}) + s_off +  64u*40u) = tb1;
-            *(__attribute__((address_space(3))) u32x4 *)(({lb_nm}) + s_off + 128u*40u) = tb2;
-            *(__attribute__((address_space(3))) u32x4 *)(({lb_nm}) + s_off + 192u*40u) = tb3;"""
+            *(__attribute__((address_space(3))) u32x4 *)(({lb_nm}) + s_off +  64u*32u) = tb1;
+            *(__attribute__((address_space(3))) u32x4 *)(({lb_nm}) + s_off + 128u*32u) = tb2;
+            *(__attribute__((address_space(3))) u32x4 *)(({lb_nm}) + s_off + 192u*32u) = tb3;"""
         def step_blk(la_rd, lb_rd, la_wr, lb_wr, kb_var):
             if direct_a:
                 return f"""            {{
@@ -1628,30 +1653,44 @@ def emit_wmma_gemm_kernels():
 {a_load_bk32_expr(tname, 1, kb_var, "ta1", True)}
 {commit_a(la_wr)}
             }}
+            {{
 {b_load_bk32_expr(0, kb_var, "tb0", True)}
 {b_load_bk32_expr(1, kb_var, "tb1", True)}
+{run_slice_bk32(la_rd, lb_rd, 0, tname == "bf16")}
+                *(__attribute__((address_space(3))) u32x4 *)(({lb_wr}) + s_off)           = tb0;
+                *(__attribute__((address_space(3))) u32x4 *)(({lb_wr}) + s_off +  64u*32u) = tb1;
+            }}
+            {{
 {b_load_bk32_expr(2, kb_var, "tb2", True)}
 {b_load_bk32_expr(3, kb_var, "tb3", True)}
-{run_slice_pad40(la_rd, lb_rd, 0, tname == "bf16")}
-{run_slice_pad40(la_rd, lb_rd, 16, tname == "bf16")}
-{commit_b(lb_wr)}"""
+{run_slice_bk32(la_rd, lb_rd, 16, tname == "bf16")}
+                *(__attribute__((address_space(3))) u32x4 *)(({lb_wr}) + s_off + 128u*32u) = tb2;
+                *(__attribute__((address_space(3))) u32x4 *)(({lb_wr}) + s_off + 192u*32u) = tb3;
+            }}"""
             else:
-                return f"""{a_load_bk32_expr(tname, 0, kb_var, "ta0", True)}
+                return f"""            {{
+{a_load_bk32_expr(tname, 0, kb_var, "ta0", True)}
 {a_load_bk32_expr(tname, 1, kb_var, "ta1", True)}
 {b_load_bk32_expr(0, kb_var, "tb0", True)}
 {b_load_bk32_expr(1, kb_var, "tb1", True)}
+{run_slice_bk32(la_rd, lb_rd, 0, tname == "bf16")}
+{commit_a(la_wr)}
+                *(__attribute__((address_space(3))) u32x4 *)(({lb_wr}) + s_off)           = tb0;
+                *(__attribute__((address_space(3))) u32x4 *)(({lb_wr}) + s_off +  64u*32u) = tb1;
+            }}
+            {{
 {b_load_bk32_expr(2, kb_var, "tb2", True)}
 {b_load_bk32_expr(3, kb_var, "tb3", True)}
-{run_slice_pad40(la_rd, lb_rd, 0, tname == "bf16")}
-{run_slice_pad40(la_rd, lb_rd, 16, tname == "bf16")}
-{commit_a(la_wr)}
-{commit_b(lb_wr)}"""
+{run_slice_bk32(la_rd, lb_rd, 16, tname == "bf16")}
+                *(__attribute__((address_space(3))) u32x4 *)(({lb_wr}) + s_off + 128u*32u) = tb2;
+                *(__attribute__((address_space(3))) u32x4 *)(({lb_wr}) + s_off + 192u*32u) = tb3;
+            }}"""
 
         body_256 = f"""
-    __attribute__((address_space(3), aligned(16))) static f16 la0[128 * 40];
-    __attribute__((address_space(3), aligned(16))) static f16 la1[128 * 40];
-    __attribute__((address_space(3), aligned(16))) static f16 lb0[256 * 40];
-    __attribute__((address_space(3), aligned(16))) static f16 lb1[256 * 40];
+    __attribute__((address_space(3), aligned(16))) static f16 la0[128 * 32];
+    __attribute__((address_space(3), aligned(16))) static f16 la1[128 * 32];
+    __attribute__((address_space(3), aligned(16))) static f16 lb0[256 * 32];
+    __attribute__((address_space(3), aligned(16))) static f16 lb1[256 * 32];
     const u32 tid = LID_X();
     const u32 wid = tid >> 5;
     const u32 lane = tid & 31u;
@@ -1659,7 +1698,7 @@ def emit_wmma_gemm_kernels():
     const u32 g4 = tid & 3u;
     const u32 wg = WG_X();
     const u32 m_tiles = (n + 127u) / 128u;
-    const u32 grp_sz = (n_tiles <= 2u) ? 20u : 16u;
+    const u32 grp_sz = (n_tiles <= 2u) ? 20u : ((n_tiles >= 4u) ? 8u : 16u);
     const u32 grp_wgs = grp_sz * n_tiles;
     const u32 grp_id = wg / grp_wgs;
     const u32 first_m = grp_id * grp_sz;
@@ -1680,9 +1719,10 @@ def emit_wmma_gemm_kernels():
     const u32 wn = wid >> 1;
     const u32 lane_rc = lane & 15u;
     const u32 lane_half = lane >> 4;
-    const u32 a_r_off = (wm * 64u + lane_rc) * 40u;
-    const u32 b_r_off = (wn * 64u + lane_rc) * 40u;
-    const u32 s_off = sr0 * 40u + g4 * 8u;
+    const u32 sw_r = (lane_rc >> 1) & 3u;
+    const u32 a_r_off = (wm * 64u + lane_rc) * 32u;
+    const u32 b_r_off = (wn * 64u + lane_rc) * 32u;
+    const u32 s_off = sr0 * 32u + (g4 ^ ((sr0 >> 1) & 3u)) * 8u;
     const bool m_full = (m_tile * 128u + 128u <= n);
     const bool n_full = (n_tile * 256u + 256u <= m);
 {acc_init_128x256}
@@ -1716,8 +1756,8 @@ def emit_wmma_gemm_kernels():
             const u32 kbl = (nk - 1u) << 5;
 {step_blk("la0", "lb0", "la1", "lb1", "kbl")}
             BARRIER();
-{run_slice_pad40("la1", "lb1", 0, tname == "bf16")}
-{run_slice_pad40("la1", "lb1", 16, tname == "bf16")}
+{run_slice_bk32("la1", "lb1", 0, tname == "bf16")}
+{run_slice_bk32("la1", "lb1", 16, tname == "bf16")}
         }}
     }} else if (nk > 0u) {{
         for (u32 ki = 0u; ki < nk; ++ki) {{
@@ -1735,8 +1775,8 @@ def emit_wmma_gemm_kernels():
 {commit_b("lb0")}
             }}
             BARRIER();
-{run_slice_pad40("la0", "lb0", 0, tname == "bf16")}
-{run_slice_pad40("la0", "lb0", 16, tname == "bf16")}
+{run_slice_bk32("la0", "lb0", 0, tname == "bf16")}
+{run_slice_bk32("la0", "lb0", 16, tname == "bf16")}
             BARRIER();
         }}
     }}
@@ -1963,829 +2003,8 @@ def emit_wmma_gemm_kernels():
 """
             out.append(emit_kernel(f"k_wmma_moe_{mcfg}_{tname}", moe_params, body_m))
 
-    # --- Ultra-Fast DOUBLE-BUFFERED 24KB-LDS WM=4,WN=1 MoE Prefill WMMA (BM=64, BN=32, BK=64, 1 barrier/K-iter, 16KB L1!) ---
-    def _emit_moe_32_db(tname, fused_down=False):
-        is_bf = (tname == "bf16")
-        vt = "i16x16" if is_bf else "f16x16"
-        lf = "lds_load_i16x16_bk64_" if is_bf else "lds_load_f16x16_bk64_"
-        wi = "__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32" if is_bf else "__builtin_amdgcn_wmma_f32_16x16x16_f16_w32"
-        def wmma_all_slices(la_nm, lb_nm):
-            hi_ls = []
-            lo_ls = []
-            for ks in (0, 16, 32, 48):
-                hi_ls.append(f"""                {{
-                    {vt} fa = {lf}({la_nm}, wid * 16u + lane_rc, {ks}u);
-                    {vt} fb0 = {lf}({lb_nm}, lane_rc, {ks}u);
-                    {vt} fb1 = {lf}({lb_nm}, 16u + lane_rc, {ks}u);
-                    __builtin_amdgcn_s_setprio(1);
-                    acc0 = {wi}(fb0, fa, acc0);
-                    acc1 = {wi}(fb1, fa, acc1);
-                    __builtin_amdgcn_s_setprio(0);
-                }}""")
-                lo_ls.append(f"""                {{
-                    {vt} fa = {lf}({la_nm}, wid * 16u + lane_rc, {ks}u);
-                    {vt} fb0 = {lf}({lb_nm}, lane_rc, {ks}u);
-                    __builtin_amdgcn_s_setprio(1);
-                    acc0 = {wi}(fb0, fa, acc0);
-                    __builtin_amdgcn_s_setprio(0);
-                }}""")
-            return "            if (has_hi) {\n" + "\n".join(hi_ls) + "\n            } else {\n" + "\n".join(lo_ls) + "\n            }"
 
-        if fused_down:
-            epilogue_common = r"""
-    {
-        const u32 row = m_tile * 64u + wid * 16u + lane_rc;
-        if (row < n) {
-            #pragma unroll
-            for (u32 ii = 0u; ii < 8u; ++ii) {
-                u32 tok0 = lane_half + ii * 2u;
-                if (tok0 < m) {
-                    u32 pair = sorted_pairs[t_start + tok0];
-                    u32 sl = pair & 0xffffu; u32 tk = pair >> 16;
-                    float pr = *(const float *)(probs + (u64)sl * p_nb1 + (u64)tk * p_nb2);
-                    __builtin_amdgcn_global_atomic_fadd_f32((__attribute__((address_space(1))) float *)(c + (u64)row * c_nb0 + (u64)tk * c_nb1), acc0[ii] * pr);
-                }
-            }
-            if (has_hi) {
-                #pragma unroll
-                for (u32 ii = 0u; ii < 8u; ++ii) {
-                    u32 tok1 = 16u + lane_half + ii * 2u;
-                    if (tok1 < m) {
-                        u32 pair = sorted_pairs[t_start + tok1];
-                        u32 sl = pair & 0xffffu; u32 tk = pair >> 16;
-                        float pr = *(const float *)(probs + (u64)sl * p_nb1 + (u64)tk * p_nb2);
-                        __builtin_amdgcn_global_atomic_fadd_f32((__attribute__((address_space(1))) float *)(c + (u64)row * c_nb0 + (u64)tk * c_nb1), acc1[ii] * pr);
-                    }
-                }
-            }
-        }
-    }"""
-        else:
-            epilogue_common = r"""
-    {
-        const u32 row = m_tile * 64u + wid * 16u + lane_rc;
-        if (row < n) {
-            float sa_val = 1.0f;
-            if (scale_as) {
-                if (sa_mode == 1u) sa_val = *(const float *)scale_as;
-                else if (sa_mode == 2u) sa_val = *(const float *)(scale_as + (u64)exp_id * sa_nb0);
-                else sa_val = *(const float *)(scale_as + (u64)exp_id * sa_nb1 + (u64)row * sa_nb0);
-            }
-            #pragma unroll
-            for (u32 ii = 0u; ii < 8u; ++ii) {
-                u32 tok0 = lane_half + ii * 2u;
-                if (tok0 < m) {
-                    u32 pair = sorted_pairs[t_start + tok0];
-                    *(float *)(c + (u64)row * c_nb0 + (u64)(pair & 0xffffu) * c_nb1 + (u64)(pair >> 16) * c_nb2) = acc0[ii] * sa_val;
-                }
-            }
-            if (has_hi) {
-                #pragma unroll
-                for (u32 ii = 0u; ii < 8u; ++ii) {
-                    u32 tok1 = 16u + lane_half + ii * 2u;
-                    if (tok1 < m) {
-                        u32 pair = sorted_pairs[t_start + tok1];
-                        *(float *)(c + (u64)row * c_nb0 + (u64)(pair & 0xffffu) * c_nb1 + (u64)(pair >> 16) * c_nb2) = acc1[ii] * sa_val;
-                    }
-                }
-            }
-        }
-    }"""
-
-        a_as = "__attribute__((address_space(1))) " if tname in ("bf16", "f16") else ""
-        header_common = f"""
-    __attribute__((address_space(3), aligned(16))) static f16 lds_a0[64 * 64];
-    __attribute__((address_space(3), aligned(16))) static f16 lds_a1[64 * 64];
-    __attribute__((address_space(3), aligned(16))) static f16 lds_b0[32 * 64];
-    __attribute__((address_space(3), aligned(16))) static f16 lds_b1[32 * 64];
-    const u32 wg = WG_X();
-    const u32 m_tile = wg % m_tiles;
-    const u32 t_idx  = wg / m_tiles;
-    if (t_idx >= meta[0]) return;
-    const u32 exp_id  = tile_desc[t_idx * 3u + 0u];
-    const u32 t_start = tile_desc[t_idx * 3u + 1u];
-    const u32 m       = tile_desc[t_idx * 3u + 2u];
-    const u32 tid = LID_X();
-    const u32 wid = tid >> 5;
-    const u32 lane = tid & 31u;
-    const u32 lane_rc = lane & 15u;
-    const u32 lane_half = lane >> 4;
-    const u32 sr_b = tid >> 3;
-    const u32 g8_b = tid & 7u;
-    const {a_as}u8 * a_b = as + (u64)exp_id * a_nb2;
-    const u8 * b_b = b_pad + (u64)t_start * b_nb1;
-    const bool m_full = (m_tile * 64u + 64u <= n);
-    const bool has_hi = (m > 16u);
-    const u32 lb_off0 = sr_b * 64u + (g8_b ^ ((sr_b >> 1) & 7u)) * 8u;
-    const u32 lb_off1 = (sr_b + 16u) * 64u + (g8_b ^ (((sr_b + 16u) >> 1) & 7u)) * 8u;
-    const u8 * bp_base0 = b_b + (u64)sr_b * b_nb1 + (u64)g8_b * 16u;
-    const u8 * bp_base1 = b_b + (u64)(sr_b + 16u) * b_nb1 + (u64)g8_b * 16u;
-    const bool b0_ok = (sr_b < m);
-    const bool b1_ok = (sr_b + 16u < m);
-    f32x8 acc0 = {{0,0,0,0,0,0,0,0}};
-    f32x8 acc1 = {{0,0,0,0,0,0,0,0}};
-"""
-        if tname in ("bf16", "f16"):
-            body = header_common + f"""
-    const u32 nk = (k + 63u) >> 6;
-    const u32 k_off = (nk >= 32u) ? ((exp_id * 11u) & 31u)
-                    : ((nk > 8u) ? ((exp_id * 5u) & 7u) : 0u);
-    if (nk > 0u) {{
-        const u32 la_off0 = (sr_b + 0u)  * 64u + (g8_b ^ (((sr_b + 0u)  >> 1) & 7u)) * 8u;
-        const u32 la_off1 = (sr_b + 16u) * 64u + (g8_b ^ (((sr_b + 16u) >> 1) & 7u)) * 8u;
-        const u32 la_off2 = (sr_b + 32u) * 64u + (g8_b ^ (((sr_b + 32u) >> 1) & 7u)) * 8u;
-        const u32 la_off3 = (sr_b + 48u) * 64u + (g8_b ^ (((sr_b + 48u) >> 1) & 7u)) * 8u;
-        const u64 s16 = (u64)16u * a_nb1;
-        if (m_full && ((k & 63u) == 0u)) {{
-            const __attribute__((address_space(1))) u8 * ap_base = a_b + (u64)(m_tile * 64u + sr_b) * a_nb1 + (u64)g8_b * 16u;
-            {{
-                const u64 kbo = (u64)(k_off << 6) * 2u;
-                const __attribute__((address_space(1))) u8 * ap = ap_base + kbo;
-                u32x4 pa0 = __builtin_nontemporal_load((const __attribute__((address_space(1))) u32x4 *)(ap));
-                u32x4 pa1 = __builtin_nontemporal_load((const __attribute__((address_space(1))) u32x4 *)(ap + s16));
-                u32x4 pa2 = __builtin_nontemporal_load((const __attribute__((address_space(1))) u32x4 *)(ap + s16 * 2u));
-                u32x4 pa3 = __builtin_nontemporal_load((const __attribute__((address_space(1))) u32x4 *)(ap + s16 * 3u));
-                u32x4 pb0 = b0_ok ? *(const u32x4 *)(bp_base0 + kbo) : (u32x4){{0,0,0,0}};
-                u32x4 pb1 = (has_hi && b1_ok) ? *(const u32x4 *)(bp_base1 + kbo) : (u32x4){{0,0,0,0}};
-                *(__attribute__((address_space(3))) u32x4 *)(lds_a0 + la_off0) = pa0;
-                *(__attribute__((address_space(3))) u32x4 *)(lds_a0 + la_off1) = pa1;
-                *(__attribute__((address_space(3))) u32x4 *)(lds_a0 + la_off2) = pa2;
-                *(__attribute__((address_space(3))) u32x4 *)(lds_a0 + la_off3) = pa3;
-                *(__attribute__((address_space(3))) u32x4 *)(lds_b0 + lb_off0) = pb0;
-                if (has_hi) *(__attribute__((address_space(3))) u32x4 *)(lds_b0 + lb_off1) = pb1;
-            }}
-            BARRIER();
-            for (u32 ki = 0u; ki + 1u < nk; ++ki) {{
-                __attribute__((address_space(3))) f16 * la_cur = (ki & 1u) ? lds_a1 : lds_a0;
-                __attribute__((address_space(3))) f16 * lb_cur = (ki & 1u) ? lds_b1 : lds_b0;
-                __attribute__((address_space(3))) f16 * la_nxt = (ki & 1u) ? lds_a0 : lds_a1;
-                __attribute__((address_space(3))) f16 * lb_nxt = (ki & 1u) ? lds_b0 : lds_b1;
-                u32 kn = ki + 1u + k_off; if (kn >= nk) kn -= nk;
-                const u64 kbo = (u64)(kn << 6) * 2u;
-                const __attribute__((address_space(1))) u8 * ap = ap_base + kbo;
-                u32x4 pa0 = __builtin_nontemporal_load((const __attribute__((address_space(1))) u32x4 *)(ap));
-                u32x4 pa1 = __builtin_nontemporal_load((const __attribute__((address_space(1))) u32x4 *)(ap + s16));
-                u32x4 pa2 = __builtin_nontemporal_load((const __attribute__((address_space(1))) u32x4 *)(ap + s16 * 2u));
-                u32x4 pa3 = __builtin_nontemporal_load((const __attribute__((address_space(1))) u32x4 *)(ap + s16 * 3u));
-                u32x4 pb0 = b0_ok ? *(const u32x4 *)(bp_base0 + kbo) : (u32x4){{0,0,0,0}};
-                u32x4 pb1 = (has_hi && b1_ok) ? *(const u32x4 *)(bp_base1 + kbo) : (u32x4){{0,0,0,0}};
-                __asm__ __volatile__("" : "+v"(pa0), "+v"(pa1), "+v"(pa2), "+v"(pa3), "+v"(pb0), "+v"(pb1) :: "memory");
-{wmma_all_slices("la_cur", "lb_cur")}
-                *(__attribute__((address_space(3))) u32x4 *)(la_nxt + la_off0) = pa0;
-                *(__attribute__((address_space(3))) u32x4 *)(la_nxt + la_off1) = pa1;
-                *(__attribute__((address_space(3))) u32x4 *)(la_nxt + la_off2) = pa2;
-                *(__attribute__((address_space(3))) u32x4 *)(la_nxt + la_off3) = pa3;
-                *(__attribute__((address_space(3))) u32x4 *)(lb_nxt + lb_off0) = pb0;
-                if (has_hi) *(__attribute__((address_space(3))) u32x4 *)(lb_nxt + lb_off1) = pb1;
-                BARRIER();
-            }}
-            {{
-                __attribute__((address_space(3))) f16 * la_end = ((nk - 1u) & 1u) ? lds_a1 : lds_a0;
-                __attribute__((address_space(3))) f16 * lb_end = ((nk - 1u) & 1u) ? lds_b1 : lds_b0;
-{wmma_all_slices("la_end", "lb_end")}
-            }}
-        }} else {{
-            #define LD_BF_SAFE_(P_, KB_, DST_) do {{ \\
-                const u32 row_ = m_tile * 64u + sr_b + (P_) * 16u; \\
-                const u32 k0_ = (KB_) + g8_b * 8u; \\
-                if (row_ < n && k0_ + 8u <= k) {{ \\
-                    (DST_) = *(const __attribute__((address_space(1))) u32x4 *)(a_b + (u64)row_ * a_nb1 + (u64)k0_ * 2u); \\
-                }} else {{ \\
-                    union {{ u32x4 v; u16 u[8]; }} cv_; \\
-                    const __attribute__((address_space(1))) u16 * ap_ = (const __attribute__((address_space(1))) u16 *)(a_b + (u64)row_ * a_nb1); \\
-                    for (u32 j_ = 0u; j_ < 8u; ++j_) cv_.u[j_] = (row_ < n && k0_ + j_ < k) ? ap_[k0_ + j_] : 0u; \\
-                    (DST_) = cv_.v; \\
-                }} \\
-            }} while (0)
-            for (u32 ki = 0u; ki < nk; ++ki) {{
-                const u32 kb = ki << 6;
-                u32x4 pa0, pa1, pa2, pa3;
-                LD_BF_SAFE_(0u, kb, pa0); LD_BF_SAFE_(1u, kb, pa1);
-                LD_BF_SAFE_(2u, kb, pa2); LD_BF_SAFE_(3u, kb, pa3);
-                u32x4 pb0 = b0_ok ? *(const u32x4 *)(bp_base0 + (u64)kb * 2u) : (u32x4){{0,0,0,0}};
-                u32x4 pb1 = (has_hi && b1_ok) ? *(const u32x4 *)(bp_base1 + (u64)kb * 2u) : (u32x4){{0,0,0,0}};
-                *(__attribute__((address_space(3))) u32x4 *)(lds_a0 + la_off0) = pa0;
-                *(__attribute__((address_space(3))) u32x4 *)(lds_a0 + la_off1) = pa1;
-                *(__attribute__((address_space(3))) u32x4 *)(lds_a0 + la_off2) = pa2;
-                *(__attribute__((address_space(3))) u32x4 *)(lds_a0 + la_off3) = pa3;
-                *(__attribute__((address_space(3))) u32x4 *)(lds_b0 + lb_off0) = pb0;
-                if (has_hi) *(__attribute__((address_space(3))) u32x4 *)(lds_b0 + lb_off1) = pb1;
-                BARRIER();
-{wmma_all_slices("lds_a0", "lds_b0")}
-                if (ki + 1u < nk) BARRIER();
-            }}
-            #undef LD_BF_SAFE_
-        }}
-    }}
-""" + epilogue_common
-        elif tname == "q8_0":
-            body = header_common + f"""
-    const u32 sr4 = tid >> 2;
-    const u32 g4  = tid & 3u;
-    const u32 g4_blk = g4 >> 1;
-    const u32 g4_hi  = (g4 & 1u) * 16u;
-    const u32 row0 = m_tile * 64u + sr4;
-    const u32 row1 = row0 + 32u;
-    const u32 g8_0 = g4 * 2u;
-    const u32 p_odd = sr4 & 1u;
-    const u32 la_o0a = sr4 * 64u + ((g8_0 + p_odd) ^ ((sr4 >> 1) & 7u)) * 8u;
-    const u32 la_o0b = sr4 * 64u + ((g8_0 + (1u - p_odd)) ^ ((sr4 >> 1) & 7u)) * 8u;
-    const u32 la_o1a = (sr4 + 32u) * 64u + ((g8_0 + p_odd) ^ (((sr4 + 32u) >> 1) & 7u)) * 8u;
-    const u32 la_o1b = (sr4 + 32u) * 64u + ((g8_0 + (1u - p_odd)) ^ (((sr4 + 32u) >> 1) & 7u)) * 8u;
-    const u32 nk = (k + 63u) >> 6;
-    const u32 k_off = (nk >= 32u) ? ((exp_id * 11u) & 31u)
-                    : ((nk > 8u) ? ((exp_id * 5u) & 7u) : 0u);
-    #define UNPACK_Q8_16_(D_, Q_, V0_, V1_) do {{ \\
-        union {{ u16 u; f16 f; }} hd_; hd_.u = (D_); \\
-        (V0_) = (u32x4){{ \\
-            pack_f16_mul_i8_(hd_.f, (i8)(Q_)[0], (i8)((Q_)[0]>>8)), \\
-            pack_f16_mul_i8_(hd_.f, (i8)((Q_)[0]>>16), (i8)((Q_)[0]>>24)), \\
-            pack_f16_mul_i8_(hd_.f, (i8)(Q_)[1], (i8)((Q_)[1]>>8)), \\
-            pack_f16_mul_i8_(hd_.f, (i8)((Q_)[1]>>16), (i8)((Q_)[1]>>24))}}; \\
-        (V1_) = (u32x4){{ \\
-            pack_f16_mul_i8_(hd_.f, (i8)(Q_)[2], (i8)((Q_)[2]>>8)), \\
-            pack_f16_mul_i8_(hd_.f, (i8)((Q_)[2]>>16), (i8)((Q_)[2]>>24)), \\
-            pack_f16_mul_i8_(hd_.f, (i8)(Q_)[3], (i8)((Q_)[3]>>8)), \\
-            pack_f16_mul_i8_(hd_.f, (i8)((Q_)[3]>>16), (i8)((Q_)[3]>>24))}}; \\
-    }} while (0)
-    if (nk > 0u) {{
-        const bool fast_k = m_full && ((k & 63u) == 0u);
-        const u8 * a_r0 = a_b + (u64)row0 * a_nb1 + (u64)g4_blk * 34u;
-        const u8 * a_r1 = a_b + (u64)row1 * a_nb1 + (u64)g4_blk * 34u;
-        u16 d0 = 0u, d1 = 0u;
-        u32x4 q0 = {{0,0,0,0}}, q1 = {{0,0,0,0}};
-        u32x4 pb0 = {{0,0,0,0}}, pb1 = {{0,0,0,0}};
-        {{
-            const u32 kb0 = fast_k ? (k_off << 6) : 0u;
-            const u64 boff = (u64)(kb0 >> 5) * 34u;
-            if (fast_k || (row0 < n && kb0 + g4 * 16u < k)) {{
-                d0 = *(const u16_u *)(a_r0 + boff);
-                q0 = *(const u32x4_u *)(a_r0 + boff + 2u + g4_hi);
-            }}
-            if (fast_k || (row1 < n && kb0 + g4 * 16u < k)) {{
-                d1 = *(const u16_u *)(a_r1 + boff);
-                q1 = *(const u32x4_u *)(a_r1 + boff + 2u + g4_hi);
-            }}
-            if (b0_ok) pb0 = *(const u32x4 *)(bp_base0 + (u64)kb0 * 2u);
-            if (has_hi && b1_ok) pb1 = *(const u32x4 *)(bp_base1 + (u64)kb0 * 2u);
-            u32x4 v0a, v0b, v1a, v1b;
-            UNPACK_Q8_16_(d0, q0, v0a, v0b);
-            UNPACK_Q8_16_(d1, q1, v1a, v1b);
-            *(__attribute__((address_space(3))) u32x4 *)(lds_a0 + la_o0a) = p_odd ? v0b : v0a;
-            *(__attribute__((address_space(3))) u32x4 *)(lds_a0 + la_o0b) = p_odd ? v0a : v0b;
-            *(__attribute__((address_space(3))) u32x4 *)(lds_a0 + la_o1a) = p_odd ? v1b : v1a;
-            *(__attribute__((address_space(3))) u32x4 *)(lds_a0 + la_o1b) = p_odd ? v1a : v1b;
-            *(__attribute__((address_space(3))) u32x4 *)(lds_b0 + lb_off0) = pb0;
-            if (has_hi) *(__attribute__((address_space(3))) u32x4 *)(lds_b0 + lb_off1) = pb1;
-        }}
-        BARRIER();
-        for (u32 ki = 0u; ki + 1u < nk; ++ki) {{
-            __attribute__((address_space(3))) f16 * la_cur = (ki & 1u) ? lds_a1 : lds_a0;
-            __attribute__((address_space(3))) f16 * lb_cur = (ki & 1u) ? lds_b1 : lds_b0;
-            __attribute__((address_space(3))) f16 * la_nxt = (ki & 1u) ? lds_a0 : lds_a1;
-            __attribute__((address_space(3))) f16 * lb_nxt = (ki & 1u) ? lds_b0 : lds_b1;
-            u32 kn = ki + 1u;
-            if (fast_k) {{ kn += k_off; if (kn >= nk) kn -= nk; }}
-            const u32 kbn = kn << 6;
-            const u64 boff = (u64)(kbn >> 5) * 34u;
-            d0 = 0u; d1 = 0u; q0 = (u32x4){{0,0,0,0}}; q1 = (u32x4){{0,0,0,0}};
-            if (fast_k || (row0 < n && kbn + g4 * 16u < k)) {{
-                d0 = *(const u16_u *)(a_r0 + boff);
-                q0 = *(const u32x4_u *)(a_r0 + boff + 2u + g4_hi);
-            }}
-            if (fast_k || (row1 < n && kbn + g4 * 16u < k)) {{
-                d1 = *(const u16_u *)(a_r1 + boff);
-                q1 = *(const u32x4_u *)(a_r1 + boff + 2u + g4_hi);
-            }}
-            pb0 = b0_ok ? *(const u32x4 *)(bp_base0 + (u64)kbn * 2u) : (u32x4){{0,0,0,0}};
-            pb1 = (has_hi && b1_ok) ? *(const u32x4 *)(bp_base1 + (u64)kbn * 2u) : (u32x4){{0,0,0,0}};
-            __builtin_amdgcn_sched_barrier(0);
-{wmma_all_slices("la_cur", "lb_cur")}
-            u32x4 v0a, v0b, v1a, v1b;
-            UNPACK_Q8_16_(d0, q0, v0a, v0b);
-            UNPACK_Q8_16_(d1, q1, v1a, v1b);
-            *(__attribute__((address_space(3))) u32x4 *)(la_nxt + la_o0a) = p_odd ? v0b : v0a;
-            *(__attribute__((address_space(3))) u32x4 *)(la_nxt + la_o0b) = p_odd ? v0a : v0b;
-            *(__attribute__((address_space(3))) u32x4 *)(la_nxt + la_o1a) = p_odd ? v1b : v1a;
-            *(__attribute__((address_space(3))) u32x4 *)(la_nxt + la_o1b) = p_odd ? v1a : v1b;
-            *(__attribute__((address_space(3))) u32x4 *)(lb_nxt + lb_off0) = pb0;
-            if (has_hi) *(__attribute__((address_space(3))) u32x4 *)(lb_nxt + lb_off1) = pb1;
-            BARRIER();
-        }}
-        {{
-            __attribute__((address_space(3))) f16 * la_end = ((nk - 1u) & 1u) ? lds_a1 : lds_a0;
-            __attribute__((address_space(3))) f16 * lb_end = ((nk - 1u) & 1u) ? lds_b1 : lds_b0;
-{wmma_all_slices("la_end", "lb_end")}
-        }}
-    }}
-    #undef UNPACK_Q8_16_
-""" + epilogue_common
-        elif tname == "q4_0":
-            body = header_common + f"""
-    const u32 sr2 = tid >> 1;
-    const u32 g2  = tid & 1u;
-    const u32 row0 = m_tile * 64u + sr2;
-    const u32 sw_a = (sr2 >> 1) & 7u;
-    const u32 la_o0 = sr2 * 64u + ((g2 * 4u + 0u) ^ sw_a) * 8u;
-    const u32 la_o1 = sr2 * 64u + ((g2 * 4u + 1u) ^ sw_a) * 8u;
-    const u32 la_o2 = sr2 * 64u + ((g2 * 4u + 2u) ^ sw_a) * 8u;
-    const u32 la_o3 = sr2 * 64u + ((g2 * 4u + 3u) ^ sw_a) * 8u;
-    const u32 nk = (k + 63u) >> 6;
-    const u32 k_off = (nk >= 32u) ? ((exp_id * 11u) & 31u)
-                    : ((nk > 8u) ? ((exp_id * 5u) & 7u) : 0u);
-    #define UNPACK_Q40_32_(D_, Q_, LO0_, LO1_, HI0_, HI1_) do {{ \\
-        union {{ u16 u; f16 f; }} hd_; hd_.u = (D_); \\
-        f16 dl_ = hd_.f; f16 ml_ = (f16)(-8.0f * (float)dl_); \\
-        (LO0_) = (u32x4){{ \\
-            pack_f16_fma_u4_sc_(dl_, ml_, (Q_)[0]&15u, ((Q_)[0]>>8)&15u), \\
-            pack_f16_fma_u4_sc_(dl_, ml_, ((Q_)[0]>>16)&15u, ((Q_)[0]>>24)&15u), \\
-            pack_f16_fma_u4_sc_(dl_, ml_, (Q_)[1]&15u, ((Q_)[1]>>8)&15u), \\
-            pack_f16_fma_u4_sc_(dl_, ml_, ((Q_)[1]>>16)&15u, ((Q_)[1]>>24)&15u)}}; \\
-        (LO1_) = (u32x4){{ \\
-            pack_f16_fma_u4_sc_(dl_, ml_, (Q_)[2]&15u, ((Q_)[2]>>8)&15u), \\
-            pack_f16_fma_u4_sc_(dl_, ml_, ((Q_)[2]>>16)&15u, ((Q_)[2]>>24)&15u), \\
-            pack_f16_fma_u4_sc_(dl_, ml_, (Q_)[3]&15u, ((Q_)[3]>>8)&15u), \\
-            pack_f16_fma_u4_sc_(dl_, ml_, ((Q_)[3]>>16)&15u, ((Q_)[3]>>24)&15u)}}; \\
-        (HI0_) = (u32x4){{ \\
-            pack_f16_fma_u4_sc_(dl_, ml_, ((Q_)[0]>>4)&15u, ((Q_)[0]>>12)&15u), \\
-            pack_f16_fma_u4_sc_(dl_, ml_, ((Q_)[0]>>20)&15u, ((Q_)[0]>>28)&15u), \\
-            pack_f16_fma_u4_sc_(dl_, ml_, ((Q_)[1]>>4)&15u, ((Q_)[1]>>12)&15u), \\
-            pack_f16_fma_u4_sc_(dl_, ml_, ((Q_)[1]>>20)&15u, ((Q_)[1]>>28)&15u)}}; \\
-        (HI1_) = (u32x4){{ \\
-            pack_f16_fma_u4_sc_(dl_, ml_, ((Q_)[2]>>4)&15u, ((Q_)[2]>>12)&15u), \\
-            pack_f16_fma_u4_sc_(dl_, ml_, ((Q_)[2]>>20)&15u, ((Q_)[2]>>28)&15u), \\
-            pack_f16_fma_u4_sc_(dl_, ml_, ((Q_)[3]>>4)&15u, ((Q_)[3]>>12)&15u), \\
-            pack_f16_fma_u4_sc_(dl_, ml_, ((Q_)[3]>>20)&15u, ((Q_)[3]>>28)&15u)}}; \\
-    }} while (0)
-    if (nk > 0u) {{
-        const bool fast_k = m_full && ((k & 63u) == 0u);
-        const u8 * a_r = a_b + (u64)row0 * a_nb1 + (u64)g2 * 18u;
-        u16 d0 = 0u;
-        u32x4 q0 = {{0,0,0,0}};
-        u32x4 pb0 = {{0,0,0,0}}, pb1 = {{0,0,0,0}};
-        {{
-            const u32 kb0 = fast_k ? (k_off << 6) : 0u;
-            const u64 boff = (u64)(kb0 >> 5) * 18u;
-            if (fast_k || (row0 < n && kb0 + g2 * 32u < k)) {{
-                d0 = *(const u16_u *)(a_r + boff);
-                q0 = *(const u32x4_u *)(a_r + boff + 2u);
-            }}
-            if (b0_ok) pb0 = *(const u32x4 *)(bp_base0 + (u64)kb0 * 2u);
-            if (has_hi && b1_ok) pb1 = *(const u32x4 *)(bp_base1 + (u64)kb0 * 2u);
-            u32x4 lo0, lo1, hi0, hi1;
-            UNPACK_Q40_32_(d0, q0, lo0, lo1, hi0, hi1);
-            *(__attribute__((address_space(3))) u32x4 *)(lds_a0 + la_o0) = lo0;
-            *(__attribute__((address_space(3))) u32x4 *)(lds_a0 + la_o1) = lo1;
-            *(__attribute__((address_space(3))) u32x4 *)(lds_a0 + la_o2) = hi0;
-            *(__attribute__((address_space(3))) u32x4 *)(lds_a0 + la_o3) = hi1;
-            *(__attribute__((address_space(3))) u32x4 *)(lds_b0 + lb_off0) = pb0;
-            if (has_hi) *(__attribute__((address_space(3))) u32x4 *)(lds_b0 + lb_off1) = pb1;
-        }}
-        BARRIER();
-        for (u32 ki = 0u; ki + 1u < nk; ++ki) {{
-            __attribute__((address_space(3))) f16 * la_cur = (ki & 1u) ? lds_a1 : lds_a0;
-            __attribute__((address_space(3))) f16 * lb_cur = (ki & 1u) ? lds_b1 : lds_b0;
-            __attribute__((address_space(3))) f16 * la_nxt = (ki & 1u) ? lds_a0 : lds_a1;
-            __attribute__((address_space(3))) f16 * lb_nxt = (ki & 1u) ? lds_b0 : lds_b1;
-            u32 kn = ki + 1u;
-            if (fast_k) {{ kn += k_off; if (kn >= nk) kn -= nk; }}
-            const u32 kbn = kn << 6;
-            const u64 boff = (u64)(kbn >> 5) * 18u;
-            d0 = 0u; q0 = (u32x4){{0,0,0,0}};
-            if (fast_k || (row0 < n && kbn + g2 * 32u < k)) {{
-                d0 = *(const u16_u *)(a_r + boff);
-                q0 = *(const u32x4_u *)(a_r + boff + 2u);
-            }}
-            pb0 = b0_ok ? *(const u32x4 *)(bp_base0 + (u64)kbn * 2u) : (u32x4){{0,0,0,0}};
-            pb1 = (has_hi && b1_ok) ? *(const u32x4 *)(bp_base1 + (u64)kbn * 2u) : (u32x4){{0,0,0,0}};
-            __builtin_amdgcn_sched_barrier(0);
-{wmma_all_slices("la_cur", "lb_cur")}
-            u32x4 lo0, lo1, hi0, hi1;
-            UNPACK_Q40_32_(d0, q0, lo0, lo1, hi0, hi1);
-            *(__attribute__((address_space(3))) u32x4 *)(la_nxt + la_o0) = lo0;
-            *(__attribute__((address_space(3))) u32x4 *)(la_nxt + la_o1) = lo1;
-            *(__attribute__((address_space(3))) u32x4 *)(la_nxt + la_o2) = hi0;
-            *(__attribute__((address_space(3))) u32x4 *)(la_nxt + la_o3) = hi1;
-            *(__attribute__((address_space(3))) u32x4 *)(lb_nxt + lb_off0) = pb0;
-            if (has_hi) *(__attribute__((address_space(3))) u32x4 *)(lb_nxt + lb_off1) = pb1;
-            BARRIER();
-        }}
-        {{
-            __attribute__((address_space(3))) f16 * la_end = ((nk - 1u) & 1u) ? lds_a1 : lds_a0;
-            __attribute__((address_space(3))) f16 * lb_end = ((nk - 1u) & 1u) ? lds_b1 : lds_b0;
-{wmma_all_slices("la_end", "lb_end")}
-        }}
-    }}
-    #undef UNPACK_Q40_32_
-""" + epilogue_common
-        elif tname == "q4_k":
-            body = header_common + f"""
-    const u32 sr2 = tid >> 1;
-    const u32 g2  = tid & 1u;
-    const u32 row0 = m_tile * 64u + sr2;
-    const u32 sw_a = (sr2 >> 1) & 7u;
-    const u32 la_o0 = sr2 * 64u + ((g2 * 2u + 0u) ^ sw_a) * 8u;
-    const u32 la_o1 = sr2 * 64u + ((g2 * 2u + 1u) ^ sw_a) * 8u;
-    const u32 la_o2 = sr2 * 64u + ((4u + g2 * 2u + 0u) ^ sw_a) * 8u;
-    const u32 la_o3 = sr2 * 64u + ((4u + g2 * 2u + 1u) ^ sw_a) * 8u;
-    const u32 nsb = k >> 8;
-    const u32 sb_off = (nsb >= 8u) ? ((exp_id * 5u) & 7u) : 0u;
-    #define UNPACK_Q4K_64_(DL0_, ML0_, DL1_, ML1_, Q_, LO0_, LO1_, HI0_, HI1_) do {{ \\
-        (LO0_) = (u32x4){{ \\
-            pack_f16_fma_u4_sc_((DL0_), (ML0_), (Q_)[0]&15u, ((Q_)[0]>>8)&15u), \\
-            pack_f16_fma_u4_sc_((DL0_), (ML0_), ((Q_)[0]>>16)&15u, ((Q_)[0]>>24)&15u), \\
-            pack_f16_fma_u4_sc_((DL0_), (ML0_), (Q_)[1]&15u, ((Q_)[1]>>8)&15u), \\
-            pack_f16_fma_u4_sc_((DL0_), (ML0_), ((Q_)[1]>>16)&15u, ((Q_)[1]>>24)&15u)}}; \\
-        (LO1_) = (u32x4){{ \\
-            pack_f16_fma_u4_sc_((DL0_), (ML0_), (Q_)[2]&15u, ((Q_)[2]>>8)&15u), \\
-            pack_f16_fma_u4_sc_((DL0_), (ML0_), ((Q_)[2]>>16)&15u, ((Q_)[2]>>24)&15u), \\
-            pack_f16_fma_u4_sc_((DL0_), (ML0_), (Q_)[3]&15u, ((Q_)[3]>>8)&15u), \\
-            pack_f16_fma_u4_sc_((DL0_), (ML0_), ((Q_)[3]>>16)&15u, ((Q_)[3]>>24)&15u)}}; \\
-        (HI0_) = (u32x4){{ \\
-            pack_f16_fma_u4_sc_((DL1_), (ML1_), ((Q_)[0]>>4)&15u, ((Q_)[0]>>12)&15u), \\
-            pack_f16_fma_u4_sc_((DL1_), (ML1_), ((Q_)[0]>>20)&15u, ((Q_)[0]>>28)&15u), \\
-            pack_f16_fma_u4_sc_((DL1_), (ML1_), ((Q_)[1]>>4)&15u, ((Q_)[1]>>12)&15u), \\
-            pack_f16_fma_u4_sc_((DL1_), (ML1_), ((Q_)[1]>>20)&15u, ((Q_)[1]>>28)&15u)}}; \\
-        (HI1_) = (u32x4){{ \\
-            pack_f16_fma_u4_sc_((DL1_), (ML1_), ((Q_)[2]>>4)&15u, ((Q_)[2]>>12)&15u), \\
-            pack_f16_fma_u4_sc_((DL1_), (ML1_), ((Q_)[2]>>20)&15u, ((Q_)[2]>>28)&15u), \\
-            pack_f16_fma_u4_sc_((DL1_), (ML1_), ((Q_)[3]>>4)&15u, ((Q_)[3]>>12)&15u), \\
-            pack_f16_fma_u4_sc_((DL1_), (ML1_), ((Q_)[3]>>20)&15u, ((Q_)[3]>>28)&15u)}}; \\
-    }} while (0)
-    #define DECODE_Q4K_SC_(HDR_, CH_, DL0_, ML0_, DL1_, ML1_) do {{ \\
-        float d_ = fp16_to_f32((u16)(HDR_)[0]); \\
-        float dm_ = -fp16_to_f32((u16)((HDR_)[0] >> 16)); \\
-        u32 sw0_ = (HDR_)[1], sw1_ = (HDR_)[2], sw2_ = (HDR_)[3]; \\
-        u32 sc0_, sc1_, m0_, m1_; \\
-        if ((CH_) == 0u) {{ \\
-            sc0_ = sw0_ & 63u; sc1_ = (sw0_ >> 8) & 63u; \\
-            m0_  = sw1_ & 63u; m1_  = (sw1_ >> 8) & 63u; \\
-        }} else if ((CH_) == 1u) {{ \\
-            sc0_ = (sw0_ >> 16) & 63u; sc1_ = (sw0_ >> 24) & 63u; \\
-            m0_  = (sw1_ >> 16) & 63u; m1_  = (sw1_ >> 24) & 63u; \\
-        }} else if ((CH_) == 2u) {{ \\
-            sc0_ = (sw2_ & 15u) | ((sw0_ >> 2) & 48u); \\
-            m0_  = ((sw2_ >> 4) & 15u) | ((sw1_ >> 2) & 48u); \\
-            sc1_ = ((sw2_ >> 8) & 15u) | ((sw0_ >> 10) & 48u); \\
-            m1_  = ((sw2_ >> 12) & 15u) | ((sw1_ >> 10) & 48u); \\
-        }} else {{ \\
-            u32 bh_ = sw2_ >> 16, bs_ = sw0_ >> 16, bm_ = sw1_ >> 16; \\
-            sc0_ = (bh_ & 15u) | ((bs_ >> 2) & 48u); \\
-            m0_  = ((bh_ >> 4) & 15u) | ((bm_ >> 2) & 48u); \\
-            sc1_ = ((bh_ >> 8) & 15u) | ((bs_ >> 10) & 48u); \\
-            m1_  = ((bh_ >> 12) & 15u) | ((bm_ >> 10) & 48u); \\
-        }} \\
-        (DL0_) = (f16)(d_ * (float)sc0_); (ML0_) = (f16)(dm_ * (float)m0_); \\
-        (DL1_) = (f16)(d_ * (float)sc1_); (ML1_) = (f16)(dm_ * (float)m1_); \\
-    }} while (0)
-    if (nsb > 0u) {{
-        const bool row_ok = m_full || (row0 < n);
-        const u8 * a_r = a_b + (u64)row0 * a_nb1;
-        u32x4 hdr = {{0,0,0,0}}, q0 = {{0,0,0,0}};
-        u32x4 pb0 = {{0,0,0,0}}, pb1 = {{0,0,0,0}};
-        {{
-            const u32 sb0 = sb_off;
-            const u8 * blkp = a_r + (u64)sb0 * 144u;
-            if (row_ok) {{
-                hdr = *(const u32x4_u *)blkp;
-                q0 = *(const u32x4_u *)(blkp + 16u + g2 * 16u);
-            }}
-            const u64 kbo = (u64)(sb0 << 8) * 2u;
-            if (b0_ok) pb0 = *(const u32x4 *)(bp_base0 + kbo);
-            if (has_hi && b1_ok) pb1 = *(const u32x4 *)(bp_base1 + kbo);
-            f16 dl0, ml0, dl1, ml1;
-            DECODE_Q4K_SC_(hdr, 0u, dl0, ml0, dl1, ml1);
-            u32x4 lo0, lo1, hi0, hi1;
-            UNPACK_Q4K_64_(dl0, ml0, dl1, ml1, q0, lo0, lo1, hi0, hi1);
-            *(__attribute__((address_space(3))) u32x4 *)(lds_a0 + la_o0) = lo0;
-            *(__attribute__((address_space(3))) u32x4 *)(lds_a0 + la_o1) = lo1;
-            *(__attribute__((address_space(3))) u32x4 *)(lds_a0 + la_o2) = hi0;
-            *(__attribute__((address_space(3))) u32x4 *)(lds_a0 + la_o3) = hi1;
-            *(__attribute__((address_space(3))) u32x4 *)(lds_b0 + lb_off0) = pb0;
-            if (has_hi) *(__attribute__((address_space(3))) u32x4 *)(lds_b0 + lb_off1) = pb1;
-        }}
-        BARRIER();
-        const u32 total_ch = nsb * 4u;
-        for (u32 ci = 0u; ci + 1u < total_ch; ++ci) {{
-            __attribute__((address_space(3))) f16 * la_cur = (ci & 1u) ? lds_a1 : lds_a0;
-            __attribute__((address_space(3))) f16 * lb_cur = (ci & 1u) ? lds_b1 : lds_b0;
-            __attribute__((address_space(3))) f16 * la_nxt = (ci & 1u) ? lds_a0 : lds_a1;
-            __attribute__((address_space(3))) f16 * lb_nxt = (ci & 1u) ? lds_b0 : lds_b1;
-            const u32 nxt = ci + 1u;
-            const u32 ch_n = nxt & 3u;
-            u32 sb_n = (nxt >> 2) + sb_off;
-            if (sb_n >= nsb) sb_n -= nsb;
-            const u8 * blkp_n = a_r + (u64)sb_n * 144u;
-            if (ch_n == 0u) {{
-                hdr = row_ok ? *(const u32x4_u *)blkp_n : (u32x4){{0,0,0,0}};
-            }}
-            q0 = row_ok ? *(const u32x4_u *)(blkp_n + 16u + ch_n * 32u + g2 * 16u) : (u32x4){{0,0,0,0}};
-            const u64 kbo = (u64)((sb_n << 8) + (ch_n << 6)) * 2u;
-            pb0 = b0_ok ? *(const u32x4 *)(bp_base0 + kbo) : (u32x4){{0,0,0,0}};
-            pb1 = (has_hi && b1_ok) ? *(const u32x4 *)(bp_base1 + kbo) : (u32x4){{0,0,0,0}};
-            __builtin_amdgcn_sched_barrier(0);
-{wmma_all_slices("la_cur", "lb_cur")}
-            f16 dl0, ml0, dl1, ml1;
-            DECODE_Q4K_SC_(hdr, ch_n, dl0, ml0, dl1, ml1);
-            u32x4 lo0, lo1, hi0, hi1;
-            UNPACK_Q4K_64_(dl0, ml0, dl1, ml1, q0, lo0, lo1, hi0, hi1);
-            *(__attribute__((address_space(3))) u32x4 *)(la_nxt + la_o0) = lo0;
-            *(__attribute__((address_space(3))) u32x4 *)(la_nxt + la_o1) = lo1;
-            *(__attribute__((address_space(3))) u32x4 *)(la_nxt + la_o2) = hi0;
-            *(__attribute__((address_space(3))) u32x4 *)(la_nxt + la_o3) = hi1;
-            *(__attribute__((address_space(3))) u32x4 *)(lb_nxt + lb_off0) = pb0;
-            if (has_hi) *(__attribute__((address_space(3))) u32x4 *)(lb_nxt + lb_off1) = pb1;
-            BARRIER();
-        }}
-        {{
-            __attribute__((address_space(3))) f16 * la_end = ((total_ch - 1u) & 1u) ? lds_a1 : lds_a0;
-            __attribute__((address_space(3))) f16 * lb_end = ((total_ch - 1u) & 1u) ? lds_b1 : lds_b0;
-{wmma_all_slices("la_end", "lb_end")}
-        }}
-    }}
-    #undef UNPACK_Q4K_64_
-    #undef DECODE_Q4K_SC_
-""" + epilogue_common
-        elif tname == "q5_k":
-            body = header_common + f"""
-    const u32 sr2 = tid >> 1;
-    const u32 g2  = tid & 1u;
-    const u32 row0 = m_tile * 64u + sr2;
-    const u32 sw_a = (sr2 >> 1) & 7u;
-    const u32 la_o0 = sr2 * 64u + ((g2 * 2u + 0u) ^ sw_a) * 8u;
-    const u32 la_o1 = sr2 * 64u + ((g2 * 2u + 1u) ^ sw_a) * 8u;
-    const u32 la_o2 = sr2 * 64u + ((4u + g2 * 2u + 0u) ^ sw_a) * 8u;
-    const u32 la_o3 = sr2 * 64u + ((4u + g2 * 2u + 1u) ^ sw_a) * 8u;
-    const u32 nsb = k >> 8;
-    const u32 sb_off = (nsb >= 8u) ? ((exp_id * 5u) & 7u) : 0u;
-    #define UNPACK_Q5K_64_(DL0_, ML0_, DL1_, ML1_, Q_, QH_, SH1_, LO0_, LO1_, HI0_, HI1_) do {{ \
-        u32 q0l_ = ((Q_)[0] & 0x0f0f0f0fu) | ((((QH_)[0] >> (SH1_)) & 0x01010101u) << 4); \
-        u32 q1l_ = ((Q_)[1] & 0x0f0f0f0fu) | ((((QH_)[1] >> (SH1_)) & 0x01010101u) << 4); \
-        u32 q2l_ = ((Q_)[2] & 0x0f0f0f0fu) | ((((QH_)[2] >> (SH1_)) & 0x01010101u) << 4); \
-        u32 q3l_ = ((Q_)[3] & 0x0f0f0f0fu) | ((((QH_)[3] >> (SH1_)) & 0x01010101u) << 4); \
-        u32 q0h_ = (((Q_)[0] >> 4) & 0x0f0f0f0fu) | ((((QH_)[0] >> ((SH1_) + 1u)) & 0x01010101u) << 4); \
-        u32 q1h_ = (((Q_)[1] >> 4) & 0x0f0f0f0fu) | ((((QH_)[1] >> ((SH1_) + 1u)) & 0x01010101u) << 4); \
-        u32 q2h_ = (((Q_)[2] >> 4) & 0x0f0f0f0fu) | ((((QH_)[2] >> ((SH1_) + 1u)) & 0x01010101u) << 4); \
-        u32 q3h_ = (((Q_)[3] >> 4) & 0x0f0f0f0fu) | ((((QH_)[3] >> ((SH1_) + 1u)) & 0x01010101u) << 4); \
-        (LO0_) = (u32x4){{ \
-            pack_f16_fma_u4_sc_((DL0_), (ML0_), q0l_&255u, (q0l_>>8)&255u), \
-            pack_f16_fma_u4_sc_((DL0_), (ML0_), (q0l_>>16)&255u, (q0l_>>24)&255u), \
-            pack_f16_fma_u4_sc_((DL0_), (ML0_), q1l_&255u, (q1l_>>8)&255u), \
-            pack_f16_fma_u4_sc_((DL0_), (ML0_), (q1l_>>16)&255u, (q1l_>>24)&255u)}}; \
-        (LO1_) = (u32x4){{ \
-            pack_f16_fma_u4_sc_((DL0_), (ML0_), q2l_&255u, (q2l_>>8)&255u), \
-            pack_f16_fma_u4_sc_((DL0_), (ML0_), (q2l_>>16)&255u, (q2l_>>24)&255u), \
-            pack_f16_fma_u4_sc_((DL0_), (ML0_), q3l_&255u, (q3l_>>8)&255u), \
-            pack_f16_fma_u4_sc_((DL0_), (ML0_), (q3l_>>16)&255u, (q3l_>>24)&255u)}}; \
-        (HI0_) = (u32x4){{ \
-            pack_f16_fma_u4_sc_((DL1_), (ML1_), q0h_&255u, (q0h_>>8)&255u), \
-            pack_f16_fma_u4_sc_((DL1_), (ML1_), (q0h_>>16)&255u, (q0h_>>24)&255u), \
-            pack_f16_fma_u4_sc_((DL1_), (ML1_), q1h_&255u, (q1h_>>8)&255u), \
-            pack_f16_fma_u4_sc_((DL1_), (ML1_), (q1h_>>16)&255u, (q1h_>>24)&255u)}}; \
-        (HI1_) = (u32x4){{ \
-            pack_f16_fma_u4_sc_((DL1_), (ML1_), q2h_&255u, (q2h_>>8)&255u), \
-            pack_f16_fma_u4_sc_((DL1_), (ML1_), (q2h_>>16)&255u, (q2h_>>24)&255u), \
-            pack_f16_fma_u4_sc_((DL1_), (ML1_), q3h_&255u, (q3h_>>8)&255u), \
-            pack_f16_fma_u4_sc_((DL1_), (ML1_), (q3h_>>16)&255u, (q3h_>>24)&255u)}}; \
-    }} while (0)
-    #define DECODE_Q5K_SC_(HDR_, CH_, DL0_, ML0_, DL1_, ML1_) do {{ \
-        float d_ = fp16_to_f32((u16)(HDR_)[0]); \
-        float dm_ = -fp16_to_f32((u16)((HDR_)[0] >> 16)); \
-        u32 sw0_ = (HDR_)[1], sw1_ = (HDR_)[2], sw2_ = (HDR_)[3]; \
-        u32 sc0_, sc1_, m0_, m1_; \
-        if ((CH_) == 0u) {{ \
-            sc0_ = sw0_ & 63u; sc1_ = (sw0_ >> 8) & 63u; \
-            m0_  = sw1_ & 63u; m1_  = (sw1_ >> 8) & 63u; \
-        }} else if ((CH_) == 1u) {{ \
-            sc0_ = (sw0_ >> 16) & 63u; sc1_ = (sw0_ >> 24) & 63u; \
-            m0_  = (sw1_ >> 16) & 63u; m1_  = (sw1_ >> 24) & 63u; \
-        }} else if ((CH_) == 2u) {{ \
-            sc0_ = (sw2_ & 15u) | ((sw0_ >> 2) & 48u); \
-            m0_  = ((sw2_ >> 4) & 15u) | ((sw1_ >> 2) & 48u); \
-            sc1_ = ((sw2_ >> 8) & 15u) | ((sw0_ >> 10) & 48u); \
-            m1_  = ((sw2_ >> 12) & 15u) | ((sw1_ >> 10) & 48u); \
-        }} else {{ \
-            u32 bh_ = sw2_ >> 16, bs_ = sw0_ >> 16, bm_ = sw1_ >> 16; \
-            sc0_ = (bh_ & 15u) | ((bs_ >> 2) & 48u); \
-            m0_  = ((bh_ >> 4) & 15u) | ((bm_ >> 2) & 48u); \
-            sc1_ = ((bh_ >> 8) & 15u) | ((bs_ >> 10) & 48u); \
-            m1_  = ((bh_ >> 12) & 15u) | ((bm_ >> 10) & 48u); \
-        }} \
-        (DL0_) = (f16)(d_ * (float)sc0_); (ML0_) = (f16)(dm_ * (float)m0_); \
-        (DL1_) = (f16)(d_ * (float)sc1_); (ML1_) = (f16)(dm_ * (float)m1_); \
-    }} while (0)
-    if (nsb > 0u) {{
-        const bool row_ok = m_full || (row0 < n);
-        const u8 * a_r = a_b + (u64)row0 * a_nb1;
-        u32x4 hdr = {{0,0,0,0}}, qh = {{0,0,0,0}}, q0 = {{0,0,0,0}};
-        u32x4 pb0 = {{0,0,0,0}}, pb1 = {{0,0,0,0}};
-        {{
-            const u32 sb0 = sb_off;
-            const u8 * blkp = a_r + (u64)sb0 * 176u;
-            if (row_ok) {{
-                hdr = *(const u32x4_u *)blkp;
-                qh  = *(const u32x4_u *)(blkp + 16u + g2 * 16u);
-                q0  = *(const u32x4_u *)(blkp + 48u + g2 * 16u);
-            }}
-            const u64 kbo = (u64)(sb0 << 8) * 2u;
-            if (b0_ok) pb0 = *(const u32x4 *)(bp_base0 + kbo);
-            if (has_hi && b1_ok) pb1 = *(const u32x4 *)(bp_base1 + kbo);
-            f16 dl0, ml0, dl1, ml1;
-            DECODE_Q5K_SC_(hdr, 0u, dl0, ml0, dl1, ml1);
-            u32x4 lo0, lo1, hi0, hi1;
-            UNPACK_Q5K_64_(dl0, ml0, dl1, ml1, q0, qh, 0u, lo0, lo1, hi0, hi1);
-            *(__attribute__((address_space(3))) u32x4 *)(lds_a0 + la_o0) = lo0;
-            *(__attribute__((address_space(3))) u32x4 *)(lds_a0 + la_o1) = lo1;
-            *(__attribute__((address_space(3))) u32x4 *)(lds_a0 + la_o2) = hi0;
-            *(__attribute__((address_space(3))) u32x4 *)(lds_a0 + la_o3) = hi1;
-            *(__attribute__((address_space(3))) u32x4 *)(lds_b0 + lb_off0) = pb0;
-            if (has_hi) *(__attribute__((address_space(3))) u32x4 *)(lds_b0 + lb_off1) = pb1;
-        }}
-        BARRIER();
-        const u32 total_ch = nsb * 4u;
-        for (u32 ci = 0u; ci + 1u < total_ch; ++ci) {{
-            __attribute__((address_space(3))) f16 * la_cur = (ci & 1u) ? lds_a1 : lds_a0;
-            __attribute__((address_space(3))) f16 * lb_cur = (ci & 1u) ? lds_b1 : lds_b0;
-            __attribute__((address_space(3))) f16 * la_nxt = (ci & 1u) ? lds_a0 : lds_a1;
-            __attribute__((address_space(3))) f16 * lb_nxt = (ci & 1u) ? lds_b0 : lds_b1;
-            const u32 nxt = ci + 1u;
-            const u32 ch_n = nxt & 3u;
-            u32 sb_n = (nxt >> 2) + sb_off;
-            if (sb_n >= nsb) sb_n -= nsb;
-            const u8 * blkp_n = a_r + (u64)sb_n * 176u;
-            if (ch_n == 0u) {{
-                hdr = row_ok ? *(const u32x4_u *)blkp_n : (u32x4){{0,0,0,0}};
-                qh  = row_ok ? *(const u32x4_u *)(blkp_n + 16u + g2 * 16u) : (u32x4){{0,0,0,0}};
-            }}
-            q0 = row_ok ? *(const u32x4_u *)(blkp_n + 48u + ch_n * 32u + g2 * 16u) : (u32x4){{0,0,0,0}};
-            const u64 kbo = (u64)((sb_n << 8) + (ch_n << 6)) * 2u;
-            pb0 = b0_ok ? *(const u32x4 *)(bp_base0 + kbo) : (u32x4){{0,0,0,0}};
-            pb1 = (has_hi && b1_ok) ? *(const u32x4 *)(bp_base1 + kbo) : (u32x4){{0,0,0,0}};
-            __builtin_amdgcn_sched_barrier(0);
-{wmma_all_slices("la_cur", "lb_cur")}
-            f16 dl0, ml0, dl1, ml1;
-            DECODE_Q5K_SC_(hdr, ch_n, dl0, ml0, dl1, ml1);
-            u32x4 lo0, lo1, hi0, hi1;
-            UNPACK_Q5K_64_(dl0, ml0, dl1, ml1, q0, qh, ch_n * 2u, lo0, lo1, hi0, hi1);
-            *(__attribute__((address_space(3))) u32x4 *)(la_nxt + la_o0) = lo0;
-            *(__attribute__((address_space(3))) u32x4 *)(la_nxt + la_o1) = lo1;
-            *(__attribute__((address_space(3))) u32x4 *)(la_nxt + la_o2) = hi0;
-            *(__attribute__((address_space(3))) u32x4 *)(la_nxt + la_o3) = hi1;
-            *(__attribute__((address_space(3))) u32x4 *)(lb_nxt + lb_off0) = pb0;
-            if (has_hi) *(__attribute__((address_space(3))) u32x4 *)(lb_nxt + lb_off1) = pb1;
-            BARRIER();
-        }}
-        {{
-            __attribute__((address_space(3))) f16 * la_end = ((total_ch - 1u) & 1u) ? lds_a1 : lds_a0;
-            __attribute__((address_space(3))) f16 * lb_end = ((total_ch - 1u) & 1u) ? lds_b1 : lds_b0;
-{wmma_all_slices("la_end", "lb_end")}
-        }}
-    }}
-    #undef UNPACK_Q5K_64_
-    #undef DECODE_Q5K_SC_
-""" + epilogue_common
-        elif tname == "q6_k":
-            body = header_common + f"""
-    const u32 sr2 = tid >> 1;
-    const u32 g2  = tid & 1u;
-    const u32 row0 = m_tile * 64u + sr2;
-    const u32 sw_a = (sr2 >> 1) & 7u;
-    const u32 la_o0 = sr2 * 64u + ((g2 * 2u + 0u) ^ sw_a) * 8u;
-    const u32 la_o1 = sr2 * 64u + ((g2 * 2u + 1u) ^ sw_a) * 8u;
-    const u32 la_o2 = sr2 * 64u + ((4u + g2 * 2u + 0u) ^ sw_a) * 8u;
-    const u32 la_o3 = sr2 * 64u + ((4u + g2 * 2u + 1u) ^ sw_a) * 8u;
-    const u32 nsb = k >> 8;
-    const u32 sb_off = (nsb >= 8u) ? ((exp_id * 5u) & 7u) : 0u;
-    #define UNPACK_Q6K_64_(D_, SCW_, QL0_, QL1_, QH_, ODD_, LO0_, LO1_, HI0_, HI1_) do {{ \
-        float df_ = fp16_to_f32((D_)); \
-        float ds0_ = df_ * (float)(i8)((SCW_) >> (g2 * 8u)); \
-        float ds1_ = df_ * (float)(i8)((SCW_) >> (16u + g2 * 8u)); \
-        f16 dl0_ = (f16)ds0_, ml0_ = (f16)(-32.0f * ds0_); \
-        f16 dl1_ = (f16)ds1_, ml1_ = (f16)(-32.0f * ds1_); \
-        u32 sh_ = (ODD_) * 4u; \
-        u32 a0_ = (((QL0_)[0] >> sh_) & 0x0f0f0f0fu) | ((((QH_)[0] >> sh_) & 0x03030303u) << 4); \
-        u32 a1_ = (((QL0_)[1] >> sh_) & 0x0f0f0f0fu) | ((((QH_)[1] >> sh_) & 0x03030303u) << 4); \
-        u32 a2_ = (((QL0_)[2] >> sh_) & 0x0f0f0f0fu) | ((((QH_)[2] >> sh_) & 0x03030303u) << 4); \
-        u32 a3_ = (((QL0_)[3] >> sh_) & 0x0f0f0f0fu) | ((((QH_)[3] >> sh_) & 0x03030303u) << 4); \
-        u32 b0_ = (((QL1_)[0] >> sh_) & 0x0f0f0f0fu) | ((((QH_)[0] >> (sh_ + 2u)) & 0x03030303u) << 4); \
-        u32 b1_ = (((QL1_)[1] >> sh_) & 0x0f0f0f0fu) | ((((QH_)[1] >> (sh_ + 2u)) & 0x03030303u) << 4); \
-        u32 b2_ = (((QL1_)[2] >> sh_) & 0x0f0f0f0fu) | ((((QH_)[2] >> (sh_ + 2u)) & 0x03030303u) << 4); \
-        u32 b3_ = (((QL1_)[3] >> sh_) & 0x0f0f0f0fu) | ((((QH_)[3] >> (sh_ + 2u)) & 0x03030303u) << 4); \
-        (LO0_) = (u32x4){{ \
-            pack_f16_fma_u4_sc_(dl0_, ml0_, a0_&255u, (a0_>>8)&255u), \
-            pack_f16_fma_u4_sc_(dl0_, ml0_, (a0_>>16)&255u, (a0_>>24)&255u), \
-            pack_f16_fma_u4_sc_(dl0_, ml0_, a1_&255u, (a1_>>8)&255u), \
-            pack_f16_fma_u4_sc_(dl0_, ml0_, (a1_>>16)&255u, (a1_>>24)&255u)}}; \
-        (LO1_) = (u32x4){{ \
-            pack_f16_fma_u4_sc_(dl0_, ml0_, a2_&255u, (a2_>>8)&255u), \
-            pack_f16_fma_u4_sc_(dl0_, ml0_, (a2_>>16)&255u, (a2_>>24)&255u), \
-            pack_f16_fma_u4_sc_(dl0_, ml0_, a3_&255u, (a3_>>8)&255u), \
-            pack_f16_fma_u4_sc_(dl0_, ml0_, (a3_>>16)&255u, (a3_>>24)&255u)}}; \
-        (HI0_) = (u32x4){{ \
-            pack_f16_fma_u4_sc_(dl1_, ml1_, b0_&255u, (b0_>>8)&255u), \
-            pack_f16_fma_u4_sc_(dl1_, ml1_, (b0_>>16)&255u, (b0_>>24)&255u), \
-            pack_f16_fma_u4_sc_(dl1_, ml1_, b1_&255u, (b1_>>8)&255u), \
-            pack_f16_fma_u4_sc_(dl1_, ml1_, (b1_>>16)&255u, (b1_>>24)&255u)}}; \
-        (HI1_) = (u32x4){{ \
-            pack_f16_fma_u4_sc_(dl1_, ml1_, b2_&255u, (b2_>>8)&255u), \
-            pack_f16_fma_u4_sc_(dl1_, ml1_, (b2_>>16)&255u, (b2_>>24)&255u), \
-            pack_f16_fma_u4_sc_(dl1_, ml1_, b3_&255u, (b3_>>8)&255u), \
-            pack_f16_fma_u4_sc_(dl1_, ml1_, (b3_>>16)&255u, (b3_>>24)&255u)}}; \
-    }} while (0)
-    if (nsb > 0u) {{
-        const bool row_ok = m_full || (row0 < n);
-        const u8 * a_r = a_b + (u64)row0 * a_nb1;
-        u16 d_q6 = 0u;
-        u32x4 sc_all = {{0,0,0,0}}, ql0 = {{0,0,0,0}}, ql1 = {{0,0,0,0}}, qh = {{0,0,0,0}};
-        u32x4 pb0 = {{0,0,0,0}}, pb1 = {{0,0,0,0}};
-        {{
-            const u32 sb0 = sb_off;
-            const u8 * blkp = a_r + (u64)sb0 * 210u;
-            if (row_ok) {{
-                d_q6   = *(const u16_u *)(blkp + 208u);
-                sc_all = *(const u32x4_u *)(blkp + 192u);
-                ql0    = *(const u32x4_u *)(blkp + g2 * 16u);
-                ql1    = *(const u32x4_u *)(blkp + 32u + g2 * 16u);
-                qh     = *(const u32x4_u *)(blkp + 128u + g2 * 16u);
-            }}
-            const u64 kbo = (u64)(sb0 << 8) * 2u;
-            if (b0_ok) pb0 = *(const u32x4 *)(bp_base0 + kbo);
-            if (has_hi && b1_ok) pb1 = *(const u32x4 *)(bp_base1 + kbo);
-            u32x4 lo0, lo1, hi0, hi1;
-            UNPACK_Q6K_64_(d_q6, sc_all[0], ql0, ql1, qh, 0u, lo0, lo1, hi0, hi1);
-            *(__attribute__((address_space(3))) u32x4 *)(lds_a0 + la_o0) = lo0;
-            *(__attribute__((address_space(3))) u32x4 *)(lds_a0 + la_o1) = lo1;
-            *(__attribute__((address_space(3))) u32x4 *)(lds_a0 + la_o2) = hi0;
-            *(__attribute__((address_space(3))) u32x4 *)(lds_a0 + la_o3) = hi1;
-            *(__attribute__((address_space(3))) u32x4 *)(lds_b0 + lb_off0) = pb0;
-            if (has_hi) *(__attribute__((address_space(3))) u32x4 *)(lds_b0 + lb_off1) = pb1;
-        }}
-        BARRIER();
-        const u32 total_ch = nsb * 4u;
-        for (u32 ci = 0u; ci + 1u < total_ch; ++ci) {{
-            __attribute__((address_space(3))) f16 * la_cur = (ci & 1u) ? lds_a1 : lds_a0;
-            __attribute__((address_space(3))) f16 * lb_cur = (ci & 1u) ? lds_b1 : lds_b0;
-            __attribute__((address_space(3))) f16 * la_nxt = (ci & 1u) ? lds_a0 : lds_a1;
-            __attribute__((address_space(3))) f16 * lb_nxt = (ci & 1u) ? lds_b0 : lds_b1;
-            const u32 nxt = ci + 1u;
-            const u32 ch_n = nxt & 3u;
-            u32 sb_n = (nxt >> 2) + sb_off;
-            if (sb_n >= nsb) sb_n -= nsb;
-            const u8 * blkp_n = a_r + (u64)sb_n * 210u;
-            if (ch_n == 0u) {{
-                d_q6   = row_ok ? *(const u16_u *)(blkp_n + 208u) : 0u;
-                sc_all = row_ok ? *(const u32x4_u *)(blkp_n + 192u) : (u32x4){{0,0,0,0}};
-            }}
-            if ((ch_n & 1u) == 0u) {{
-                const u32 h_n = ch_n >> 1;
-                ql0 = row_ok ? *(const u32x4_u *)(blkp_n + h_n * 64u + g2 * 16u) : (u32x4){{0,0,0,0}};
-                ql1 = row_ok ? *(const u32x4_u *)(blkp_n + h_n * 64u + 32u + g2 * 16u) : (u32x4){{0,0,0,0}};
-                qh  = row_ok ? *(const u32x4_u *)(blkp_n + 128u + h_n * 32u + g2 * 16u) : (u32x4){{0,0,0,0}};
-            }}
-            const u64 kbo = (u64)((sb_n << 8) + (ch_n << 6)) * 2u;
-            pb0 = b0_ok ? *(const u32x4 *)(bp_base0 + kbo) : (u32x4){{0,0,0,0}};
-            pb1 = (has_hi && b1_ok) ? *(const u32x4 *)(bp_base1 + kbo) : (u32x4){{0,0,0,0}};
-            __builtin_amdgcn_sched_barrier(0);
-{wmma_all_slices("la_cur", "lb_cur")}
-            const u32 scw_n = (ch_n == 0u) ? sc_all[0] : ((ch_n == 1u) ? sc_all[1] : ((ch_n == 2u) ? sc_all[2] : sc_all[3]));
-            u32x4 lo0, lo1, hi0, hi1;
-            UNPACK_Q6K_64_(d_q6, scw_n, ql0, ql1, qh, ch_n & 1u, lo0, lo1, hi0, hi1);
-            *(__attribute__((address_space(3))) u32x4 *)(la_nxt + la_o0) = lo0;
-            *(__attribute__((address_space(3))) u32x4 *)(la_nxt + la_o1) = lo1;
-            *(__attribute__((address_space(3))) u32x4 *)(la_nxt + la_o2) = hi0;
-            *(__attribute__((address_space(3))) u32x4 *)(la_nxt + la_o3) = hi1;
-            *(__attribute__((address_space(3))) u32x4 *)(lb_nxt + lb_off0) = pb0;
-            if (has_hi) *(__attribute__((address_space(3))) u32x4 *)(lb_nxt + lb_off1) = pb1;
-            BARRIER();
-        }}
-        {{
-            __attribute__((address_space(3))) f16 * la_end = ((total_ch - 1u) & 1u) ? lds_a1 : lds_a0;
-            __attribute__((address_space(3))) f16 * lb_end = ((total_ch - 1u) & 1u) ? lds_b1 : lds_b0;
-{wmma_all_slices("la_end", "lb_end")}
-        }}
-    }}
-    #undef UNPACK_Q6K_64_
-""" + epilogue_common
-        if fused_down:
-            params = [
-                f"const {a_as}u8 * as", "const u8 * b_pad", "const u8 * probs",
-                "__attribute__((address_space(1))) u8 * c",
-                "const u32 * meta", "const u32 * sorted_pairs", "const u32 * tile_desc",
-                "u32 n", "u32 k", "u32 m_tiles",
-                "u64 a_nb1", "u64 a_nb2", "u64 b_nb1",
-                "u64 p_nb1", "u64 p_nb2", "u64 c_nb0", "u64 c_nb1",
-            ]
-            kname = f"k_wmma_moe_32_down_wsum_{tname}"
-        else:
-            params = list(moe_params)
-            if tname in ("bf16", "f16"):
-                params[0] = "const __attribute__((address_space(1))) u8 * as"
-            kname = f"k_wmma_moe_32_{tname}"
-        return emit_kernel(kname, params, body).replace(
-            "__attribute__((amdgpu_kernel))",
-            "__attribute__((amdgpu_kernel, amdgpu_flat_work_group_size(128, 128)))")
-
-    # BN=32 MoE consolidated into BN=16 / BN=64
+    # Dead _emit_moe_32_db removed (superseded by Wave-11A/Wave-14C)
 
     # --- High-throughput MoE BN=128 WMMA (BM=128, BN=128, BK=64, 256 threads, 32KB LDS = 2 WGs/CU!) for pp2048+ ---
     def _emit_moe_128(tname):
@@ -4080,7 +3299,7 @@ static inline i16x16 w8b_lds_load_i16x16_bk32_(const __attribute__((address_spac
         is_bf = (tname == "bf16")
         vt = "i16x16" if is_bf else "f16x16"
         wi = "__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32" if is_bf else "__builtin_amdgcn_wmma_f32_16x16x16_f16_w32"
-        lf = "w8b_lds_load_i16x16_bk32_" if is_bf else "lds_load_f16x16_bk32_"
+        lf = "lds_load_i16x16_bk32_s_" if is_bf else "lds_load_f16x16_bk32_s_"
 
         def sk64_slice(buf_expr, ks_v):
             return f"""            {{
@@ -4104,7 +3323,7 @@ static inline i16x16 w8b_lds_load_i16x16_bk32_(const __attribute__((address_spac
     const u32 lane = tid & 31u;
     const u32 sr0  = tid >> 2;   // 0..31 (32 rows per pass x 2 passes = 64 rows!)
     const u32 g4   = tid & 3u;   // 0..3 (8 elems each = 32 cols)
-    const u32 sw_s = (sr0 >> 2) & 3u;
+    const u32 sw_s = (sr0 >> 1) & 3u;
     const u32 s_off = sr0 * 32u + (g4 ^ sw_s) * 8u;
 
     const u32 wg     = WG_X();
@@ -4229,7 +3448,7 @@ static inline i16x16 w8b_lds_load_i16x16_bk32_(const __attribute__((address_spac
         is_bf = (tname == "bf16")
         vt = "i16x16" if is_bf else "f16x16"
         wi = "__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32" if is_bf else "__builtin_amdgcn_wmma_f32_16x16x16_f16_w32"
-        lf = "w8b_lds_load_i16x16_bk32_" if is_bf else "lds_load_f16x16_bk32_"
+        lf = "lds_load_i16x16_bk32_s_" if is_bf else "lds_load_f16x16_bk32_s_"
 
         def db128_slice(buf_expr, ks_v):
             return f"""            {{
@@ -4259,18 +3478,20 @@ static inline i16x16 w8b_lds_load_i16x16_bk32_(const __attribute__((address_spac
     const u32 lane = tid & 31u;
     const u32 sr0  = tid >> 2;   // 0..63 (64 rows/pass x 2 passes = 128 rows!)
     const u32 g4   = tid & 3u;
-    const u32 sw_s = (sr0 >> 2) & 3u;
+    const u32 sw_s = (sr0 >> 1) & 3u;
     const u32 s_off = sr0 * 32u + (g4 ^ sw_s) * 8u;
 
     const u32 wg      = WG_X();
     const u32 m_tiles = (n + 127u) / 128u;
-    const u32 grp_wgs = 4u * n_tiles;
+    const u32 grp_sz  = (n_tiles <= 2u) ? 16u : 8u;
+    const u32 grp_wgs = grp_sz * n_tiles;
     const u32 grp_id  = wg / grp_wgs;
-    const u32 first_m = grp_id * 4u;
-    const u32 grp_m   = (m_tiles - first_m < 4u) ? (m_tiles - first_m) : 4u;
+    const u32 first_m = grp_id * grp_sz;
+    const u32 grp_m   = (m_tiles - first_m < grp_sz) ? (m_tiles - first_m) : grp_sz;
     const u32 in_grp  = wg - grp_id * grp_wgs;
     const u32 m_tile  = first_m + (in_grp % grp_m);
-    const u32 n_tile  = in_grp / grp_m;
+    const u32 nt_raw  = in_grp / grp_m;
+    const u32 n_tile  = (grp_id & 1u) ? (n_tiles - 1u - nt_raw) : nt_raw;
     const u32 bz      = WG_Z();
     const u32 b2      = bz % batch2;
     const u32 b3      = bz / batch2;

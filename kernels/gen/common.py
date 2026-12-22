@@ -494,6 +494,18 @@ static inline i16x16 lds_load_i16x16_bk32_s_(const __attribute__((address_space(
     return res.v;
 }
 
+static inline f16x16 lds_load_f16x16_bk32_s2_(const __attribute__((address_space(3))) f16 * base, u32 r, u32 ks) {
+    const u32 sw = (r & 2u) | ((r >> 2) & 1u);
+    const u32 c0 = (ks >> 3) ^ sw;
+    const u32 c1 = ((ks >> 3) + 1u) ^ sw;
+    u32x4 lo = *(const __attribute__((address_space(3))) u32x4 *)(base + r * 32u + c0 * 8u);
+    u32x4 hi = *(const __attribute__((address_space(3))) u32x4 *)(base + r * 32u + c1 * 8u);
+    union { u32 u[8]; f16x16 f; } res;
+    res.u[0] = lo[0]; res.u[1] = lo[1]; res.u[2] = lo[2]; res.u[3] = lo[3];
+    res.u[4] = hi[0]; res.u[5] = hi[1]; res.u[6] = hi[2]; res.u[7] = hi[3];
+    return res.f;
+}
+
 // 6-instruction IEEE-754 FP16 magic 0x6400 + v_perm_b32 dequant (4x fewer VALU ops!)
 static inline u32x2 w9b_pack_q8_(u32 w, f16x2 d2) {
     u32 u = w ^ 0x80808080u;

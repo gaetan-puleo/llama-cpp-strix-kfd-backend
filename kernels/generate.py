@@ -55,7 +55,6 @@ MONOLITHIC_EMITTERS = [
     conv.emit_im2col_back_kernel,
     fa.emit_flash_attn_back_kernel,
     norm_rope.emit_wave7b_kernels,
-    moe.emit_wave7_moe_kernels,
     wmma.emit_wave8b_kernels,
     fa.emit_wave8a_kernels,
     fa.emit_wave9b_kernels,
@@ -224,7 +223,6 @@ FAMILY_SPECS = [
         ["flash_dq", "w11", "w12_mall"],
         [
             moe.emit_mul_mat_id_kernels,
-            moe.emit_wave7_moe_kernels,
             moe.emit_wave9a_kernels,
             moe.emit_wave10b_kernels,
             moe.emit_wave11a_large_ubatch_kernels,

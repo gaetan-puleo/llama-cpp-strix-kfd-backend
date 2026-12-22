@@ -64,14 +64,16 @@ add_library(ggml-kfd SHARED
 )
 add_dependencies(ggml-kfd kfd-kernels)
 target_compile_features(ggml-kfd PRIVATE cxx_std_17)
-target_compile_options(ggml-kfd PRIVATE $<$<CXX_COMPILER_ID:GNU,Clang>:-mavx2>)
+target_compile_options(ggml-kfd PRIVATE $<$<CXX_COMPILER_ID:GNU,Clang>:-mavx2 -Wall -Wextra -Werror>)
 target_compile_definitions(ggml-kfd PRIVATE
     GGML_BACKEND_SHARED
     KFD_HSACO_PATH="${KFD_KERNELS_HSACO}"
 )
-target_include_directories(ggml-kfd PRIVATE
+target_include_directories(ggml-kfd SYSTEM PRIVATE
     "${GGML_SOURCE_DIR}/ggml/include"
     "${GGML_SOURCE_DIR}/ggml/src"
+)
+target_include_directories(ggml-kfd PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
 )
 target_link_libraries(ggml-kfd PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)

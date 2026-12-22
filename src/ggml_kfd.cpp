@@ -6040,7 +6040,7 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                                 return true;
                             }
                         }
-                        const bool use_dbA64 = is_256 && (used_pack_a_slot < 0) && pow2_fp_alias && (k & 63u) == 0u && k >= 128u;
+                        const bool use_dbA64 = is_256 && (std::strcmp(wsfx_eff, "f16") == 0 || std::strcmp(wsfx_eff, "bf16") == 0);
                         const bool fold_sa = is_256 && sa && sa->type == GGML_TYPE_F32 && ggml_nelements(sa) == 1;
                         char wname[48];
                         if (use_dbA64) {
@@ -8111,12 +8111,10 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                                              grid_for(static_cast<uint64_t>(m_dir) * k_stride, 256), 1, 1, 256, 1, 1, pb)) return false;
                             if (!runtime.barrier()) return false;
                             const bool use256 = (m_dir >= 256u && n_dir >= 128u && cin >= 128u);
-                            const char* cfg = use256 ? "128x256" : "64";
                             const uint32_t bx = use256 ? 256u : 128u;
                             const uint32_t nt = use256 ? ((m_dir + 255u) / 256u) : ((m_dir + 63u) / 64u);
                             const uint32_t mt = use256 ? ((n_dir + 127u) / 128u) : ((n_dir + 63u) / 64u);
-                            char wname[32];
-                            std::snprintf(wname, sizeof(wname), "k_wmma_%s_f16", cfg);
+                            const char* wname = use256 ? "k_wmma_128x256_dbA64_f16" : "k_wmma_64_f16";
                             ArgBuf wa;
                             wa.ptr(a_f16); wa.ptr(b_f16); wa.ptr(tmp_c);
                             wa.u32(n_dir); wa.u32(m_dir); wa.u32(cin);
@@ -8188,12 +8186,10 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                                 if (!runtime.barrier()) return false;
                                 const bool use256 = (m_dir >= 256u && n_dir >= 128u && cin >= 128u &&
                                                      static_cast<uint64_t>((m_dir + 255u) / 256u) * ((n_dir + 127u) / 128u) >= 16u);
-                                const char* cfg = use256 ? "128x256" : "64";
                                 const uint32_t bx = use256 ? 256u : 128u;
                                 const uint32_t nt = use256 ? ((m_dir + 255u) / 256u) : ((m_dir + 63u) / 64u);
                                 const uint32_t mt = use256 ? ((n_dir + 127u) / 128u) : ((n_dir + 63u) / 64u);
-                                char wname[32];
-                                std::snprintf(wname, sizeof(wname), "k_wmma_%s_f16", cfg);
+                                const char* wname = use256 ? "k_wmma_128x256_dbA64_f16" : "k_wmma_64_f16";
                                 ArgBuf wa;
                                 wa.ptr(a_f16); wa.ptr(b_f16); wa.ptr(tmp_c);
                                 wa.u32(n_dir); wa.u32(m_dir); wa.u32(cin);
@@ -8506,7 +8502,8 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                             const uint32_t nt = use256 ? ((mc + 255u) / 256u) : ((mc + 63u) / 64u);
                             const uint32_t mt = use256 ? ((cout + 127u) / 128u) : ((cout + 63u) / 64u);
                             char wname[40];
-                            std::snprintf(wname, sizeof(wname), "k_wmma_%s_%s", cfg, wsfx);
+                            if (use256 && src0->type == GGML_TYPE_F16) std::snprintf(wname, sizeof(wname), "k_wmma_128x256_dbA64_f16");
+                            else std::snprintf(wname, sizeof(wname), "k_wmma_%s_%s", cfg, wsfx);
                             uint8_t* dst_off = static_cast<uint8_t*>(node->data) +
                                                static_cast<uint64_t>(nb) * node->nb[3] +
                                                static_cast<uint64_t>(m0) * node->nb[0];
@@ -8681,7 +8678,8 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                             const uint32_t nt = use256 ? ((mc + 255u) / 256u) : ((mc + 63u) / 64u);
                             const uint32_t mt = use256 ? ((OC + 127u) / 128u) : ((OC + 63u) / 64u);
                             char wname[40];
-                            std::snprintf(wname, sizeof(wname), "k_wmma_%s_%s", cfg, wsfx);
+                            if (use256 && src0->type == GGML_TYPE_F16) std::snprintf(wname, sizeof(wname), "k_wmma_128x256_dbA64_f16");
+                            else std::snprintf(wname, sizeof(wname), "k_wmma_%s_%s", cfg, wsfx);
                             uint8_t* dst_off = static_cast<uint8_t*>(node->data) +
                                                static_cast<uint64_t>(nb) * OC * node->nb[3] +
                                                static_cast<uint64_t>(m0) * 4u;
@@ -16989,10 +16987,15 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                     }
                     if (ok_p) {
                         const uint32_t m_tiles = (n + 63u) / 64u;
+                        const uint64_t exp_bytes_sw = static_cast<uint64_t>(n) * (sw_ag->nb[1] + sw_au->nb[1]);
+                        const uint64_t wbytes_sw = static_cast<uint64_t>(n_experts) * exp_bytes_sw;
+                        const bool multi_tile_sw = (avg_t_10 * 4u >= tile_bn * 3u) && (exp_bytes_sw <= (12ULL << 20));
+                        const uint32_t sw_flags = (kfd_nt_enabled() && !multi_tile_sw && wbytes_sw > (16ULL << 20) &&
+                                                   !kfd_is_mall_pinned(sw_ag->data) && !kfd_is_mall_pinned(sw_au->data)) ? 1u : 0u;
                         ArgBuf wargs;
                         wargs.ptr(sw_ag->data); wargs.ptr(sw_au->data); wargs.ptr(p_bpad); wargs.ptr(fuse_out->data);
                         wargs.ptr(p_meta); wargs.ptr(p_pairs); wargs.ptr(p_desc);
-                        wargs.u32(n); wargs.u32(k); wargs.u32(m_tiles);
+                        wargs.u32(n); wargs.u32(k); wargs.u32(m_tiles); wargs.u32(sw_flags);
                         wargs.u64(sw_ag->nb[1]); wargs.u64(sw_ag->nb[2]);
                         wargs.u64(sw_au->nb[1]); wargs.u64(sw_au->nb[2]);
                         wargs.u64(d_nb1);
@@ -17375,11 +17378,16 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                     if (ok_p) {
                         (void)f29_w10b_q51;
                         const uint32_t m_tiles = (tile_bn >= 64u) ? ((n + 127u) / 128u) : ((n + 63u) / 64u);
+                        const uint64_t exp_bytes_dn = static_cast<uint64_t>(n) * as->nb[1];
+                        const uint64_t wbytes_dn = static_cast<uint64_t>(n_experts) * exp_bytes_dn;
+                        const bool multi_tile_dn = (avg_t_29 * 4u >= tile_bn * 3u) && (exp_bytes_dn <= (12ULL << 20));
+                        const uint32_t dn_flags = (kfd_nt_enabled() && !multi_tile_dn && wbytes_dn > (16ULL << 20) &&
+                                                   !kfd_is_mall_pinned(as->data)) ? 1u : 0u;
                         {
                             ArgBuf wargs;
                             wargs.ptr(as->data); wargs.ptr(p_bpad); wargs.ptr(probs_ptr); wargs.ptr(fuse_out->data);
                             wargs.ptr(p_meta); wargs.ptr(p_pairs); wargs.ptr(p_desc);
-                            wargs.u32(n); wargs.u32(k); wargs.u32(m_tiles);
+                            wargs.u32(n); wargs.u32(k); wargs.u32(m_tiles); wargs.u32(dn_flags);
                             wargs.u64(as->nb[1]); wargs.u64(as->nb[2]); wargs.u64(d_nb1);
                             wargs.u64(probs->nb[1]); wargs.u64(probs->nb[2]);
                             wargs.u64(fuse_out->nb[0]); wargs.u64(fuse_out->nb[1]);

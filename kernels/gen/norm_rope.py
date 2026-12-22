@@ -3112,7 +3112,7 @@ static inline float w12r_zip4_esc_fixup_(w8b_cptr_t zbuf, u64 esc_off_byte, u64 
     const u32 lane = tid & 31u;
     const u32 sr0  = tid >> 2;
     const u32 g4   = tid & 3u;
-    const u32 sw_s = (sr0 >> 2) & 3u;
+    const u32 sw_s = (sr0 >> 1) & 3u;
     const u32 s_off = sr0 * 32u + (g4 ^ sw_s) * 8u;
 
     const u32 wg     = WG_X();
@@ -3148,18 +3148,18 @@ static inline float w12r_zip4_esc_fixup_(w8b_cptr_t zbuf, u64 esc_off_byte, u64 
         if (OK_) { \
             w8b_cptr_t bp_ = a_b + (u64)(ROW_) * a_nb1 + (u64)(BI_) * 34u; \
             f16 dh_ = *(const __attribute__((address_space(1))) f16_u *)bp_; \
+            f16x2 d2_ = {dh_, dh_}; \
             u32 q0_ = *(const __attribute__((address_space(1))) u32_u *)(bp_ + 2u + g4 * 8u); \
             u32 q1_ = *(const __attribute__((address_space(1))) u32_u *)(bp_ + 6u + g4 * 8u); \
-            (DST_) = (u32x4){ \
-                pack_f16_mul_i8_(dh_,(i8)(q0_&255),(i8)((q0_>>8)&255)), pack_f16_mul_i8_(dh_,(i8)((q0_>>16)&255),(i8)(q0_>>24)), \
-                pack_f16_mul_i8_(dh_,(i8)(q1_&255),(i8)((q1_>>8)&255)), pack_f16_mul_i8_(dh_,(i8)((q1_>>16)&255),(i8)(q1_>>24))}; \
+            u32x2 p0_ = w9b_pack_q8_(q0_, d2_), p1_ = w9b_pack_q8_(q1_, d2_); \
+            (DST_) = (u32x4){p0_[0], p0_[1], p1_[0], p1_[1]}; \
         } else { (DST_) = (u32x4){0,0,0,0}; } \
     } while (0)
     #define W12_SK64_SLICE_(BUF_, KS_) do { \
-        f16x16 fa0 = lds_load_f16x16_bk32_(la + (BUF_) * 2048u, wm * 32u +  0u + lrc, (KS_)); \
-        f16x16 fa1 = lds_load_f16x16_bk32_(la + (BUF_) * 2048u, wm * 32u + 16u + lrc, (KS_)); \
-        f16x16 fb0 = lds_load_f16x16_bk32_(lb + (BUF_) * 2048u, wn * 32u +  0u + lrc, (KS_)); \
-        f16x16 fb1 = lds_load_f16x16_bk32_(lb + (BUF_) * 2048u, wn * 32u + 16u + lrc, (KS_)); \
+        f16x16 fa0 = lds_load_f16x16_bk32_s_(la + (BUF_) * 2048u, wm * 32u +  0u + lrc, (KS_)); \
+        f16x16 fa1 = lds_load_f16x16_bk32_s_(la + (BUF_) * 2048u, wm * 32u + 16u + lrc, (KS_)); \
+        f16x16 fb0 = lds_load_f16x16_bk32_s_(lb + (BUF_) * 2048u, wn * 32u +  0u + lrc, (KS_)); \
+        f16x16 fb1 = lds_load_f16x16_bk32_s_(lb + (BUF_) * 2048u, wn * 32u + 16u + lrc, (KS_)); \
         __builtin_amdgcn_s_setprio(1); \
         acc00 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fb0, fa0, acc00); \
         acc01 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fb0, fa1, acc01); \

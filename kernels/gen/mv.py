@@ -5668,13 +5668,13 @@ static inline void w14d_warp_sum4_dpp_(float * o0, float * o1, float * o2, float
     wmma_params_256 = wmma_params + ["const float * sa_ptr"]
 
     WMMA_W14D_GRIDS = {
-        "iq3_xxs": ("u32", "iq3xxs_grid", 256,  True,  True),
-        "iq3_s":   ("u32", "iq3s_grid",   512,  True,  True),
-        "iq2_xxs": ("u64", "iq2xxs_grid", 256,  True,  True),
-        "iq2_xs":  ("u64", "iq2xs_grid",  512,  True,  True),
-        "iq2_s":   ("u64", "iq2s_grid",   1024, False, True),
-        "iq1_s":   ("u64", "iq1s_grid",   2048, False, True),
-        "iq1_m":   ("u64", "iq1s_grid",   2048, False, True),
+        "iq3_xxs": ("u32", "iq3xxs_grid", 256,  True, True),
+        "iq3_s":   ("u32", "iq3s_grid",   512,  True, True),
+        "iq2_xxs": ("u64", "iq2xxs_grid", 256,  True, True),
+        "iq2_xs":  ("u64", "iq2xs_grid",  512,  True, True),
+        "iq2_s":   ("u64", "iq2s_grid",   1024, True, True),
+        "iq1_s":   ("u64", "iq1s_grid",   2048, True, True),
+        "iq1_m":   ("u64", "iq1s_grid",   2048, True, True),
     }
 
     def w14d_wmma_grid_init(tname, nthreads, for_256):
@@ -5845,28 +5845,34 @@ static inline void w14d_warp_sum4_dpp_(float * o0, float * o1, float * o2, float
                 }}
             }}"""
 
-    def w14d_run_slice_pad40(la_nm, lb_nm, ks_val):
+    def w14d_run_slice_bk32(la_nm, lb_nm, ks_val):
+        c0 = f"(({ks_val // 8}u ^ sw_r) * 8u)"
+        c1 = f"(({ks_val // 8 + 1}u ^ sw_r) * 8u)"
         return f"""            {{
-                f16x16 fa0 = lds_load_f16x16_pad40_({la_nm} + a_r_off +  0u*40u, {ks_val}u);
-                f16x16 fa1 = lds_load_f16x16_pad40_({la_nm} + a_r_off + 16u*40u, {ks_val}u);
-                f16x16 fa2 = lds_load_f16x16_pad40_({la_nm} + a_r_off + 32u*40u, {ks_val}u);
-                f16x16 fa3 = lds_load_f16x16_pad40_({la_nm} + a_r_off + 48u*40u, {ks_val}u);
-                f16x16 fb_c = lds_load_f16x16_pad40_({lb_nm} + b_r_off, {ks_val}u);
-                f16x16 fb_n = lds_load_f16x16_pad40_({lb_nm} + b_r_off + 16u*40u, {ks_val}u);
+                const __attribute__((address_space(3))) f16 * ap0 = {la_nm} + a_r_off + {c0};
+                const __attribute__((address_space(3))) f16 * ap1 = {la_nm} + a_r_off + {c1};
+                const __attribute__((address_space(3))) f16 * bp0 = {lb_nm} + b_r_off + {c0};
+                const __attribute__((address_space(3))) f16 * bp1 = {lb_nm} + b_r_off + {c1};
+                f16x16 fa0 = lds_ld2_f16_(ap0,           ap1);
+                f16x16 fa1 = lds_ld2_f16_(ap0 + 16u*32u, ap1 + 16u*32u);
+                f16x16 fa2 = lds_ld2_f16_(ap0 + 32u*32u, ap1 + 32u*32u);
+                f16x16 fa3 = lds_ld2_f16_(ap0 + 48u*32u, ap1 + 48u*32u);
+                f16x16 fb_c = lds_ld2_f16_(bp0,           bp1);
+                f16x16 fb_n = lds_ld2_f16_(bp0 + 16u*32u, bp1 + 16u*32u);
                 __builtin_amdgcn_s_setprio(1);
                 acc_0_0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fb_c, fa0, acc_0_0);
                 acc_0_1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fb_c, fa1, acc_0_1);
                 acc_0_2 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fb_c, fa2, acc_0_2);
                 acc_0_3 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fb_c, fa3, acc_0_3);
                 __builtin_amdgcn_s_setprio(0);
-                fb_c = lds_load_f16x16_pad40_({lb_nm} + b_r_off + 32u*40u, {ks_val}u);
+                fb_c = lds_ld2_f16_(bp0 + 32u*32u, bp1 + 32u*32u);
                 __builtin_amdgcn_s_setprio(1);
                 acc_1_0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fb_n, fa0, acc_1_0);
                 acc_1_1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fb_n, fa1, acc_1_1);
                 acc_1_2 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fb_n, fa2, acc_1_2);
                 acc_1_3 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fb_n, fa3, acc_1_3);
                 __builtin_amdgcn_s_setprio(0);
-                fb_n = lds_load_f16x16_pad40_({lb_nm} + b_r_off + 48u*40u, {ks_val}u);
+                fb_n = lds_ld2_f16_(bp0 + 48u*32u, bp1 + 48u*32u);
                 __builtin_amdgcn_s_setprio(1);
                 acc_2_0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fb_c, fa0, acc_2_0);
                 acc_2_1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fb_c, fa1, acc_2_1);
@@ -5948,32 +5954,36 @@ static inline void w14d_warp_sum4_dpp_(float * o0, float * o1, float * o2, float
                 return f"            u32x4 {dv} = *(const u32x4 *)(b_b + (u64)(n_tile*256u + sr0 + {p*64}u) * b_nb1 + (u64)(({kb}) + g4*8u) * 2u);"
             return f"            u32x4 {dv} = (n_tile*256u + sr0 + {p*64}u < m) ? *(const u32x4 *)(b_b + (u64)(n_tile*256u + sr0 + {p*64}u) * b_nb1 + (u64)(({kb}) + g4*8u) * 2u) : (u32x4){{0,0,0,0}};"
         def step256(la_rd, lb_rd, la_wr, lb_wr, kb_v):
-            return f"""{a256(0, kb_v, "ta0", True)}
+            return f"""            {{
+{a256(0, kb_v, "ta0", True)}
 {a256(1, kb_v, "ta1", True)}
 {b256(0, kb_v, "tb0", True)}
 {b256(1, kb_v, "tb1", True)}
+{w14d_run_slice_bk32(la_rd, lb_rd, 0)}
+                *(__attribute__((address_space(3))) u32x4 *)({la_wr} + s_off)           = ta0;
+                *(__attribute__((address_space(3))) u32x4 *)({la_wr} + s_off +  64u*32u) = ta1;
+                *(__attribute__((address_space(3))) u32x4 *)({lb_wr} + s_off)           = tb0;
+                *(__attribute__((address_space(3))) u32x4 *)({lb_wr} + s_off +  64u*32u) = tb1;
+            }}
+            {{
 {b256(2, kb_v, "tb2", True)}
 {b256(3, kb_v, "tb3", True)}
-{w14d_run_slice_pad40(la_rd, lb_rd, 0)}
-{w14d_run_slice_pad40(la_rd, lb_rd, 16)}
-            *(__attribute__((address_space(3))) u32x4 *)({la_wr} + s_off)           = ta0;
-            *(__attribute__((address_space(3))) u32x4 *)({la_wr} + s_off +  64u*40u) = ta1;
-            *(__attribute__((address_space(3))) u32x4 *)({lb_wr} + s_off)           = tb0;
-            *(__attribute__((address_space(3))) u32x4 *)({lb_wr} + s_off +  64u*40u) = tb1;
-            *(__attribute__((address_space(3))) u32x4 *)({lb_wr} + s_off + 128u*40u) = tb2;
-            *(__attribute__((address_space(3))) u32x4 *)({lb_wr} + s_off + 192u*40u) = tb3;"""
+{w14d_run_slice_bk32(la_rd, lb_rd, 16)}
+                *(__attribute__((address_space(3))) u32x4 *)({lb_wr} + s_off + 128u*32u) = tb2;
+                *(__attribute__((address_space(3))) u32x4 *)({lb_wr} + s_off + 192u*32u) = tb3;
+            }}"""
 
         body_w256 = f"""
-    __attribute__((address_space(3), aligned(16))) static f16 la0[128 * 40];
-    __attribute__((address_space(3), aligned(16))) static f16 la1[128 * 40];
-    __attribute__((address_space(3), aligned(16))) static f16 lb0[256 * 40];
-    __attribute__((address_space(3), aligned(16))) static f16 lb1[256 * 40];
+    __attribute__((address_space(3), aligned(16))) static f16 la0[128 * 32];
+    __attribute__((address_space(3), aligned(16))) static f16 la1[128 * 32];
+    __attribute__((address_space(3), aligned(16))) static f16 lb0[256 * 32];
+    __attribute__((address_space(3), aligned(16))) static f16 lb1[256 * 32];
 {g_init_256}
     const u32 tid = LID_X(), wid = tid >> 5, lane = tid & 31u;
     const u32 sr0 = tid >> 2, g4 = tid & 3u;
     const u32 wg = WG_X();
     const u32 m_tiles = (n + 127u) / 128u;
-    const u32 grp_sz = (n_tiles <= 2u) ? 20u : 16u;
+    const u32 grp_sz = (n_tiles <= 2u) ? 20u : ((n_tiles >= 4u) ? 8u : 16u);
     const u32 grp_wgs = grp_sz * n_tiles;
     const u32 grp_id = wg / grp_wgs;
     const u32 first_m = grp_id * grp_sz;
@@ -5988,9 +5998,10 @@ static inline void w14d_warp_sum4_dpp_(float * o0, float * o1, float * o2, float
     u8 * c_b = c + (u64)b2 * c_nb2 + (u64)b3 * c_nb3;
     const u32 wm = wid & 1u, wn = wid >> 1;
     const u32 lane_rc = lane & 15u, lane_half = lane >> 4;
-    const u32 a_r_off = (wm * 64u + lane_rc) * 40u;
-    const u32 b_r_off = (wn * 64u + lane_rc) * 40u;
-    const u32 s_off = sr0 * 40u + g4 * 8u;
+    const u32 sw_r = (lane_rc >> 1) & 3u;
+    const u32 a_r_off = (wm * 64u + lane_rc) * 32u;
+    const u32 b_r_off = (wn * 64u + lane_rc) * 32u;
+    const u32 s_off = sr0 * 32u + (g4 ^ ((sr0 >> 1) & 3u)) * 8u;
     const bool m_full = (m_tile * 128u + 128u <= n);
     const bool n_full = (n_tile * 256u + 256u <= m);
 {acc_init_256}
@@ -6001,15 +6012,15 @@ static inline void w14d_warp_sum4_dpp_(float * o0, float * o1, float * o2, float
 {a256(0, "kb0", "ta0", True)}
 {a256(1, "kb0", "ta1", True)}
             *(__attribute__((address_space(3))) u32x4 *)(la0 + s_off)           = ta0;
-            *(__attribute__((address_space(3))) u32x4 *)(la0 + s_off +  64u*40u) = ta1;
+            *(__attribute__((address_space(3))) u32x4 *)(la0 + s_off +  64u*32u) = ta1;
 {b256(0, "kb0", "tb0", True)}
 {b256(1, "kb0", "tb1", True)}
 {b256(2, "kb0", "tb2", True)}
 {b256(3, "kb0", "tb3", True)}
             *(__attribute__((address_space(3))) u32x4 *)(lb0 + s_off)           = tb0;
-            *(__attribute__((address_space(3))) u32x4 *)(lb0 + s_off +  64u*40u) = tb1;
-            *(__attribute__((address_space(3))) u32x4 *)(lb0 + s_off + 128u*40u) = tb2;
-            *(__attribute__((address_space(3))) u32x4 *)(lb0 + s_off + 192u*40u) = tb3;
+            *(__attribute__((address_space(3))) u32x4 *)(lb0 + s_off +  64u*32u) = tb1;
+            *(__attribute__((address_space(3))) u32x4 *)(lb0 + s_off + 128u*32u) = tb2;
+            *(__attribute__((address_space(3))) u32x4 *)(lb0 + s_off + 192u*32u) = tb3;
         }}
         BARRIER();
         for (u32 ki = 0u; ki + 2u < nk; ki += 2u) {{
@@ -6028,8 +6039,8 @@ static inline void w14d_warp_sum4_dpp_(float * o0, float * o1, float * o2, float
             const u32 kbl = (nk - 1u) << 5;
 {step256("la0", "lb0", "la1", "lb1", "kbl")}
             BARRIER();
-{w14d_run_slice_pad40("la1", "lb1", 0)}
-{w14d_run_slice_pad40("la1", "lb1", 16)}
+{w14d_run_slice_bk32("la1", "lb1", 0)}
+{w14d_run_slice_bk32("la1", "lb1", 16)}
         }}
     }} else if (nk > 0u) {{
         for (u32 ki = 0u; ki < nk; ++ki) {{
@@ -6038,7 +6049,7 @@ static inline void w14d_warp_sum4_dpp_(float * o0, float * o1, float * o2, float
 {a256(0, "kb", "ta0", False)}
 {a256(1, "kb", "ta1", False)}
                 *(__attribute__((address_space(3))) u32x4 *)(la0 + s_off)           = ta0;
-                *(__attribute__((address_space(3))) u32x4 *)(la0 + s_off +  64u*40u) = ta1;
+                *(__attribute__((address_space(3))) u32x4 *)(la0 + s_off +  64u*32u) = ta1;
             }}
             {{
 {b256(0, "kb", "tb0", False)}
@@ -6046,13 +6057,13 @@ static inline void w14d_warp_sum4_dpp_(float * o0, float * o1, float * o2, float
 {b256(2, "kb", "tb2", False)}
 {b256(3, "kb", "tb3", False)}
                 *(__attribute__((address_space(3))) u32x4 *)(lb0 + s_off)           = tb0;
-                *(__attribute__((address_space(3))) u32x4 *)(lb0 + s_off +  64u*40u) = tb1;
-                *(__attribute__((address_space(3))) u32x4 *)(lb0 + s_off + 128u*40u) = tb2;
-                *(__attribute__((address_space(3))) u32x4 *)(lb0 + s_off + 192u*40u) = tb3;
+                *(__attribute__((address_space(3))) u32x4 *)(lb0 + s_off +  64u*32u) = tb1;
+                *(__attribute__((address_space(3))) u32x4 *)(lb0 + s_off + 128u*32u) = tb2;
+                *(__attribute__((address_space(3))) u32x4 *)(lb0 + s_off + 192u*32u) = tb3;
             }}
             BARRIER();
-{w14d_run_slice_pad40("la0", "lb0", 0)}
-{w14d_run_slice_pad40("la0", "lb0", 16)}
+{w14d_run_slice_bk32("la0", "lb0", 0)}
+{w14d_run_slice_bk32("la0", "lb0", 16)}
             BARRIER();
         }}
     }}
