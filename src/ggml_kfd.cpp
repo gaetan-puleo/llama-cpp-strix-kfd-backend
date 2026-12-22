@@ -2505,6 +2505,13 @@ struct KfdRegistry {
     }
 };
 
+static inline void kfd_ensure_aos(KfdRegistry* reg, const ggml_tensor* t, bool mark_non_soa = false) {
+    if (reg && t && t->data && reg->has_soa_overlap(t)) {
+        const uintptr_t lo = reinterpret_cast<uintptr_t>(t->data);
+        reg->restore_aos_range(lo, lo + ggml_nbytes(t), mark_non_soa);
+    }
+}
+
 static inline bool kfd_zip_disabled() {
     static const bool disabled = []() {
         const char* e = std::getenv("GGML_KFD_NO_ZIP");
@@ -5184,6 +5191,7 @@ static bool moe_dispatch_mul_mat_id(
                 const uint64_t wbytes_a = static_cast<uint64_t>(n_experts) * exp_bytes_a;
                 const bool multi_tile_a = (avg_tok * 4u >= tile_bn * 3u) && (exp_bytes_a <= (12ULL << 20));
                 const bool as_soa = KfdRegistry::soa_type_ok(as->type) && registry && registry->find_soa_exact(as, n, k);
+                if (!as_soa) kfd_ensure_aos(registry, as, false);
                 const uint32_t fl_w = ((kfd_nt_enabled() && !multi_tile_a && wbytes_a > (16ULL << 20) && !kfd_is_mall_pinned(as->data)) ? 1u : 0u)
                                     | (as_soa ? 16u : 0u);
                 ArgBuf wargs;
@@ -5347,6 +5355,7 @@ static bool dispatch_fast_mv_mm(
             static_cast<uint64_t>(k >> 5) * 34ULL <= 0x7fffffffULL) {
             *handled = true;
             const bool use_soa = registry && registry->find_soa_exact(a, n, k);
+            if (!use_soa) kfd_ensure_aos(registry, a, false);
             return launch_w13e_q8_mv1(runtime, n, k, use_nt, fargs, use_soa);
         }
         if (w12_mvq_type_ok(a->type, k, n, false)) {
@@ -5354,6 +5363,7 @@ static bool dispatch_fast_mv_mm(
             const bool use_w12_sk = w12_mvq_use_sk(a->type, n, k);
             const char* w12_kn = w12_mvq_kernel_name(a->type, use_w12_sk);
             const bool use_soa = registry && registry->find_soa_exact(a, n, k);
+            if (!use_soa) kfd_ensure_aos(registry, a, false);
             ArgBuf sargs = fargs;
             sargs.u32((use_nt ? 1u : 0u) | (use_soa ? 2u : 0u));
             return launch_args_static(runtime, w12_kn, use_w12_sk ? n : ((n + 3u) / 4u), 1, 1, 128, 1, 1, sargs);
@@ -5376,10 +5386,7 @@ static bool dispatch_fast_mv_mm(
         *handled = true;
         const bool mv_soa_ok = (a->type == GGML_TYPE_Q8_0 || a->type == GGML_TYPE_Q4_0 || a->type == GGML_TYPE_MXFP4);
         const bool use_soa = mv_soa_ok && registry && registry->find_soa_exact(a, n, k);
-        if (!mv_soa_ok && registry && registry->has_soa_overlap(a)) {
-            const uintptr_t alo = reinterpret_cast<uintptr_t>(a->data);
-            registry->restore_aos_range(alo, alo + ggml_nbytes(a), false);
-        }
+        if (!use_soa) kfd_ensure_aos(registry, a, false);
         if (mv_kernel_has_rt_slc(a->type, use_sk)) fargs.u32((use_nt ? 1u : 0u) | (use_soa ? 2u : 0u));
         return launch_args_static(runtime, kname, use_sk ? n : ((n + 3u) / 4u), 1, 1, 128, 1, 1, fargs);
     }
@@ -6493,6 +6500,7 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                                             }
                                             bool pok = false;
                                             if (is_pack_a_q) {
+                                                kfd_ensure_aos(registry, a, false);
                                                 ArgBuf pargs;
                                                 pargs.ptr(a->data); pargs.ptr(a_pad);
                                                 pargs.u32(n); pargs.u32(k); pargs.u32(k_pad);
@@ -10828,6 +10836,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 if (t->op == GGML_OP_MUL_MAT && t->src[0] && t->src[1] && !t->src[3] &&
                     op_i32(t, 1) == 0 && t->type == GGML_TYPE_F32 &&
                     KfdRegistry::soa_type_ok(t->src[0]->type) &&
+                    t->src[0]->type != GGML_TYPE_Q8_0 &&
                     t->src[0]->op == GGML_OP_NONE && !is_tensor_written(t->src[0]) &&
                     t->src[0]->ne[2] == 1 && t->src[0]->ne[3] == 1 &&
                     t->src[1]->ne[2] == 1 && t->src[1]->ne[3] == 1) {
@@ -16064,6 +16073,8 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                     za.u64(node->src[1]->nb[1]); za.u64(fuse_out->nb[0]); za.u64(fuse_out->nb[1]);
                     fused_ok = launch_args(runtime, "k_sp_swiglu_sk_zip3c_bf16_m4_slc", n, gy8, 1, 128, 1, 1, za);
                 } else {
+                    kfd_ensure_aos(ctx->registry, sw_ag, false);
+                    kfd_ensure_aos(ctx->registry, sw_au, false);
                     ArgBuf fa;
                     fa.ptr(sw_ag->data); fa.ptr(sw_au->data); fa.ptr(node->src[1]->data); fa.ptr(fuse_out->data);
                     fa.u32(n); fa.u32(m8); fa.u32(k);
@@ -16146,10 +16157,9 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 const char* w12_kn = w12_mvq_swiglu_kernel_name(sw_ag->type, use_w12_sk);
                 bool ag_soa = ctx->registry->find_soa_exact(sw_ag, n, k);
                 bool au_soa = ctx->registry->find_soa_exact(sw_au, n, k);
-                if (ag_soa != au_soa) {
-                    const ggml_tensor* to_fix = ag_soa ? sw_ag : sw_au;
-                    const uintptr_t flo = reinterpret_cast<uintptr_t>(to_fix->data);
-                    ctx->registry->restore_aos_range(flo, flo + ggml_nbytes(to_fix), false);
+                if (!(ag_soa && au_soa)) {
+                    kfd_ensure_aos(ctx->registry, sw_ag, false);
+                    kfd_ensure_aos(ctx->registry, sw_au, false);
                     ag_soa = au_soa = false;
                 }
                 ArgBuf args;
@@ -16164,10 +16174,9 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                                  kfd_use_nt_for(static_cast<size_t>(n) * sw_au->nb[1], sw_au->data);
                 bool ag_soa = (sw_ag->type == GGML_TYPE_Q8_0) && ctx->registry->find_soa_exact(sw_ag, n, k);
                 bool au_soa = (sw_au->type == GGML_TYPE_Q8_0) && ctx->registry->find_soa_exact(sw_au, n, k);
-                if (ag_soa != au_soa) {
-                    const ggml_tensor* to_fix = ag_soa ? sw_ag : sw_au;
-                    const uintptr_t flo = reinterpret_cast<uintptr_t>(to_fix->data);
-                    ctx->registry->restore_aos_range(flo, flo + ggml_nbytes(to_fix), false);
+                if (!(ag_soa && au_soa)) {
+                    kfd_ensure_aos(ctx->registry, sw_ag, false);
+                    kfd_ensure_aos(ctx->registry, sw_au, false);
                     ag_soa = au_soa = false;
                 }
                 char kname[48];
@@ -16700,6 +16709,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                         : "k_sp_hc_pre_packed_zip_bf16_m8_slc";
                     fused_ok = launch_args_static(runtime, hcz_k, grid_for(n_embd, 4), 1, 1, 128, 1, 1, fa);
                 } else if (node->src[0]->type == GGML_TYPE_Q8_0) {
+                    kfd_ensure_aos(ctx->registry, node->src[0], true);
                     ArgBuf fa;
                     fa.ptr(node->src[0]->data); fa.ptr(node->src[1]->data); fa.ptr(extra_srcs[0]->data); fa.ptr(fuse_out->data);
                     fa.u32(n_embd); fa.u32(nt_hc); fa.f32(op_f32(fuse_out, 0));
@@ -16824,6 +16834,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 }
             } else if (h17_ok) {
             {
+                kfd_ensure_aos(ctx->registry, node->src[0], true);
                 ArgBuf fa;
                 fa.ptr(node->src[0]->data); fa.ptr(h_ptr17); fa.ptr(extra_srcs[0]->data); fa.ptr(fuse_out->data);
                 fa.u32(n_embd); fa.u32(k_in); fa.f32(op_f32(fuse_out, 0));
@@ -16891,6 +16902,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             const uint32_t silu_n = l_dst ? static_cast<uint32_t>(l_dst->ne[0]) : 0u;
             float eps_ = 1e-6f;
             std::memcpy(&eps_, &fuse_umode, 4);
+            kfd_ensure_aos(ctx->registry, wd, true);
             if (nt_p == 1u) {
                 ArgBuf fa;
                 fa.ptr(x->data); fa.ptr(res->data); fa.ptr(pin->data); fa.ptr(rw->data);
@@ -17001,6 +17013,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             const ggml_tensor* norm_dst = unit.mega_t0;
             const ggml_tensor* mm21     = cgraph->nodes[unit.mega_aux_idx];
             const ggml_tensor* sc_dst   = unit.mega_t4;
+            kfd_ensure_aos(ctx->registry, mm21->src[0], true);
             const uint32_t n_embd = static_cast<uint32_t>(h_dst->ne[0]);
             const uint32_t n_down = static_cast<uint32_t>(mm21->src[0]->ne[1]);
             const uint32_t silu_n = static_cast<uint32_t>(fuse_out->ne[0]);
@@ -17138,6 +17151,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 }
             }
         } else if (fuse_kind == 21) {
+            kfd_ensure_aos(ctx->registry, node->src[0], true);
             const uint32_t n_ = static_cast<uint32_t>(node->src[0]->ne[1]);
             const uint32_t m_ = static_cast<uint32_t>(node->src[1]->ne[1]);
             const uint32_t k_ = static_cast<uint32_t>(node->src[0]->ne[0]);
@@ -17281,6 +17295,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             fa.u32(n_); fa.u32(k_); fa.u64(node->src[0]->nb[1]);
             fused_ok = launch_args(runtime, "k_mv_gdn_sigmoid_f16", n_, 1, 1, 128, 1, 1, fa);
         } else if (fuse_kind == 27) {
+            kfd_ensure_aos(ctx->registry, node->src[0], true);
             const uint32_t nh_ = static_cast<uint32_t>(node->src[0]->ne[1] >> 1);
             const uint32_t m_  = static_cast<uint32_t>(node->src[1]->ne[1]);
             const uint32_t k_  = static_cast<uint32_t>(node->src[0]->ne[0]);
