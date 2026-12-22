@@ -1369,6 +1369,12 @@ bool KfdRuntime::launch_static(const char* static_name,
         }
         const bool result = impl_->launch_info(*kernel, gx, gy, gz, bx, by, bz, args, args_size);
         if (__builtin_expect(!result, 0)) last_error_ = impl_->error;
+        static const bool sync_each = (std::getenv("GGML_KFD_SYNC_EACH") != nullptr);
+        if (__builtin_expect(sync_each && result, 0)) {
+            std::fprintf(stderr, "[SYNC] %s g=(%u,%u,%u) b=(%u,%u,%u)\n", static_name, gx, gy, gz, bx, by, bz);
+            std::fflush(stderr);
+            return finish();
+        }
         return result;
     }
     return launch(static_name, gx, gy, gz, bx, by, bz, args, args_size);
@@ -1385,6 +1391,12 @@ bool KfdRuntime::launch(const char* name,
         }
         const bool result = impl_->launch(name, gx, gy, gz, bx, by, bz, args, args_size);
         if (__builtin_expect(!result, 0)) last_error_ = impl_->error;
+        static const bool sync_each = (std::getenv("GGML_KFD_SYNC_EACH") != nullptr);
+        if (__builtin_expect(sync_each && result, 0)) {
+            std::fprintf(stderr, "[SYNC] %s g=(%u,%u,%u) b=(%u,%u,%u)\n", name, gx, gy, gz, bx, by, bz);
+            std::fflush(stderr);
+            return finish();
+        }
         return result;
     }
     std::lock_guard<std::recursive_mutex> lock(mutex_);

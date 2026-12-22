@@ -281,7 +281,7 @@ __attribute__(({attr_s})) void {name}({sig}) {{
 """
 
     def emit_mv_pair_dlc(tname, cond_dlc, setup_fn, loop_fn, emit_sk=True,
-                         soa_setup_fn=None, soa_loop_fn=None, cond_soa_dlc=None):
+                         soa_setup_fn=None, soa_loop_fn=None, cond_soa_dlc=None, emit_mv1=True):
         def mk_mv1(is_dlc, is_soa=False):
             arow_s = "" if is_soa else "    const u8 * arow = a + (u64) row * a_nb1;\n"
             sfn = soa_setup_fn if is_soa else setup_fn
@@ -301,13 +301,14 @@ __attribute__(({attr_s})) void {name}({sig}) {{
     if (lane == 0u) *(float *) (c + (u64) row * c_nb0) = add_p ? (res + add_p[row]) : res;
 """
         occ128 = None if tname == "mxfp4" else "amdgpu_flat_work_group_size(128, 128), amdgpu_waves_per_eu(8, 16)"
-        if soa_loop_fn is not None:
-            out.append(emit_mv_dlc_soa_kernel(
-                f"k_mv1_{tname}", params,
-                mk_mv1(True, False), mk_mv1(False, False), cond_dlc,
-                mk_mv1(True, True),  mk_mv1(False, True),  cond_soa_dlc, attrs=occ128))
-        else:
-            out.append(emit_mv_dlc_kernel(f"k_mv1_{tname}", params, mk_mv1(True), mk_mv1(False), cond_dlc, attrs=occ128))
+        if emit_mv1:
+            if soa_loop_fn is not None:
+                out.append(emit_mv_dlc_soa_kernel(
+                    f"k_mv1_{tname}", params,
+                    mk_mv1(True, False), mk_mv1(False, False), cond_dlc,
+                    mk_mv1(True, True),  mk_mv1(False, True),  cond_soa_dlc, attrs=occ128))
+            else:
+                out.append(emit_mv_dlc_kernel(f"k_mv1_{tname}", params, mk_mv1(True), mk_mv1(False), cond_dlc, attrs=occ128))
         if not emit_sk:
             return
         def mk_sk(is_dlc, is_soa=False):
@@ -390,7 +391,7 @@ __attribute__(({attr_s})) void {name}({sig}) {{
         }}
     }}
 """
-    emit_mv_pair_dlc("f32", "(u64)k * 4ULL <= 0x7fffffffULL", lambda _: "", f32_loop)
+    emit_mv_pair_dlc("f32", "(u64)k * 4ULL <= 0x7fffffffULL", lambda _: "", f32_loop, emit_mv1=False)
 
     # --- F16 / BF16: 1 lane = u32x4 (8 elems = 16B), 1 wave-step = 256 elems, aux=4 dlc / aux=0 ca ---
     def fp16_bf16_loop(cvt):
@@ -468,8 +469,66 @@ __attribute__(({attr_s})) void {name}({sig}) {{
     }}
 """
         return _loop
-    emit_mv_pair_dlc("f16",  "(u64)k * 2ULL <= 0x7fffffffULL", lambda _: "", fp16_bf16_loop("fp16_to_f32"))
-    emit_mv_pair_dlc("bf16", "(u64)k * 2ULL <= 0x7fffffffULL", lambda _: "", fp16_bf16_loop("bf16_to_f32"))
+    # Unified F16/BF16 MV1 & Split-K (runtime is_bf16 flag; zero inner-loop overhead)
+    def _emit_fp16_pair():
+        cond_dlc = "(u64)k * 2ULL <= 0x7fffffffULL"
+        occ128 = "amdgpu_flat_work_group_size(128, 128), amdgpu_waves_per_eu(8, 16)"
+        def _mk_mv1_body(cvt, is_dlc):
+            return f"""
+    const u32 lane = LID_X() & 31u;
+    const u32 wid = uni_u32_(LID_X() >> 5);
+    const u32 row = uni_u32_(WG_X() * 4u + wid);
+    if (row >= n) return;
+    const u8 * arow = a + (u64) row * a_nb1;
+    const float * bf = (const float *) b;
+    float acc = 0.0f;
+    const u32 step_start = 0u;
+    const u32 step_inc = 1u;
+{fp16_bf16_loop(cvt)(is_dlc, False)}
+    float res = warp_sum_dpp_(acc);
+    if (lane == 0u) *(float *) (c + (u64) row * c_nb0) = add_p ? (res + add_p[row]) : res;
+"""
+        def _mk_sk_body(cvt, is_dlc):
+            return f"""
+    const u32 lane = LID_X() & 31u;
+    const u32 wid = uni_u32_(LID_X() >> 5);
+    const u32 row = uni_u32_(WG_X());
+    if (row >= n) return;
+    const u8 * arow = a + (u64) row * a_nb1;
+    const float * bf = (const float *) b;
+    float acc = 0.0f;
+    const u32 step_start = wid;
+    const u32 step_inc = 4u;
+{fp16_bf16_loop(cvt)(is_dlc, True)}
+    float wsum = warp_sum_dpp_(acc);
+    if (lane == 0u) lds_red[wid] = wsum;
+    BARRIER();
+    if (LID_X() == 0u) {{
+        float res = (lds_red[0] + lds_red[1]) + (lds_red[2] + lds_red[3]);
+        *(float *) (c + (u64) row * c_nb0) = add_p ? (res + add_p[row]) : res;
+    }}
+"""
+        def _wrap_dlc(b_dlc, b_ca):
+            return f"""    if (__builtin_expect((kfd_slc & 1u) != 0u && ({cond_dlc}), 1)) {{
+{b_dlc}
+    }} else {{
+{b_ca}
+    }}"""
+        fp_params = list(params) + ["u32 kfd_slc", "u32 is_bf16"]
+        body_mv1 = f"""    if (uni_u32_(is_bf16) != 0u) {{
+{_wrap_dlc(_mk_mv1_body("bf16_to_f32", True), _mk_mv1_body("bf16_to_f32", False))}
+    }} else {{
+{_wrap_dlc(_mk_mv1_body("fp16_to_f32", True), _mk_mv1_body("fp16_to_f32", False))}
+    }}"""
+        body_sk = f"""    __attribute__((address_space(3), aligned(16))) static float lds_red[4];
+    if (uni_u32_(is_bf16) != 0u) {{
+{_wrap_dlc(_mk_sk_body("bf16_to_f32", True), _mk_sk_body("bf16_to_f32", False))}
+    }} else {{
+{_wrap_dlc(_mk_sk_body("fp16_to_f32", True), _mk_sk_body("fp16_to_f32", False))}
+    }}"""
+        # k_mv1_fp16 removed (routed to k_mv_sk_fp16)
+        out.append(emit_kernel("k_mv_sk_fp16", fp_params, body_sk, occ128))
+    _emit_fp16_pair()
 
     # --- Q8_0: 2 lanes/block (b16 d + b128 qs), B-before-A_next pipelined, mv_dot4_u8_, aux=4 dlc / aux=0 ca (AoS + R=4 AoSoA) ---
     def _q8_0_loop_impl(is_dlc, is_sk, is_soa):
@@ -650,9 +709,11 @@ __attribute__(({attr_s})) void {name}({sig}) {{
             return _loop
         if soa_init_fn is not None:
             emit_mv_pair_dlc(tname, cond_dlc, lambda _: "", _mk_loop(False), emit_sk=True,
-                             soa_setup_fn=lambda _: "", soa_loop_fn=_mk_loop(True), cond_soa_dlc=cond_soa_dlc)
+                             soa_setup_fn=lambda _: "", soa_loop_fn=_mk_loop(True), cond_soa_dlc=cond_soa_dlc,
+                             emit_mv1=(tname == "mxfp4"))
         else:
-            emit_mv_pair_dlc(tname, cond_dlc, lambda _: "", _mk_loop(False), emit_sk=True)
+            emit_mv_pair_dlc(tname, cond_dlc, lambda _: "", _mk_loop(False), emit_sk=True,
+                             emit_mv1=(tname == "mxfp4"))
 
     # --- Q4_0 (18B): 2 lanes/block, b64 qs before b16 d, mv_dot4_u8_, B-before-A_next (AoS + SoA) ---
     emit_q32_2l_pair(
@@ -680,22 +741,7 @@ __attribute__(({attr_s})) void {name}({sig}) {{
         cond_soa_dlc="(u64)(k >> 6) * 144ULL <= 0x7fffffffULL"
     )
 
-    # --- Q4_1 (20B): 2 lanes/block, b64 qs before b32 dm, mv_dot4_u8_, B-before-A_next ---
-    emit_q32_2l_pair(
-        "q4_1", 20,
-        decl_fn=lambda p: f"u32 dm_{p} = 0u; u32x2 q_{p} = {{0u, 0u}};",
-        load_dlc_fn=lambda p, b: f"u32 _o_{p} = ({b}) * 20u; q_{p} = mv_ld_dlc_b64_(ra, _o_{p} + q_add); dm_{p} = mv_ld_dlc_b32_(ra, _o_{p});",
-        load_ca_fn=lambda p, b: f"const u8 * _p_{p} = arow + (u64)({b}) * 20u; q_{p} = *(const u32x2_u *)(_p_{p} + q_add); dm_{p} = *(const u32_u *)_p_{p};",
-        comp_fn=lambda p, l0, l1, h0, h1: (
-            f"float _bs = (({l0}[0]+{l0}[1])+({l0}[2]+{l0}[3])) + (({l1}[0]+{l1}[1])+({l1}[2]+{l1}[3])) "
-            f"+ (({h0}[0]+{h0}[1])+({h0}[2]+{h0}[3])) + (({h1}[0]+{h1}[1])+({h1}[2]+{h1}[3])); "
-            f"float _s = mv_dot4_u8_(q_{p}[0] & 0x0f0f0f0fu, {l0}) + mv_dot4_u8_((q_{p}[0] >> 4) & 0x0f0f0f0fu, {h0}) "
-            f"+ mv_dot4_u8_(q_{p}[1] & 0x0f0f0f0fu, {l1}) + mv_dot4_u8_((q_{p}[1] >> 4) & 0x0f0f0f0fu, {h1}); "
-            f"acc += fp16_to_f32((u16)dm_{p}) * _s + fp16_to_f32((u16)(dm_{p} >> 16)) * _bs;"
-        ),
-        asgn_fn=lambda d, s: f"dm_{d} = dm_{s}; q_{d} = q_{s};",
-        extra_setup="    const u32 q_add = 4u + half * 8u;"
-    )
+    # Q4_1 routed to universal k_mv1_allquant (w14d)
 
     # --- Q5_1 (24B): 2 lanes/block, b64 [dm, qh] + b64 qs, SWAR mv_q5_hb_ + mv_dot4_u8_, B-before-A_next (AoS + SoA) ---
     emit_q32_2l_pair(
@@ -797,194 +843,17 @@ __attribute__(({attr_s})) void {name}({sig}) {{
     b_.u = (u32) __builtin_amdgcn_ds_bpermute((int)((lane ^ 1u) * 4u), (int)a_.u); a_.f += b_.f;
     if (e8 == 0u) *(float *)(c + (u64)row * c_nb0) = add_p ? (a_.f + add_p[row]) : a_.f;
 """
-    out.append(emit_mv_dlc_kernel("k_mv8_bf16", params, mk_mv8_bf16(True), mk_mv8_bf16(False),
-                                  "(u64)3 * a_nb1 + (u64)k * 2ULL <= 0x7fffffffULL",
-                                  attrs="amdgpu_flat_work_group_size(128, 128), amdgpu_waves_per_eu(8, 16)"))
+    # k_mv8_bf16 removed (routed to k_mv_sk_fp16)
 
-    # Split-K & 1-warp Gate+Up+SwiGLU for BF16 and F16 (aux=4 dlc / aux=0 ca)
-    def mk_sk_swiglu_fp(cvt, is_dlc):
-        ld_init = "__amdgpu_buffer_rsrc_t rg = mv_buf_rsrc_(a0, k * 2u), ru = mv_buf_rsrc_(a1, k * 2u);" if is_dlc else "const u32x4 * av0 = (const u32x4 *) a0, * av1 = (const u32x4 *) a1;"
-        ld0 = (lambda i: f"mv_ld_dlc_b128_(rg, ({i}) * 16u)") if is_dlc else (lambda i: f"av0[{i}]")
-        ld1 = (lambda i: f"mv_ld_dlc_b128_(ru, ({i}) * 16u)") if is_dlc else (lambda i: f"av1[{i}]")
-        lt0 = f"{cvt}(mv_ld_dlc_b16_(rg, kk * 2u))" if is_dlc else f"{cvt}(((const u16 *)a0)[kk])"
-        lt1 = f"{cvt}(mv_ld_dlc_b16_(ru, kk * 2u))" if is_dlc else f"{cvt}(((const u16 *)a1)[kk])"
-        return f"""
-    __attribute__((address_space(3), aligned(16))) static float lds_g[4];
-    __attribute__((address_space(3), aligned(16))) static float lds_u[4];
-    const u32 lane = LID_X() & 31u;
-    const u32 wid  = uni_u32_(LID_X() >> 5);
-    const u32 row  = uni_u32_(WG_X());
-    if (row >= n) return;
-    const u8 * a0 = ag + (u64)row * ag_nb1, * a1 = au + (u64)row * au_nb1;
-    const float * bf = (const float *) b;
-    {ld_init}
-    const f32x4 * bv = (const f32x4 *) bf;
-    const u32 nsteps = k >> 8;
-    const u32 s_rot = (nsteps >= 8u) ? ((row * 3u) & 7u) : 0u;
-    float g0 = 0.0f, u0 = 0.0f;
-    #define FP_SW_D8_(W_, BA_, BB_) ( \\
-        {cvt}((u16)(W_)[0])*(BA_)[0] + {cvt}((u16)((W_)[0]>>16))*(BA_)[1] + \\
-        {cvt}((u16)(W_)[1])*(BA_)[2] + {cvt}((u16)((W_)[1]>>16))*(BA_)[3] + \\
-        {cvt}((u16)(W_)[2])*(BB_)[0] + {cvt}((u16)((W_)[2]>>16))*(BB_)[1] + \\
-        {cvt}((u16)(W_)[3])*(BB_)[2] + {cvt}((u16)((W_)[3]>>16))*(BB_)[3])
-    u32 s = wid;
-    for (; s + 4u < nsteps; s += 8u) {{
-        u32 s0 = s + s_rot; if (s0 >= nsteps) s0 -= nsteps;
-        u32 s1 = s0 + 4u; if (s1 >= nsteps) s1 -= nsteps;
-        u32 i0 = s0 * 32u + lane, i1 = s1 * 32u + lane;
-        u32x4 w00 = {ld0('i0')}, w01 = {ld0('i1')}, w10 = {ld1('i0')}, w11 = {ld1('i1')};
-        f32x4 b0a = bv[i0*2u], b0b = bv[i0*2u+1u];
-        f32x4 b1a = bv[i1*2u], b1b = bv[i1*2u+1u];
-        g0 += FP_SW_D8_(w00, b0a, b0b) + FP_SW_D8_(w01, b1a, b1b);
-        u0 += FP_SW_D8_(w10, b0a, b0b) + FP_SW_D8_(w11, b1a, b1b);
-    }}
-    for (; s < nsteps; s += 4u) {{
-        u32 s0 = s + s_rot; if (s0 >= nsteps) s0 -= nsteps;
-        u32 i0 = s0 * 32u + lane;
-        u32x4 w00 = {ld0('i0')}, w10 = {ld1('i0')};
-        f32x4 b0a = bv[i0*2u], b0b = bv[i0*2u+1u];
-        g0 += FP_SW_D8_(w00, b0a, b0b);
-        u0 += FP_SW_D8_(w10, b0a, b0b);
-    }}
-    if (wid == 0u) {{
-        for (u32 kk = (nsteps << 8) + lane; kk < k; kk += 32u) {{
-            float bv_ = bf[kk];
-            g0 += {lt0} * bv_;
-            u0 += {lt1} * bv_;
-        }}
-    }}
-    #undef FP_SW_D8_
-    float sg = warp_sum_dpp_(g0), su = warp_sum_dpp_(u0);
-    if (lane == 0u) {{ lds_g[wid] = sg; lds_u[wid] = su; }}
-    BARRIER();
-    if (LID_X() == 0u) {{
-        float tg = (lds_g[0] + lds_g[1]) + (lds_g[2] + lds_g[3]);
-        float tu = (lds_u[0] + lds_u[1]) + (lds_u[2] + lds_u[3]);
-        *(float *)(c + (u64)row * c_nb0) = (tg * fast_rcpf_(1.0f + fast_expf_(-tg))) * tu;
-    }}
-"""
-    def mk_swiglu_fp(cvt, is_dlc):
-        ld_init = "__amdgpu_buffer_rsrc_t rg = mv_buf_rsrc_(a0, k * 2u), ru = mv_buf_rsrc_(a1, k * 2u);" if is_dlc else "const u32x4 * av0 = (const u32x4 *) a0, * av1 = (const u32x4 *) a1;"
-        ld0 = (lambda i: f"mv_ld_dlc_b128_(rg, ({i}) * 16u)") if is_dlc else (lambda i: f"av0[{i}]")
-        ld1 = (lambda i: f"mv_ld_dlc_b128_(ru, ({i}) * 16u)") if is_dlc else (lambda i: f"av1[{i}]")
-        lt0 = f"{cvt}(mv_ld_dlc_b16_(rg, kk * 2u))" if is_dlc else f"{cvt}(((const u16 *)a0)[kk])"
-        lt1 = f"{cvt}(mv_ld_dlc_b16_(ru, kk * 2u))" if is_dlc else f"{cvt}(((const u16 *)a1)[kk])"
-        return f"""
-    const u32 lane = LID_X() & 31u;
-    const u32 wid = uni_u32_(LID_X() >> 5);
-    const u32 row = uni_u32_(WG_X() * 4u + wid);
-    if (row >= n) return;
-    const u8 * a0 = ag + (u64)row * ag_nb1, * a1 = au + (u64)row * au_nb1;
-    const float * bf = (const float *) b;
-    {ld_init}
-    const f32x4 * bv = (const f32x4 *) bf;
-    const u32 nsteps = k >> 8;
-    const u32 s_rot = (nsteps >= 8u) ? ((row * 3u) & 7u) : 0u;
-    float g0 = 0.0f, u0 = 0.0f;
-    #define FP_SW1_D8_(W_, BA_, BB_) ( \\
-        {cvt}((u16)(W_)[0])*(BA_)[0] + {cvt}((u16)((W_)[0]>>16))*(BA_)[1] + \\
-        {cvt}((u16)(W_)[1])*(BA_)[2] + {cvt}((u16)((W_)[1]>>16))*(BA_)[3] + \\
-        {cvt}((u16)(W_)[2])*(BB_)[0] + {cvt}((u16)((W_)[2]>>16))*(BB_)[1] + \\
-        {cvt}((u16)(W_)[3])*(BB_)[2] + {cvt}((u16)((W_)[3]>>16))*(BB_)[3])
-    u32 s = 0u;
-    for (; s + 1u < nsteps; s += 2u) {{
-        u32 s0 = s + s_rot; if (s0 >= nsteps) s0 -= nsteps;
-        u32 s1 = s0 + 1u; if (s1 >= nsteps) s1 -= nsteps;
-        u32 i0 = s0 * 32u + lane, i1 = s1 * 32u + lane;
-        u32x4 w00 = {ld0('i0')}, w01 = {ld0('i1')}, w10 = {ld1('i0')}, w11 = {ld1('i1')};
-        f32x4 b0a = bv[i0*2u], b0b = bv[i0*2u+1u], b1a = bv[i1*2u], b1b = bv[i1*2u+1u];
-        g0 += FP_SW1_D8_(w00, b0a, b0b) + FP_SW1_D8_(w01, b1a, b1b);
-        u0 += FP_SW1_D8_(w10, b0a, b0b) + FP_SW1_D8_(w11, b1a, b1b);
-    }}
-    for (; s < nsteps; ++s) {{
-        u32 s0 = s + s_rot; if (s0 >= nsteps) s0 -= nsteps;
-        u32 i0 = s0 * 32u + lane;
-        u32x4 w00 = {ld0('i0')}, w10 = {ld1('i0')};
-        f32x4 b0a = bv[i0*2u], b0b = bv[i0*2u+1u];
-        g0 += FP_SW1_D8_(w00, b0a, b0b);
-        u0 += FP_SW1_D8_(w10, b0a, b0b);
-    }}
-    for (u32 kk = (nsteps << 8) + lane; kk < k; kk += 32u) {{
-        float bv_ = bf[kk];
-        g0 += {lt0} * bv_;
-        u0 += {lt1} * bv_;
-    }}
-    #undef FP_SW1_D8_
-    float sg = warp_sum_dpp_(g0), su = warp_sum_dpp_(u0);
-    if (lane == 0u) *(float *)(c + (u64)row * c_nb0) = (sg * fast_rcpf_(1.0f + fast_expf_(-sg))) * su;
-"""
     occ128_sw = "amdgpu_flat_work_group_size(128, 128), amdgpu_waves_per_eu(8, 16)"
     occ256_mv = "amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(8, 16)"
-    out.append(emit_mv_dlc_kernel("k_mv_sk_swiglu_bf16", sw_params, mk_sk_swiglu_fp("bf16_to_f32", True), mk_sk_swiglu_fp("bf16_to_f32", False), "(u64)k * 2ULL <= 0x7fffffffULL", attrs=occ128_sw))
-    out.append(emit_mv_dlc_kernel("k_mv_sk_swiglu_f16",  sw_params, mk_sk_swiglu_fp("fp16_to_f32", True), mk_sk_swiglu_fp("fp16_to_f32", False), "(u64)k * 2ULL <= 0x7fffffffULL", attrs=occ128_sw))
-    out.append(emit_mv_dlc_kernel("k_mv_swiglu_f16",     sw_params, mk_swiglu_fp("fp16_to_f32", True),    mk_swiglu_fp("fp16_to_f32", False),    "(u64)k * 2ULL <= 0x7fffffffULL", attrs=occ128_sw))
-
-    # Fused MV(hc_up [256, n_embd*4] BF16) + DSV4_HC_PRE(gated, hc=4): aux=4 dlc / aux=0 ca!
     hc_pre_params = ["const u8 * a", "const u8 * h", "const u8 * x", "u8 * dst",
                      "u32 n_embd", "u32 k", "float scale", "u64 a_nb1", "u64 x_nb1"]
-    def mk_hc_pre_bf16(is_dlc):
-        ld_init = """
-    const u32 rbytes = k * 2u;
-    __amdgpu_buffer_rsrc_t r0 = mv_buf_rsrc_(base + (u64)o0 * st, rbytes);
-    __amdgpu_buffer_rsrc_t r1 = mv_buf_rsrc_(base + (u64)o1 * st, rbytes);
-    __amdgpu_buffer_rsrc_t r2 = mv_buf_rsrc_(base + (u64)o2 * st, rbytes);
-    __amdgpu_buffer_rsrc_t r3 = mv_buf_rsrc_(base + (u64)o3 * st, rbytes);""" if is_dlc else """
-    const u32x4 * p0 = (const u32x4 *)(base + (u64)o0 * st);
-    const u32x4 * p1 = (const u32x4 *)(base + (u64)o1 * st);
-    const u32x4 * p2 = (const u32x4 *)(base + (u64)o2 * st);
-    const u32x4 * p3 = (const u32x4 *)(base + (u64)o3 * st);"""
-        ld = (lambda j, idx: f"mv_ld_dlc_b128_(r{j}, ({idx}) * 16u)") if is_dlc else (lambda j, idx: f"p{j}[{idx}]")
-        return f"""
-    const u32 lane = LID_X() & 31u;
-    const u32 wid  = uni_u32_(LID_X() >> 5);
-    const u32 i0   = uni_u32_(WG_X() * 4u + wid);
-    if (i0 >= n_embd) return;
-    const f32x4 * bv = (const f32x4 *) h;
-    const u64 st = (u64) n_embd * a_nb1;
-    const u8 * base = a + (u64) i0 * a_nb1;
-    const u32 o0 = i0 & 3u, o1 = (o0 + 1u) & 3u, o2 = (o0 + 2u) & 3u, o3 = (o0 + 3u) & 3u;
-{ld_init}
-    #define BF16_HCP_D8_(W_, BA_, BB_) ( \\
-        bf16_to_f32((u16)(W_)[0])*(BA_)[0] + bf16_to_f32((u16)((W_)[0]>>16))*(BA_)[1] + \\
-        bf16_to_f32((u16)(W_)[1])*(BA_)[2] + bf16_to_f32((u16)((W_)[1]>>16))*(BA_)[3] + \\
-        bf16_to_f32((u16)(W_)[2])*(BB_)[0] + bf16_to_f32((u16)((W_)[2]>>16))*(BB_)[1] + \\
-        bf16_to_f32((u16)(W_)[3])*(BB_)[2] + bf16_to_f32((u16)((W_)[3]>>16))*(BB_)[3])
-    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-    if (k == 256u) {{
-        u32x4 w0 = {ld(0, 'lane')}, w1 = {ld(1, 'lane')}, w2 = {ld(2, 'lane')}, w3 = {ld(3, 'lane')};
-        f32x4 ba = bv[lane * 2u], bb = bv[lane * 2u + 1u];
-        a0 = BF16_HCP_D8_(w0, ba, bb);
-        a1 = BF16_HCP_D8_(w1, ba, bb);
-        a2 = BF16_HCP_D8_(w2, ba, bb);
-        a3 = BF16_HCP_D8_(w3, ba, bb);
-    }} else {{
-        const u32 nsteps = k >> 8;
-        for (u32 s = 0u; s < nsteps; ++s) {{
-            u32 idx = s * 32u + lane;
-            u32x4 w0 = {ld(0, 'idx')}, w1 = {ld(1, 'idx')}, w2 = {ld(2, 'idx')}, w3 = {ld(3, 'idx')};
-            f32x4 ba = bv[idx * 2u], bb = bv[idx * 2u + 1u];
-            a0 += BF16_HCP_D8_(w0, ba, bb);
-            a1 += BF16_HCP_D8_(w1, ba, bb);
-            a2 += BF16_HCP_D8_(w2, ba, bb);
-            a3 += BF16_HCP_D8_(w3, ba, bb);
-        }}
-    }}
-    #undef BF16_HCP_D8_
-    float s0, s1, s2, s3;
-    warp_sum4_dpp_(&s0, &s1, &s2, &s3, a0, a1, a2, a3);
-    if (lane == 0u) {{
-        float c0 = *(const float *)(x + (u64)o0 * x_nb1 + (u64)i0 * 4u) * fast_rcpf_(1.0f + fast_expf_(-s0));
-        float c1 = *(const float *)(x + (u64)o1 * x_nb1 + (u64)i0 * 4u) * fast_rcpf_(1.0f + fast_expf_(-s1));
-        float c2 = *(const float *)(x + (u64)o2 * x_nb1 + (u64)i0 * 4u) * fast_rcpf_(1.0f + fast_expf_(-s2));
-        float c3 = *(const float *)(x + (u64)o3 * x_nb1 + (u64)i0 * 4u) * fast_rcpf_(1.0f + fast_expf_(-s3));
-        ((float *)dst)[i0] = (c0 + c1 + c2 + c3) * scale;
-    }}
-"""
-    out.append(emit_mv_dlc_kernel("k_mv_hc_pre_bf16", hc_pre_params, mk_hc_pre_bf16(True), mk_hc_pre_bf16(False),
-                                  "(u64)k * 2ULL <= 0x7fffffffULL", attrs=occ128_sw))
+    # k_mv_sk_swiglu_{bf16,f16}, k_mv_swiglu_{bf16,f16}, k_mv_hc_pre_bf16 removed (unfused / Zip3c-superseded)
 
-    # 8-warp Split-K 2-lanes/block u32x4_u Q8_0 Fused MV(hc_down [8192,260]) + SCALE + SILU (contiguous B-before-A_next, bx=256!)
-    out.append(emit_kernel("k_mv_sk8_hc_down_q8_0",
+    # k_mv_sk8_hc_down_q8_0 removed (superseded by k_mv_sk4_p_hc_down_q8_0_slc / unfused k_mv_sk8_2l_q8_0)
+    if False:
+        out.append(emit_kernel("k_mv_sk8_hc_down_q8_0",
         ["const u8 * a", "const u8 * b", "float * scale_dst", "float * silu_dst",
          "u32 n", "u32 k", "u32 silu_n", "float sc", "float bias", "u64 a_nb1"], r"""
     __attribute__((address_space(3), aligned(16))) static float lds_r[8];
@@ -1113,8 +982,7 @@ __attribute__(({attr_s})) void {name}({sig}) {{
         *(float *)(c + (u64)row * c_nb0) = add_p ? (sum + add_p[row]) : sum;
     }}
 """
-    out.append(emit_mv_dlc_kernel("k_mv_sk8_f32", params, mk_sk8_f32(True), mk_sk8_f32(False),
-                                  "(u64)k * 4ULL <= 0x7fffffffULL", attrs=occ256_mv))
+    # k_mv_sk8_f32 removed (routed to k_mv_sk_f32)
 
     # 2-warp Split-K BF16 MV for k==512, n>=1024 (aux=4 dlc / aux=0 ca)
     def mk_sk2_bf16(is_dlc):
@@ -1150,8 +1018,7 @@ __attribute__(({attr_s})) void {name}({sig}) {{
         *(float *)(c + (u64)row * c_nb0) = add_p ? (sum + add_p[row]) : sum;
     }}
 """
-    out.append(emit_mv_dlc_kernel("k_mv_sk2_bf16", params, mk_sk2_bf16(True), mk_sk2_bf16(False),
-                                  "(u64)k * 2ULL <= 0x7fffffffULL", attrs=occ128_sw))
+    # k_mv_sk2_bf16 removed (routed to k_mv_sk_fp16)
 
     # Split-K (4 warps/row) Q8_0 Gate+Up+SwiGLU: 2 lanes/block b128, contiguous warp split, B-before-A_next (AoS + R=4 AoSoA)
     def mk_sk_swiglu_q8(is_dlc, is_soa=False):
@@ -1331,99 +1198,23 @@ __attribute__(({attr_s})) void {name}({sig}) {{
         ((float *)dst)[i0] = (c0 + c1 + c2 + c3) * scale;
     }}
 """
-    out.append(emit_mv_dlc_kernel("k_mv_hc_pre_q8_0", hc_pre_params, mk_hc_pre_q8(True), mk_hc_pre_q8(False),
-                                  "(u64)(k >> 5) * 34ULL <= 0x7fffffffULL", attrs=occ128_sw))
+    # k_mv_hc_pre_q8_0 removed (routed to k_hc_pre_q8_0_m2_8_slc with m=1)
 
-    # Fused GDN F16 MV + ADD(dt_bias) + SOFTPLUS + MUL(A_log) (4-warp Split-K per row, Qwen3.5-0.8B x18!)
-    out.append(emit_kernel("k_mv_gdn_gate_f16",
-        ["const u8 * a", "const u8 * b", "const float * dt_bias", "const float * a_log", "float * dst",
-         "u32 n", "u32 k", "u32 b_n", "u32 c_n", "u64 a_nb1"], r"""
-    __attribute__((address_space(3), aligned(16))) static float lds_red[4];
-    const u32 lane = LID_X() & 31u;
-    const u32 wid  = LID_X() >> 5;
-    const u32 row  = WG_X();
-    if (row >= n) return;
-    const u8 * arow = a + (u64)row * a_nb1;
-    const float * bf = (const float *) b;
-    const u32 nsteps = k >> 8;
-    const u32x4 * av = (const u32x4 *) arow;
-    const f32x4 * bv = (const f32x4 *) bf;
-    float acc = 0.0f;
-    for (u32 s = wid; s < nsteps; s += 4u) {
-        u32 i0 = s * 32u + lane;
-        u32x4 w0 = av[i0];
-        f32x4 ba = bv[i0 * 2u], bb = bv[i0 * 2u + 1u];
-        acc += fp16_to_f32((u16)w0[0])*ba[0] + fp16_to_f32((u16)(w0[0]>>16))*ba[1]
-             + fp16_to_f32((u16)w0[1])*ba[2] + fp16_to_f32((u16)(w0[1]>>16))*ba[3]
-             + fp16_to_f32((u16)w0[2])*bb[0] + fp16_to_f32((u16)(w0[2]>>16))*bb[1]
-             + fp16_to_f32((u16)w0[3])*bb[2] + fp16_to_f32((u16)(w0[3]>>16))*bb[3];
-    }
-    if (wid == 0u) {
-        for (u32 kk = (nsteps << 8) + lane; kk < k; kk += 32u) {
-            acc += fp16_to_f32(((const u16 *)arow)[kk]) * bf[kk];
-        }
-    }
-    float wsum = warp_sum_dpp_(acc);
-    if (lane == 0u) lds_red[wid] = wsum;
-    BARRIER();
-    if (LID_X() == 0u) {
-        float res = (lds_red[0] + lds_red[1]) + (lds_red[2] + lds_red[3]);
-        float x = res + dt_bias[row % b_n];
-        float sp = (x > 20.0f) ? x : logf(1.0f + fast_expf_(x));
-        dst[row] = sp * a_log[row % c_n];
-    }
-""", occ128_sw))
-
-    # Fused GDN F16 MV + SIGMOID (4-warp Split-K per row, Qwen3.5-0.8B x18!)
-    out.append(emit_kernel("k_mv_gdn_sigmoid_f16",
-        ["const u8 * a", "const u8 * b", "float * dst", "u32 n", "u32 k", "u64 a_nb1"], r"""
-    __attribute__((address_space(3), aligned(16))) static float lds_red[4];
-    const u32 lane = LID_X() & 31u;
-    const u32 wid  = LID_X() >> 5;
-    const u32 row  = WG_X();
-    if (row >= n) return;
-    const u8 * arow = a + (u64)row * a_nb1;
-    const float * bf = (const float *) b;
-    const u32 nsteps = k >> 8;
-    const u32x4 * av = (const u32x4 *) arow;
-    const f32x4 * bv = (const f32x4 *) bf;
-    float acc = 0.0f;
-    for (u32 s = wid; s < nsteps; s += 4u) {
-        u32 i0 = s * 32u + lane;
-        u32x4 w0 = av[i0];
-        f32x4 ba = bv[i0 * 2u], bb = bv[i0 * 2u + 1u];
-        acc += fp16_to_f32((u16)w0[0])*ba[0] + fp16_to_f32((u16)(w0[0]>>16))*ba[1]
-             + fp16_to_f32((u16)w0[1])*ba[2] + fp16_to_f32((u16)(w0[1]>>16))*ba[3]
-             + fp16_to_f32((u16)w0[2])*bb[0] + fp16_to_f32((u16)(w0[2]>>16))*bb[1]
-             + fp16_to_f32((u16)w0[3])*bb[2] + fp16_to_f32((u16)(w0[3]>>16))*bb[3];
-    }
-    if (wid == 0u) {
-        for (u32 kk = (nsteps << 8) + lane; kk < k; kk += 32u) {
-            acc += fp16_to_f32(((const u16 *)arow)[kk]) * bf[kk];
-        }
-    }
-    float wsum = warp_sum_dpp_(acc);
-    if (lane == 0u) lds_red[wid] = wsum;
-    BARRIER();
-    if (LID_X() == 0u) {
-        float res = (lds_red[0] + lds_red[1]) + (lds_red[2] + lds_red[3]);
-        dst[row] = fast_rcpf_(1.0f + fast_expf_(-res));
-    }
-""", occ128_sw))
-
-    # Fused GDN F16 MV(a_proj) + gate + MV(b_proj) + sigmoid (1 launch for both! Qwen3.5-0.8B x18!)
-    out.append(emit_kernel("k_mv_gdn_gate_sigmoid_f16",
+    # k_mv_gdn_f16 removed (non-flagship F16 GDN; unfused k_mv_sk_fp16 + k_decode_fused_op handles it)
+    if False:
+        out.append(emit_kernel("k_mv_gdn_f16",
         ["const u8 * a_a", "const u8 * a_b", "const u8 * b",
          "const float * dt_bias", "const float * a_log",
          "float * gate_dst", "float * beta_dst",
-         "u32 na", "u32 nb", "u32 k", "u32 b_n", "u32 c_n", "u64 aa_nb1", "u64 ab_nb1"], r"""
+         "u32 na", "u32 nb", "u32 k", "u32 b_n", "u32 c_n", "u64 aa_nb1", "u64 ab_nb1", "u32 mode"], r"""
     __attribute__((address_space(3), aligned(16))) static float lds_red[4];
     const u32 lane = LID_X() & 31u;
     const u32 wid  = LID_X() >> 5;
     const u32 wg   = WG_X();
-    if (wg >= na + nb) return;
-    const bool is_b = (wg >= na);
-    const u32 row = is_b ? (wg - na) : wg;
+    const u32 lim  = (mode == 0u) ? na : ((mode == 1u) ? nb : (na + nb));
+    if (wg >= lim) return;
+    const bool is_b = (mode == 1u) || (mode == 2u && wg >= na);
+    const u32 row = (mode == 2u && is_b) ? (wg - na) : wg;
     const u8 * arow = is_b ? (a_b + (u64)row * ab_nb1) : (a_a + (u64)row * aa_nb1);
     const float * bf = (const float *) b;
     const u32 nsteps = k >> 8;
@@ -1558,120 +1349,7 @@ __attribute__(({attr_s})) void {name}({sig}) {{
     }
 """, occ128_sw))
 
-    out.append(emit_mv_dlc_kernel("k_mv_swiglu_bf16", sw_params, mk_swiglu_fp("bf16_to_f32", True), mk_swiglu_fp("bf16_to_f32", False),
-                                  "(u64)k * 2ULL <= 0x7fffffffULL", attrs=occ128_sw))
-
-    # 1-warp Q8_0 Gate+Up+SwiGLU: 2 lanes/block b128, B-before-A_next pipelined, q-before-d (AoS + R=4 AoSoA)
-    def mk_swiglu_q8(is_dlc, is_soa=False):
-        if is_soa:
-            ptr_init = (
-                "const u32 rt = uni_u32_(row >> 2), rl = uni_u32_(row & 3u);\n"
-                "    const u64 rt_bytes = (u64)(k >> 6) * 272u;\n"
-                "    const u8 * rg_base = ag + (u64)rt * rt_bytes, * ru_base = au + (u64)rt * rt_bytes;\n"
-                "    const u32 rl_q = rl * 64u + g2 * 16u, rl_d = 256u + rl * 4u;"
-            )
-            ld_init = (
-                f"{ptr_init}\n"
-                "    __amdgpu_buffer_rsrc_t rg = mv_buf_rsrc_(rg_base, (u32)rt_bytes), ru = mv_buf_rsrc_(ru_base, (u32)rt_bytes);"
-            ) if is_dlc else ptr_init
-            def ld_pair(pfx, bvar):
-                if is_dlc:
-                    return (f"u32 _t_{pfx} = (({bvar}) >> 1) * 272u, _s_{pfx} = ({bvar}) & 1u; "
-                            f"u32 _oq_{pfx} = _t_{pfx} + rl_q + _s_{pfx} * 32u, _od_{pfx} = _t_{pfx} + rl_d + _s_{pfx} * 2u; "
-                            f"qg_{pfx} = mv_ld_dlc_b128_(rg, _oq_{pfx}); qu_{pfx} = mv_ld_dlc_b128_(ru, _oq_{pfx}); "
-                            f"dg_{pfx} = mv_ld_dlc_b16_(rg, _od_{pfx}); du_{pfx} = mv_ld_dlc_b16_(ru, _od_{pfx});")
-                return (f"u64 _t_{pfx} = (u64)(({bvar}) >> 1) * 272u; u32 _s_{pfx} = ({bvar}) & 1u; "
-                        f"u64 _oq_{pfx} = _t_{pfx} + rl_q + _s_{pfx} * 32u, _od_{pfx} = _t_{pfx} + rl_d + _s_{pfx} * 2u; "
-                        f"qg_{pfx} = *(const u32x4 *)(rg_base + _oq_{pfx}); qu_{pfx} = *(const u32x4 *)(ru_base + _oq_{pfx}); "
-                        f"dg_{pfx} = *(const u16 *)(rg_base + _od_{pfx}); du_{pfx} = *(const u16 *)(ru_base + _od_{pfx});")
-        else:
-            ld_init = (
-                "const u8 * a0 = ag + (u64)row * ag_nb1, * a1 = au + (u64)row * au_nb1;\n"
-                "    const u32 q_add = 2u + g2 * 16u;"
-                + ("\n    __amdgpu_buffer_rsrc_t rg = mv_buf_rsrc_(a0, nblocks * 34u), ru = mv_buf_rsrc_(a1, nblocks * 34u);" if is_dlc else "")
-            )
-            def ld_pair(pfx, bvar):
-                if is_dlc:
-                    return (f"u32 _o_{pfx} = ({bvar}) * 34u; "
-                            f"qg_{pfx} = mv_ld_dlc_b128_(rg, _o_{pfx} + q_add); qu_{pfx} = mv_ld_dlc_b128_(ru, _o_{pfx} + q_add); "
-                            f"dg_{pfx} = mv_ld_dlc_b16_(rg, _o_{pfx}); du_{pfx} = mv_ld_dlc_b16_(ru, _o_{pfx});")
-                return (f"const u8 * p0_{pfx} = a0 + (u64)({bvar}) * 34u, * p1_{pfx} = a1 + (u64)({bvar}) * 34u; "
-                        f"qg_{pfx} = *(const u32x4_u *)(p0_{pfx} + q_add); qu_{pfx} = *(const u32x4_u *)(p1_{pfx} + q_add); "
-                        f"dg_{pfx} = *(const u16_u *)p0_{pfx}; du_{pfx} = *(const u16_u *)p1_{pfx};")
-        return f"""
-    const u32 lane = LID_X() & 31u;
-    const u32 wid = uni_u32_(LID_X() >> 5);
-    const u32 row = uni_u32_(WG_X() * 4u + wid);
-    if (row >= n) return;
-    const float * bf = (const float *) b;
-    const u32 bi_l = lane >> 1, g2 = lane & 1u, b_off = g2 * 16u, nblocks = k >> 5;
-    const u32 nsteps = nblocks >> 4;
-    const u32 b_t = (nsteps << 4) + bi_l;
-    const bool has_t = (b_t < nblocks);
-    {ld_init}
-    float g0 = 0.0f, u0 = 0.0f;
-    #define Q8_SW2L_ONE_(DG_, DU_, QG_, QU_, V0_, V1_, V2_, V3_) do {{ \\
-        float vs_ = 128.0f * ((((V0_)[0]+(V0_)[1])+((V0_)[2]+(V0_)[3])) + (((V1_)[0]+(V1_)[1])+((V1_)[2]+(V1_)[3])) \\
-                            + (((V2_)[0]+(V2_)[1])+((V2_)[2]+(V2_)[3])) + (((V3_)[0]+(V3_)[1])+((V3_)[2]+(V3_)[3]))); \\
-        float sg_ = (mv_dot4_u8_((QG_)[0]^0x80808080u, (V0_)) + mv_dot4_u8_((QG_)[1]^0x80808080u, (V1_))) \\
-                  + (mv_dot4_u8_((QG_)[2]^0x80808080u, (V2_)) + mv_dot4_u8_((QG_)[3]^0x80808080u, (V3_))) - vs_; \\
-        float su_ = (mv_dot4_u8_((QU_)[0]^0x80808080u, (V0_)) + mv_dot4_u8_((QU_)[1]^0x80808080u, (V1_))) \\
-                  + (mv_dot4_u8_((QU_)[2]^0x80808080u, (V2_)) + mv_dot4_u8_((QU_)[3]^0x80808080u, (V3_))) - vs_; \\
-        g0 += fp16_to_f32(DG_) * sg_; \\
-        u0 += fp16_to_f32(DU_) * su_; \\
-    }} while (0)
-    if (nsteps > 0u) {{
-        u32 b_c = bi_l;
-        u32x4 qg_c = {{0u,0u,0u,0u}}, qu_c = {{0u,0u,0u,0u}}, qg_n = {{0u,0u,0u,0u}}, qu_n = {{0u,0u,0u,0u}};
-        u16 dg_c = 0u, du_c = 0u, dg_n = 0u, du_n = 0u;
-        {ld_pair('c', 'b_c')}
-        #pragma clang loop unroll(disable)
-        for (u32 s = 1u; s < nsteps; ++s) {{
-            const float * bp_ = bf + (u64)b_c * 32u + b_off;
-            f32x4 v0_ = *(const f32x4 *)(bp_ + 0u), v1_ = *(const f32x4 *)(bp_ + 4u);
-            f32x4 v2_ = *(const f32x4 *)(bp_ + 8u), v3_ = *(const f32x4 *)(bp_ + 12u);
-            __builtin_amdgcn_sched_barrier(0);
-            u32 b_n = (s << 4) + bi_l;
-            {ld_pair('n', 'b_n')}
-            __builtin_amdgcn_sched_barrier(0);
-            Q8_SW2L_ONE_(dg_c, du_c, qg_c, qu_c, v0_, v1_, v2_, v3_);
-            b_c = b_n; qg_c = qg_n; qu_c = qu_n; dg_c = dg_n; du_c = du_n;
-        }}
-        {{
-            const float * bp_ = bf + (u64)b_c * 32u + b_off;
-            f32x4 v0_ = *(const f32x4 *)(bp_ + 0u), v1_ = *(const f32x4 *)(bp_ + 4u);
-            f32x4 v2_ = *(const f32x4 *)(bp_ + 8u), v3_ = *(const f32x4 *)(bp_ + 12u);
-            __builtin_amdgcn_sched_barrier(0);
-            if (has_t) {{ {ld_pair('n', 'b_t')} }}
-            __builtin_amdgcn_sched_barrier(0);
-            Q8_SW2L_ONE_(dg_c, du_c, qg_c, qu_c, v0_, v1_, v2_, v3_);
-            if (has_t) {{
-                const float * bpt_ = bf + (u64)b_t * 32u + b_off;
-                f32x4 t0_ = *(const f32x4 *)(bpt_ + 0u), t1_ = *(const f32x4 *)(bpt_ + 4u);
-                f32x4 t2_ = *(const f32x4 *)(bpt_ + 8u), t3_ = *(const f32x4 *)(bpt_ + 12u);
-                Q8_SW2L_ONE_(dg_n, du_n, qg_n, qu_n, t0_, t1_, t2_, t3_);
-            }}
-        }}
-    }} else if (has_t) {{
-        const float * bpt_ = bf + (u64)b_t * 32u + b_off;
-        f32x4 t0_ = *(const f32x4 *)(bpt_ + 0u), t1_ = *(const f32x4 *)(bpt_ + 4u);
-        f32x4 t2_ = *(const f32x4 *)(bpt_ + 8u), t3_ = *(const f32x4 *)(bpt_ + 12u);
-        __builtin_amdgcn_sched_barrier(0);
-        u32x4 qg_c = {{0u,0u,0u,0u}}, qu_c = {{0u,0u,0u,0u}}; u16 dg_c = 0u, du_c = 0u;
-        {ld_pair('c', 'b_t')}
-        __builtin_amdgcn_sched_barrier(0);
-        Q8_SW2L_ONE_(dg_c, du_c, qg_c, qu_c, t0_, t1_, t2_, t3_);
-    }}
-    #undef Q8_SW2L_ONE_
-    float sg = warp_sum_dpp_(g0), su = warp_sum_dpp_(u0);
-    if (lane == 0u) *(float *)(c + (u64)row * c_nb0) = (sg * fast_rcpf_(1.0f + fast_expf_(-sg))) * su;
-"""
-    out.append(emit_mv_dlc_soa_kernel(
-        "k_mv_swiglu_q8_0", sw_params,
-        mk_swiglu_q8(True, False), mk_swiglu_q8(False, False), "(u64)(k >> 5) * 34ULL <= 0x7fffffffULL",
-        mk_swiglu_q8(True, True),  mk_swiglu_q8(False, True),  "(u64)(k >> 6) * 272ULL <= 0x7fffffffULL",
-        attrs=occ128_sw))
-
+    # k_mv_swiglu_bf16 removed (unfused); k_mv_swiglu_q8_0 removed (duplicate of k_mvq_swiglu_q8_0)
     # Legacy fmt=1 (zip_bf16, 7 kernels) and fmt=2 (zip3_bf16, 6 kernels) removed; superseded by zip3c (fmt=3)
     return out
 
@@ -2821,15 +2499,7 @@ static inline void w12_mvq_dot16_i8_pair_(u32x4 qg, u32x4 qu, const float * bp,
     }}"""
             return emit_kernel(name, kparams + ["u32 kfd_slc"], full_body, occ_128)
 
-        # 3) Fused FFN Gate+Up+SwiGLU MV1 (4 rows/WG, 1 row/wave, 0 LDS, 0 barriers, shared bsum)
-        if tname in ("q4_k", "q5_k"):
-            out.append(emit_mvq_dlc_split(
-                f"k_mvq_swiglu_{tname}", sw_params,
-                _mk_sw_q45("slc", False), _mk_sw_q45("c", False)))
-        else:
-            out.append(emit_mvq_2way(
-                f"k_mvq_swiglu_{tname}", sw_params,
-                _mk_sw(False), _mk_sw(True)))
+        # 3) k_mvq_swiglu_* removed (q8_0 -> k_mv_sk_swiglu_q8_0; q4_k -> k_mvq_sk_swiglu_q4_k; q5_k/q6_k -> unfused)
 
         def _mk_sk_sw(is_soa):
             sc = soa_setup_code if is_soa else setup_code
@@ -2869,15 +2539,11 @@ static inline void w12_mvq_dot16_i8_pair_(u32x4 qg, u32x4 qu, const float * bp,
         *(float *)(c + (u64)row * c_nb0) = (tg * fast_rcpf_(1.0f + fast_expf_(-tg))) * tu;
     }}"""
 
-        # 4) Fused FFN Gate+Up+SwiGLU Split-K (4 warps/row, 1 row/WG, balanced tail, shared bsum)
-        if tname in ("q4_k", "q5_k"):
+        # 4) Fused FFN Gate+Up+SwiGLU Split-K: keep q4_k only (q5_k/q6_k -> unfused k_mvq_sk_* + k_glu_f32_v4_flat)
+        if tname == "q4_k":
             out.append(emit_mvq_dlc_split(
                 f"k_mvq_sk_swiglu_{tname}", sw_params,
                 _mk_sw_q45("slc", True), _mk_sw_q45("c", True)))
-        elif tname != "q8_0":
-            out.append(emit_mvq_2way(
-                f"k_mvq_sk_swiglu_{tname}", sw_params,
-                _mk_sk_sw(False), _mk_sk_sw(True)))
 
     return out
 
@@ -3307,98 +2973,9 @@ static inline void w12sp_zip4_unpack8_(
     }}
 {epi_r4_guarded(mmax)}
 """
-        out.append(emit_kernel(f"k_sp_mm_r4_zip3c_bf16_m{mmax}_slc", z3c_mm_params, body_z3c_r4, occ16_128))
+        # k_sp_mm_r4_zip3c_bf16_m4_slc removed (routed to k_mall_mm_r2_zip3c_bf16_m4)
 
-        # 1B) sk2r2: 2 rows x 2 split-K warps/WG (8/16 KiB union LDS, 2x more WGs for n=1024..3072!)
-        body_z3c_sk2r2 = f"""    __attribute__((address_space(3), aligned(16))) static union {{
-        f32x4 b[2][{mmax}][64];
-        float red[{4 * mmax}];
-    }} lds;
-    const u32 lane  = LID_X() & 31u;
-    const u32 wid   = uni_u32_(LID_X() >> 5);
-    const u32 r_loc = wid >> 1;
-    const u32 sub_w = wid & 1u;
-    const u32 row   = uni_u32_(WG_X() * 2u + r_loc);
-    const bool row_ok = (row < n);
-    const u32 m_off = uni_u32_(WG_Y() * 4u);
-    const u8 * b_b = b;
-    u8 * c_b = c;
-    const u32 nsteps = k >> 8;
-    if (nsteps == 0u) return;
-    const u32 s_rot = (nsteps >= 8u) ? ((WG_X() * 3u) & 7u) : 0u;
-    const u32 widx  = ((lane & 1u) * 32u) + (lane >> 1);
-    u32 pal_lo, pal_hi;
-    w12sp_load_pal3_(zbuf, &pal_lo, &pal_hi);
-    const u32 w_lo  = ((lane * 3u) >> 2) * 4u;
-    const u32 w_hi  = (w_lo < 92u) ? (w_lo + 4u) : 92u;
-    const u32 b_sh  = ((lane * 3u) & 3u) * 8u;
-    const u32 sm_off = lane * 8u;
-    const u32 ex_off = (lane < 24u) ? (256u + lane * 4u) : 256u;
-    const u32 rel_base = nsteps * 352u;
-    const u32 esc_base = rel_base + rel_pad;
-    {" ".join(f"float acc{t} = 0.0f;" for t in range(mmax))}
-    const u8 * row_ptr = zbuf;
-    if (row_ok) {{
-        __amdgpu_buffer_rsrc_t r_ro = w12sp_buf_rsrc_(zbuf + row_off_byte + (u64)row * 4u, 4u);
-        const u32 roff32 = uni_u32_(w12sp_ld_slc_b32_(r_ro, 0u));
-        row_ptr = zbuf + ((u64)roff32 << 5);
-    }}
-    __amdgpu_buffer_rsrc_t r_row = w12sp_buf_rsrc_(row_ptr, row_ok ? 0x7fffffffu : 0u);
-    const u8 * esc_row = row_ptr + esc_base;
-    const __attribute__((address_space(1))) u32 * rel_p32 = (const __attribute__((address_space(1))) u32 *)(row_ptr + rel_base);
-    u32 rl_v = (row_ok && nsteps <= 31u && lane <= nsteps) ? (u32)w12sp_ld_slc_b16_(r_row, rel_base + lane * 2u) : 0u;
-    bool has_c = (sub_w < nsteps);
-    u32 s_c = sub_w + s_rot; if (s_c >= nsteps) s_c -= nsteps;
-    u32x2 sm_c = {{0u, 0u}};
-    u32 ex_c = 0u, e0_c = 0u, ne_c = 0u, eb_c = 0u;
-    if (row_ok && has_c) {{
-        u32 toff_c = s_c * 352u;
-        sm_c = w12sp_ld_slc_b64_(r_row, toff_c + sm_off);
-        ex_c = w12sp_ld_slc_b32_(r_row, toff_c + ex_off);
-    }}
-    if (has_c) {{
-{coop_ld_b256_sk2r2_store(mmax, "s_c", "sub_w")}
-    }}
-    if (row_ok && has_c) {{
-        e0_c = zip_rel_u16_(rl_v, rel_p32, nsteps, s_c);
-        ne_c = zip_rel_u16_(rl_v, rel_p32, nsteps, s_c + 1u) - e0_c;
-        eb_c = ne_c ? (u32)w12sp_ld_slc_b8_(r_row, esc_base + ((lane < ne_c) ? (e0_c + lane) : e0_c)) : 0u;
-    }}
-    BARRIER();
-    #pragma clang loop unroll(disable)
-    for (u32 p = 0u; p < nsteps; p += 2u) {{
-        const bool has_n_pair = (p + 2u < nsteps);
-        const bool has_n = (p + 2u + sub_w < nsteps);
-        u32 s_n = 0u, e0_n = 0u, ne_n = 0u, eb_n = 0u, ex_n = 0u;
-        u32x2 sm_n = {{0u, 0u}};
-        if (has_n) {{
-            s_n = p + 2u + sub_w + s_rot; if (s_n >= nsteps) s_n -= nsteps;
-            if (row_ok) {{
-                u32 toff_n = s_n * 352u;
-                e0_n = zip_rel_u16_(rl_v, rel_p32, nsteps, s_n);
-                ne_n = zip_rel_u16_(rl_v, rel_p32, nsteps, s_n + 1u) - e0_n;
-                sm_n = w12sp_ld_slc_b64_(r_row, toff_n + sm_off);
-                ex_n = w12sp_ld_slc_b32_(r_row, toff_n + ex_off);
-                eb_n = ne_n ? (u32)w12sp_ld_slc_b8_(r_row, esc_base + ((lane < ne_n) ? (e0_n + lane) : e0_n)) : 0u;
-            }}
-        }}
-        if (row_ok && has_c) {{
-            f32x4 wa_, wb_;
-            w12sp_zip3_unpack8_(sm_c, ex_c, pal_lo, pal_hi, w_lo, w_hi, b_sh, ne_c, eb_c, esc_row + e0_c, &wa_, &wb_);
-{lds_dot8_all(mmax, "lds.b[sub_w]")}
-        }}
-        if (has_n_pair) {{
-            BARRIER();
-            if (has_n) {{
-{coop_ld_b256_sk2r2_store(mmax, "s_n", "sub_w")}
-            }}
-            BARRIER();
-            sm_c = sm_n; ex_c = ex_n; e0_c = e0_n; ne_c = ne_n; eb_c = eb_n; s_c = s_n; has_c = has_n;
-        }}
-    }}
-{epi_sk2r2(mmax)}
-"""
-        out.append(emit_kernel(f"k_sp_mm_sk2r2_zip3c_bf16_m{mmax}_slc", z3c_mm_params, body_z3c_sk2r2, occ16_128))
+        # 1B) sk2r2 removed (routed to r4 / sk4)
 
         # 1C) sk4: 1 row x 4 split-K warps/WG (for n < 1024, v_perm_b32 + overlapped rl_v)
         body_z3c_sk = f"""    __attribute__((address_space(3), aligned(16))) static float lds_r[{4 * mmax}];
@@ -3459,7 +3036,7 @@ static inline void w12sp_zip4_unpack8_(
     }}
 {epi_sk4(mmax)}
 """
-        out.append(emit_kernel(f"k_sp_mm_sk_zip3c_bf16_m{mmax}_slc", z3c_mm_params, body_z3c_sk, occ16_128))
+        # k_sp_mm_sk_zip3c_bf16_m4_slc removed (routed to k_mall_mm_r2_zip3c_bf16_m4)
 
     # =========================================================================
     # Legacy fmt=1/fmt=2 speculative MM kernels (10 kernels) removed; superseded by zip3c (fmt=3)
@@ -3487,10 +3064,9 @@ static inline void w12sp_zip4_unpack8_(
 
     for mmax in (4,):
         tail_fma1 = "\n".join(f"            acc{t} += fv_ * bp{t}[kk];" for t in range(mmax))
-        # 3A) Raw BF16 / F16 r4 with double-buffered bank-free lds_b + s_rot_wg
-        for tname, cvt in (("bf16", "bf16_to_f32"), ("f16", "fp16_to_f32")):
-            body_fp_r4 = f"""    __attribute__((address_space(3), aligned(16))) static f32x4 lds_b[2][{mmax}][64];
-    const u32 lane = LID_X() & 31u;
+        # 3A) Unified Raw BF16 / F16 r4 (runtime is_bf16 flag) with double-buffered bank-free lds_b + s_rot_wg
+        def _mk_fp_r4_inner(cvt):
+            return f"""    const u32 lane = LID_X() & 31u;
     const u32 wid  = uni_u32_(LID_X() >> 5);
     const u32 row  = uni_u32_(WG_X() * 4u + wid);
     const bool row_ok = (row < n);
@@ -3517,13 +3093,11 @@ static inline void w12sp_zip4_unpack8_(
             u32 s_n = 0u;
             u32x4 w_n = {{0,0,0,0}};
             f32x4 na0 = {{0,0,0,0}}, na1 = {{0,0,0,0}};
-            {"f32x4 nb0 = {0,0,0,0}, nb1 = {0,0,0,0};" if mmax == 8 else ""}
             if (has_n) {{
                 s_n = s + 1u + s_rot; if (s_n >= nsteps) s_n -= nsteps;
                 if (row_ok) w_n = w12sp_ld_slc_b128_(r_a, (s_n * 32u + lane) * 16u);
                 na0 = my_bv0[s_n * 64u + lane];
                 na1 = my_bv0[s_n * 64u + 32u + lane];
-                {"nb0 = my_bv1[s_n * 64u + lane]; nb1 = my_bv1[s_n * 64u + 32u + lane];" if mmax == 8 else ""}
             }}
             if (row_ok) {{
                 f32x4 wa_ = {{ {cvt}((u16)w_c[0]), {cvt}((u16)(w_c[0] >> 16)), {cvt}((u16)w_c[1]), {cvt}((u16)(w_c[1] >> 16)) }};
@@ -3533,7 +3107,6 @@ static inline void w12sp_zip4_unpack8_(
             if (has_n) {{
                 lds_b[nxt][wid][widx]       = na0;
                 lds_b[nxt][wid][widx + 16u] = na1;
-                {"lds_b[nxt][wid + 4u][widx] = nb0; lds_b[nxt][wid + 4u][widx + 16u] = nb1;" if mmax == 8 else ""}
                 BARRIER();
                 w_c = w_n;
             }}
@@ -3545,9 +3118,15 @@ static inline void w12sp_zip4_unpack8_(
 {tail_fma1}
         }}
     }}
-{epi_r4_guarded(mmax)}
+{epi_r4_guarded(mmax)}"""
+        body_fp_r4 = f"""    __attribute__((address_space(3), aligned(16))) static f32x4 lds_b[2][{mmax}][64];
+    if (uni_u32_(is_bf16) != 0u) {{
+{_mk_fp_r4_inner("bf16_to_f32")}
+    }} else {{
+{_mk_fp_r4_inner("fp16_to_f32")}
+    }}
 """
-            out.append(emit_kernel(f"k_sp_mm_r4_{tname}_m{mmax}_slc", mm_params, body_fp_r4, occ16_128))
+        # k_sp_mm_r4_fp16_m4_slc removed (routed to wmma_64 / mm_generic)
 
         # 3B) Raw Q8_0 r4 with XOR-swizzled bank-free lds_b (16 KiB) + b128-before-half-lane-b16!
         q8_lds_fma = "\n".join(
@@ -3685,8 +3264,8 @@ static inline void w12sp_zip4_unpack8_(
 """
         out.append(emit_kernel(f"k_sp_mm_r4_q8_0_m{mmax}_slc", mm_params, body_q8_r4, occ16_128))
 
-        # 3C) Q8_0 sk (bx=128) & sk8 (bx=256) with b128-before-half-lane-b16 + DPP 0xa0!
-        for nwarps, sfx, occ_attr in ((4, "sk", occ16_128), (8, "sk8", occ8_256)):
+        # 3C) Q8_0 sk8 (bx=256) with b128-before-half-lane-b16 + DPP 0xa0! (sk4 removed)
+        for nwarps, sfx, occ_attr in ((8, "sk8", occ8_256),):
             red_expr = (
                 f"(lds_r[lt] + lds_r[{mmax}u + lt]) + (lds_r[{2*mmax}u + lt] + lds_r[{3*mmax}u + lt])"
                 if nwarps == 4 else
@@ -3775,7 +3354,7 @@ static inline void w12sp_zip4_unpack8_(
         *(float *)(c_b + (u64)row * c_nb0 + (u64)t * c_nb1) = add_p ? (res + add_p[(u64)row + (u64)t * add_stride_m]) : res;
     }}
 """
-            out.append(emit_kernel(f"k_sp_mm_{sfx}_q8_0_m{mmax}_slc", mm_params, body_q8_sk, occ_attr))
+            # k_sp_mm_sk8_q8_0_m4_slc removed (routed to wmma_64_q8_0 / mm_generic)
 
         # 3D) F32 sk8 (bx=256, 8 split-K warps/row for small n <= 128 && k >= 1024 — e.g. ffn_gate_inp_shexp!)
         f32_fma4 = "\n".join(
@@ -3833,7 +3412,7 @@ static inline void w12sp_zip4_unpack8_(
         *(float *)(c_b + (u64)row * c_nb0 + (u64)t * c_nb1) = add_p ? (res + add_p[(u64)row + (u64)t * add_stride_m]) : res;
     }}
 """
-        out.append(emit_kernel(f"k_sp_mm_sk8_f32_m{mmax}_slc", mm_params, body_f32_sk8, occ8_256))
+        # k_sp_mm_sk8_f32_m4_slc removed (routed to wmma_64_f32 / mm_generic)
 
     # =========================================================================
     # FAMILY 4: Dense M=2..8 Fused Gate+Up+SwiGLU (Fusion 8) — 2.35x speedup!
@@ -3981,56 +3560,7 @@ static inline void w12sp_zip4_unpack8_(
 """
         out.append(emit_kernel(f"k_sp_swiglu_sk_zip3c_bf16_m{mmax}_slc", dsw_z3c_params, body_sw_z3c, occ16_128))
 
-        # 4D) SwiGLU Split-K Raw BF16 / F16 (software-pipelined!)
-        sw_tail_fp = "\n".join(f"            g{t} += fg * bp{t}[kk]; u{t} += fu * bp{t}[kk];" for t in range(mmax))
-        for tname, cvt in (("bf16", "bf16_to_f32"), ("f16", "fp16_to_f32")):
-            body_sw_fp = f"""    __attribute__((address_space(3), aligned(16))) static float lds_g[{4 * mmax}];
-    __attribute__((address_space(3), aligned(16))) static float lds_u[{4 * mmax}];
-    const u32 lane = LID_X() & 31u;
-    const u32 wid  = uni_u32_(LID_X() >> 5);
-    const u32 row  = uni_u32_(WG_X());
-    if (row >= n) return;
-{sw_bp}
-{sw_acc}
-    const u32 nsteps = k >> 8;
-    const u32 s_rot  = (nsteps >= 8u) ? ((row * 3u) & 7u) : 0u;
-    __amdgpu_buffer_rsrc_t rg = w12sp_buf_rsrc_(ag + (u64)row * ag_nb1, k * 2u);
-    __amdgpu_buffer_rsrc_t ru = w12sp_buf_rsrc_(au + (u64)row * au_nb1, k * 2u);
-    if (wid < nsteps) {{
-        u32 s_c = wid + s_rot; if (s_c >= nsteps) s_c -= nsteps;
-        u32 i_c = s_c * 32u + lane;
-        u32x4 wg_c = w12sp_ld_slc_b128_(rg, i_c * 16u), wu_c = w12sp_ld_slc_b128_(ru, i_c * 16u);
-        #pragma clang loop unroll(disable)
-        for (u32 s_next = wid + 4u; ; s_next += 4u) {{
-            bool has_n = (s_next < nsteps);
-            u32 i_n = 0u;
-            u32x4 wg_n = {{0,0,0,0}}, wu_n = {{0,0,0,0}};
-            if (has_n) {{
-                u32 s_n = s_next + s_rot; if (s_n >= nsteps) s_n -= nsteps;
-                i_n = s_n * 32u + lane;
-                wg_n = w12sp_ld_slc_b128_(rg, i_n * 16u);
-                wu_n = w12sp_ld_slc_b128_(ru, i_n * 16u);
-            }}
-            f32x4 wag_ = {{ {cvt}((u16)wg_c[0]), {cvt}((u16)(wg_c[0] >> 16)), {cvt}((u16)wg_c[1]), {cvt}((u16)(wg_c[1] >> 16)) }};
-            f32x4 wbg_ = {{ {cvt}((u16)wg_c[2]), {cvt}((u16)(wg_c[2] >> 16)), {cvt}((u16)wg_c[3]), {cvt}((u16)(wg_c[3] >> 16)) }};
-            f32x4 wau_ = {{ {cvt}((u16)wu_c[0]), {cvt}((u16)(wu_c[0] >> 16)), {cvt}((u16)wu_c[1]), {cvt}((u16)(wu_c[1] >> 16)) }};
-            f32x4 wbu_ = {{ {cvt}((u16)wu_c[2]), {cvt}((u16)(wu_c[2] >> 16)), {cvt}((u16)wu_c[3]), {cvt}((u16)(wu_c[3] >> 16)) }};
-            u32 kb_ = i_c * 8u;
-{sw_dual_dot8}
-            if (!has_n) break;
-            i_c = i_n; wg_c = wg_n; wu_c = wu_n;
-        }}
-    }}
-    if (wid == 0u) {{
-        for (u32 kk = (nsteps << 8) + lane; kk < k; kk += 32u) {{
-            float fg = {cvt}(w12sp_ld_slc_b16_(rg, kk * 2u));
-            float fu = {cvt}(w12sp_ld_slc_b16_(ru, kk * 2u));
-{sw_tail_fp}
-        }}
-    }}
-{sw_sk_epi}
-"""
-            out.append(emit_kernel(f"k_sp_swiglu_sk_{tname}_m{mmax}_slc", dsw_raw_params, body_sw_fp, occ16_128))
+        # 4D) k_sp_swiglu_sk_{bf16,f16}_m4_slc removed (unfused / Zip3c-superseded)
 
         # 4E) SwiGLU Split-K Raw Q8_0 (software-pipelined + b128-before-half-lane-b16!)
         sw_q8_fma4 = "\n".join(
@@ -4117,7 +3647,7 @@ static inline void w12sp_zip4_unpack8_(
         "u64 esc_off_byte", "u64 esc_dat_byte",
         "u64 h_nb1", "u64 x_nb1", "u64 x_nb2", "u64 dst_nb1"
     ]
-    for mmax in (4, 8):
+    for mmax in (8,):
         if mmax == 4:
             hc_coop = """    {
         const f32x4 * hv = (const f32x4 *)(h + (u64)(wid < m ? wid : 0u) * h_nb1);
@@ -4544,7 +4074,7 @@ static inline void w12sp_zip4_unpack8_(
     }
 """
 
-    for mmax in (4, 8):
+    for mmax in (8,):
         rt_lds_decls = (
             f"    __attribute__((address_space(3), aligned(16))) static float lds_r[{4 * mmax}];\n"
             f"    __attribute__((address_space(3), aligned(16))) static u32 lds_gk[128];\n"
@@ -4572,66 +4102,7 @@ static inline void w12sp_zip4_unpack8_(
             lds_last = (old == num_wgs - 1u) ? 1u : 0u;
         }}
     }}"""
-        rt_fma0 = "\n".join(
-            f"    {{ f32x4 ba_ = *(const f32x4 *)(bp{t} + kb0), bb_ = *(const f32x4 *)(bp{t} + kb0 + 4u); "
-            f"acc{t} += wa0[0]*ba_[0] + wa0[1]*ba_[1] + wa0[2]*ba_[2] + wa0[3]*ba_[3] "
-            f"+ wb0[0]*bb_[0] + wb0[1]*bb_[1] + wb0[2]*bb_[2] + wb0[3]*bb_[3]; }}"
-            for t in range(mmax)
-        )
-        rt_fma1 = "\n".join(
-            f"    {{ f32x4 ba_ = *(const f32x4 *)(bp{t} + kb1), bb_ = *(const f32x4 *)(bp{t} + kb1 + 4u); "
-            f"acc{t} += wa1[0]*ba_[0] + wa1[1]*ba_[1] + wa1[2]*ba_[2] + wa1[3]*ba_[3] "
-            f"+ wb1[0]*bb_[0] + wb1[1]*bb_[1] + wb1[2]*bb_[2] + wb1[3]*bb_[3]; }}"
-            for t in range(mmax)
-        )
-        # 8A) Specialized k==2048 ZipBF16-3 Router + TopK + Grouping
-        body_rt_k2048 = f"""{rt_lds_decls}
-    (void)k;
-    const u32 tid  = LID_X();
-    const u32 lane = tid & 31u;
-    const u32 wid  = uni_u32_(tid >> 5);
-    const u32 row  = uni_u32_(WG_X());
-    if (row >= n_exp) return;
-    const u32 s_rot = (row * 3u) & 7u;
-    const u32 s0 = (wid + s_rot) & 7u;
-    const u32 s1 = (wid + 4u + s_rot) & 7u;
-    const u32 sm_off = lane * 8u;
-    const u32 ex_off = (lane < 24u) ? (256u + lane * 4u) : 256u;
-    const u8 * arow  = zbuf + 256u + (u64)row * row_stride;
-    __amdgpu_buffer_rsrc_t rr = w12sp_buf_rsrc_(arow, 2816u);
-    u32x2 sm0 = w12sp_ld_c_b64_(rr, s0 * 352u + sm_off);
-    u32   ex0 = w12sp_ld_c_b32_(rr, s0 * 352u + ex_off);
-    u32x2 sm1 = w12sp_ld_c_b64_(rr, s1 * 352u + sm_off);
-    u32   ex1 = w12sp_ld_c_b32_(rr, s1 * 352u + ex_off);
-    u32 pal_lo, pal_hi;
-    w12sp_load_pal3_(zbuf, &pal_lo, &pal_hi);
-    const u32 row_ebase = ((const u32 *)(zbuf + esc_off_byte))[row];
-    const u16 * rel_off = (const u16 *)(zbuf + esc_off_byte + (u64)n_exp * 4u) + (u64)row * 9u;
-    const u32 ro_v = (lane < 9u) ? (u32)rel_off[lane] : 0u;
-    const u8 * esc_row = zbuf + esc_dat_byte + (u64)row_ebase;
-    const u32 eo0 = (u32)__builtin_amdgcn_readlane((int)ro_v, (int)s0);
-    const u32 ne0 = (u32)__builtin_amdgcn_readlane((int)ro_v, (int)(s0 + 1u)) - eo0;
-    const u32 eo1 = (u32)__builtin_amdgcn_readlane((int)ro_v, (int)s1);
-    const u32 ne1 = (u32)__builtin_amdgcn_readlane((int)ro_v, (int)(s1 + 1u)) - eo1;
-    const u32 eb0 = ne0 ? (u32)esc_row[(lane < ne0) ? (eo0 + lane) : eo0] : 0u;
-    const u32 eb1 = ne1 ? (u32)esc_row[(lane < ne1) ? (eo1 + lane) : eo1] : 0u;
-    const u32 w_lo = ((lane * 3u) >> 2) * 4u;
-    const u32 w_hi = (w_lo < 92u) ? (w_lo + 4u) : 92u;
-    const u32 b_sh = ((lane * 3u) & 3u) * 8u;
-{rt_bp}
-    f32x4 wa0, wb0;
-    w12sp_zip3_unpack8_(sm0, ex0, pal_lo, pal_hi, w_lo, w_hi, b_sh, ne0, eb0, esc_row + eo0, &wa0, &wb0);
-    const u32 kb0 = (s0 * 32u + lane) * 8u;
-{rt_fma0}
-    f32x4 wa1, wb1;
-    w12sp_zip3_unpack8_(sm1, ex1, pal_lo, pal_hi, w_lo, w_hi, b_sh, ne1, eb1, esc_row + eo1, &wa1, &wb1);
-    const u32 kb1 = (s1 * 32u + lane) * 8u;
-{rt_fma1}
-{rt_red_sync}
-{w12sp_router_tail}
-"""
-        out.append(emit_kernel(f"k_sp_mega_router_zip3_k2048_m{mmax}_slc", rt_z3_params, body_rt_k2048, occ16_128))
-
+        # 8A) k_sp_mega_router_zip3_k2048_m*_slc removed (handled by generic k_sp_mega_router_zip3_m8_slc)
         # 8B) Generic-K ZipBF16-3 Router + TopK + Grouping
         body_rt_z3 = f"""{rt_lds_decls}
     const u32 tid  = LID_X();
@@ -4716,7 +4187,7 @@ static inline void w12sp_zip4_unpack8_(
 {rt_red_sync}
 {w12sp_router_tail}
 """
-        out.append(emit_kernel(f"k_sp_mega_router_bf16_m{mmax}_slc", rt_raw_params, body_rt_bf16, occ16_128))
+        # k_sp_mega_router_bf16_m8_slc removed (unfused)
 
         rt_f32_fma4 = "\n".join(
             f"        {{ f32x4 bt_ = *(const f32x4 *)(bp{t} + kb_); "
@@ -4762,7 +4233,7 @@ static inline void w12sp_zip4_unpack8_(
 {rt_red_sync}
 {w12sp_router_tail}
 """
-        out.append(emit_kernel(f"k_sp_mega_router_f32_m{mmax}_slc", rt_raw_params, body_rt_f32, occ16_128))
+        # k_sp_mega_router_f32_m8_slc removed (unfused)
 
     return out
 
@@ -6715,8 +6186,11 @@ static inline void w14d_warp_sum4_dpp_(float * o0, float * o1, float * o2, float
     const u8 * b_b = b + (u64)ib2 * b_nb2 + (u64)ib3 * b_nb3;
     u8 * c_b       = c + (u64)ib2 * c_nb2 + (u64)ib3 * c_nb3;"""
 
+    # Keep flagship m4 (q4_k, q5_k, q6_k, q5_1) + full BitNet tq2_0 + LFM2.5 iq3_s; all other rare quants route to k_mv1_allquant / k_mm_generic
     for sp in make_specs():
         tname = sp["tname"]
+        if tname not in ("q4_k", "q5_k", "q6_k", "q5_1", "tq2_0", "iq3_s"):
+            continue
         k_shift, nbytes, step_shift = sp["k_shift"], sp["nbytes"], sp["step_shift"]
         m1_rows = sp["m1_rows"]
         m4_rows = sp["m4_rows"]
@@ -6813,7 +6287,7 @@ static inline void w14d_warp_sum4_dpp_(float * o0, float * o1, float * o2, float
     }}"""
                 out.append(emit_kernel(f"k_mv_sk_{tname}", mv_params + ["u32 kfd_slc"], body_sk, occ_m1))
 
-                if sp["has_swiglu"]:
+                if sp["has_swiglu"] and tname == "tq2_0":
                     body_sw = f"""{sp["lds"]}
     const u32 lane = LID_X() & 31u;
     const u32 wid  = uni_u32_(LID_X() >> 5);
@@ -7251,7 +6725,8 @@ static inline void w14d_warp_sum4_dpp_(float * o0, float * o1, float * o2, float
             stores_64.append("        } }")
         stores_64.append("    }")
 
-    for wt in ("q2_k", "tq2_0", "iq2_xxs", "iq2_xs", "iq2_s", "iq3_xxs", "iq3_s", "iq1_s", "iq1_m"):
+    # Keep BitNet tq2_0 (128x256 + 64) and LFM2.5 iq3_s (128x256); other rare quants route to universal k_mm_generic / WMMA generic
+    for wt in ("tq2_0", "iq3_s"):
         # --- 4A. k_wmma_128x256_<wt> (vectorized + software-pipelined + LDS grid where <= 65536B!) ---
         g_init_256, use_lds_256 = w14d_wmma_grid_init(wt, 256, True)
         def a256(p, kb, dv, fast):
@@ -7451,7 +6926,46 @@ static inline void w14d_warp_sum4_dpp_(float * o0, float * o1, float * o2, float
         }}
     }}
 {chr(10).join(stores_64)}"""
-        out.append(emit_kernel(f"k_wmma_64_{wt}", wmma_params, body_w64,
-                               "amdgpu_flat_work_group_size(128, 128)"))
+        if wt == "tq2_0":
+            out.append(emit_kernel(f"k_wmma_64_{wt}", wmma_params, body_w64,
+                                   "amdgpu_flat_work_group_size(128, 128)"))
+
+    # Universal M=1 GEMV for all rare GGML quant types via flash_type_info_ / flash_dq_type_ (0 spills, bx=128)
+    body_mv1_allquant = r"""    (void)kfd_slc;
+    const u32 lane = LID_X() & 31u;
+    const u32 wid  = uni_u32_(LID_X() >> 5);
+    const u32 row  = uni_u32_(WG_X() * 4u + wid);
+    if (row >= n) return;
+    u32 BLK, BLKB, BSH;
+    flash_type_info_(atype, &BLK, &BLKB, &BSH);
+    const u8 * arow = a + (u64)row * a_nb1;
+    const float * bf = (const float *)b;
+    const u32 nblocks = (k + BLK - 1u) >> BSH;
+    float acc = 0.0f;
+    if (BLK >= 32u) {
+        #pragma clang loop unroll(disable)
+        for (u32 bi = 0u; bi < nblocks; ++bi) {
+            const u8 * blkptr = arow + (u64)bi * BLKB;
+            const u32 kbase = bi << BSH;
+            for (u32 e = 0u; e < BLK; e += 32u) {
+                u32 j = e + lane;
+                u32 kk = kbase + j;
+                if (kk < k) acc += flash_dq_type_(atype, blkptr, j) * bf[kk];
+            }
+        }
+    } else {
+        #pragma clang loop unroll(disable)
+        for (u32 bi = lane; bi < nblocks; bi += 32u) {
+            const u8 * blkptr = arow + (u64)bi * BLKB;
+            const u32 kbase = bi << BSH;
+            for (u32 j = 0u; j < BLK; ++j) {
+                u32 kk = kbase + j;
+                if (kk < k) acc += flash_dq_type_(atype, blkptr, j) * bf[kk];
+            }
+        }
+    }
+    float res = warp_sum_dpp_(acc);
+    if (lane == 0u) *(float *)(c + (u64)row * c_nb0) = add_p ? (res + add_p[row]) : res;"""
+    out.append(emit_kernel("k_mv1_allquant", mv_params + ["u32 kfd_slc", "u32 atype"], body_mv1_allquant, occ_128))
 
     return out

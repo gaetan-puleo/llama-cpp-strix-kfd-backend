@@ -9,6 +9,31 @@
 
 namespace {
 
+struct ArgBuf {
+    std::vector<uint8_t> data;
+    void align(size_t a) {
+        while (data.size() % a != 0) data.push_back(0);
+    }
+    void u64(uint64_t v) {
+        align(8);
+        const size_t off = data.size();
+        data.resize(off + 8);
+        std::memcpy(data.data() + off, &v, 8);
+    }
+    void u32(uint32_t v) {
+        align(4);
+        const size_t off = data.size();
+        data.resize(off + 4);
+        std::memcpy(data.data() + off, &v, 4);
+    }
+    void f32(float v) {
+        align(4);
+        const size_t off = data.size();
+        data.resize(off + 4);
+        std::memcpy(data.data() + off, &v, 4);
+    }
+};
+
 bool launch1d(KfdRuntime& runtime,
               const char* name,
               uint32_t n,
@@ -51,7 +76,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    constexpr uint32_t n = 1000; // not a multiple of 256: exercises tail masking
+    constexpr uint32_t n = 1000; // multiple of 4, not a multiple of 256: exercises tail masking
     KfdAllocation a = runtime.alloc(n * sizeof(float));
     KfdAllocation b = runtime.alloc(n * sizeof(float));
     KfdAllocation out = runtime.alloc(n * sizeof(float));
@@ -68,110 +93,69 @@ int main(int argc, char** argv) {
         bv[i] = static_cast<float>(2 * i);
         ov[i] = 0.0f;
     }
-
-    std::vector<uint8_t> args(32, 0);
-    std::memcpy(args.data(), &a.va, sizeof(a.va));
-    std::memcpy(args.data() + 8, &out.va, sizeof(out.va));
-    std::memcpy(args.data() + 16, &n, sizeof(n));
-    if (!launch1d(runtime, "k_copy_f32", n, 256, 1, args)) return 1;
-    if (!check_close("copy", ov, av, n)) return 1;
-
-    const float scale = 2.0f;
-    std::memset(args.data(), 0, args.size());
-    std::memcpy(args.data(), &a.va, sizeof(a.va));
-    std::memcpy(args.data() + 8, &out.va, sizeof(out.va));
-    std::memcpy(args.data() + 16, &scale, sizeof(scale));
-    std::memcpy(args.data() + 20, &n, sizeof(n));
-    if (!launch1d(runtime, "k_scale_f32", n, 256, 1, args)) return 1;
     std::vector<float> expected(n);
-    for (uint32_t i = 0; i < n; ++i) expected[i] = av[i] * scale;
-    if (!check_close("scale", ov, expected.data(), n)) return 1;
 
-    std::memset(args.data(), 0, args.size());
-    std::memcpy(args.data(), &a.va, sizeof(a.va));
-    std::memcpy(args.data() + 8, &b.va, sizeof(b.va));
-    std::memcpy(args.data() + 16, &out.va, sizeof(out.va));
-    std::memcpy(args.data() + 24, &n, sizeof(n));
-    if (!launch1d(runtime, "k_add_f32", n, 256, 1, args)) return 1;
-    for (uint32_t i = 0; i < n; ++i) expected[i] = av[i] + bv[i];
-    if (!check_close("add", ov, expected.data(), n)) return 1;
-
-    if (!launch1d(runtime, "k_sub_f32", n, 256, 1, args)) return 1;
-    for (uint32_t i = 0; i < n; ++i) expected[i] = av[i] - bv[i];
-    if (!check_close("sub", ov, expected.data(), n)) return 1;
-
-    if (!launch1d(runtime, "k_mul_f32", n, 256, 1, args)) return 1;
-    for (uint32_t i = 0; i < n; ++i) expected[i] = av[i] * bv[i];
-    if (!check_close("mul", ov, expected.data(), n)) return 1;
-
-    // Vectorized 4-wide variants.
-    std::memset(args.data(), 0, args.size());
-    std::memcpy(args.data(), &a.va, sizeof(a.va));
-    std::memcpy(args.data() + 8, &out.va, sizeof(out.va));
-    std::memcpy(args.data() + 16, &n, sizeof(n));
-    if (!launch1d(runtime, "k_copy_f32_v4", n / 4, 256, 1, args)) return 1;
-    if (!check_close("copy_v4", ov, av, n)) return 1;
-
-    std::memset(args.data(), 0, args.size());
-    std::memcpy(args.data(), &a.va, sizeof(a.va));
-    std::memcpy(args.data() + 8, &out.va, sizeof(out.va));
-    std::memcpy(args.data() + 16, &scale, sizeof(scale));
-    std::memcpy(args.data() + 20, &n, sizeof(n));
-    if (!launch1d(runtime, "k_scale_f32_v4", n / 4, 256, 1, args)) return 1;
-    for (uint32_t i = 0; i < n; ++i) expected[i] = av[i] * scale;
-    if (!check_close("scale_v4", ov, expected.data(), n)) return 1;
-
-    std::memset(args.data(), 0, args.size());
-    std::memcpy(args.data(), &a.va, sizeof(a.va));
-    std::memcpy(args.data() + 8, &b.va, sizeof(b.va));
-    std::memcpy(args.data() + 16, &out.va, sizeof(out.va));
-    std::memcpy(args.data() + 24, &n, sizeof(n));
-    if (!launch1d(runtime, "k_add_f32_v4", n / 4, 256, 1, args)) return 1;
-    for (uint32_t i = 0; i < n; ++i) expected[i] = av[i] + bv[i];
-    if (!check_close("add_v4", ov, expected.data(), n)) return 1;
-    if (!launch1d(runtime, "k_sub_f32_v4", n / 4, 256, 1, args)) return 1;
-    for (uint32_t i = 0; i < n; ++i) expected[i] = av[i] - bv[i];
-    if (!check_close("sub_v4", ov, expected.data(), n)) return 1;
-    if (!launch1d(runtime, "k_mul_f32_v4", n / 4, 256, 1, args)) return 1;
-    for (uint32_t i = 0; i < n; ++i) expected[i] = av[i] * bv[i];
-    if (!check_close("mul_v4", ov, expected.data(), n)) return 1;
-
-    const float fill_value = 3.25f;
-    std::memset(args.data(), 0, args.size());
-    std::memcpy(args.data(), &out.va, sizeof(out.va));
-    std::memcpy(args.data() + 8, &fill_value, sizeof(fill_value));
-    std::memcpy(args.data() + 12, &n, sizeof(n));
-    if (!launch1d(runtime, "k_fill_f32", n, 256, 1, args)) return 1;
-    for (uint32_t i = 0; i < n; ++i) expected[i] = fill_value;
-    if (!check_close("fill", ov, expected.data(), n)) return 1;
-
-    // Smoke tests for k_fill/k_inc.
-    KfdAllocation smoke = runtime.alloc(4096 * sizeof(uint32_t));
-    if (!smoke.va) {
-        std::cerr << "smoke allocation failed: " << runtime.last_error() << '\n';
-        return 1;
+    // 1. Copy via k_copy_contig0_u32_v4
+    {
+        ArgBuf args;
+        args.u64(a.va); args.u64(out.va);
+        args.u32(n); args.u32(1u); args.u32(1u); args.u32(1u);
+        args.u64(0u); args.u64(0u); args.u64(0u);
+        args.u64(0u); args.u64(0u); args.u64(0u);
+        if (!launch1d(runtime, "k_copy_contig0_u32_v4", n / 4, 256, 1, args.data)) return 1;
+        if (!check_close("copy_v4", ov, av, n)) return 1;
     }
-    uint32_t* sv = static_cast<uint32_t*>(runtime.address(smoke));
-    std::memset(sv, 0, 4096 * sizeof(uint32_t));
-    std::memset(args.data(), 0, args.size());
-    const uint32_t smoke_n = 4096;
-    const uint32_t smoke_v = 100;
-    std::memcpy(args.data(), &smoke.va, sizeof(smoke.va));
-    std::memcpy(args.data() + 8, &smoke_v, sizeof(smoke_v));
-    std::memcpy(args.data() + 12, &smoke_n, sizeof(smoke_n));
-    if (!launch1d(runtime, "k_fill", smoke_n, 256, 1, args)) return 1;
-    std::memset(args.data(), 0, args.size());
-    std::memcpy(args.data(), &smoke.va, sizeof(smoke.va));
-    std::memcpy(args.data() + 8, &smoke_n, sizeof(smoke_n));
-    if (!launch1d(runtime, "k_inc", smoke_n, 256, 1, args)) return 1;
-    for (uint32_t i = 0; i < smoke_n; ++i) {
-        if (sv[i] != smoke_v + i + 1) {
-            std::cerr << "fill/inc mismatch at " << i << '\n';
+
+    // 2. Scale via k_unary_contig_f32_v4 (op=29: x * p0 + p1)
+    const float scale = 2.0f;
+    {
+        ArgBuf args;
+        args.u64(a.va); args.u64(out.va);
+        args.u32(29u);
+        args.f32(scale); args.f32(0.0f); args.f32(0.0f); args.f32(0.0f);
+        args.u32(n);
+        if (!launch1d(runtime, "k_unary_contig_f32_v4", n / 4, 256, 1, args.data)) return 1;
+        for (uint32_t i = 0; i < n; ++i) expected[i] = av[i] * scale;
+        if (!check_close("scale_v4", ov, expected.data(), n)) return 1;
+    }
+
+    // 3. Binary add / sub / mul via k_bin_f32_v4x4
+    for (uint32_t op = 0; op < 3; ++op) {
+        ArgBuf args;
+        args.u64(a.va); args.u64(b.va); args.u64(out.va);
+        args.u32(n / 4); args.u32(op); args.u32(0u);
+        const uint32_t gx = ((n / 4) + 1023u) / 1024u;
+        if (!runtime.launch("k_bin_f32_v4x4", gx, 1, 1, 256, 1, 1, args.data) || !runtime.finish()) {
+            std::cerr << "k_bin_f32_v4x4: " << runtime.last_error() << '\n';
             return 1;
         }
+        for (uint32_t i = 0; i < n; ++i) {
+            expected[i] = (op == 0u) ? (av[i] + bv[i]) : (op == 1u ? (av[i] - bv[i]) : (av[i] * bv[i]));
+        }
+        const char* lbl = (op == 0u) ? "add_v4x4" : (op == 1u ? "sub_v4x4" : "mul_v4x4");
+        if (!check_close(lbl, ov, expected.data(), n)) return 1;
     }
 
-    // F32 mul_mat: C[N, M] = A[K, N]^T * B[K, M].
+    // 4. Fill via k_fill_f32 (mode=0 scalar, mode=1 v4, mode=2 v4x4)
+    for (uint32_t mode = 0; mode < 3; ++mode) {
+        const float fv = 3.25f + static_cast<float>(mode);
+        ArgBuf args;
+        args.u64(out.va);
+        args.f32(fv);
+        args.u32(mode == 2u ? (n / 4) : n);
+        args.u32(mode);
+        const uint32_t gx = (mode == 0u) ? ((n + 255u) / 256u)
+                          : (mode == 1u) ? (((n / 4) + 255u) / 256u)
+                                         : (((n / 4) + 1023u) / 1024u);
+        if (!runtime.launch("k_fill_f32", gx, 1, 1, 256, 1, 1, args.data) || !runtime.finish()) {
+            std::cerr << "k_fill_f32: " << runtime.last_error() << '\n';
+            return 1;
+        }
+        for (uint32_t i = 0; i < n; ++i) expected[i] = fv;
+        if (!check_close("fill_f32", ov, expected.data(), n)) return 1;
+    }
+
+    // 5. F32 mul_mat via k_mm_generic: C[N, M] = A[K, N]^T * B[K, M]
     constexpr uint32_t K = 7, N = 5, M = 3;
     KfdAllocation ma = runtime.alloc(K * N * sizeof(float));
     KfdAllocation mb = runtime.alloc(K * M * sizeof(float));
@@ -187,19 +171,23 @@ int main(int argc, char** argv) {
     for (uint32_t i = 0; i < K * M; ++i) mbv[i] = static_cast<float>((i * 5 + 2) % 13) * 0.25f;
     for (uint32_t i = 0; i < N * M; ++i) mcv[i] = 0.0f;
 
-    std::vector<uint8_t> margs(64, 0);
-    const uint32_t k32 = K, n32 = N, m32 = M;
-    std::memcpy(margs.data() + 0, &ma.va, sizeof(ma.va));
-    std::memcpy(margs.data() + 8, &mb.va, sizeof(mb.va));
-    std::memcpy(margs.data() + 16, &mc.va, sizeof(mc.va));
-    std::memcpy(margs.data() + 24, &n32, sizeof(n32));
-    std::memcpy(margs.data() + 28, &m32, sizeof(m32));
-    std::memcpy(margs.data() + 32, &k32, sizeof(k32));
-    for (const char* kernel_name : {"k_mul_mat_f32", "k_mul_mat_f32_lane0"}) {
-        for (uint32_t i = 0; i < N * M; ++i) mcv[i] = 0.0f;
-        if (!runtime.launch(kernel_name, N, M, 1, 32, 1, 1, margs) ||
+    {
+        ArgBuf margs;
+        margs.u64(ma.va); margs.u64(mb.va); margs.u64(mc.va); margs.u64(0u);
+        margs.u32(N); margs.u32(M); margs.u32(K);
+        margs.u32(0u); margs.u32(0u);             // btype=f32, dtype=f32
+        margs.u32(1u); margs.u32(1u); margs.u32(1u); margs.u32(1u); // batch2,batch3,a_ne2,a_ne3
+        margs.u32(4u);                            // be=4 (F32)
+        margs.u32(1u); margs.u32(1u); margs.u32(1u); margs.u32(1u); // sa_ne0..3
+        margs.u64(K * sizeof(float)); margs.u64(0u); margs.u64(0u); // a_nb1..3
+        margs.u64(K * sizeof(float)); margs.u64(0u); margs.u64(0u); // b_nb1..3
+        margs.u64(sizeof(float)); margs.u64(N * sizeof(float)); margs.u64(0u); margs.u64(0u); // c_nb0..3
+        margs.u64(0u); margs.u64(0u); margs.u64(0u); margs.u64(0u); // sa_nb0..3
+        margs.u32(0u);                            // atype=0 (f32)
+        const uint32_t total_wgs = ((N + 7u) / 8u) * ((M + 3u) / 4u);
+        if (!runtime.launch("k_mm_generic", total_wgs, 1, 1, 256, 1, 1, margs.data) ||
             !runtime.finish()) {
-            std::cerr << kernel_name << ": " << runtime.last_error() << '\n';
+            std::cerr << "k_mm_generic: " << runtime.last_error() << '\n';
             return 1;
         }
         for (uint32_t m = 0; m < M; ++m) {
@@ -210,7 +198,7 @@ int main(int argc, char** argv) {
                 }
                 const float got = mcv[ni + m * N];
                 if (std::fabs(got - sum) > 1e-5f) {
-                    std::cerr << kernel_name << " mismatch [" << ni << "," << m << "]: "
+                    std::cerr << "k_mm_generic mismatch [" << ni << "," << m << "]: "
                               << got << " != " << sum << '\n';
                     return 1;
                 }
@@ -221,11 +209,10 @@ int main(int argc, char** argv) {
     runtime.release(a);
     runtime.release(b);
     runtime.release(out);
-    runtime.release(smoke);
     runtime.release(ma);
     runtime.release(mb);
     runtime.release(mc);
     runtime.close();
-    std::cout << "Custom KFD kernels passed: fill/inc, copy, scale, add, sub, mul, fill_f32, mul_mat_f32\n";
+    std::cout << "Custom KFD kernels passed: copy_v4, scale_v4, bin_v4x4(add/sub/mul), fill_f32(0..2), mm_generic\n";
     return 0;
 }
