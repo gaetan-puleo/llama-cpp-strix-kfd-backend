@@ -264,10 +264,11 @@ static inline bool moe_std_m1_ok(ggml_type t, uint32_t k) {
     if (moe_ext15_quant_ok(t, k)) return true;
     if (k == 0u) return false;
     switch (t) {
-        case GGML_TYPE_Q5_1: return (k & 31u)  == 0u && static_cast<uint64_t>(k >> 5) * 24u  <= 0x7fffffffULL;
-        case GGML_TYPE_Q8_0: return (k & 31u)  == 0u && static_cast<uint64_t>(k >> 5) * 34u  <= 0x7fffffffULL;
-        case GGML_TYPE_Q4_0: return (k & 31u)  == 0u && static_cast<uint64_t>(k >> 5) * 18u  <= 0x7fffffffULL;
-        case GGML_TYPE_Q4_K: return (k & 255u) == 0u && static_cast<uint64_t>(k >> 8) * 144u <= 0x7fffffffULL;
+        case GGML_TYPE_Q5_1:  return (k & 31u)  == 0u && static_cast<uint64_t>(k >> 5) * 24u  <= 0x7fffffffULL;
+        case GGML_TYPE_Q8_0:  return (k & 31u)  == 0u && static_cast<uint64_t>(k >> 5) * 34u  <= 0x7fffffffULL;
+        case GGML_TYPE_Q4_0:  return (k & 31u)  == 0u && static_cast<uint64_t>(k >> 5) * 18u  <= 0x7fffffffULL;
+        case GGML_TYPE_Q4_K:  return (k & 255u) == 0u && static_cast<uint64_t>(k >> 8) * 144u <= 0x7fffffffULL;
+        case GGML_TYPE_MXFP4: return (k & 31u)  == 0u && static_cast<uint64_t>(k >> 5) * 17u  <= 0x7fffffffULL;
         default: return false;
     }
 }
