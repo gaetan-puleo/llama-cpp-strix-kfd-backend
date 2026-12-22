@@ -1512,10 +1512,13 @@ bool dispatch_ssm_gdn_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_
             args.u64(m->nb[1]); args.u64(m->nb[3]);
             args.u64(node->nb[0]); args.u64(node->nb[1]); args.u64(node->nb[3]);
             static const bool no_wmma_li = std::getenv("GGML_KFD_NO_WMMA") != nullptr;
-            if (k->type == GGML_TYPE_F32 && q->nb[0] == 4u && k->nb[0] == 4u && w->nb[0] == 4u &&
+            const bool k_is_f16 = (k->type == GGML_TYPE_F16 && k->nb[0] == 2u);
+            const bool k_is_f32 = (k->type == GGML_TYPE_F32 && k->nb[0] == 4u);
+            if ((k_is_f32 || k_is_f16) && q->type == GGML_TYPE_F32 && q->nb[0] == 4u && w->nb[0] == 4u &&
                 (reinterpret_cast<uintptr_t>(q->data) & 15u) == 0 && (reinterpret_cast<uintptr_t>(k->data) & 15u) == 0 &&
                 (q->nb[1] & 15u) == 0 && (q->nb[2] & 15u) == 0 && (q->nb[3] & 15u) == 0 &&
                 (k->nb[2] & 15u) == 0 && (k->nb[3] & 15u) == 0) {
+                const uint32_t k_f16_bit = k_is_f16 ? 16u : 0u;
                 if (!no_wmma_li && hsk == 128u && nh <= 16u && nb_tokens >= 16u && n_kv >= 16u) {
                     if (nh >= 1u && nh <= 4u) {
                         const uint32_t gy = grid_for(nb_tokens, 64u);
@@ -1534,25 +1537,25 @@ bool dispatch_ssm_gdn_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_
                             gx = best_gx;
                         }
                         if (gx > n_kv_tiles) gx = n_kv_tiles;
-                        args.u32(gx); args.u32((nh <= 2u) ? 4u : 5u);
+                        args.u32(gx); args.u32(((nh <= 2u) ? 4u : 5u) | k_f16_bit);
                         return launch_args_static(runtime, "k_lightning_indexer", gx, gy, n_streams, 256, 1, 1, args);
                     }
-                    args.u32(0u); args.u32(3u);
+                    args.u32(0u); args.u32(3u | k_f16_bit);
                     return launch_args_static(runtime, "k_lightning_indexer",
                                               grid_for(n_kv, 64), grid_for(nb_tokens, 128), n_streams, 256, 1, 1, args);
                 }
                 if (!no_wmma_li && nb_tokens >= 8u && n_kv >= 16u && hsk >= 16u) {
-                    args.u32(0u); args.u32(1u);
+                    args.u32(0u); args.u32(1u | k_f16_bit);
                     return launch_args_static(runtime, "k_lightning_indexer",
                                               grid_for(n_kv, 64), grid_for(nb_tokens, 64), n_streams, 128, 1, 1, args);
                 }
                 if (hsk == 128u && nh >= 1u && nh <= 4u) {
-                    args.u32(0u); args.u32(6u);
+                    args.u32(0u); args.u32(6u | k_f16_bit);
                     return launch_args_static(runtime, "k_lightning_indexer",
                                               grid_for(n_kv, 32u), nb_tokens, n_streams, 256, 1, 1, args);
                 }
                 if ((hsk & 3u) == 0 && nh * hsk <= 2048u && nh <= 64u) {
-                    args.u32(0u); args.u32(2u);
+                    args.u32(0u); args.u32(2u | k_f16_bit);
                     return launch_args_static(runtime, "k_lightning_indexer",
                                               grid_for(n_kv, 8), nb_tokens, n_streams, 256, 1, 1, args);
                 }

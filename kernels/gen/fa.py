@@ -2103,15 +2103,28 @@ def _collect_lightning_indexer_orig_bodies():
                 u32 ik = kv_tile * 64u + rl;
                 u32x4 vk = {0,0,0,0};
                 if (ik < n_kv) {
-                    const float * kp = (const float *)(k + (u64)ik * k_nb2 + (u64)st * k_nb3);
-                    if (d0 + 8u <= hsk) {
-                        f32x4 a0 = *(const f32x4 *)(kp + d0), a1 = *(const f32x4 *)(kp + d0 + 4u);
-                        vk = (u32x4){pack_f16x2_(a0[0],a0[1]),pack_f16x2_(a0[2],a0[3]),pack_f16x2_(a1[0],a1[1]),pack_f16x2_(a1[2],a1[3])};
+                    if (is_k_f16) {
+                        const u16 * kp = (const u16 *)(k + (u64)ik * k_nb2 + (u64)st * k_nb3);
+                        if (d0 + 8u <= hsk) {
+                            vk = *(const u32x4 *)(kp + d0);
+                        } else {
+                            u16 h_[8];
+                            #pragma unroll
+                            for (u32 j = 0u; j < 8u; ++j) h_[j] = (d0 + j < hsk) ? kp[d0 + j] : (u16)0u;
+                            vk = (u32x4){(u32)h_[0]|((u32)h_[1]<<16), (u32)h_[2]|((u32)h_[3]<<16),
+                                         (u32)h_[4]|((u32)h_[5]<<16), (u32)h_[6]|((u32)h_[7]<<16)};
+                        }
                     } else {
-                        float f[8];
-                        #pragma unroll
-                        for (u32 j = 0u; j < 8u; ++j) f[j] = (d0 + j < hsk) ? kp[d0 + j] : 0.0f;
-                        vk = (u32x4){pack_f16x2_(f[0],f[1]),pack_f16x2_(f[2],f[3]),pack_f16x2_(f[4],f[5]),pack_f16x2_(f[6],f[7])};
+                        const float * kp = (const float *)(k + (u64)ik * k_nb2 + (u64)st * k_nb3);
+                        if (d0 + 8u <= hsk) {
+                            f32x4 a0 = *(const f32x4 *)(kp + d0), a1 = *(const f32x4 *)(kp + d0 + 4u);
+                            vk = (u32x4){pack_f16x2_(a0[0],a0[1]),pack_f16x2_(a0[2],a0[3]),pack_f16x2_(a1[0],a1[1]),pack_f16x2_(a1[2],a1[3])};
+                        } else {
+                            float f[8];
+                            #pragma unroll
+                            for (u32 j = 0u; j < 8u; ++j) f[j] = (d0 + j < hsk) ? kp[d0 + j] : 0.0f;
+                            vk = (u32x4){pack_f16x2_(f[0],f[1]),pack_f16x2_(f[2],f[3]),pack_f16x2_(f[4],f[5]),pack_f16x2_(f[6],f[7])};
+                        }
                     }
                 }
                 *(__attribute__((address_space(3))) u32x4 *)(lds_k + rl * 40u + g4 * 8u) = vk;
@@ -2202,12 +2215,13 @@ def _collect_lightning_indexer_orig_bodies():
     BARRIER();
     const u32 ik = WG_X() * 8u + wid;
     if (ik >= n_kv) return;
-    const float * krow = (const float *)(k + (u64)ik * k_nb2 + (u64)st * k_nb3);
+    const u8 * krow_b = k + (u64)ik * k_nb2 + (u64)st * k_nb3;
+    const float * krow = (const float *)krow_b;
     const u32 hsk4 = hsk >> 2;
     float score = 0.0f;
     if (hsk == 128u) {
         // Every lane loads 1 f32x4 of K ONCE into registers and reuses it across ALL nh heads!
-        f32x4 kv = ((const f32x4 *)krow)[lane];
+        f32x4 kv = is_k_f16 ? w12_li_ld_f16_4_(krow_b + (u64)lane * 8u) : ((const f32x4 *)krow)[lane];
         for (u32 h = 0u; h < nh; ++h) {
             f32x4 qv = ((const __attribute__((address_space(3))) f32x4 *)(lds_q + h * 128u))[lane];
             float p = kv[0]*qv[0] + kv[1]*qv[1] + kv[2]*qv[2] + kv[3]*qv[3];
@@ -2218,7 +2232,7 @@ def _collect_lightning_indexer_orig_bodies():
         for (u32 h = 0u; h < nh; ++h) {
             float p = 0.0f;
             for (u32 d = lane; d < hsk4; d += 32u) {
-                f32x4 kv = ((const f32x4 *)krow)[d];
+                f32x4 kv = is_k_f16 ? w12_li_ld_f16_4_(krow_b + (u64)d * 8u) : ((const f32x4 *)krow)[d];
                 f32x4 qv = ((const __attribute__((address_space(3))) f32x4 *)(lds_q + h * hsk))[d];
                 p += kv[0]*qv[0] + kv[1]*qv[1] + kv[2]*qv[2] + kv[3]*qv[3];
             }
@@ -3317,17 +3331,21 @@ def _collect_li_wmma_h128_body():
     {
         u32 kr0 = tid >> 4;
         u32 kc8 = tid & 15u;
-        const u8 * k_st = k + (u64)st * k_nb3 + (u64)(kc8 * 8u) * 4u;
+        const u8 * k_st = k + (u64)st * k_nb3 + (u64)(kc8 * 8u) * (is_k_f16 ? 2u : 4u);
         #pragma clang loop unroll(disable)
         for (u32 p = 0u; p < 4u; ++p) {
             u32 rl = kr0 + p * 16u;
             u32 ik = kv_tile * 64u + rl;
             u32x4 vk = {0,0,0,0};
             if (ik < n_kv) {
-                const float * kp = (const float *)(k_st + (u64)ik * k_nb2);
-                f32x4 a0 = *(const f32x4 *)kp, a1 = *(const f32x4 *)(kp + 4u);
-                vk = (u32x4){pack_f16x2_(a0[0],a0[1]), pack_f16x2_(a0[2],a0[3]),
-                             pack_f16x2_(a1[0],a1[1]), pack_f16x2_(a1[2],a1[3])};
+                if (is_k_f16) {
+                    vk = *(const u32x4 *)(k_st + (u64)ik * k_nb2);
+                } else {
+                    const float * kp = (const float *)(k_st + (u64)ik * k_nb2);
+                    f32x4 a0 = *(const f32x4 *)kp, a1 = *(const f32x4 *)(kp + 4u);
+                    vk = (u32x4){pack_f16x2_(a0[0],a0[1]), pack_f16x2_(a0[2],a0[3]),
+                                 pack_f16x2_(a1[0],a1[1]), pack_f16x2_(a1[2],a1[3])};
+                }
             }
             *(__attribute__((address_space(3))) u32x4 *)(lds_k + rl * 128u + (kc8 ^ (rl & 15u)) * 8u) = vk;
         }
@@ -6315,6 +6333,29 @@ static inline void w12_tk_st_slc_f32x4_(f32x4 v, void * p) {
                      :: "v"((__attribute__((address_space(1))) f32x4 *)p), "v"(v) : "memory");
 }
 
+static inline f16x16 w12_li_pack_k16_u32x4_(u32x4 pk, u32 lane) {
+    int peer = (int)((lane ^ 16u) * 4u);
+    u32 q0 = (u32)__builtin_amdgcn_ds_bpermute(peer, (int)pk[0]);
+    u32 q1 = (u32)__builtin_amdgcn_ds_bpermute(peer, (int)pk[1]);
+    u32 q2 = (u32)__builtin_amdgcn_ds_bpermute(peer, (int)pk[2]);
+    u32 q3 = (u32)__builtin_amdgcn_ds_bpermute(peer, (int)pk[3]);
+    bool hi = (lane >= 16u);
+    union { u32 u[8]; f16x16 f; } r;
+    r.u[0] = hi ? q0 : pk[0]; r.u[1] = hi ? q1 : pk[1];
+    r.u[2] = hi ? q2 : pk[2]; r.u[3] = hi ? q3 : pk[3];
+    r.u[4] = hi ? pk[0] : q0; r.u[5] = hi ? pk[1] : q1;
+    r.u[6] = hi ? pk[2] : q2; r.u[7] = hi ? pk[3] : q3;
+    return r.f;
+}
+
+static inline f32x4 w12_li_ld_f16_4_(const u8 * p) {
+    u32x2 v = *(const u32x2 *)p;
+    return (f32x4){
+        fp16_to_f32((u16)(v[0] & 0xffffu)), fp16_to_f32((u16)(v[0] >> 16)),
+        fp16_to_f32((u16)(v[1] & 0xffffu)), fp16_to_f32((u16)(v[1] >> 16))
+    };
+}
+
 static inline f16x16 w12_li_pack_k16_(f32x4 a0, f32x4 a1, u32 lane) {
     u32 p0 = pack_f16x2_(a0[0], a0[1]);
     u32 p1 = pack_f16x2_(a0[2], a0[3]);
@@ -7582,8 +7623,10 @@ static inline u32 w12_li_sink_u32_(u32 v, u32 dep) {
         const u32 ik1 = ik0 + 16u;
         const bool ok0 = (ik0 < n_kv);
         const bool ok1 = (ik1 < n_kv);
-        const float * kp0 = (const float *)(k_st + (u64)(ok0 ? ik0 : 0u) * k_nb2) + lh * 8u;
-        const float * kp1 = (const float *)(k_st + (u64)(ok1 ? ik1 : 0u) * k_nb2) + lh * 8u;
+        const u8 * kp0_b = k_st + (u64)(ok0 ? ik0 : 0u) * k_nb2 + (u64)(lh * 8u) * (is_k_f16 ? 2u : 4u);
+        const u8 * kp1_b = k_st + (u64)(ok1 ? ik1 : 0u) * k_nb2 + (u64)(lh * 8u) * (is_k_f16 ? 2u : 4u);
+        const float * kp0 = (const float *)kp0_b;
+        const float * kp1 = (const float *)kp1_b;
 
         f32x8 d0_00 = {0,0,0,0,0,0,0,0}, d0_01 = {0,0,0,0,0,0,0,0};
         f32x8 d0_10 = {0,0,0,0,0,0,0,0}, d0_11 = {0,0,0,0,0,0,0,0};
@@ -7591,18 +7634,29 @@ static inline u32 w12_li_sink_u32_(u32 v, u32 dep) {
         f32x8 d1_10 = {0,0,0,0,0,0,0,0}, d1_11 = {0,0,0,0,0,0,0,0};
 
         f32x4 ka0 = {0,0,0,0}, ka1 = {0,0,0,0}, kb0 = {0,0,0,0}, kb1 = {0,0,0,0};
-        if (ok0) { ka0 = *(const f32x4 *)(kp0); ka1 = *(const f32x4 *)(kp0 + 4u); }
-        if (ok1) { kb0 = *(const f32x4 *)(kp1); kb1 = *(const f32x4 *)(kp1 + 4u); }
+        u32x4 pka = {0,0,0,0}, pkb = {0,0,0,0};
+        if (is_k_f16) {
+            if (ok0) pka = *(const u32x4 *)kp0_b;
+            if (ok1) pkb = *(const u32x4 *)kp1_b;
+        } else {
+            if (ok0) { ka0 = *(const f32x4 *)(kp0); ka1 = *(const f32x4 *)(kp0 + 4u); }
+            if (ok1) { kb0 = *(const f32x4 *)(kp1); kb1 = *(const f32x4 *)(kp1 + 4u); }
+        }
 
         #pragma clang loop unroll(disable)
         for (u32 step = 0u; step < 8u; ++step) {
             const u32 ks = step * 16u;
-            f16x16 fk0 = w12_li_pack_k16_(ka0, ka1, lane);
-            f16x16 fk1 = w12_li_pack_k16_(kb0, kb1, lane);
+            f16x16 fk0 = is_k_f16 ? w12_li_pack_k16_u32x4_(pka, lane) : w12_li_pack_k16_(ka0, ka1, lane);
+            f16x16 fk1 = is_k_f16 ? w12_li_pack_k16_u32x4_(pkb, lane) : w12_li_pack_k16_(kb0, kb1, lane);
             if (step < 7u) {
                 const u32 ks_nxt = ks + 16u;
-                if (ok0) { ka0 = *(const f32x4 *)(kp0 + ks_nxt); ka1 = *(const f32x4 *)(kp0 + ks_nxt + 4u); }
-                if (ok1) { kb0 = *(const f32x4 *)(kp1 + ks_nxt); kb1 = *(const f32x4 *)(kp1 + ks_nxt + 4u); }
+                if (is_k_f16) {
+                    if (ok0) pka = *(const u32x4 *)(kp0_b + (u64)ks_nxt * 2u);
+                    if (ok1) pkb = *(const u32x4 *)(kp1_b + (u64)ks_nxt * 2u);
+                } else {
+                    if (ok0) { ka0 = *(const f32x4 *)(kp0 + ks_nxt); ka1 = *(const f32x4 *)(kp0 + ks_nxt + 4u); }
+                    if (ok1) { kb0 = *(const f32x4 *)(kp1 + ks_nxt); kb1 = *(const f32x4 *)(kp1 + ks_nxt + 4u); }
+                }
             }
             f16x16 fq_a0 = lds_load_f16x16_bk128_(lds_q, q_r0, ks);
             f16x16 fq_a1 = lds_load_f16x16_bk128_(lds_q, q_r1, ks);
@@ -7739,8 +7793,10 @@ static inline u32 w12_li_sink_u32_(u32 v, u32 dep) {
         const u32 ik1 = ik0 + 16u;
         const bool ok0 = (ik0 < n_kv);
         const bool ok1 = (ik1 < n_kv);
-        const float * kp0 = (const float *)(k_st + (u64)(ok0 ? ik0 : 0u) * k_nb2) + lh * 8u;
-        const float * kp1 = (const float *)(k_st + (u64)(ok1 ? ik1 : 0u) * k_nb2) + lh * 8u;
+        const u8 * kp0_b = k_st + (u64)(ok0 ? ik0 : 0u) * k_nb2 + (u64)(lh * 8u) * (is_k_f16 ? 2u : 4u);
+        const u8 * kp1_b = k_st + (u64)(ok1 ? ik1 : 0u) * k_nb2 + (u64)(lh * 8u) * (is_k_f16 ? 2u : 4u);
+        const float * kp0 = (const float *)kp0_b;
+        const float * kp1 = (const float *)kp1_b;
 
         f32x8 d0_00 = {0,0,0,0,0,0,0,0}, d0_01 = {0,0,0,0,0,0,0,0};
         f32x8 d0_10 = {0,0,0,0,0,0,0,0}, d0_11 = {0,0,0,0,0,0,0,0};
@@ -7754,11 +7810,19 @@ static inline u32 w12_li_sink_u32_(u32 v, u32 dep) {
         #pragma clang loop unroll(disable)
         for (u32 step = 0u; step < 8u; ++step) {
             const u32 ks = step * 16u;
-            f32x4 ka0 = {0,0,0,0}, ka1 = {0,0,0,0}, kb0 = {0,0,0,0}, kb1 = {0,0,0,0};
-            if (ok0) { ka0 = *(const f32x4 *)(kp0 + ks); ka1 = *(const f32x4 *)(kp0 + ks + 4u); }
-            if (ok1) { kb0 = *(const f32x4 *)(kp1 + ks); kb1 = *(const f32x4 *)(kp1 + ks + 4u); }
-            f16x16 fk0 = w12_li_pack_k16_(ka0, ka1, lane);
-            f16x16 fk1 = w12_li_pack_k16_(kb0, kb1, lane);
+            f16x16 fk0, fk1;
+            if (is_k_f16) {
+                u32x4 pka = ok0 ? *(const u32x4 *)(kp0_b + (u64)ks * 2u) : (u32x4){0,0,0,0};
+                u32x4 pkb = ok1 ? *(const u32x4 *)(kp1_b + (u64)ks * 2u) : (u32x4){0,0,0,0};
+                fk0 = w12_li_pack_k16_u32x4_(pka, lane);
+                fk1 = w12_li_pack_k16_u32x4_(pkb, lane);
+            } else {
+                f32x4 ka0 = {0,0,0,0}, ka1 = {0,0,0,0}, kb0 = {0,0,0,0}, kb1 = {0,0,0,0};
+                if (ok0) { ka0 = *(const f32x4 *)(kp0 + ks); ka1 = *(const f32x4 *)(kp0 + ks + 4u); }
+                if (ok1) { kb0 = *(const f32x4 *)(kp1 + ks); kb1 = *(const f32x4 *)(kp1 + ks + 4u); }
+                fk0 = w12_li_pack_k16_(ka0, ka1, lane);
+                fk1 = w12_li_pack_k16_(kb0, kb1, lane);
+            }
             __builtin_amdgcn_sched_barrier(0);
             __builtin_amdgcn_s_setprio(1);
             {
@@ -7877,10 +7941,10 @@ static inline u32 w12_li_sink_u32_(u32 v, u32 dep) {
     const bool ok2 = (ik0 + 2u < n_kv);
     const bool ok3 = (ik0 + 3u < n_kv);
     const u8 * k_st = k + (u64)st * k_nb3;
-    f32x4 k0 = ((const f32x4 *)(k_st + (u64)(ik0 + 0u) * k_nb2))[lane];
-    f32x4 k1 = ok1 ? ((const f32x4 *)(k_st + (u64)(ik0 + 1u) * k_nb2))[lane] : (f32x4){0, 0, 0, 0};
-    f32x4 k2 = ok2 ? ((const f32x4 *)(k_st + (u64)(ik0 + 2u) * k_nb2))[lane] : (f32x4){0, 0, 0, 0};
-    f32x4 k3 = ok3 ? ((const f32x4 *)(k_st + (u64)(ik0 + 3u) * k_nb2))[lane] : (f32x4){0, 0, 0, 0};
+    f32x4 k0 = is_k_f16 ? w12_li_ld_f16_4_(k_st + (u64)(ik0 + 0u) * k_nb2 + (u64)lane * 8u) : ((const f32x4 *)(k_st + (u64)(ik0 + 0u) * k_nb2))[lane];
+    f32x4 k1 = ok1 ? (is_k_f16 ? w12_li_ld_f16_4_(k_st + (u64)(ik0 + 1u) * k_nb2 + (u64)lane * 8u) : ((const f32x4 *)(k_st + (u64)(ik0 + 1u) * k_nb2))[lane]) : (f32x4){0, 0, 0, 0};
+    f32x4 k2 = ok2 ? (is_k_f16 ? w12_li_ld_f16_4_(k_st + (u64)(ik0 + 2u) * k_nb2 + (u64)lane * 8u) : ((const f32x4 *)(k_st + (u64)(ik0 + 2u) * k_nb2))[lane]) : (f32x4){0, 0, 0, 0};
+    f32x4 k3 = ok3 ? (is_k_f16 ? w12_li_ld_f16_4_(k_st + (u64)(ik0 + 3u) * k_nb2 + (u64)lane * 8u) : ((const f32x4 *)(k_st + (u64)(ik0 + 3u) * k_nb2))[lane]) : (f32x4){0, 0, 0, 0};
 
     float s0 = fmax_hw_(warp_sum_dpp_(w12_li_dot4_(k0, q0)), 0.0f) * w0;
     float s1 = fmax_hw_(warp_sum_dpp_(w12_li_dot4_(k1, q0)), 0.0f) * w0;
@@ -8040,28 +8104,30 @@ static inline u32 w12_li_sink_u32_(u32 v, u32 dep) {
         union w8a_li_lds_t h128;
         f16 li_q[4 * 64 * 128];
     } lds_li;
-    if (op == 0u) {
+    const u32 is_k_f16 = (op >> 4) & 1u;
+    const u32 op_mode  = op & 15u;
+    if (op_mode == 0u) {
         const u32 ktype = aux;
 """ + li_gen_b + "\n        return;\n    }\n"
-        + """    if (op == 1u) {
+        + """    if (op_mode == 1u) {
         __attribute__((address_space(3))) f16 * lds_k = lds_li.wmma.k;
         __attribute__((address_space(3))) f16 * lds_q = lds_li.wmma.q;
 """ + li_wmma_b + "\n        return;\n    }\n"
-        + """    if (op == 2u) {
+        + """    if (op_mode == 2u) {
         __attribute__((address_space(3))) float * lds_q = lds_li.dec.q;
         __attribute__((address_space(3))) float * lds_w = lds_li.dec.w;
 """ + li_dec_b + "\n        return;\n    }\n"
-        + """    if (op == 3u) {
+        + """    if (op_mode == 3u) {
 """ + li_h128_b + "\n        return;\n    }\n"
-        + """    if (op == 4u) {
+        + """    if (op_mode == 4u) {
         const u32 kv_grid_x = aux;
         __attribute__((address_space(3))) f16 * lds_q = lds_li.li_q;
 """ + li_nh2_b + "\n        return;\n    }\n"
-        + """    if (op == 5u) {
+        + """    if (op_mode == 5u) {
         const u32 kv_grid_x = aux;
         __attribute__((address_space(3))) f16 * lds_q = lds_li.li_q;
 """ + li_nh4_b + "\n        return;\n    }\n"
-        + """    if (op == 6u) {
+        + """    if (op_mode == 6u) {
 """ + li_dnh4_b + "\n        return;\n    }\n"
     )
     out.append(emit_kernel("k_lightning_indexer",
