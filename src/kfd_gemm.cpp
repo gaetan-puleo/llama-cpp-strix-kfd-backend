@@ -204,7 +204,8 @@ bool dispatch_fast_mv_mm(
              ((a->type == GGML_TYPE_Q6_K || a->type == GGML_TYPE_Q4_K) && (k & 255u) == 0u))) {
             if (const auto ze = registry->find_lmhead_2bit(a)) {
                 void* cand_buf = registry->ensure_lmhead_cand_buf();
-                if (cand_buf) {
+                void* topk_ws  = registry->ensure_lmhead_topk_ws();
+                if (cand_buf && topk_ws) {
                     *handled = true;
                     const uint32_t n_cand = std::min(kfd_lmhead_topk(), n);
                     const bool slc_scr = kfd_use_nt_for(ze->zip_bytes, ze->ptr);
@@ -213,12 +214,17 @@ bool dispatch_fast_mv_mm(
                     s1.u32(n); s1.u32(k); s1.u64(ze->row_stride); s1.u32(slc_scr ? 1u : 0u);
                     if (!launch_args_static(runtime, "k_lmhead_2bit_screen", grid_for(n, 16u), 1, 1, 128, 1, 1, s1)) return false;
                     if (!runtime.barrier()) return false;
-                    ArgBuf tk;
-                    tk.ptr(dst->data); tk.ptr(cand_buf);
-                    tk.u32(n); tk.u32(n_cand); tk.u32(1u); tk.u32(1u);
-                    tk.u64(0u); tk.u64(0u); tk.u64(0u); tk.u64(0u); tk.u64(0u); tk.u64(0u);
-                    tk.u32(1u); // is_large = 1
-                    if (!launch_args_static(runtime, "k_topk_radix_f32", 1, 1, 1, 256, 1, 1, tk)) return false;
+                    ArgBuf th;
+                    th.ptr(dst->data); th.ptr(topk_ws); th.u32(n);
+                    if (!launch_args_static(runtime, "k_topk_40cu_hist", 80, 1, 1, 256, 1, 1, th)) return false;
+                    if (!runtime.barrier()) return false;
+                    ArgBuf te;
+                    te.ptr(dst->data); te.ptr(cand_buf); te.ptr(topk_ws); te.u32(n); te.u32(n_cand);
+                    if (!launch_args_static(runtime, "k_topk_40cu_emit", 80, 1, 1, 256, 1, 1, te)) return false;
+                    if (!runtime.barrier()) return false;
+                    ArgBuf tf;
+                    tf.ptr(cand_buf); tf.ptr(topk_ws); tf.u32(n); tf.u32(n_cand);
+                    if (!launch_args_static(runtime, "k_topk_40cu_finish", 1, 1, 1, 256, 1, 1, tf)) return false;
                     if (!runtime.barrier()) return false;
                     const bool use_soa = registry->find_soa_exact(a, n, k);
                     if (!use_soa) kfd_ensure_aos(registry, a, false);

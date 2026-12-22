@@ -413,12 +413,24 @@ struct KfdRegistry {
     size_t moe_buf_bytes = 0;
     bool moe_buf_in_use = false;
     KfdAllocation lmhead_cand_buf{};
+    KfdAllocation lmhead_topk_ws{};
     void* ensure_lmhead_cand_buf() {
         if (!lmhead_cand_buf.va) {
             if (patch_no_realloc) return nullptr;
             lmhead_cand_buf = runtime.alloc_vram(8192u); // up to 2048 i32 candidate indices
         }
         return lmhead_cand_buf.va ? runtime.address(lmhead_cand_buf) : nullptr;
+    }
+    void* ensure_lmhead_topk_ws() {
+        if (!lmhead_topk_ws.va) {
+            if (patch_no_realloc) return nullptr;
+            // 36,868 u32s = 147,472 B (4096 ghist + 4 meta + 16384 tie_k + 16384 tie_i), 4K aligned
+            lmhead_topk_ws = runtime.alloc_vram(163840u);
+            if (!lmhead_topk_ws.va) return nullptr;
+            std::memset(runtime.address(lmhead_topk_ws), 0, lmhead_topk_ws.size);
+            runtime.mark_host_written();
+        }
+        return runtime.address(lmhead_topk_ws);
     }
     struct MoEGroupCache {
         bool valid = false;
@@ -562,6 +574,7 @@ struct KfdRegistry {
             if (pack_slots[s].buf.va) runtime.release(pack_slots[s].buf);
         }
         if (lmhead_cand_buf.va) runtime.release(lmhead_cand_buf);
+        if (lmhead_topk_ws.va) runtime.release(lmhead_topk_ws);
         for (auto& e : zip_entries) {
             if (e.alloc.va) runtime.release(e.alloc);
         }

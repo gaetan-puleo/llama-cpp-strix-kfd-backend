@@ -324,6 +324,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
         uint64_t scratch_va = 0;
         uint64_t moe_va = 0;
         uint64_t lmhead_cand_va = 0;
+        uint64_t lmhead_topk_ws_va = 0;
         uint64_t mega_sync_va = 0;
         uint64_t mega_moe_sync_va = 0;
         uint64_t pack_va[KfdRegistry::kPackSlots] = {};
@@ -418,6 +419,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
         if (!try_param && (cg.first_data != cg_first_data || cg.last_data != cg_last_data)) return false;
         if (cg.scratch_va != ctx->registry->scratch.va || cg.moe_va != ctx->registry->moe_buf.va ||
             cg.lmhead_cand_va != ctx->registry->lmhead_cand_buf.va ||
+            cg.lmhead_topk_ws_va != ctx->registry->lmhead_topk_ws.va ||
             cg.mega_sync_va != ctx->registry->mega_sync_buf.va ||
             cg.mega_moe_sync_va != ctx->registry->mega_moe_sync_buf.va) return false;
         for (int s = 0; s < KfdRegistry::kPackSlots; ++s) {
@@ -1369,7 +1371,10 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             if (a->type != GGML_TYPE_Q8_0 && a->type != GGML_TYPE_Q6_K &&
                 a->type != GGML_TYPE_Q4_K && a->type != GGML_TYPE_BF16) continue;
             if (is_tensor_written(a)) continue;
-            ctx->registry->ensure_lmhead_2bit(a, zip_created);
+            if (ctx->registry->ensure_lmhead_2bit(a, zip_created)) {
+                ctx->registry->ensure_lmhead_cand_buf();
+                ctx->registry->ensure_lmhead_topk_ws();
+            }
         }
         if (!kfd_zip_disabled()) for (int idx_r : real_nodes) {
             const ggml_tensor* t = cgraph->nodes[idx_r];
@@ -9518,6 +9523,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             cg.scratch_va = ctx->registry->scratch.va;
             cg.moe_va = ctx->registry->moe_buf.va;
             cg.lmhead_cand_va = ctx->registry->lmhead_cand_buf.va;
+            cg.lmhead_topk_ws_va = ctx->registry->lmhead_topk_ws.va;
             cg.mega_sync_va = ctx->registry->mega_sync_buf.va;
             cg.mega_moe_sync_va = ctx->registry->mega_moe_sync_buf.va;
             for (int s = 0; s < KfdRegistry::kPackSlots; ++s) cg.pack_va[s] = ctx->registry->pack_slots[s].buf.va;

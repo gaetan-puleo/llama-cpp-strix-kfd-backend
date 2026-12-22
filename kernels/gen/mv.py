@@ -7121,6 +7121,219 @@ static inline void w14d_warp_sum4_dpp_(float * o0, float * o1, float * o2, float
         body_lmhead_2bit,
         "amdgpu_flat_work_group_size(128, 128), amdgpu_waves_per_eu(8, 16)"))
 
+    # =========================================================================
+    # 5A2) 40-CU Parallel Exact Top-K (3 tiny kernels: hist -> emit -> finish)
+    #      Workspace ws[36868]: ghist[0..4095], meta[4096..4099], tie_k[4100..20483], tie_i[20484..36867]
+    # =========================================================================
+    out.append(r"""
+static inline __attribute__((always_inline)) u32 w14d_f32_ord_key_(float v) {
+    union { float f; u32 u; } fu;
+    fu.f = v;
+    u32 u = fu.u;
+    if ((u & 0x7f800000u) == 0x7f800000u && (u & 0x007fffffu) != 0u) return 0u;
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+static inline __attribute__((always_inline)) u32 w14d_warp_scan_incl_u32_(u32 v, u32 lane) {
+    #pragma unroll
+    for (u32 off = 1u; off < 32u; off <<= 1) {
+        u32 up = (u32)__builtin_amdgcn_ds_bpermute((int)(((lane >= off) ? (lane - off) : 0u) * 4u), (int)v);
+        if (lane >= off) v += up;
+    }
+    return v;
+}
+""")
+
+    body_topk_40cu_hist = r"""    __attribute__((address_space(3), aligned(16))) static u32 lhist[4096];
+    const u32 tid = LID_X();
+    for (u32 b = tid; b < 4096u; b += 256u) lhist[b] = 0u;
+    BARRIER();
+    const u32 chunk = (n + 79u) / 80u;
+    const u32 start = WG_X() * chunk;
+    const u32 end   = (start + chunk < n) ? (start + chunk) : n;
+    for (u32 i = start + tid; i < end; i += 256u) {
+        u32 bin = w14d_f32_ord_key_(src[i]) >> 20;
+        __atomic_fetch_add(&lhist[bin], 1u, __ATOMIC_RELAXED);
+    }
+    BARRIER();
+    for (u32 b = tid; b < 4096u; b += 256u) {
+        u32 c = lhist[b];
+        if (c != 0u) __atomic_fetch_add(&ws[b], c, __ATOMIC_RELAXED);
+    }"""
+    out.append(emit_kernel(
+        "k_topk_40cu_hist",
+        ["const float * src", "u32 * ws", "u32 n"],
+        body_topk_40cu_hist,
+        "amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(8, 16)"))
+
+    body_topk_40cu_emit = r"""    __attribute__((address_space(3), aligned(16))) static u32 wsum[8];
+    __attribute__((address_space(3), aligned(16))) static u32 s_thr;
+    const u32 tid  = LID_X();
+    const u32 lane = tid & 31u;
+    const u32 wid  = uni_u32_(tid >> 5);
+    const u32 bin_lo = (255u - tid) * 16u;
+    u32 my_sum = 0u;
+    #pragma unroll
+    for (u32 j = 0u; j < 16u; ++j) my_sum += ws[bin_lo + j];
+    u32 v = w14d_warp_scan_incl_u32_(my_sum, lane);
+    if (lane == 31u) wsum[wid] = v;
+    if (tid == 0u) s_thr = 0u;
+    BARRIER();
+    u32 wbase = 0u;
+    for (u32 w = 0u; w < wid; ++w) wbase += wsum[w];
+    u32 t_incl = wbase + v;
+    u32 t_excl = t_incl - my_sum;
+    if (t_excl < n_cand && t_incl >= n_cand) {
+        u32 acc = t_excl;
+        for (i32 j = 15; j >= 0; --j) {
+            u32 b = bin_lo + (u32)j;
+            u32 c = ws[b];
+            if (acc < n_cand && acc + c >= n_cand) { s_thr = b; break; }
+            acc += c;
+        }
+    }
+    BARRIER();
+    const u32 thr_bin = s_thr;
+    const u32 chunk = (n + 79u) / 80u;
+    const u32 start = WG_X() * chunk;
+    const u32 end   = (start + chunk < n) ? (start + chunk) : n;
+    for (u32 i = start + tid; i < end; i += 256u) {
+        u32 ok  = w14d_f32_ord_key_(src[i]);
+        u32 bin = ok >> 20;
+        if (bin > thr_bin) {
+            u32 pos = __atomic_fetch_add(&ws[4096u], 1u, __ATOMIC_RELAXED);
+            if (pos < n_cand) cand_out[pos] = (i32)i;
+        } else if (bin == thr_bin) {
+            u32 tpos = __atomic_fetch_add(&ws[4097u], 1u, __ATOMIC_RELAXED);
+            if (tpos < 16384u) {
+                ws[4100u + tpos]  = ok;
+                ws[20484u + tpos] = i;
+            }
+        }
+    }"""
+    out.append(emit_kernel(
+        "k_topk_40cu_emit",
+        ["const float * src", "i32 * cand_out", "u32 * ws", "u32 n", "u32 n_cand"],
+        body_topk_40cu_emit,
+        "amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(8, 16)"))
+
+    body_topk_40cu_finish = r"""    __attribute__((address_space(3), aligned(16))) static u32 lhist[1024];
+    __attribute__((address_space(3), aligned(16))) static u32 wsum[8];
+    __attribute__((address_space(3), aligned(16))) static u32 s_meta[4];
+    __attribute__((address_space(3), aligned(16))) static u32 ltie2_k[1024];
+    __attribute__((address_space(3), aligned(16))) static u32 ltie2_i[1024];
+    const u32 tid  = LID_X();
+    const u32 lane = tid & 31u;
+    const u32 wid  = uni_u32_(tid >> 5);
+    const u32 cnt_gt = ws[4096u];
+    const u32 cnt_eq = (ws[4097u] < 16384u) ? ws[4097u] : 16384u;
+    if (tid == 0u) {
+        s_meta[0] = 0u;
+        s_meta[1] = (cnt_gt < n_cand) ? cnt_gt : n_cand;
+        s_meta[2] = 0u;
+        s_meta[3] = 0u;
+    }
+    BARRIER();
+    if (cnt_gt < n_cand && cnt_eq > 0u) {
+        const u32 rem1 = n_cand - cnt_gt;
+        for (u32 b = tid; b < 1024u; b += 256u) lhist[b] = 0u;
+        BARRIER();
+        for (u32 t = tid; t < cnt_eq; t += 256u) {
+            u32 b1 = (ws[4100u + t] >> 10) & 1023u;
+            __atomic_fetch_add(&lhist[b1], 1u, __ATOMIC_RELAXED);
+        }
+        BARRIER();
+        const u32 bin_lo = (255u - tid) * 4u;
+        u32 my_sum = (lhist[bin_lo] + lhist[bin_lo + 1u]) + (lhist[bin_lo + 2u] + lhist[bin_lo + 3u]);
+        u32 v = w14d_warp_scan_incl_u32_(my_sum, lane);
+        if (lane == 31u) wsum[wid] = v;
+        BARRIER();
+        u32 wbase = 0u;
+        for (u32 w = 0u; w < wid; ++w) wbase += wsum[w];
+        u32 t_incl = wbase + v;
+        u32 t_excl = t_incl - my_sum;
+        if (t_excl < rem1 && t_incl >= rem1) {
+            u32 acc = t_excl;
+            for (i32 j = 3; j >= 0; --j) {
+                u32 b = bin_lo + (u32)j;
+                u32 c = lhist[b];
+                if (acc < rem1 && acc + c >= rem1) { s_meta[0] = b; break; }
+                acc += c;
+            }
+        }
+        BARRIER();
+        const u32 thr1 = s_meta[0];
+        for (u32 t = tid; t < cnt_eq; t += 256u) {
+            u32 ok = ws[4100u + t];
+            u32 b1 = (ok >> 10) & 1023u;
+            if (b1 > thr1) {
+                u32 pos = __atomic_fetch_add(&s_meta[1], 1u, __ATOMIC_RELAXED);
+                if (pos < n_cand) cand_out[pos] = (i32)ws[20484u + t];
+            } else if (b1 == thr1) {
+                u32 p2 = __atomic_fetch_add(&s_meta[2], 1u, __ATOMIC_RELAXED);
+                if (p2 < 1024u) {
+                    ltie2_k[p2] = ok;
+                    ltie2_i[p2] = ws[20484u + t];
+                }
+            }
+        }
+        BARRIER();
+        if (s_meta[1] < n_cand && s_meta[2] > 0u) {
+            const u32 rem2 = n_cand - s_meta[1];
+            const u32 cnt2 = (s_meta[2] < 1024u) ? s_meta[2] : 1024u;
+            for (u32 b = tid; b < 1024u; b += 256u) lhist[b] = 0u;
+            BARRIER();
+            for (u32 t = tid; t < cnt2; t += 256u) {
+                u32 b2 = ltie2_k[t] & 1023u;
+                __atomic_fetch_add(&lhist[b2], 1u, __ATOMIC_RELAXED);
+            }
+            BARRIER();
+            u32 my_s2 = (lhist[bin_lo] + lhist[bin_lo + 1u]) + (lhist[bin_lo + 2u] + lhist[bin_lo + 3u]);
+            u32 v2 = w14d_warp_scan_incl_u32_(my_s2, lane);
+            if (lane == 31u) wsum[wid] = v2;
+            BARRIER();
+            u32 wb2 = 0u;
+            for (u32 w = 0u; w < wid; ++w) wb2 += wsum[w];
+            u32 t2_incl = wb2 + v2;
+            u32 t2_excl = t2_incl - my_s2;
+            if (t2_excl < rem2 && t2_incl >= rem2) {
+                u32 acc = t2_excl;
+                for (i32 j = 3; j >= 0; --j) {
+                    u32 b = bin_lo + (u32)j;
+                    u32 c = lhist[b];
+                    if (acc < rem2 && acc + c >= rem2) { s_meta[3] = b; break; }
+                    acc += c;
+                }
+            }
+            BARRIER();
+            const u32 thr2 = s_meta[3];
+            for (u32 t = tid; t < cnt2; t += 256u) {
+                if ((ltie2_k[t] & 1023u) > thr2) {
+                    u32 pos = __atomic_fetch_add(&s_meta[1], 1u, __ATOMIC_RELAXED);
+                    if (pos < n_cand) cand_out[pos] = (i32)ltie2_i[t];
+                }
+            }
+            BARRIER();
+            for (u32 t = tid; t < cnt2; t += 256u) {
+                if ((ltie2_k[t] & 1023u) == thr2) {
+                    u32 pos = __atomic_fetch_add(&s_meta[1], 1u, __ATOMIC_RELAXED);
+                    if (pos < n_cand) cand_out[pos] = (i32)ltie2_i[t];
+                }
+            }
+            BARRIER();
+        }
+    }
+    const u32 filled = s_meta[1];
+    for (u32 p = filled + tid; p < n_cand; p += 256u) {
+        cand_out[p] = (i32)((p < n) ? p : 0u);
+    }
+    BARRIER();
+    for (u32 z = tid; z < 4100u; z += 256u) ws[z] = 0u;"""
+    out.append(emit_kernel(
+        "k_topk_40cu_finish",
+        ["i32 * cand_out", "u32 * ws", "u32 n", "u32 n_cand"],
+        body_topk_40cu_finish,
+        "amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(8, 16)"))
+
     # 5B) k_lmhead_exact_rescore (bx=256, 8-warp Split-K/row, gx=n_cand, 0 spills):
     #     Fast exact rescore for BF16 (2), Q8_0 (7), Q4_K (10), Q6_K (12) + flash_dq_type_ fallback.
     body_lmhead_rescore = r"""    __attribute__((address_space(3), aligned(16))) static float lds_red[8];
