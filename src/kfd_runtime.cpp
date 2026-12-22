@@ -28,7 +28,7 @@ namespace {
 constexpr size_t PAGE_SIZE = 4096;
 constexpr size_t HUGE_PAGE_SIZE = 2 << 20;
 constexpr size_t RING_BYTES = 1 << 20;
-constexpr size_t KARG_BYTES = 64 << 20;
+constexpr size_t KARG_BYTES = 8 << 20;
 constexpr uint32_t GFX1151_TARGET_VERSION = 110501;
 constexpr uint32_t GFX1151_CU = 40;
 constexpr uint32_t GFX1151_LDS_BYTES = 65536;
@@ -52,10 +52,6 @@ constexpr uint32_t FLAG_NO_SUBSTITUTE = 0x10000000;
 constexpr uint32_t FLAG_COHERENT = 0x04000000;
 constexpr uint32_t FLAG_UNCACHED = 0x02000000;
 
-constexpr uint32_t MEM_CACHED = 0;
-constexpr uint32_t MEM_UNCACHED = 1;
-
-constexpr uint32_t PKT3_NOP = 0x10;
 constexpr uint32_t PKT3_EVENT_WRITE = 0x46;
 constexpr uint32_t PKT3_DISPATCH_DIRECT = 0x15;
 constexpr uint32_t PKT3_RELEASE_MEM = 0x49;
@@ -63,6 +59,7 @@ constexpr uint32_t PKT3_ACQUIRE_MEM = 0x58;
 constexpr uint32_t PKT3_SET_SH_REG = 0x76;
 constexpr uint32_t SH_REG_BASE = 0x2c00;
 constexpr uint32_t R_COMPUTE_START_X = 0x2e04;
+constexpr uint32_t R_COMPUTE_NUM_THREAD_X = 0x2e07;
 constexpr uint32_t R_COMPUTE_PGM_LO = 0x2e0c;
 constexpr uint32_t R_COMPUTE_PGM_RSRC1 = 0x2e12;
 constexpr uint32_t R_COMPUTE_RESOURCE_LIMITS = 0x2e15;
@@ -76,8 +73,8 @@ constexpr uint32_t EV_INDEX_END_OF_PIPE = 5;
 constexpr uint32_t EV_CACHE_FLUSH_AND_INV_TS = 20;
 constexpr uint32_t RM_GCR_ALL = (1u << 12) | (1u << 13) | (1u << 14) |
                                 (1u << 15) | (1u << 20) | (1u << 21) | (1u << 22);
-constexpr uint32_t AM_READ_INV = (1u << 7) | (1u << 8) | (1u << 9) |
-                                 (1u << 5) | (1u << 4);
+constexpr uint32_t AM_READ_INV = (1u << 7) | (1u << 8) | (1u << 9);
+constexpr uint32_t AM_GL2_INV = (1u << 14);
 constexpr uint32_t AM_BARRIER_INV = (1u << 7) | (1u << 8) | (1u << 9);
 constexpr uint32_t AM_CODE_INV = (1u << 0) | (1u << 14) | (1u << 15);
 constexpr uint32_t KCP_BAD = (1u << 0) | (1u << 2) | (1u << 4) |
@@ -98,8 +95,8 @@ inline uint32_t pkt3(uint32_t op, uint32_t count) {
 #pragma pack(push, 1)
 struct CreateQueueArgs {
     uint64_t ring_base;
-    uint64_t ring_read_ptr;
-    uint64_t ring_write_ptr;
+    uint64_t write_pointer_address;
+    uint64_t read_pointer_address;
     uint64_t doorbell_offset;
     uint32_t ring_size;
     uint32_t gpu_id;
@@ -206,6 +203,7 @@ struct KfdRuntime::Impl {
     size_t koff = 0;
     bool stream_is_open = false;
     bool code_dirty = false;
+    bool host_dirty = true;
     bool capturing = false;
     bool capture_overflow = false;
     uint64_t karg_gen = 0;
@@ -382,7 +380,11 @@ struct KfdRuntime::Impl {
         return true;
     }
 
-    uint64_t alloc_raw(size_t size, bool uncached, bool prefer_vram = false) {
+    uint64_t alloc_raw(size_t size, bool uncached, bool prefer_vram = false, bool executable = false) {
+        if (size > SIZE_MAX - HUGE_PAGE_SIZE - PAGE_SIZE) {
+            fail("allocation size overflow");
+            return 0;
+        }
         size = rup(std::max<size_t>(size, 64), PAGE_SIZE);
         const size_t alignment = size >= HUGE_PAGE_SIZE ? HUGE_PAGE_SIZE : PAGE_SIZE;
         void* reserved = ::mmap(nullptr, size + alignment, PROT_NONE,
@@ -407,6 +409,7 @@ struct KfdRuntime::Impl {
         // window (~124 GiB) over unified memory. Model/tensor buffers must use
         // GTT; `uncached` selects coherent uncached GTT for ring/fence pages.
         uint32_t base_flags = FLAG_WRITABLE | FLAG_EXECUTABLE | FLAG_NO_SUBSTITUTE | FLAG_PUBLIC;
+        (void)executable;
         uint32_t flags = (prefer_vram && !uncached ? FLAG_VRAM : FLAG_GTT) | base_flags;
         if (uncached) {
             flags |= FLAG_COHERENT | FLAG_UNCACHED;
@@ -489,10 +492,10 @@ struct KfdRuntime::Impl {
     }
 
     bool create_queue() {
-        ring_va = alloc_raw(RING_BYTES, true);
+        ring_va = alloc_raw(RING_BYTES, true, false, true);
         gart_va = alloc_raw(PAGE_SIZE, true);
         eop_va = alloc_raw(PAGE_SIZE, false);
-        cwsr_va = alloc_raw(rup(cwsr_size + debug_mem, PAGE_SIZE), false);
+        cwsr_va = alloc_raw(rup(cwsr_size + debug_mem, PAGE_SIZE), false, false, true);
         karg_va = alloc_raw(KARG_BYTES, false);
         sig_va = alloc_raw(PAGE_SIZE, true);
         if (!ring_va || !gart_va || !eop_va || !cwsr_va || !karg_va || !sig_va) {
@@ -510,8 +513,8 @@ struct KfdRuntime::Impl {
 
         CreateQueueArgs args{};
         args.ring_base = ring_va;
-        args.ring_read_ptr = gart_va + 64;
-        args.ring_write_ptr = gart_va;
+        args.write_pointer_address = gart_va + 64;
+        args.read_pointer_address = gart_va;
         args.ring_size = RING_BYTES;
         args.gpu_id = gpu_id;
         args.field7 = 100;
@@ -572,9 +575,13 @@ struct KfdRuntime::Impl {
         committed = put;
     }
 
-    void emit_raw(const uint32_t* words, size_t count) {
+    bool emit_raw(const uint32_t* words, size_t count) {
         constexpr size_t capacity = RING_BYTES / sizeof(uint32_t);
         constexpr size_t mask = capacity - 1;
+        if (__builtin_expect(count > capacity - 64, 0)) {
+            error = "PM4 packet stream exceeds ring capacity";
+            return false;
+        }
 
         if (__builtin_expect((((put - cached_rptr) & mask) + count) > capacity - 64, 0)) {
             cached_rptr = *rptr;
@@ -588,7 +595,7 @@ struct KfdRuntime::Impl {
                     if ((((put - cached_rptr) & mask) + count) <= capacity - 64) break;
                     if (std::chrono::steady_clock::now() - start > std::chrono::seconds(5)) {
                         error = "GPU ring buffer stuck";
-                        return;
+                        return false;
                     }
                     std::this_thread::yield();
                 }
@@ -607,10 +614,11 @@ struct KfdRuntime::Impl {
         if (capturing && !capture_overflow) {
             capture_words.insert(capture_words.end(), words, words + count);
         }
+        return true;
     }
 
-    void emit(std::initializer_list<uint32_t> words) {
-        emit_raw(words.begin(), words.size());
+    bool emit(std::initializer_list<uint32_t> words) {
+        return emit_raw(words.begin(), words.size());
     }
 
     void open_stream_slow() {
@@ -622,8 +630,9 @@ struct KfdRuntime::Impl {
             return;
         }
         stream_is_open = true;
-        const uint32_t gcr = AM_READ_INV | (code_dirty ? AM_CODE_INV : 0);
+        const uint32_t gcr = AM_READ_INV | (host_dirty ? AM_GL2_INV : 0u) | (code_dirty ? AM_CODE_INV : 0u);
         code_dirty = false;
+        host_dirty = false;
         const uint32_t w[8] = {pkt3(PKT3_ACQUIRE_MEM, 6), 0, 0xffffffff, 0xffffff,
                                0, 0, 0, gcr};
         emit_raw(w, 8);
@@ -665,14 +674,16 @@ struct KfdRuntime::Impl {
             capture_overflow = true;
         }
 
-        ++fence;
-        const uint64_t current = fence;
+        const uint64_t current = fence + 1;
         const uint64_t address = sig_va;
         const uint32_t event = EV_CACHE_FLUSH_AND_INV_TS |
                                (EV_INDEX_END_OF_PIPE << 8) | RM_GCR_ALL;
-        emit({pkt3(PKT3_RELEASE_MEM, 6), event, 2u << 29,
-              static_cast<uint32_t>(address), static_cast<uint32_t>(address >> 32),
-              static_cast<uint32_t>(current), static_cast<uint32_t>(current >> 32), 0});
+        if (!emit({pkt3(PKT3_RELEASE_MEM, 6), event, 2u << 29,
+                   static_cast<uint32_t>(address), static_cast<uint32_t>(address >> 32),
+                   static_cast<uint32_t>(current), static_cast<uint32_t>(current >> 32), 0})) {
+            return fence;
+        }
+        fence = current;
         fence_put = put;
         kick();
         stream_is_open = false;
@@ -681,21 +692,41 @@ struct KfdRuntime::Impl {
     }
 
     bool wait(uint64_t target) {
+        if (!error.empty()) {
+            return false;
+        }
         const auto start = std::chrono::steady_clock::now();
         uint32_t spins = 0u;
+        uint32_t mode = 0u; // 0: zero-latency spin (<50ms), 1: yield (50-250ms), 2: sleep (>250ms)
         while (*fence_mem < target) {
-            if ((++spins & 1023u) == 0u &&
-                std::chrono::steady_clock::now() - start > std::chrono::seconds(30)) {
-                return fail("GPU hang while waiting for fence");
-            }
+            ++spins;
+            if (__builtin_expect(mode == 0u, 1)) {
 #if defined(__x86_64__) || defined(_M_X64)
-            __builtin_ia32_pause();
+                __builtin_ia32_pause();
 #else
-            std::this_thread::yield();
+                std::this_thread::yield();
 #endif
+                if (__builtin_expect((spins & 16383u) == 0u, 0)) {
+                    const auto elapsed = std::chrono::steady_clock::now() - start;
+                    if (elapsed > std::chrono::milliseconds(50)) mode = 1u;
+                }
+            } else if (mode == 1u) {
+                std::this_thread::yield();
+                if ((spins & 1023u) == 0u) {
+                    const auto elapsed = std::chrono::steady_clock::now() - start;
+                    if (elapsed > std::chrono::milliseconds(250)) mode = 2u;
+                }
+            } else {
+                if ((spins & 63u) == 0u &&
+                    std::chrono::steady_clock::now() - start > std::chrono::seconds(30)) {
+                    return fail("GPU hang while waiting for fence");
+                }
+                std::this_thread::sleep_for(std::chrono::microseconds(100));
+            }
         }
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         if (target >= fence && put == fence_put) {
+            cached_rptr = put;
             koff = 0;
         }
         return true;
@@ -718,8 +749,12 @@ struct KfdRuntime::Impl {
             (header.e_flags & 0xff) != 0x4a) {
             return fail("HSACO is not a gfx1151 AMDGPU code object");
         }
-        if (header.e_phoff + header.e_phnum * header.e_phentsize > data.size() ||
-            header.e_shoff + header.e_shnum * header.e_shentsize > data.size()) {
+        const uint64_t ph_bytes = static_cast<uint64_t>(header.e_phnum) * header.e_phentsize;
+        const uint64_t sh_bytes = static_cast<uint64_t>(header.e_shnum) * header.e_shentsize;
+        if ((header.e_phnum > 0 && header.e_phentsize < sizeof(Elf64_Phdr)) ||
+            (header.e_shnum > 0 && header.e_shentsize < sizeof(Elf64_Shdr)) ||
+            header.e_phoff > data.size() || ph_bytes > data.size() - header.e_phoff ||
+            header.e_shoff > data.size() || sh_bytes > data.size() - header.e_shoff) {
             return fail("invalid HSACO header offsets");
         }
 
@@ -744,7 +779,7 @@ struct KfdRuntime::Impl {
             return fail("HSACO has no PT_LOAD segments");
         }
 
-        const uint64_t base = alloc_raw(span, false);
+        const uint64_t base = alloc_raw(span, false, false, true);
         if (!base) {
             return false;
         }
@@ -778,6 +813,9 @@ struct KfdRuntime::Impl {
                     if (ELF64_R_TYPE(rela.r_info) != 13) { // R_AMDGPU_RELATIVE64
                         return fail_hsaco("unsupported HSACO relocation");
                     }
+                    if (rela.r_offset > span || span - rela.r_offset < sizeof(uint64_t)) {
+                        return fail_hsaco("HSACO relocation offset out of bounds");
+                    }
                     store_value(code + rela.r_offset,
                                 static_cast<uint64_t>(base + rela.r_addend));
                 }
@@ -808,8 +846,16 @@ struct KfdRuntime::Impl {
                 continue;
             }
             const char* name = reinterpret_cast<const char*>(strtab + symbol.st_name);
-            const std::string kernel_name(name);
+            const size_t max_len = strtab_size - symbol.st_name;
+            const void* nul = std::memchr(name, '\0', max_len);
+            if (!nul) {
+                continue;
+            }
+            const std::string kernel_name(name, static_cast<const char*>(nul) - name);
             if (kernel_name.size() < 3 || kernel_name.compare(kernel_name.size() - 3, 3, ".kd") != 0) {
+                continue;
+            }
+            if (symbol.st_value > span || span - symbol.st_value < 64u) {
                 continue;
             }
 
@@ -862,6 +908,9 @@ struct KfdRuntime::Impl {
                      uint32_t gx, uint32_t gy, uint32_t gz,
                      uint32_t bx, uint32_t by, uint32_t bz,
                      const void* args_ptr, size_t args_size) {
+        if (__builtin_expect(gx == 0 || gy == 0 || gz == 0, 0)) {
+            return true;
+        }
         if (__builtin_expect(!error.empty(), 0)) error.clear();
         open_stream();
 
@@ -946,12 +995,18 @@ struct KfdRuntime::Impl {
             words[nw++] = R_COMPUTE_USER_DATA_0 - SH_REG_BASE;
             for (size_t i = 0; i < n_ud; ++i) words[nw++] = user_data[i];
         }
-        if (first || state.bx != bx || state.by != by || state.bz != bz) {
+        if (__builtin_expect(first, 0)) {
             words[nw++] = pkt3(PKT3_SET_SH_REG, 6);
             words[nw++] = R_COMPUTE_START_X - SH_REG_BASE;
             words[nw++] = 0;
             words[nw++] = 0;
             words[nw++] = 0;
+            words[nw++] = bx;
+            words[nw++] = by;
+            words[nw++] = bz;
+        } else if (state.bx != bx || state.by != by || state.bz != bz) {
+            words[nw++] = pkt3(PKT3_SET_SH_REG, 3);
+            words[nw++] = R_COMPUTE_NUM_THREAD_X - SH_REG_BASE;
             words[nw++] = bx;
             words[nw++] = by;
             words[nw++] = bz;
@@ -961,7 +1016,9 @@ struct KfdRuntime::Impl {
         words[nw++] = gy;
         words[nw++] = gz;
         words[nw++] = DISPATCH_INIT_W32;
-        emit_raw(words, nw);
+        if (!emit_raw(words, nw)) {
+            return false;
+        }
 
         state.pgm = kernel.pgm;
         state.rsrc1 = kernel.rsrc1;
@@ -1388,6 +1445,7 @@ bool KfdRuntime::mark_host_written() {
             }
         }
         impl_->stream_is_open = false;
+        impl_->host_dirty = true;
         return true;
     }
     std::lock_guard<std::recursive_mutex> lock(mutex_);
@@ -1404,6 +1462,7 @@ bool KfdRuntime::mark_host_written() {
     }
     // Force open_stream() to emit ACQUIRE_MEM/AM_READ_INV before the next launch.
     impl_->stream_is_open = false;
+    impl_->host_dirty = true;
     return true;
 }
 
@@ -1458,12 +1517,17 @@ bool KfdRuntime::replay(const std::vector<uint32_t>& pm4_words,
                         const std::vector<uint8_t>& karg_backup,
                         uint64_t expected_karg_gen,
                         uint64_t& out_karg_gen) {
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    std::unique_lock<std::recursive_mutex> lock(mutex_, std::defer_lock);
+    if (__builtin_expect(g_tl_batch_rt != this, 0)) {
+        lock.lock();
+    }
     if (!impl_) {
         last_error_ = "KFD runtime is not initialized";
         return false;
     }
-    if (impl_->code_dirty || pm4_words.empty() || karg_backup.size() > impl_->karg_size) {
+    constexpr size_t max_ring_words = (RING_BYTES / sizeof(uint32_t)) - 128u;
+    if (impl_->code_dirty || pm4_words.empty() || pm4_words.size() > max_ring_words ||
+        karg_backup.size() > impl_->karg_size) {
         return false;
     }
     if (impl_->put != impl_->fence_put) {
@@ -1483,6 +1547,15 @@ bool KfdRuntime::replay(const std::vector<uint32_t>& pm4_words,
     impl_->stream_is_open = true;
     impl_->state.valid = false;
     impl_->error.clear();
+    if (impl_->host_dirty) {
+        impl_->host_dirty = false;
+        const uint32_t inv_w[8] = {pkt3(PKT3_ACQUIRE_MEM, 6), 0, 0xffffffff, 0xffffff,
+                                   0, 0, 0, AM_READ_INV | AM_GL2_INV};
+        if (!impl_->emit_raw(inv_w, 8)) {
+            last_error_ = impl_->error;
+            return false;
+        }
+    }
 
     // Single-shot packet-boundary-safe WC memcpy of entire cached PM4 stream (fits in 1 MiB ring).
     impl_->emit_raw(pm4_words.data(), pm4_words.size());
