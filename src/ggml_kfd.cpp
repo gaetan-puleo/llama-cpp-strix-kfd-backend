@@ -18057,22 +18057,41 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                         const uint64_t exp_bytes_dn = static_cast<uint64_t>(n) * as->nb[1];
                         const uint64_t wbytes_dn = static_cast<uint64_t>(n_experts) * exp_bytes_dn;
                         const bool multi_tile_dn = (avg_t_29 * 4u >= tile_bn_13c * 3u) && (exp_bytes_dn <= (12ULL << 20));
-                        const uint32_t dn_flags = ((kfd_nt_enabled() && !multi_tile_dn && wbytes_dn > (16ULL << 20) && !kfd_is_mall_pinned(as->data)) ? 1u : 0u)
-                                                | (f29_mx4_soa ? 2u : 0u);
-                        ArgBuf wargs;
-                        wargs.ptr(as->data); wargs.ptr(b->data); wargs.ptr(probs_ptr); wargs.ptr(fuse_out->data);
-                        wargs.ptr(p_meta); wargs.ptr(p_pairs); wargs.ptr(p_desc);
-                        wargs.ptr(bias29 ? bias29->data : nullptr);
-                        wargs.u32(n); wargs.u32(k); wargs.u32(m_tiles);
-                        wargs.u32(b_ne1_29); wargs.u32(static_cast<uint32_t>(type_code(b->type))); wargs.u32(dn_flags);
-                        wargs.u64(as->nb[1]); wargs.u64(as->nb[2]);
-                        wargs.u64(b->nb[1]); wargs.u64(b->nb[2]);
-                        wargs.u64(probs->nb[1]); wargs.u64(probs->nb[2]);
-                        wargs.u64(fuse_out->nb[0]); wargs.u64(fuse_out->nb[1]);
-                        wargs.u64(bias29 ? bias29->nb[0] : 0u); wargs.u64(bias29 ? bias29->nb[1] : 0u);
-                        char f29_name[56];
-                        std::snprintf(f29_name, sizeof(f29_name), "k_wmma_moe_%u_down_wsum_mxfp4", tile_bn_13c);
-                        fused_ok = launch_args(runtime, f29_name, m_tiles * T_max_13c, 1, 1, 256, 1, 1, wargs);
+                        const bool use_lds_mx4 = (tile_bn_13c == 64u) && (b->type == GGML_TYPE_F32) &&
+                                                 ((k & 31u) == 0u) && (!bias29 || bias29->nb[0] == 4u) &&
+                                                 aligned16(b->data) && ((b->nb[1] | b->nb[2]) & 15u) == 0u;
+                        const bool use_nt_dn = kfd_nt_enabled() && !multi_tile_dn && wbytes_dn > (16ULL << 20) && !kfd_is_mall_pinned(as->data);
+                        if (use_lds_mx4) {
+                            const uint32_t fl = (use_nt_dn ? 1u : 0u) | (f29_mx4_soa ? 16u : 0u);
+                            ArgBuf wargs;
+                            wargs.ptr(as->data); wargs.ptr(b->data); wargs.ptr(probs_ptr); wargs.ptr(fuse_out->data);
+                            wargs.ptr(p_meta); wargs.ptr(p_pairs); wargs.ptr(p_desc);
+                            wargs.ptr(bias29 ? bias29->data : nullptr); wargs.ptr(nullptr);
+                            wargs.u32(n); wargs.u32(k); wargs.u32(m_tiles); wargs.u32(b_ne1_29);
+                            wargs.u32(fl); wargs.u32(0u);
+                            wargs.u64(as->nb[1]); wargs.u64(as->nb[2]);
+                            wargs.u64(b->nb[1]); wargs.u64(b->nb[2]);
+                            wargs.u64(probs->nb[1]); wargs.u64(probs->nb[2]);
+                            wargs.u64(fuse_out->nb[0]); wargs.u64(fuse_out->nb[1]);
+                            wargs.u64(bias29 ? bias29->nb[1] : 0u); wargs.u64(0u); wargs.u64(0u);
+                            fused_ok = launch_args(runtime, "k_moe_wmma_64_down_wsum_mxfp4", m_tiles * T_max_13c, 1, 1, 256, 1, 1, wargs);
+                        } else {
+                            const uint32_t dn_flags = (use_nt_dn ? 1u : 0u) | (f29_mx4_soa ? 2u : 0u);
+                            ArgBuf wargs;
+                            wargs.ptr(as->data); wargs.ptr(b->data); wargs.ptr(probs_ptr); wargs.ptr(fuse_out->data);
+                            wargs.ptr(p_meta); wargs.ptr(p_pairs); wargs.ptr(p_desc);
+                            wargs.ptr(bias29 ? bias29->data : nullptr);
+                            wargs.u32(n); wargs.u32(k); wargs.u32(m_tiles);
+                            wargs.u32(b_ne1_29); wargs.u32(static_cast<uint32_t>(type_code(b->type))); wargs.u32(dn_flags);
+                            wargs.u64(as->nb[1]); wargs.u64(as->nb[2]);
+                            wargs.u64(b->nb[1]); wargs.u64(b->nb[2]);
+                            wargs.u64(probs->nb[1]); wargs.u64(probs->nb[2]);
+                            wargs.u64(fuse_out->nb[0]); wargs.u64(fuse_out->nb[1]);
+                            wargs.u64(bias29 ? bias29->nb[0] : 0u); wargs.u64(bias29 ? bias29->nb[1] : 0u);
+                            char f29_name[56];
+                            std::snprintf(f29_name, sizeof(f29_name), "k_wmma_moe_%u_down_wsum_mxfp4", tile_bn_13c);
+                            fused_ok = launch_args(runtime, f29_name, m_tiles * T_max_13c, 1, 1, 256, 1, 1, wargs);
+                        }
                         if (fused_ok) ctx->registry->moe_buf_in_use = true;
                     }
                 }
