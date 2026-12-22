@@ -3196,7 +3196,13 @@ static inline bool kfd_nt_enabled() {
 static inline bool kfd_lmhead_2stage_enabled() {
     static const bool enabled = []() {
         const char* e = std::getenv("GGML_KFD_LM_HEAD_2STAGE");
-        return e && e[0] != '\0' && e[0] != '0';
+        if (!e || e[0] == '\0') return true;
+        if (std::strcmp(e, "0") == 0 ||
+            std::strcmp(e, "off") == 0 || std::strcmp(e, "OFF") == 0 ||
+            std::strcmp(e, "false") == 0 || std::strcmp(e, "FALSE") == 0) {
+            return false;
+        }
+        return true;
     }();
     return enabled;
 }
