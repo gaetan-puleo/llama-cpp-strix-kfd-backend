@@ -554,6 +554,13 @@ struct KfdRegistry {
 
     ~KfdRegistry() {
         drain_retired_scratch();
+        if (scratch.va) runtime.release(scratch);
+        if (moe_buf.va) runtime.release(moe_buf);
+        if (mega_sync_buf.va) runtime.release(mega_sync_buf);
+        if (mega_moe_sync_buf.va) runtime.release(mega_moe_sync_buf);
+        for (int s = 0; s < kPackSlots; ++s) {
+            if (pack_slots[s].buf.va) runtime.release(pack_slots[s].buf);
+        }
         if (lmhead_cand_buf.va) runtime.release(lmhead_cand_buf);
         for (auto& e : zip_entries) {
             if (e.alloc.va) runtime.release(e.alloc);
@@ -985,7 +992,7 @@ struct KfdRegistry {
             a->type != GGML_TYPE_Q4_K && a->type != GGML_TYPE_BF16) return false;
         const uint32_t k = static_cast<uint32_t>(a->ne[0]);
         const uint32_t n = static_cast<uint32_t>(a->ne[1]);
-        if (n < 65536u || (k & 63u) != 0u) return false;
+        if (n < 65536u || k < 64u || (k & 63u) != 0u) return false;
         if ((a->type == GGML_TYPE_Q6_K || a->type == GGML_TYPE_Q4_K) && (k & 255u) != 0u) return false;
         const size_t rb = ggml_row_size(a->type, k);
         if (a->nb[0] != ggml_type_size(a->type) || a->nb[1] < rb) return false;

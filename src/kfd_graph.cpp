@@ -323,6 +323,9 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
         uint64_t struct_hash = 0;
         uint64_t scratch_va = 0;
         uint64_t moe_va = 0;
+        uint64_t lmhead_cand_va = 0;
+        uint64_t mega_sync_va = 0;
+        uint64_t mega_moe_sync_va = 0;
         uint64_t pack_va[KfdRegistry::kPackSlots] = {};
         uint64_t zip_epoch = 0;
         uint64_t karg_gen = 0;
@@ -411,7 +414,10 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
         if (!cg.valid || cg.reg_ptr != ctx->registry || cg.n_nodes != cgraph->n_nodes ||
             cg.struct_hash != cg_struct_hash) return false;
         if (!try_param && (cg.first_data != cg_first_data || cg.last_data != cg_last_data)) return false;
-        if (cg.scratch_va != ctx->registry->scratch.va || cg.moe_va != ctx->registry->moe_buf.va) return false;
+        if (cg.scratch_va != ctx->registry->scratch.va || cg.moe_va != ctx->registry->moe_buf.va ||
+            cg.lmhead_cand_va != ctx->registry->lmhead_cand_buf.va ||
+            cg.mega_sync_va != ctx->registry->mega_sync_buf.va ||
+            cg.mega_moe_sync_va != ctx->registry->mega_moe_sync_buf.va) return false;
         for (int s = 0; s < KfdRegistry::kPackSlots; ++s) {
             if (cg.pack_va[s] != ctx->registry->pack_slots[s].buf.va) return false;
         }
@@ -805,6 +811,9 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                                          param_dirty_units.size(), param_patches.size());
                         }
                         return GGML_STATUS_SUCCESS;
+                    } else {
+                        // replay_patched may have mutated cg.karg before failing; invalidate to avoid desync.
+                        cg.valid = false;
                     }
                 }
             }
@@ -903,6 +912,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
     // Build exact consumer counts for safe universal 2-op fusion (RMS_NORM+MUL, SILU+MUL, MUL_MAT(m=1)+ADD)
     static const bool no_fuse = std::getenv("GGML_KFD_NO_FUSE") != nullptr;
     static const bool no_wmma_f29 = std::getenv("GGML_KFD_NO_WMMA") != nullptr;
+    static const bool kfd_deterministic = std::getenv("GGML_KFD_DETERMINISTIC") != nullptr;
     struct UseSlot { const ggml_tensor* key; uint32_t gen; uint32_t cnt; };
     static thread_local std::vector<UseSlot> use_tbl;
     static thread_local uint32_t use_gen = 0;
@@ -3043,7 +3053,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 const bool rbuf_ok = (static_cast<uint64_t>(k_in_ >> 5) * 17ULL <= 0x7fffffffULL);
                 const enum ggml_prec mp0_ = ggml_prec_get_src(node, 0);
                 const enum ggml_prec mp1_ = ggml_prec_get_src(node, 1);
-                const bool allow_wmma_13c = !no_wmma_f29 &&
+                const bool allow_wmma_13c = !no_wmma_f29 && !kfd_deterministic &&
                                             (mp0_ == GGML_PREC_UNDEFINED || mp0_ >= GGML_PREC_F16) &&
                                             (mp1_ == GGML_PREC_UNDEFINED || mp1_ >= GGML_PREC_F16);
 
@@ -3359,7 +3369,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                        next_node->src[1]->ne[2] == node->src[2]->ne[1] && ggml_is_contiguous(next_node->src[1]) &&
                        node->src[1]->nb[0] == ggml_type_size(node->src[1]->type) &&
                        ggml_is_contiguous(next_node) && !(next_node->flags & GGML_TENSOR_FLAG_OUTPUT) &&
-                       !no_wmma_f29 && op_i32(node, 0) != GGML_PREC_F32) {
+                       !no_wmma_f29 && !kfd_deterministic && op_i32(node, 0) != GGML_PREC_F32) {
                 const uint32_t ns_ = static_cast<uint32_t>(node->src[2]->ne[0]);
                 const uint32_t nt_ = static_cast<uint32_t>(node->src[2]->ne[1]);
                 const uint32_t ne_ = static_cast<uint32_t>(node->src[0]->ne[2]);
@@ -3736,7 +3746,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                                     const uint32_t P_tot_ = ns_ * nt_;
                                     const uint32_t avg_t_ = (n_exp_ > 0u) ? ((P_tot_ + n_exp_ - 1u) / n_exp_) : 0u;
                                     const bool wmma_ok = base_no_alias &&
-                                                         !no_wmma_f29 && op_i32(node, 0) != GGML_PREC_F32 &&
+                                                         !no_wmma_f29 && !kfd_deterministic && op_i32(node, 0) != GGML_PREC_F32 &&
                                                          nt_ >= 8u && nt_ < 65536u && n_exp_ > 0u && n_exp_ <= 512u &&
                                                          n_out_ >= 32u && (n_out_ & 3u) == 0u && k_in_ >= 32u &&
                                                          xb->type == GGML_TYPE_F32 && xb->nb[0] == 4u &&
@@ -9493,6 +9503,9 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             cg.struct_hash = cg_struct_hash;
             cg.scratch_va = ctx->registry->scratch.va;
             cg.moe_va = ctx->registry->moe_buf.va;
+            cg.lmhead_cand_va = ctx->registry->lmhead_cand_buf.va;
+            cg.mega_sync_va = ctx->registry->mega_sync_buf.va;
+            cg.mega_moe_sync_va = ctx->registry->mega_moe_sync_buf.va;
             for (int s = 0; s < KfdRegistry::kPackSlots; ++s) cg.pack_va[s] = ctx->registry->pack_slots[s].buf.va;
             cg.zip_epoch = ctx->registry->zip_epoch.load(std::memory_order_acquire);
             cg.karg_gen = kg_tmp;

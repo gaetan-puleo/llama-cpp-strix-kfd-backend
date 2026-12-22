@@ -5561,7 +5561,7 @@ static inline void w14d_warp_sum4_dpp_(float * o0, float * o1, float * o2, float
     const u32 rt_bytes = nblocks * 2304u;
     const u32 rl_q = rl0 * 128u + q_off;
     const u32 rl_h = 2048u + rl0 * 16u;
-    __amdgpu_buffer_rsrc_t ra = w14d_buf_rsrc_(a + (u64)rt * (u64)rt_bytes, rt_bytes);"""
+    __amdgpu_buffer_rsrc_t ra = w14d_buf_rsrc_(a + (u64)ia2 * a_nb2 + (u64)ia3 * a_nb3 + (u64)rt * (u64)rt_bytes, rt_bytes);"""
         def q4k_decl(r, s): return f"u32x4 h{r}_{s} = {{0u,0u,0u,0u}}, q{r}_{s} = {{0u,0u,0u,0u}};"
         def q4k_load(r, s, ra, o, ld): return f"h{r}_{s} = {ld}_b128_({ra}, {o}); q{r}_{s} = {ld}_b128_({ra}, ({o}) + q_off);"
         def q4k_soa_load(r, s, t, ld):
@@ -5619,7 +5619,7 @@ static inline void w14d_warp_sum4_dpp_(float * o0, float * o1, float * o2, float
     const u32 rl_q = rl0 * 128u + q_off;
     const u32 rl_qh = 2048u + rl0 * 32u + qh_off;
     const u32 rl_h = 2560u + rl0 * 16u;
-    __amdgpu_buffer_rsrc_t ra = w14d_buf_rsrc_(a + (u64)rt * (u64)rt_bytes, rt_bytes);"""
+    __amdgpu_buffer_rsrc_t ra = w14d_buf_rsrc_(a + (u64)ia2 * a_nb2 + (u64)ia3 * a_nb3 + (u64)rt * (u64)rt_bytes, rt_bytes);"""
         def q5k_decl(r, s): return f"u32x4 h{r}_{s} = {{0u,0u,0u,0u}}, u{r}_{s} = {{0u,0u,0u,0u}}, q{r}_{s} = {{0u,0u,0u,0u}};"
         def q5k_load(r, s, ra, o, ld):
             return (f"h{r}_{s} = {ld}_b128_({ra}, {o}); "
@@ -5687,7 +5687,7 @@ static inline void w14d_warp_sum4_dpp_(float * o0, float * o1, float * o2, float
     const u32 rl_qh = 2048u + rl0 * 64u + qh_off;
     const u32 rl_sc = 3072u + rl0 * 16u + sc_off;
     const u32 rl_d = 3328u + rl0 * 2u;
-    __amdgpu_buffer_rsrc_t ra = w14d_buf_rsrc_(a + (u64)rt * (u64)rt_bytes, rt_bytes);"""
+    __amdgpu_buffer_rsrc_t ra = w14d_buf_rsrc_(a + (u64)ia2 * a_nb2 + (u64)ia3 * a_nb3 + (u64)rt * (u64)rt_bytes, rt_bytes);"""
         def q6k_decl(r, s): return f"u16 d{r}_{s} = 0u; u32x2 sc{r}_{s} = {{0u,0u}}; u32x4 ql{r}_{s} = {{0u,0u,0u,0u}}, qh{r}_{s} = {{0u,0u,0u,0u}};"
         def q6k_load(r, s, ra, o, ld):
             return (f"d{r}_{s} = {ld}_b16_({ra}, ({o}) + 208u); "
@@ -7128,7 +7128,9 @@ static inline void w14d_warp_sum4_dpp_(float * o0, float * o1, float * o2, float
     const u32 wid  = uni_u32_(LID_X() >> 5);
     const u32 wg   = uni_u32_(WG_X());
     if (wg >= n_cand) return;
-    const u32 row  = uni_u32_((u32)cand_idx[wg]);
+    const i32 r_i  = cand_idx[wg];
+    if (r_i < 0) return;
+    const u32 row  = uni_u32_((u32)r_i);
     const float * bf = (const float *)b;
     const u32 at = uni_u32_(atype);
     const bool is_soa = (uni_u32_(kfd_slc & 2u) != 0u);
@@ -7136,7 +7138,7 @@ static inline void w14d_warp_sum4_dpp_(float * o0, float * o1, float * o2, float
     if (at == 2u) {
         // BF16: 8-warp Split-K, u32x4 (8 elems/lane) + scalar tail for k & 255u (e.g. GPT-OSS k=2880)
         const u8 * arow = a + (u64)row * a_nb1;
-        const u32x4 * av = (const u32x4 *)arow;
+        const u32x4_u * av = (const u32x4_u *)arow;
         const f32x4 * bv = (const f32x4 *)bf;
         const u32 nsteps = k >> 8;
         #pragma clang loop unroll(disable)

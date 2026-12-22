@@ -2314,7 +2314,7 @@ def emit_attn_misc_kernels():
                 comb[idx] = v;
                 sum += v;
             }
-            float inv = 1.0f / sum;
+            float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
             for (u32 idst = 0; idst < 4u; ++idst) {
                 u32 idx = idst + 4u * isrc;
                 comb[idx] = comb[idx] * inv + eps;
@@ -2323,20 +2323,20 @@ def emit_attn_misc_kernels():
         for (u32 idst = 0; idst < 4u; ++idst) {
             float sum = eps;
             for (u32 isrc = 0; isrc < 4u; ++isrc) sum += comb[idst + 4u * isrc];
-            float inv = 1.0f / sum;
+            float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
             for (u32 isrc = 0; isrc < 4u; ++isrc) comb[idst + 4u * isrc] *= inv;
         }
         for (i32 iter = 1; iter < n_iter; ++iter) {
             for (u32 isrc = 0; isrc < 4u; ++isrc) {
                 float sum = eps;
                 for (u32 idst = 0; idst < 4u; ++idst) sum += comb[idst + 4u * isrc];
-                float inv = 1.0f / sum;
+                float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
                 for (u32 idst = 0; idst < 4u; ++idst) comb[idst + 4u * isrc] *= inv;
             }
             for (u32 idst = 0; idst < 4u; ++idst) {
                 float sum = eps;
                 for (u32 isrc = 0; isrc < 4u; ++isrc) sum += comb[idst + 4u * isrc];
-                float inv = 1.0f / sum;
+                float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
                 for (u32 isrc = 0; isrc < 4u; ++isrc) comb[idst + 4u * isrc] *= inv;
             }
         }
@@ -2875,7 +2875,7 @@ def emit_flash_attn_back_kernel():
                 lds_small[32] = sum;
             }
             GBARRIER();
-            float invsum = 1.0f / lds_small[32];
+            float invsum = (lds_small[32] > 0.0f) ? (1.0f / lds_small[32]) : 0.0f;
             for (u32 ic = lane; ic < masked_begin; ic += 32u) SM[ic] *= invsum;
             GBARRIER();
             for (u32 ic = lane; ic < masked_begin; ic += 32u) {

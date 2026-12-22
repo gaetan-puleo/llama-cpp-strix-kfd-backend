@@ -100,9 +100,11 @@ void buffer_free(ggml_backend_buffer_t buffer) {
     KfdBuffer* ctx = buffer_from(buffer);
     if (!ctx) return;
     if (ctx->allocation.va) {
+        ctx->registry->runtime.finish();
         const uintptr_t base = reinterpret_cast<uintptr_t>(ctx->registry->runtime.address(ctx->allocation));
         ctx->registry->invalidate_zip_range(base, base + ctx->size);
         ctx->registry->drop_soa_range(base, base + ctx->size);
+        ctx->registry->zip_epoch.fetch_add(1u, std::memory_order_acq_rel);
         ctx->registry->runtime.release(ctx->allocation);
     }
     delete ctx;

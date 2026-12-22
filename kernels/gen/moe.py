@@ -790,7 +790,7 @@ def emit_mul_mat_id_kernels():
         float denom = psum;
         if (denom < clamp_min) denom = clamp_min;
         if (denom > clamp_max) denom = clamp_max;
-        float inv = 1.0f / denom;
+        float inv = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
         if (lane < k_top) {
             idx_dst[lane] = (i32)out_i;
             probs_dst[lane] = out_v * inv;
@@ -3836,12 +3836,13 @@ static inline float w12_dml_zip3_dot8_(
     float psum  = 0.0f;
     for (u32 kt = 0u; kt < k_top; ++kt) {
         float gbv = warp_max_dpp_(lm);
-        u32 mask = (u32)__builtin_amdgcn_ballot_w32(lm == gbv);
+        u32 mask = (u32)__builtin_amdgcn_ballot_w32(lm == gbv && li < n_exp);
         u32 win_lane = mask ? (u32)__builtin_ctz(mask) : 0u;
         u32 bi = (u32)__builtin_amdgcn_readlane((int)li, (int)win_lane);
+        if (bi >= n_exp) bi = kt % n_exp;
         if (lane == kt) { out_v = gbv; out_i = bi; }
         psum += gbv;
-        if (lane == win_lane) {
+        if (lane == win_lane && base < n_exp) {
             u32 off = bi - base;
             if      (off == 0u) v0 = neg_inf_f();
             else if (off == 1u) v1 = neg_inf_f();
@@ -3864,7 +3865,7 @@ static inline float w12_dml_zip3_dot8_(
     float denom = psum;
     if (denom < clamp_min) denom = clamp_min;
     if (denom > clamp_max) denom = clamp_max;
-    float inv = 1.0f / denom;
+    float inv = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
     if (lane < k_top) {
         idx_dst[lane] = (i32)out_i;
         probs_dst[lane] = out_v * inv;
@@ -4078,7 +4079,7 @@ static inline u32 w12_moe_warp_scan_inc_u32_(u32 v, u32 lane) {
         float denom = psum;
         if (denom < clamp_min) denom = clamp_min;
         if (denom > clamp_max) denom = clamp_max;
-        float inv = 1.0f / denom;
+        float inv = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
         if (lane < k_top) {
             ir[lane] = (i32)out_i;
             pr[lane] = out_v * inv;
