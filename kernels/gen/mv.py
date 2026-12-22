@@ -7551,4 +7551,54 @@ static inline __attribute__((always_inline)) u32 w14d_warp_scan_incl_u32_(u32 v,
         body_lmhead_rescore,
         "amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(8, 16)"))
 
+    # 5C) k_mm_smallk_f32 (bx=256, gx=(m+255)/256, gy=batch2*batch3, gz=1):
+    #     Fast small-K, small-N F32 x F32 MUL_MAT (e.g. Hyper-Connections k=3, n=1..3, large m).
+    body_mm_smallk_f32 = r"""    const u32 mi = WG_X() * 256u + LID_X();
+    if (mi >= m) return;
+    const u32 bz  = uni_u32_(WG_Y());
+    const u32 i3  = uni_u32_(bz / batch2);
+    const u32 i2  = uni_u32_(bz - i3 * batch2);
+    const u32 ia2 = uni_u32_(i2 / r2);
+    const u32 ia3 = uni_u32_(i3 / r3);
+    const u8 * ap    = a   + (u64)ia2 * a_nb2 + (u64)ia3 * a_nb3;
+    const float * bp = (const float *)(b   + (u64)i2 * b_nb2 + (u64)i3 * b_nb3 + (u64)mi * b_nb1);
+    float * dp       = (float *)(dst + (u64)i2 * d_nb2 + (u64)i3 * d_nb3 + (u64)mi * d_nb1);
+    const u32 ku = uni_u32_(k);
+    const u32 nu = uni_u32_(n);
+    if (ku == 3u) {
+        const float b0 = bp[0], b1 = bp[1], b2 = bp[2];
+        if (nu == 1u) {
+            const float * a0 = (const float *)ap;
+            dp[0] = (a0[0] * b0 + a0[1] * b1) + a0[2] * b2;
+        } else if (nu == 3u) {
+            const float * a0 = (const float *)ap;
+            const float * a1 = (const float *)(ap + a_nb1);
+            const float * a2 = (const float *)(ap + 2u * a_nb1);
+            dp[0] = (a0[0] * b0 + a0[1] * b1) + a0[2] * b2;
+            dp[1] = (a1[0] * b0 + a1[1] * b1) + a1[2] * b2;
+            dp[2] = (a2[0] * b0 + a2[1] * b1) + a2[2] * b2;
+        } else {
+            for (u32 ni = 0u; ni < nu; ++ni) {
+                const float * ar = (const float *)(ap + (u64)ni * a_nb1);
+                dp[ni] = (ar[0] * b0 + ar[1] * b1) + ar[2] * b2;
+            }
+        }
+    } else {
+        for (u32 ni = 0u; ni < nu; ++ni) {
+            const float * ar = (const float *)(ap + (u64)ni * a_nb1);
+            float acc = 0.0f;
+            for (u32 ki = 0u; ki < ku; ++ki) acc += ar[ki] * bp[ki];
+            dp[ni] = acc;
+        }
+    }"""
+    out.append(emit_kernel(
+        "k_mm_smallk_f32",
+        ["const u8 * a", "const u8 * b", "u8 * dst",
+         "u32 n", "u32 m", "u32 k", "u32 batch2", "u32 r2", "u32 r3",
+         "u64 a_nb1", "u64 a_nb2", "u64 a_nb3",
+         "u64 b_nb1", "u64 b_nb2", "u64 b_nb3",
+         "u64 d_nb1", "u64 d_nb2", "u64 d_nb3"],
+        body_mm_smallk_f32,
+        "amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(8, 16)"))
+
     return out

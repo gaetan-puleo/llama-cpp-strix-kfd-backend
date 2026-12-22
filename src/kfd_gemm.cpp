@@ -460,6 +460,25 @@ bool dispatch_mul_mat_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_
                 const bool fast_ok = dispatch_fast_mv_mm(runtime, registry, node, node, nullptr, src0_readonly, &fast_handled);
                 if (fast_handled) return fast_ok;
             }
+            // Small-K, small-N F32 x F32 GEMM (e.g. Hyper-Connections k=3, n=1..3, m=3072..1.5M)
+            if (!sa && !sb &&
+                a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32 &&
+                a->nb[0] == sizeof(float) && b->nb[0] == sizeof(float) && node->nb[0] == sizeof(float) &&
+                k >= 1u && k <= 16u && n >= 1u && n <= 16u && m >= 64u &&
+                (batch2 % a_ne2) == 0u && (batch3 % a_ne3) == 0u) {
+                const uint64_t gy = static_cast<uint64_t>(batch2) * batch3;
+                if (gy > 0u && gy <= 0xffffffffULL) {
+                    ArgBuf skargs;
+                    skargs.ptr(a->data); skargs.ptr(b->data); skargs.ptr(node->data);
+                    skargs.u32(n); skargs.u32(m); skargs.u32(k);
+                    skargs.u32(batch2); skargs.u32(batch2 / a_ne2); skargs.u32(batch3 / a_ne3);
+                    skargs.u64(a->nb[1]); skargs.u64(a->nb[2]); skargs.u64(a->nb[3]);
+                    skargs.u64(b->nb[1]); skargs.u64(b->nb[2]); skargs.u64(b->nb[3]);
+                    skargs.u64(node->nb[1]); skargs.u64(node->nb[2]); skargs.u64(node->nb[3]);
+                    return launch_args_static(runtime, "k_mm_smallk_f32",
+                                              grid_for(m, 256u), static_cast<uint32_t>(gy), 1, 256, 1, 1, skargs);
+                }
+            }
             static const bool no_wmma = std::getenv("GGML_KFD_NO_WMMA") != nullptr;
             const enum ggml_prec prec_s0 = ggml_prec_get_src(node, 0);
             const enum ggml_prec prec_s1 = ggml_prec_get_src(node, 1);
