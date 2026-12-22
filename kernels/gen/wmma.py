@@ -956,8 +956,26 @@ def emit_wmma_gemm_kernels():
             out.append(emit_kernel(f"k_wmma_{cfg_name}_{tname}", params, body))
     # --- 47+ TFLOPS 128x256 Double-Buffered BK=32 Zero-XOR Pad40 Unrolled-2x WMMA GEMM (ALL 30 formats!) ---
     params_256 = params + ["const float * sa_ptr"]
-    def a_load_bk32_expr(tname, pass_idx, kb_expr, dst_var, inb_fast):
+    def a_load_bk32_expr(tname, pass_idx, kb_expr, dst_var, inb_fast, soa_mode=0, nb1_var="a_nb1"):
         row_off = pass_idx * 64
+        def _wrap_soa(cond, aos_body, soa_body):
+            if soa_mode == 0:
+                inner = aos_body
+            elif soa_mode == 1:
+                inner = soa_body
+            else:
+                inner = f"""                    if (is_soa) {{
+{soa_body}
+                    }} else {{
+{aos_body}
+                    }}"""
+            return f"""            u32x4 {dst_var} = {{0,0,0,0}};
+            {{
+                const u32 row = m_tile * 128u + sr0 + {row_off}u;
+                if ({cond}) {{
+{inner}
+                }}
+            }}"""
         if tname == "f16" or tname == "bf16":
             if inb_fast:
                 return f"            u32x4 {dst_var} = *(const u32x4 *)(a_b + (u64)(m_tile*128u + sr0 + {row_off}u) * a_nb1 + (u64)(({kb_expr}) + g4*8u) * 2u);"
@@ -1000,34 +1018,41 @@ def emit_wmma_gemm_kernels():
             }}"""
         if tname == "q8_0":
             cond = "true" if inb_fast else f"(row < n && ({kb_expr}) < k)"
-            return f"""            u32x4 {dst_var} = {{0,0,0,0}};
-            {{
-                const u32 row = m_tile * 128u + sr0 + {row_off}u;
-                if ({cond}) {{
-                    const u8 * bp = a_b + (u64)row * a_nb1 + (u64)(({kb_expr}) >> 5) * 34u;
+            aos_body = f"""                    const u8 * bp = a_b + (u64)row * {nb1_var} + (u64)(({kb_expr}) >> 5) * 34u;
                     f16 dh = *(const f16_u *)bp;
                     f16x2 d2 = {{dh, dh}};
                     u32 q0 = *(const u32_u *)(bp + 2u + g4*8u), q1 = *(const u32_u *)(bp + 6u + g4*8u);
                     u32x2 p0 = w9b_pack_q8_(q0, d2), p1 = w9b_pack_q8_(q1, d2);
-                    {dst_var} = (u32x4){{p0[0], p0[1], p1[0], p1[1]}};
-                }}
-            }}"""
+                    {dst_var} = (u32x4){{p0[0], p0[1], p1[0], p1[1]}};"""
+            soa_body = f"""                    const u32 kb_u = ({kb_expr});
+                    const u32 kt = kb_u >> 6, sub = (kb_u >> 5) & 1u, rl = row & 3u;
+                    const u8 * tbase = a_rt_base{pass_idx} + (u64)kt * 272u;
+                    f16 dh = *(const f16 *)(tbase + 256u + rl * 4u + sub * 2u);
+                    f16x2 d2 = {{dh, dh}};
+                    u32x2 qv = *(const u32x2 *)(tbase + rl * 64u + sub * 32u + g4 * 8u);
+                    u32x2 p0 = w9b_pack_q8_(qv[0], d2), p1 = w9b_pack_q8_(qv[1], d2);
+                    {dst_var} = (u32x4){{p0[0], p0[1], p1[0], p1[1]}};"""
+            return _wrap_soa(cond, aos_body, soa_body)
         if tname == "q4_0":
             cond = "true" if inb_fast else f"(row < n && ({kb_expr}) < k)"
-            return f"""            u32x4 {dst_var} = {{0,0,0,0}};
-            {{
-                const u32 row = m_tile * 128u + sr0 + {row_off}u;
-                if ({cond}) {{
-                    const u8 * bp = a_b + (u64)row * a_nb1 + (u64)(({kb_expr}) >> 5) * 18u;
+            aos_body = f"""                    const u8 * bp = a_b + (u64)row * {nb1_var} + (u64)(({kb_expr}) >> 5) * 18u;
                     f16 dh = *(const f16_u *)bp;
                     f16x2 d2 = {{dh, dh}};
                     const u8 * qp = bp + 2u + (g4 & 1u) * 8u;
                     u32 w0 = *(const u32_u *)qp, w1 = *(const u32_u *)(qp + 4u);
                     u32x2 p0 = (g4 & 2u) ? w9b_pack_q4_hi_(w0, d2) : w9b_pack_q4_lo_(w0, d2);
                     u32x2 p1 = (g4 & 2u) ? w9b_pack_q4_hi_(w1, d2) : w9b_pack_q4_lo_(w1, d2);
-                    {dst_var} = (u32x4){{p0[0], p0[1], p1[0], p1[1]}};
-                }}
-            }}"""
+                    {dst_var} = (u32x4){{p0[0], p0[1], p1[0], p1[1]}};"""
+            soa_body = f"""                    const u32 kb_u = ({kb_expr});
+                    const u32 kt = kb_u >> 6, sub = (kb_u >> 5) & 1u, rl = row & 3u;
+                    const u8 * tbase = a_rt_base{pass_idx} + (u64)kt * 144u;
+                    f16 dh = *(const f16 *)(tbase + 128u + rl * 4u + sub * 2u);
+                    f16x2 d2 = {{dh, dh}};
+                    u32x2 wv = *(const u32x2 *)(tbase + rl * 32u + sub * 16u + (g4 & 1u) * 8u);
+                    u32x2 p0 = (g4 & 2u) ? w9b_pack_q4_hi_(wv[0], d2) : w9b_pack_q4_lo_(wv[0], d2);
+                    u32x2 p1 = (g4 & 2u) ? w9b_pack_q4_hi_(wv[1], d2) : w9b_pack_q4_lo_(wv[1], d2);
+                    {dst_var} = (u32x4){{p0[0], p0[1], p1[0], p1[1]}};"""
+            return _wrap_soa(cond, aos_body, soa_body)
         if tname == "q4_1":
             cond = "true" if inb_fast else f"(row < n && ({kb_expr}) < k)"
             return f"""            u32x4 {dst_var} = {{0,0,0,0}};
@@ -1111,12 +1136,8 @@ def emit_wmma_gemm_kernels():
             }}"""
         if tname == "q4_k":
             cond = "true" if inb_fast else f"(row < n && ({kb_expr}) < k)"
-            return f"""            u32x4 {dst_var} = {{0,0,0,0}};
-            {{
-                const u32 row = m_tile * 128u + sr0 + {row_off}u;
-                if ({cond}) {{
-                    const u32 kb_u = ({kb_expr});
-                    const u8 * bp = a_b + (u64)row * a_nb1 + (u64)(kb_u >> 8) * 144u;
+            aos_body = f"""                    const u32 kb_u = ({kb_expr});
+                    const u8 * bp = a_b + (u64)row * {nb1_var} + (u64)(kb_u >> 8) * 144u;
                     const u32 is = (kb_u >> 5) & 7u, chunk = is >> 1;
                     u32 sc, mn; get_scale_min_k4((i32)is, bp + 4u, &sc, &mn);
                     f16 dsc = (*(const f16_u *)bp) * (f16)(u16)sc;
@@ -1127,17 +1148,31 @@ def emit_wmma_gemm_kernels():
                     u32 w0 = ((*(const u32_u *)qp) >> sh) & 0x0f0f0f0fu;
                     u32 w1 = ((*(const u32_u *)(qp + 4u)) >> sh) & 0x0f0f0f0fu;
                     u32x2 p0 = w9b_pack_u8_fma_(w0, dscv, dmnv), p1 = w9b_pack_u8_fma_(w1, dscv, dmnv);
-                    {dst_var} = (u32x4){{p0[0], p0[1], p1[0], p1[1]}};
-                }}
-            }}"""
+                    {dst_var} = (u32x4){{p0[0], p0[1], p1[0], p1[1]}};"""
+            soa_body = f"""                    const u32 kb_u = ({kb_expr});
+                    const u32 sb = kb_u >> 8, rl = row & 3u;
+                    const u32 is = (kb_u >> 5) & 7u, chunk = is >> 1;
+                    const u8 * tbase = a_rt_base{pass_idx} + (u64)sb * 576u;
+                    u32x4 hdr = *(const u32x4 *)(tbase + 512u + rl * 16u);
+                    union {{ u32 u; f16x2 f; }} h0u; h0u.u = hdr[0];
+                    u32 p01 = (chunk == 0u) ? hdr[1] : __builtin_amdgcn_alignbit(hdr[2], hdr[1], 24u);
+                    u32 p23 = (chunk == 2u) ? __builtin_amdgcn_alignbit(hdr[3], hdr[2], 16u) : (hdr[3] >> 8u);
+                    u32 pk = ((chunk < 2u) ? p01 : p23) >> ((is & 1u) ? 12u : 0u);
+                    const u32 sc = pk & 63u, mn = (pk >> 6u) & 63u;
+                    f16 dsc = h0u.f[0] * (f16)(u16)sc;
+                    f16 dmn = -h0u.f[1] * (f16)(u16)mn;
+                    f16x2 dscv = {{dsc, dsc}}, dmnv = {{dmn, dmn}};
+                    u32x2 wv = *(const u32x2 *)(tbase + rl * 128u + chunk * 32u + g4 * 8u);
+                    u32 sh = (is & 1u) ? 4u : 0u;
+                    u32 w0 = (wv[0] >> sh) & 0x0f0f0f0fu;
+                    u32 w1 = (wv[1] >> sh) & 0x0f0f0f0fu;
+                    u32x2 p0 = w9b_pack_u8_fma_(w0, dscv, dmnv), p1 = w9b_pack_u8_fma_(w1, dscv, dmnv);
+                    {dst_var} = (u32x4){{p0[0], p0[1], p1[0], p1[1]}};"""
+            return _wrap_soa(cond, aos_body, soa_body)
         if tname == "q5_k":
             cond = "true" if inb_fast else f"(row < n && ({kb_expr}) < k)"
-            return f"""            u32x4 {dst_var} = {{0,0,0,0}};
-            {{
-                const u32 row = m_tile * 128u + sr0 + {row_off}u;
-                if ({cond}) {{
-                    const u32 kb_u = ({kb_expr});
-                    const u8 * bp = a_b + (u64)row * a_nb1 + (u64)(kb_u >> 8) * 176u;
+            aos_body = f"""                    const u32 kb_u = ({kb_expr});
+                    const u8 * bp = a_b + (u64)row * {nb1_var} + (u64)(kb_u >> 8) * 176u;
                     const u32 sbi = (kb_u >> 5) & 7u, j = sbi >> 1, is_hi = sbi & 1u;
                     u32 sc, mm; get_scale_min_k4((i32)sbi, bp + 4u, &sc, &mm);
                     f16 dsc = (*(const f16_u *)bp) * (f16)(u16)sc;
@@ -1151,17 +1186,34 @@ def emit_wmma_gemm_kernels():
                     u32 q0 = (w0 & 0x0f0f0f0fu) | (((h0 >> sbi) & 0x01010101u) << 4);
                     u32 q1 = (w1 & 0x0f0f0f0fu) | (((h1 >> sbi) & 0x01010101u) << 4);
                     u32x2 p0 = w9b_pack_u8_fma_(q0, dscv, dmnv), p1 = w9b_pack_u8_fma_(q1, dscv, dmnv);
-                    {dst_var} = (u32x4){{p0[0], p0[1], p1[0], p1[1]}};
-                }}
-            }}"""
+                    {dst_var} = (u32x4){{p0[0], p0[1], p1[0], p1[1]}};"""
+            soa_body = f"""                    const u32 kb_u = ({kb_expr});
+                    const u32 sb = kb_u >> 8, rl = row & 3u;
+                    const u32 sbi = (kb_u >> 5) & 7u, j = sbi >> 1, is_hi = sbi & 1u;
+                    const u8 * tbase = a_rt_base{pass_idx} + (u64)sb * 704u;
+                    u32x4 hdr = *(const u32x4 *)(tbase + 640u + rl * 16u);
+                    union {{ u32 u; f16x2 f; }} h0u; h0u.u = hdr[0];
+                    u32 p01 = (j == 0u) ? hdr[1] : __builtin_amdgcn_alignbit(hdr[2], hdr[1], 24u);
+                    u32 p23 = (j == 2u) ? __builtin_amdgcn_alignbit(hdr[3], hdr[2], 16u) : (hdr[3] >> 8u);
+                    u32 pk = ((j < 2u) ? p01 : p23) >> (is_hi ? 12u : 0u);
+                    const u32 sc = pk & 63u, mm = (pk >> 6u) & 63u;
+                    f16 dsc = h0u.f[0] * (f16)(u16)sc;
+                    f16 dmn = -h0u.f[1] * (f16)(u16)mm;
+                    f16x2 dscv = {{dsc, dsc}}, dmnv = {{dmn, dmn}};
+                    u32 qoff = g4 * 8u;
+                    u32 sh = is_hi ? 4u : 0u;
+                    u32x2 wv = *(const u32x2 *)(tbase + rl * 128u + j * 32u + qoff);
+                    u32x2 hv = *(const u32x2 *)(tbase + 512u + rl * 32u + qoff);
+                    u32 w0 = wv[0] >> sh, w1 = wv[1] >> sh;
+                    u32 q0 = (w0 & 0x0f0f0f0fu) | (((hv[0] >> sbi) & 0x01010101u) << 4);
+                    u32 q1 = (w1 & 0x0f0f0f0fu) | (((hv[1] >> sbi) & 0x01010101u) << 4);
+                    u32x2 p0 = w9b_pack_u8_fma_(q0, dscv, dmnv), p1 = w9b_pack_u8_fma_(q1, dscv, dmnv);
+                    {dst_var} = (u32x4){{p0[0], p0[1], p1[0], p1[1]}};"""
+            return _wrap_soa(cond, aos_body, soa_body)
         if tname == "q6_k":
             cond = "true" if inb_fast else f"(row < n && ({kb_expr}) < k)"
-            return f"""            u32x4 {dst_var} = {{0,0,0,0}};
-            {{
-                const u32 row = m_tile * 128u + sr0 + {row_off}u;
-                if ({cond}) {{
-                    const u32 kb_u = ({kb_expr});
-                    const u8 * bp = a_b + (u64)row * a_nb1 + (u64)(kb_u >> 8) * 210u;
+            aos_body = f"""                    const u32 kb_u = ({kb_expr});
+                    const u8 * bp = a_b + (u64)row * {nb1_var} + (u64)(kb_u >> 8) * 210u;
                     const u32 h = (kb_u >> 7) & 1u, q_idx = (kb_u >> 5) & 3u, l0 = g4 * 8u;
                     f16 dsh = (*(const f16_u *)(bp + 208u)) * (f16)((const i8 *)(bp + 192u))[((kb_u >> 4) & 14u) + (g4 >> 1)];
                     f16 m32 = dsh * (f16)(-32.0f);
@@ -1174,16 +1226,27 @@ def emit_wmma_gemm_kernels():
                     u32 q0 = (ql0 & 0x0f0f0f0fu) | ((qh0 & 0x03030303u) << 4);
                     u32 q1 = (ql1 & 0x0f0f0f0fu) | ((qh1 & 0x03030303u) << 4);
                     u32x2 p0 = w9b_pack_u8_fma_(q0, dshv, m32v), p1 = w9b_pack_u8_fma_(q1, dshv, m32v);
-                    {dst_var} = (u32x4){{p0[0], p0[1], p1[0], p1[1]}};
-                }}
-            }}"""
+                    {dst_var} = (u32x4){{p0[0], p0[1], p1[0], p1[1]}};"""
+            soa_body = f"""                    const u32 kb_u = ({kb_expr});
+                    const u32 sb = kb_u >> 8, rl = row & 3u;
+                    const u32 h = (kb_u >> 7) & 1u, q_idx = (kb_u >> 5) & 3u, l0 = g4 * 8u;
+                    const u8 * tbase = a_rt_base{pass_idx} + (u64)sb * 840u;
+                    f16 dsh = (*(const f16 *)(tbase + 832u + rl * 2u)) * (f16)((const i8 *)(tbase + 768u + rl * 16u))[((kb_u >> 4) & 14u) + (g4 >> 1)];
+                    f16 m32 = dsh * (f16)(-32.0f);
+                    f16x2 dshv = {{dsh, dsh}}, m32v = {{m32, m32}};
+                    u32x2 qlv = *(const u32x2 *)(tbase + rl * 128u + h * 64u + ((q_idx & 1u) ? 32u : 0u) + l0);
+                    u32x2 qhv = *(const u32x2 *)(tbase + 512u + rl * 64u + h * 32u + l0);
+                    const u32 ql_sh = (q_idx >= 2u) ? 4u : 0u, qh_sh = q_idx * 2u;
+                    u32 ql0 = qlv[0] >> ql_sh, ql1 = qlv[1] >> ql_sh;
+                    u32 qh0 = qhv[0] >> qh_sh, qh1 = qhv[1] >> qh_sh;
+                    u32 q0 = (ql0 & 0x0f0f0f0fu) | ((qh0 & 0x03030303u) << 4);
+                    u32 q1 = (ql1 & 0x0f0f0f0fu) | ((qh1 & 0x03030303u) << 4);
+                    u32x2 p0 = w9b_pack_u8_fma_(q0, dshv, m32v), p1 = w9b_pack_u8_fma_(q1, dshv, m32v);
+                    {dst_var} = (u32x4){{p0[0], p0[1], p1[0], p1[1]}};"""
+            return _wrap_soa(cond, aos_body, soa_body)
         if tname == "mxfp4":
             cond = "true" if inb_fast else f"(row < n && ({kb_expr}) < k)"
-            return f"""            u32x4 {dst_var} = {{0,0,0,0}};
-            {{
-                const u32 row = m_tile * 128u + sr0 + {row_off}u;
-                if ({cond}) {{
-                    const u8 * bp = a_b + (u64)row * a_nb1 + (u64)(({kb_expr}) >> 5) * 17u;
+            aos_body = f"""                    const u8 * bp = a_b + (u64)row * {nb1_var} + (u64)(({kb_expr}) >> 5) * 17u;
                     const u32 e8 = bp[0];
                     f16 dh = (f16) e8m0_half((u8)e8);
                     f16x2 dv = {{dh, dh}};
@@ -1199,9 +1262,27 @@ def emit_wmma_gemm_kernels():
                         {dst_var} = (u32x4){{
                             pack_fp4_pair_e_(e8, dv, w0&15u, (w0>>8)&15u), pack_fp4_pair_e_(e8, dv, (w0>>16)&15u, (w0>>24)&15u),
                             pack_fp4_pair_e_(e8, dv, w1&15u, (w1>>8)&15u), pack_fp4_pair_e_(e8, dv, (w1>>16)&15u, (w1>>24)&15u)}};
-                    }}
-                }}
-            }}"""
+                    }}"""
+            soa_body = f"""                    const u32 kb_u = ({kb_expr});
+                    const u32 kt = kb_u >> 6, sub = (kb_u >> 5) & 1u, rl = row & 3u;
+                    const u8 * tbase = a_rt_base{pass_idx} + (u64)kt * 136u;
+                    const u32 e8 = (u32)tbase[128u + rl * 2u + sub];
+                    f16 dh = (f16) e8m0_half((u8)e8);
+                    f16x2 dv = {{dh, dh}};
+                    u32x2 wv = *(const u32x2 *)(tbase + rl * 32u + sub * 16u + (g4 & 1u) * 8u);
+                    u32 w0 = wv[0], w1 = wv[1];
+                    if (__builtin_expect(e8 >= 113u && e8 <= 140u, 1)) {{
+                        u32x2 a0 = (g4 & 2u) ? w13c_fp4_hi_f16x4_(w0, dv) : w13c_fp4_lo_f16x4_(w0, dv);
+                        u32x2 a1 = (g4 & 2u) ? w13c_fp4_hi_f16x4_(w1, dv) : w13c_fp4_lo_f16x4_(w1, dv);
+                        {dst_var} = (u32x4){{a0[0], a0[1], a1[0], a1[1]}};
+                    }} else {{
+                        u32 sh = (g4 & 2u) ? 4u : 0u;
+                        w0 >>= sh; w1 >>= sh;
+                        {dst_var} = (u32x4){{
+                            pack_fp4_pair_e_(e8, dv, w0&15u, (w0>>8)&15u), pack_fp4_pair_e_(e8, dv, (w0>>16)&15u, (w0>>24)&15u),
+                            pack_fp4_pair_e_(e8, dv, w1&15u, (w1>>8)&15u), pack_fp4_pair_e_(e8, dv, (w1>>16)&15u, (w1>>24)&15u)}};
+                    }}"""
+            return _wrap_soa(cond, aos_body, soa_body)
         if tname == "iq4_nl":
             cond = "true" if inb_fast else f"(row < n && ({kb_expr}) < k)"
             return f"""            u32x4 {dst_var} = {{0,0,0,0}};
@@ -1634,10 +1715,29 @@ def emit_wmma_gemm_kernels():
             "__attribute__((amdgpu_kernel, amdgpu_flat_work_group_size(256, 256)))"))
 
     # f16/bf16 pruned (-2 kernels): unified into universal k_wmma_128x256_dbA64_{f16,bf16}!
+    SOA_128x256_CFG = {
+        "q8_0":  (6, 272),
+        "q4_0":  (6, 144),
+        "mxfp4": (6, 136),
+        "q4_k":  (8, 576),
+        "q5_k":  (8, 704),
+        "q6_k":  (8, 840),
+    }
     DB256_PIPE_TYPES = ("f32", "q8_0", "q4_0", "q4_1", "q5_0", "q5_1", "q3_k", "q4_k", "q5_k", "q6_k", "mxfp4", "iq4_nl", "iq4_xs", "nvfp4", "tq1_0")
     DB256_DIRECT_A_TYPES = tuple(t for t in WMMA_TYPES if t not in ("f16", "bf16") and t not in DB256_PIPE_TYPES and t not in W14D_REPLACED_WMMA_TYPES)
     for tname in DB256_PIPE_TYPES + DB256_DIRECT_A_TYPES:
         direct_a = (tname in DB256_DIRECT_A_TYPES)
+        soa_ok = (tname in SOA_128x256_CFG)
+        nb1_v = "a_nb1_eff" if soa_ok else "a_nb1"
+        if soa_ok:
+            k_sh, tile_bytes = SOA_128x256_CFG[tname]
+            soa_setup = f"""    const bool is_soa = (uni_u32_((u32)(a_nb1 >> 63)) != 0u);
+    const u64 a_nb1_eff = a_nb1 & ~(1ULL << 63);
+    const u64 a_rt_stride = (u64)(k >> {k_sh}) * {tile_bytes}ULL;
+    const u8 * a_rt_base0 = a_b + (u64)((m_tile * 128u + sr0) >> 2) * a_rt_stride;
+    const u8 * a_rt_base1 = a_rt_base0 + 16ULL * a_rt_stride;"""
+        else:
+            soa_setup = ""
         def commit_a(la_nm):
             return f"""            *(__attribute__((address_space(3))) u32x4 *)(({la_nm}) + s_off)           = ta0;
             *(__attribute__((address_space(3))) u32x4 *)(({la_nm}) + s_off +  64u*32u) = ta1;"""
@@ -1646,11 +1746,11 @@ def emit_wmma_gemm_kernels():
             *(__attribute__((address_space(3))) u32x4 *)(({lb_nm}) + s_off +  64u*32u) = tb1;
             *(__attribute__((address_space(3))) u32x4 *)(({lb_nm}) + s_off + 128u*32u) = tb2;
             *(__attribute__((address_space(3))) u32x4 *)(({lb_nm}) + s_off + 192u*32u) = tb3;"""
-        def step_blk(la_rd, lb_rd, la_wr, lb_wr, kb_var):
+        def step_blk(la_rd, lb_rd, la_wr, lb_wr, kb_var, sm=0):
             if direct_a:
                 return f"""            {{
-{a_load_bk32_expr(tname, 0, kb_var, "ta0", True)}
-{a_load_bk32_expr(tname, 1, kb_var, "ta1", True)}
+{a_load_bk32_expr(tname, 0, kb_var, "ta0", True, sm, nb1_v)}
+{a_load_bk32_expr(tname, 1, kb_var, "ta1", True, sm, nb1_v)}
 {commit_a(la_wr)}
             }}
             {{
@@ -1669,8 +1769,8 @@ def emit_wmma_gemm_kernels():
             }}"""
             else:
                 return f"""            {{
-{a_load_bk32_expr(tname, 0, kb_var, "ta0", True)}
-{a_load_bk32_expr(tname, 1, kb_var, "ta1", True)}
+{a_load_bk32_expr(tname, 0, kb_var, "ta0", True, sm, nb1_v)}
+{a_load_bk32_expr(tname, 1, kb_var, "ta1", True, sm, nb1_v)}
 {b_load_bk32_expr(0, kb_var, "tb0", True)}
 {b_load_bk32_expr(1, kb_var, "tb1", True)}
 {run_slice_bk32(la_rd, lb_rd, 0, tname == "bf16")}
@@ -1685,6 +1785,47 @@ def emit_wmma_gemm_kernels():
                 *(__attribute__((address_space(3))) u32x4 *)(({lb_wr}) + s_off + 128u*32u) = tb2;
                 *(__attribute__((address_space(3))) u32x4 *)(({lb_wr}) + s_off + 192u*32u) = tb3;
             }}"""
+        def fast_loop_256(sm=0):
+            return f"""        {{
+            const u32 kb0 = 0u;
+{a_load_bk32_expr(tname, 0, "kb0", "ta0", True, sm, nb1_v)}
+{a_load_bk32_expr(tname, 1, "kb0", "ta1", True, sm, nb1_v)}
+{commit_a("la0")}
+{b_load_bk32_expr(0, "kb0", "tb0", True)}
+{b_load_bk32_expr(1, "kb0", "tb1", True)}
+{b_load_bk32_expr(2, "kb0", "tb2", True)}
+{b_load_bk32_expr(3, "kb0", "tb3", True)}
+{commit_b("lb0")}
+        }}
+        BARRIER();
+        for (u32 ki = 0u; ki + 2u < nk; ki += 2u) {{
+            {{
+                const u32 kb1 = (ki + 1u) << 5;
+{step_blk("la0", "lb0", "la1", "lb1", "kb1", sm)}
+                BARRIER();
+            }}
+            {{
+                const u32 kb2 = (ki + 2u) << 5;
+{step_blk("la1", "lb1", "la0", "lb0", "kb2", sm)}
+                BARRIER();
+            }}
+        }}
+        {{
+            const u32 kbl = (nk - 1u) << 5;
+{step_blk("la0", "lb0", "la1", "lb1", "kbl", sm)}
+            BARRIER();
+{run_slice_bk32("la1", "lb1", 0, tname == "bf16")}
+{run_slice_bk32("la1", "lb1", 16, tname == "bf16")}
+        }}"""
+        fast_body_256 = (
+            f"""        if (is_soa) {{
+{fast_loop_256(1)}
+        }} else {{
+{fast_loop_256(0)}
+        }}"""
+            if soa_ok else fast_loop_256(0)
+        )
+        tail_sm = 2 if soa_ok else 0
 
         body_256 = f"""
     __attribute__((address_space(3), aligned(16))) static f16 la0[128 * 32];
@@ -1715,6 +1856,7 @@ def emit_wmma_gemm_kernels():
     const u8 * a_b = a + (u64) a2 * a_nb2 + (u64) a3 * a_nb3;
     const u8 * b_b = b + (u64) b2 * b_nb2 + (u64) b3 * b_nb3;
     u8 * c_b = c + (u64) b2 * c_nb2 + (u64) b3 * c_nb3;
+{soa_setup}
     const u32 wm = wid & 1u;
     const u32 wn = wid >> 1;
     const u32 lane_rc = lane & 15u;
@@ -1728,43 +1870,13 @@ def emit_wmma_gemm_kernels():
 {acc_init_128x256}
     const u32 nk = (k + 31u) >> 5;
     if (m_full && n_full && (k & 31u) == 0u && nk >= 4u && (nk & 1u) == 0u) {{
-        {{
-            const u32 kb0 = 0u;
-{a_load_bk32_expr(tname, 0, "kb0", "ta0", True)}
-{a_load_bk32_expr(tname, 1, "kb0", "ta1", True)}
-{commit_a("la0")}
-{b_load_bk32_expr(0, "kb0", "tb0", True)}
-{b_load_bk32_expr(1, "kb0", "tb1", True)}
-{b_load_bk32_expr(2, "kb0", "tb2", True)}
-{b_load_bk32_expr(3, "kb0", "tb3", True)}
-{commit_b("lb0")}
-        }}
-        BARRIER();
-        for (u32 ki = 0u; ki + 2u < nk; ki += 2u) {{
-            {{
-                const u32 kb1 = (ki + 1u) << 5;
-{step_blk("la0", "lb0", "la1", "lb1", "kb1")}
-                BARRIER();
-            }}
-            {{
-                const u32 kb2 = (ki + 2u) << 5;
-{step_blk("la1", "lb1", "la0", "lb0", "kb2")}
-                BARRIER();
-            }}
-        }}
-        {{
-            const u32 kbl = (nk - 1u) << 5;
-{step_blk("la0", "lb0", "la1", "lb1", "kbl")}
-            BARRIER();
-{run_slice_bk32("la1", "lb1", 0, tname == "bf16")}
-{run_slice_bk32("la1", "lb1", 16, tname == "bf16")}
-        }}
+{fast_body_256}
     }} else if (nk > 0u) {{
         for (u32 ki = 0u; ki < nk; ++ki) {{
             const u32 kb = ki << 5;
             {{
-{a_load_bk32_expr(tname, 0, "kb", "ta0", False)}
-{a_load_bk32_expr(tname, 1, "kb", "ta1", False)}
+{a_load_bk32_expr(tname, 0, "kb", "ta0", False, tail_sm, nb1_v)}
+{a_load_bk32_expr(tname, 1, "kb", "ta1", False, tail_sm, nb1_v)}
 {commit_a("la0")}
             }}
             {{
