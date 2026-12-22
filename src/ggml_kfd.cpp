@@ -6891,7 +6891,7 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                 uint32_t split = 1u;
                 uint32_t chunk_cols = n_cols;
                 const uint32_t min_chunk = use_wmma ? 128u : (n_cols <= 256u ? 64u : 32u);
-                const uint32_t target_wgs = use_wmma ? 320u : (any_dec_wmma ? 80u : 160u);
+                const uint32_t target_wgs = use_wmma ? 320u : (any_dec_wmma ? 120u : 160u);
                 if (base_wgs > 0 && base_wgs < target_wgs && n_cols > min_chunk) {
                     uint64_t want = any_dec_wmma ? (target_wgs / base_wgs) : ((target_wgs + base_wgs - 1u) / base_wgs);
                     if (use_wmma && base_wgs >= 40u && n_cols <= 2048u) want = 1u;
@@ -11135,7 +11135,8 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                         const uint64_t f10_cap_ = (1024ULL << 20);
                         const bool f10_mem_ok = (bpad_10 + static_cast<uint64_t>(P_t) * 32ULL + 65536ULL <= f10_cap_);
                         const bool kq_f10 = kfd_moe_wmma_kquant(g_mm->src[0]->type);
-                        const bool f10_ok = (n_tok_ >= 9u && avg_t >= 2u) || avg_t >= 9u;
+                        const bool defer_q84_f10 = (g_mm->src[0]->type == GGML_TYPE_Q8_0 || g_mm->src[0]->type == GGML_TYPE_Q4_0) && (avg_t <= 64u);
+                        const bool f10_ok = !defer_q84_f10 && ((n_tok_ >= 9u && avg_t >= 2u) || avg_t >= 9u);
                         const bool kq_f10_ok = kq_f10 && avg_t > 64u && node->src[1]->type == GGML_TYPE_F32 &&
                                                node->src[1]->ne[1] == 1 &&
                                                ((reinterpret_cast<uintptr_t>(node->src[1]->data) | node->src[1]->nb[2]) & 15u) == 0 &&
@@ -11924,11 +11925,11 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 }
 
                 // 2) Standalone MUL_MAT_ID(MXFP4) + ADD_ID(bias) -> fuse_kind 46
-                // At nt <= 8 when Wave-13D is enabled, defer gated GLU pairs (followed by MUL_MAT_ID/GLU/VIEW)
-                // so Wave-13D f42 fuses Gate+Up+Bias+GLU in a single pass (+6% on pp4); at nt >= 9 prefer 13C Direct-Reg-A BN=16..128!
+                // Defer gated GLU pairs (followed by MUL_MAT_ID/GLU/VIEW) to universal FK_MOE_GLU (f42)
+                // which fuses Gate+Up+Bias+GLU in a single pass across all batch sizes (M=1..8 & WMMA)!
                 const int i_after_13c = next_real_idx(i1);
                 const ggml_tensor* after_13c_n = (i_after_13c >= 0) ? cgraph->nodes[i_after_13c] : nullptr;
-                const bool defer_to_13d_glu = nt_ <= 8u && after_13c_n &&
+                const bool defer_to_13d_glu = after_13c_n &&
                     (after_13c_n->op == GGML_OP_MUL_MAT_ID || after_13c_n->op == GGML_OP_GLU || after_13c_n->op == GGML_OP_VIEW);
                 if (fuse_kind == 0 && has_bias && !defer_to_13d_glu &&
                     !ovl_13c(after_n, as_) && !ovl_13c(after_n, b_) &&
@@ -12143,7 +12144,8 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 const uint64_t f29_cap_ = (1024ULL << 20);
                 const bool f29_mem_ok_ = (bpad_29_ + static_cast<uint64_t>(P_t_) * 36ULL + 65536ULL <= f29_cap_);
                 const bool kq_f29 = !node->src[3] && kfd_moe_wmma_kquant(node->src[0]->type);
-                const bool f29_ok_ = (nt_ >= 9u && avg_t_ >= 2u) || avg_t_ >= 9u;
+                const bool defer_q84_f29 = (node->src[0]->type == GGML_TYPE_Q8_0 || node->src[0]->type == GGML_TYPE_Q4_0) && (avg_t_ <= 64u);
+                const bool f29_ok_ = !defer_q84_f29 && ((nt_ >= 9u && avg_t_ >= 2u) || avg_t_ >= 9u);
                 const bool f29_q51_ = (node->src[0]->type == GGML_TYPE_Q5_1);
                 if ((kq_f29 && avg_t_ > 64u && node->src[1]->type == GGML_TYPE_F32) || (!kq_f29 && f29_mem_ok_ && (f29_q51_ ? (avg_t_ >= 9u) : f29_ok_))) {
                     const uintptr_t mul_base = reinterpret_cast<uintptr_t>(next_node->data);
@@ -12386,7 +12388,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                                              (xb->type == GGML_TYPE_F32 || xb->type == GGML_TYPE_F16 || xb->type == GGML_TYPE_BF16) &&
                                              xb->nb[0] == ggml_type_size(xb->type) &&
                                              bpad_est <= (1024ULL << 20);
-                        const bool prefer_wmma = is_ext15 && wmma_ok && (n_tok_ > 8u || avg_t_ >= 8u);
+                        const bool prefer_wmma = (is_ext15 || is_core5) && wmma_ok && (n_tok_ > 8u || avg_t_ >= 8u);
                         const bool m1_ok = (n_tok_ == 1u) && x_f32_al16 && n_sl_ >= 1u &&
                                            (is_ext15 ? (n_sl_ <= 65535u)
                                                      : ((static_cast<uint64_t>((n_ff_w + 1u) >> 1) * n_sl_) <= 0xffffffffULL));
@@ -12512,7 +12514,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                                                          n_out_ >= 32u && (n_out_ & 3u) == 0u && k_in_ >= 32u &&
                                                          xb->type == GGML_TYPE_F32 && xb->nb[0] == 4u &&
                                                          aligned16(cur_sum->data);
-                                    const bool prefer_wmma = is_ext15 && wmma_ok && (nt_ > 8u || avg_t_ >= 8u);
+                                    const bool prefer_wmma = (is_ext15 || is_core5) && wmma_ok && (nt_ > 8u || avg_t_ >= 8u);
                                     const bool b_m1_ok = b_no_alias ||
                                                          (ggml_is_contiguous(xb) && xb->ne[2] == 1 && xb->ne[3] == 1 &&
                                                           ggml_nelements(xb) <= 65536);
