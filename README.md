@@ -1,70 +1,129 @@
 # ggml-kfd — Direct `/dev/kfd` GGML Backend for AMD Strix Halo (`gfx1151`)
 
-`ggml-kfd` is a standalone, out-of-tree GGML dynamic backend (`GGML_BACKEND_API_VERSION` 3) for AMD Strix Halo (RDNA 3.5 / Radeon 8060S / `gfx1151`) that submits PM4 compute packets directly through `/dev/kfd` and `/dev/dri/renderD*` with **zero HIP, ROCm, or HSA runtime dependencies**.
+`ggml-kfd` is a standalone, out-of-tree GGML dynamic backend (`GGML_BACKEND_API_VERSION` 3) for AMD Strix Halo (RDNA 3.5 / Radeon 8060S / `gfx1151`, 40 CUs, 32 MiB MALL Infinity Cache, 242 GB/s LPDDR5X) that submits PM4 compute packets directly through `/dev/kfd` and `/dev/dri/renderD*` with **zero HIP, ROCm, or HSA runtime dependencies**.
 
-All GPU kernels (838 kernels total) are generated as freestanding C by `kernels/generate.py` and compiled at build time with `clang -target amdgcn-amd-amdhsa -mcpu=gfx1151 -nostdlib` into a single ELF64 HSACO (`build/kfd_kernels.hsaco`) verified to have **0 VGPR spills** and **`private_segment_fixed_size == 0`** across every kernel.
+All GPU kernels (**221 unique kernels**, down from ~2,000) are generated as freestanding C by `kernels/generate.py` and compiled at build time with `clang -target amdgcn-amd-amdhsa -mcpu=gfx1151 -nostdlib` into a single ELF64 HSACO (`build/kfd_kernels.hsaco`, ~5.1 MB) verified to have **0 VGPR spills**, **0 VGPR occupancy cliffs**, and **`private_segment_fixed_size == 0`** across every kernel.
 
 ## Highlights
 
-- **Direct `/dev/kfd` PM4 runtime (`src/kfd_runtime.{h,cpp}`):** topology discovery, GTT/VRAM allocation, PM4 compute queue with cached shadow registers, `sfence`-ordered WC ring/doorbell submission, 128-byte cache-line-aligned kernel argument buffer, `_mm_pause()` low-latency fence wait, mid-graph ring flush, and zero-stall hardware GPU timestamping (`PKT3_RELEASE_MEM` `EV_BOTTOM_OF_PIPE_TS`).
-- **Full GGML inference & training coverage (`src/ggml_kfd.cpp`, `kernels/generate.py`):** every inference and training op supported by `llama.cpp`'s CPU backend executes on the GPU with zero CPU compute fallback (only `MAP_CUSTOM1/2/3` and arbitrary host-callback `GGML_OP_CUSTOM` are rejected by `supports_op`).
-- **Complete GGUF quantization matrix:** `F32`, `F16`, `BF16`, `F8_E4M3`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`, `IQ4_XS`, `MXFP4`, `NVFP4`, `Q1_0`, `Q2_0`, `TQ1_0`, `TQ2_0`, `PTQ1_0`, plus GPU quantizers for quantized `CPY` and `SET_ROWS` (quantized KV caches).
-- **Hazard-tracked barrier elision & 23 graph fusions:** fine-grained tensor-range read/write hazard tracking eliminates redundant compute barriers between independent ops; 23 multi-op graph fusions (`f1`–`f23`) collapse RMSNorm+Mul, SiLU/Sigmoid+Mul, MV+Add, dense/MoE Gate+Up+SwiGLU, MoE Down+Weighted-Sum, MoE Router Top-K, HyperConnection Pre/Down/Post+RMSNorm mega-fusions, Gated Delta Net, and Conv-State+SSM+SiLU into single launches.
-- **RDNA 3.5 decode & prefill kernels:**
-  - Single-token decode matvecs (`BF16`/`F16`/`Q8_0`/`Q4_K`/`F32`, 2-lanes/block `u32x4_u`, split-K, and MoE `r2` fused projections) reaching **237–246 GB/s** on large projections (~98–101% of LPDDR5X wire bandwidth).
-  - Low-VGPR `br=4` GQA decode FlashAttention (`k_fa_decode256_g4_f16`, 98 VGPRs, 0 SGPR spills, `kv_rows` sparse attention & mask support) plus 2D parallel `k_fa_reduce`.
-  - 4-pass 8-bit LDS radix select for `TOP_K` (`k_topk_radix_f32`, 9 VGPRs).
-  - RDNA 3.5 `wmma_f32_16x16x16_{f16,bf16}_w32` GEMM, expert-grouped MoE GEMM, and FlashAttention prefill kernels with LRU-cached padded B packing.
+- **Direct `/dev/kfd` PM4 runtime (`src/kfd_runtime.{h,cpp}`):** topology discovery, GTT/VRAM allocation, PM4 compute queue with cached shadow registers, parameterized indirect-buffer graph replay (`kfd_graph.cpp`), `sfence`-ordered WC ring/doorbell submission, 128-byte cache-line-aligned kernel argument buffer, `_mm_pause()` low-latency fence wait, and zero-stall hardware GPU timestamping (`PKT3_RELEASE_MEM` `EV_BOTTOM_OF_PIPE_TS`).
+- **6-module parallel C++ host architecture (`src/`):** `kfd_internal.h`, `ggml_kfd.cpp`, `kfd_gemm.cpp`, `kfd_moe.cpp`, `kfd_fa.cpp`, `kfd_elem.cpp`, `kfd_graph.cpp` (`~2s` incremental rebuild, `-Wall -Wextra -Werror` clean, 0 UBSan traps).
+- **100% GGUF quantization matrix (~30 quant types):** `F32`, `F16`, `BF16`, `F8_E4M3`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`, `IQ4_XS`, `MXFP4`, `NVFP4`, `Q1_0`, `Q2_0`, `TQ1_0`, `TQ2_0`, `PTQ1_0`, plus GPU quantizers for quantized `CPY` and `SET_ROWS` (quantized KV caches).
+- **Zero-extra-RAM hybrid AoSoA layouts:** in-place iso-size `R=16` (`Panel16`) AoSoA for `Q4_K/Q5_K/Q6_K/Q5_1/Q8_0/Q4_0` (wave-uniform SGPR tile bases in `k_wmma_128x256_*`), `R=4` AoSoA for `MXFP4`, and AoS for Dense `Q8_0`.
+- **3-Tier 32 MiB MALL Infinity Cache planner:** caps total pinned working set at `26 MiB / 32 MiB` (Tier 1 GDN recurrent states, Tier 2 per-layer KV slices, Tier 3 hot weights on non-GDN models) with `slc=1` streaming bypass on large weights so they never evict hot KV/GDN/activations.
+- **Two-Stage 2-bit `lm_head` + 40-CU Parallel Exact Radix Top-K (enabled by default):** `R=4` rows/warp 2-bit screen (`k_lmhead_2bit_screen`, `211 GB/s`) → 40-CU parallel exact radix Top-512 (`k_topk_40cu_{hist,emit,finish}`) → exact `BF16/Q8_0/Q6_K/Q4_K` rescore (`k_lmhead_exact_rescore`). Verified **100% bit-for-bit `EXACT_MATCH`** across 124/124 non-greedy runs (`15,872/15,872` tokens) and opt-out via `GGML_KFD_LM_HEAD_2STAGE=0`.
+- **RDNA 3.5 decode, prefill, attention & sparse-indexer kernels:** `v_fma_mix_f32` `MXFP4`, SWAR `IQ3_S`/`IQ2`, zero-`ds_bpermute` DPP+`v_permlanex16` warp reductions, 0-bank-conflict XOR-swizzled WMMA & FlashAttention (`GQA` shared-KV + CU-aligned split-KV), `k_mm_smallk_f32` for HyperConnections, and native `F16` `k_lightning_indexer`.
 
 ## Verified Performance (AMD Strix Halo `gfx1151`, 128 GB LPDDR5X)
 
-Measured with `llama-bench -ngl 99 -fa 1 -r 3` using `GGML_BACKEND_PATH=build/libggml-kfd.so`:
+Measured with `llama-bench -ngl 99 -fa 1 -r 3` using `GGML_BACKEND_PATH=build/libggml-kfd.so` (default settings, no extra env vars):
 
-| Model | Size | `pp512` (t/s) | `pp2048` (t/s) | `tg128` (t/s) | `tg128 @ d8192` (t/s) | Wire Ceiling (`tg128`, 242 GB/s) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `Qwen4-35B-A3B-UD-Q8_K_XL` (hybrid GDN + sparse attn + 256-expert MoE + HyperConnections) | 58.00 GiB | 1,491.54 ± 4.32 | 1,464.56 ± 6.03 | **41.02 ± 0.00** | **39.75 ± 0.00** | 46.3 t/s (5.22 GB/tok, **88.6%** wire) |
-| `Qwen3.5-0.8B-UD-Q8_K_XL` (hybrid GDN + dense attn) | 1.09 GiB | 13,375.39 ± 41.99 | 12,745.08 ± 57.16 | **171.51 ± 0.06** | **159.26 ± 0.13** | 206 t/s (1.17 GB/tok, **83.3%** wire) |
+| Model | Size | `pp512` (`d=0`) | `tg128` (`d=0`) | `tg128` (`d=4096`) | Notes |
+| --- | ---: | ---: | ---: | ---: | --- |
+| **`GPT-OSS 20B MXFP4`** | 11.6 GiB | `3,941.7 t/s` | **`96.02 t/s`** | **`91.59 t/s`** | `BF16` 201k vocab (`+17.3%` vs exact `lm_head`) |
+| **`Gemma4-26B-A4B-UD-Q4_K_XL`** | 17.0 GiB | `3,330.1 t/s` | **`72.13 t/s`** | **`66.89 t/s`** | `Q8_0` 262k vocab (`+16.2%` vs exact `lm_head`) |
+| **`Qwen4-35B-A3B-UD-Q4_K_XL`** | 22.0 GiB | `2,361.1 t/s` | **`67.91 t/s`** | **`64.30 t/s`** | Hybrid GDN + 256E MoE (`+7.0%`) |
+| **`Qwen4-35B-A3B-UD-Q8_K_XL`** | 39.0 GiB | `2,241.8 t/s` | **`47.59 t/s`** | **`46.06 t/s`** | Hybrid GDN + 256E MoE (`+7.1%`) |
+| **`NemoChonk-Nano-95B-A7B-UD-Q4_K_XL`** | 50.0 GiB | `1,069.3 t/s` *(pp2048: `1,292`)* | **`43.06 t/s`** | **`41.05 t/s`** | 95B GDP + HC + MQA sparse indexer (`pp512@d4096: 1,034.5`) |
+| **`LFM2.5-8B-A1B-UD-IQ3_S`** | 3.8 GiB | `7,241.7 t/s` | **`230.56 t/s`** | **`221.36 t/s`** | ShortConv + `IQ3_S` MoE (`+11.2%`) |
 
 ## Requirements
 
-- Linux with `/dev/kfd` and an AMD Strix Halo (`gfx1151`) GPU;
-- CMake >= 3.20, a C++17 compiler, Python 3, and an AMDGPU-capable `clang` + `lld` (`/opt/rocm/llvm/bin/clang` is detected automatically, or any `clang` supporting `amdgcn-amd-amdhsa` `gfx1151`);
-- `llama.cpp` source tree matching `GGML_BACKEND_API_VERSION` of the plugin; optionally built `libggml*.so` libraries for the GGML integration tests.
+- Linux with `/dev/kfd` and an AMD Strix Halo (`gfx1151`) GPU (user must be in the `render` / `video` group with read/write access to `/dev/kfd` and `/dev/dri/renderD*`);
+- CMake >= 3.20, a C++17 compiler, Python 3, and an AMDGPU-capable `clang` + `lld` (`/opt/rocm/llvm/bin/clang` is detected automatically, or any system `clang` supporting `amdgcn-amd-amdhsa` `gfx1151`);
+- A `llama.cpp` source tree built with dynamic backend loading enabled (`-DGGML_BACKEND_DL=ON`).
 
-## Build
+## Step 1: Build `llama.cpp` with Dynamic Backend Support
 
-Kernels are generated and compiled automatically during the CMake build (`build/kfd_kernels.c` → `build/kfd_kernels.hsaco`):
+`llama.cpp` does **not** need ROCm, HIP, or Vulkan enabled — only dynamic backend loading (`GGML_BACKEND_DL=ON`) so it can load `libggml-kfd.so` at runtime:
+
+```bash
+cd "$HOME/llama.cpp"
+cmake -S . -B build \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DGGML_BACKEND_DL=ON \
+  -DGGML_CPU_ALL_VARIANTS=OFF
+cmake --build build -j --target llama-server llama-cli llama-completion llama-bench
+```
+
+*(Optional, for running the full 28,666-test backend verification suite:)*
+
+```bash
+cmake --build build -j --target test-backend-ops
+```
+
+## Step 2: Build `ggml-kfd`
+
+Kernels are generated and compiled automatically in parallel shards during the CMake build (`kernels/generate.py` → `build/kfd_kernels.hsaco` + `build/libggml-kfd.so`):
 
 ```bash
 cmake -S . -B build \
+  -DCMAKE_BUILD_TYPE=Release \
   -DGGML_SOURCE_DIR="$HOME/llama.cpp"
 cmake --build build -j
 ```
 
-To also build the GGML integration tests against an existing `llama.cpp` build:
+To also build the GGML integration unit tests (`test_ggml_kfd`, `test_kfd_ops`):
 
 ```bash
 cmake -S . -B build \
+  -DCMAKE_BUILD_TYPE=Release \
   -DGGML_SOURCE_DIR="$HOME/llama.cpp" \
   -DGGML_LIBRARY_DIR="$HOME/llama.cpp/build/bin"
 cmake --build build -j
 ```
 
-`build/libggml-kfd.so` loads `kfd_kernels.hsaco` from the same directory as the shared library (or from `GGML_KFD_HSACO` if set).
+> **Important:** `libggml-kfd.so` loads `kfd_kernels.hsaco` from the **same directory** as `libggml-kfd.so` by default (or from `GGML_KFD_HSACO` if explicitly set). Always keep both files together if you copy or install them.
 
-## Usage with `llama.cpp`
+## Step 3: Using `ggml-kfd` with `llama.cpp`
+
+`libggml-kfd.so` exports `ggml_backend_init` and `ggml_backend_score` and registers device **`KFD0`** (`GGML_BACKEND_DEVICE_TYPE_IGPU`). There are two ways to load it into `llama.cpp`:
+
+### Option A — Point `GGML_BACKEND_PATH` directly to `build/libggml-kfd.so` (recommended for dev)
 
 ```bash
-# Benchmarks
-GGML_BACKEND_PATH="$PWD/build/libggml-kfd.so" \
-  llama-bench -m model.gguf -ngl 99 -fa 1 -p 512 -n 128
+export GGML_BACKEND_PATH="/path/to/kfd-backend/build/libggml-kfd.so"
 
-# Text generation
-GGML_BACKEND_PATH="$PWD/build/libggml-kfd.so" \
-  llama-completion -m model.gguf -dev KFD0 -ngl 99 -fa on -p "Hello"
+# 1. Verify KFD0 is discovered
+"$HOME/llama.cpp/build/bin/llama-cli" --list-devices
+# Expected output includes:
+#   KFD0: AMD Radeon 8060S Graphics (gfx1151) (...)
+
+# 2. Run llama-server (OpenAI-compatible API)
+"$HOME/llama.cpp/build/bin/llama-server" \
+  -m /path/to/model.gguf \
+  -dev KFD0 -ngl 99 -fa on -c 32768 \
+  -b 2048 -ub 2048 \
+  --host 0.0.0.0 --port 8080
+
+# 3. Run llama-completion
+"$HOME/llama.cpp/build/bin/llama-completion" \
+  -m /path/to/model.gguf \
+  -dev KFD0 -ngl 99 -fa on -c 4096 \
+  -p "Explain how GPU caches work." -n 256
+
+# 4. Run llama-bench
+"$HOME/llama.cpp/build/bin/llama-bench" \
+  -m /path/to/model.gguf \
+  -ngl 99 -fa 1 -p 512 -n 128 -r 3
 ```
 
-The plugin exports `ggml_backend_init` and `ggml_backend_score` and registers device `KFD0` (`GGML_BACKEND_DEVICE_TYPE_IGPU`).
+### Option B — Drop-in Install (zero env vars needed)
+
+Copy **both** `libggml-kfd.so` and `kfd_kernels.hsaco` into `llama.cpp`'s binary directory so `llama-server` / `llama-cli` / `llama-bench` auto-discover `KFD0` automatically:
+
+```bash
+cp build/libggml-kfd.so build/kfd_kernels.hsaco "$HOME/llama.cpp/build/bin/"
+```
+
+Then run `llama-server -m model.gguf -dev KFD0 -ngl 99 -fa on ...` with no `GGML_BACKEND_PATH` needed.
+
+### Recommended `llama.cpp` Flags for Strix Halo (`gfx1151`)
+
+- **`-dev KFD0 -ngl 99`**: offloads all layers to `KFD0` (ensuring `llama.cpp` does not pick another backend if Vulkan/ROCm is also installed).
+- **`-fa on`** (`-fa 1` in `llama-bench`): enables our 0-bank-conflict WMMA & GQA Shared-KV FlashAttention kernels.
+- **`-b 2048 -ub 2048`**: recommended for large MoE models (e.g., `NemoChonk-Nano-95B`, `Qwen4-35B`) during long prompt prefill so routed expert weights are amortized across 2,048 tokens instead of 512.
+- **Linux kernel tuning (optional, system-level):** booting with `amd_iommu=off transparent_hugepage=madvise` reduces UMA page-walk and `khugepaged` overhead on Strix Halo.
 
 ## Verification
 
@@ -77,17 +136,17 @@ The plugin exports `ggml_backend_init` and `ggml_backend_score` and registers de
 ./build/test_ggml_kfd "$PWD/build/libggml-kfd.so"
 ./build/test_kfd_ops "$PWD/build/libggml-kfd.so"
 
-# Full llama.cpp backend op verification suite
+# Full llama.cpp backend op verification suite (28,666 tests)
 GGML_BACKEND_PATH="$PWD/build/libggml-kfd.so" \
-  test-backend-ops support -b KFD0
+  "$HOME/llama.cpp/build/bin/test-backend-ops" support -b KFD0
 GGML_BACKEND_PATH="$PWD/build/libggml-kfd.so" \
-  test-backend-ops test -b KFD0
+  "$HOME/llama.cpp/build/bin/test-backend-ops" test -b KFD0
 ```
 
-Validation status:
-- **HSACO audit:** 838 kernels, 0 VGPR spills, `private_segment_fixed_size == 0`, LDS <= 64 KiB across all kernels.
-- **`test-backend-ops test -b KFD0`:** **28,666 / 28,666 tests passed (100%)**, including all quant types, strided/permuted/broadcast views, `MUL_MAT_FUSION`, `FLASH_ATTN_EXT` (6,406/6,406), `CPY` (561/561), `SET_ROWS` (701/701), `CONV_2D`, `TOP_K`/`ARGSORT`, recurrent/SSM ops, and optimizer ops.
-- **End-to-end greedy inference:** coherent greedy completions verified on `KFD0` for both `Qwen4-35B-A3B-UD-Q8_K_XL` (~41.0 t/s) and `Qwen3.5-0.8B-UD-Q8_K_XL` (~172.1 t/s).
+Validation status (`71c3ca7`):
+- **HSACO audit:** 221 unique kernels, 0 VGPR spills, 0 occupancy cliffs, `private_segment_fixed_size == 0`, LDS <= 64 KiB across all kernels.
+- **`test-backend-ops test -b KFD0`:** **28,666 / 28,666** Release + UBSan-trap (`-fsanitize=undefined -fsanitize-trap=undefined`, **0 UBSan traps**), including `MUL_MAT` (3,188/3,188), `MUL_MAT_ID` (1,758/1,758), `FLASH_ATTN_EXT` (6,406/6,406), `CPY`, `SET_ROWS`, `CONV_2D`, `TOP_K`/`ARGSORT`, recurrent/SSM ops, and optimizer ops.
+- **VRAM lifecycle:** `0.0 MiB` leak verified across 5 consecutive model load/unload swaps.
 
 ## Memory Model
 
@@ -95,34 +154,24 @@ Strix Halo provides a large unified-memory GTT pool alongside a small dedicated 
 
 The KFD buffer type reports `is_host = true` because GTT buffers use standard GGML layouts and are directly host-accessible for weight loading and input staging. This is purely a memory-mapping capability, not a CPU compute fallback: every claimed graph node runs on the GPU compute queue. `open_stream()` invalidates read caches (`ACQUIRE_MEM`) at graph entry, intra-graph barriers emit `EV_CS_PARTIAL_FLUSH` + GL0/GL1/GLK invalidation (`AM_BARRIER_INV`), and `finish()` flushes/invalidates all GPU caches (`EV_CACHE_FLUSH_AND_INV_TS | RM_GCR_ALL`) before signaling the host fence.
 
-## Supported GGML Operations
+## Environment Variables & Tuning
 
-- **Metadata/no-op:** `NONE`, `RESHAPE`, `VIEW`, `PERMUTE`, `TRANSPOSE`
-- **Copy/cast:** `DUP`, `CPY`, `CONT` (arbitrary strides/permutations, float/int/F8/quantized conversions, quantized destinations)
-- **Elementwise & binary:** `ADD`, `SUB`, `MUL`, `DIV`, `SCALE`, `FILL`, `CLAMP`, `LEAKY_RELU`, `SQR`, `SQRT`, `LOG`, `SIN`, `COS`, all `UNARY` ops (including `XIELU`), all `GLU` ops (split & combined)
-- **Normalization & positional encoding:** `RMS_NORM`, `NORM`, `GROUP_NORM`, `L2_NORM`, `RMS_NORM_BACK`, `ROPE` (NORMAL/NEOX/MRoPE/IMRoPE/VISION + YaRN), `ROPE_BACK`, `SOFT_MAX`, `SOFT_MAX_BACK`
-- **Attention:** `FLASH_ATTN_EXT` (all KV cache types, GQA/MQA, MLA, masks, ALiBi, softcap, sinks, `kv_rows` sparse attention, indexed bias, WMMA prefill + low-VGPR `br=4` decode + 2D split-K reduce), `FLASH_ATTN_BACK`, `LIGHTNING_INDEXER`
-- **Matrix multiply & MoE:** `MUL_MAT` (all 30 weight types, `F32`/`F16`/`BF16` activations, `scale_a`, Hadamard FWHT, WMMA prefill & bandwidth-saturated decode matvecs), `MUL_MAT_ID` (grouped WMMA prefill & fused decode), `ADD_ID`, `GET_ROWS`, `GET_ROWS_BACK`, `SET_ROWS`, `TOP_K`, `TOP_K_MASK`, `ARGSORT`, `ARGMAX`, `SUM`, `SUM_ROWS`, `MEAN`, `CUMSUM`, `COUNT_EQUAL`
-- **Convolutions & pooling:** `CONV_2D`, `CONV_2D_DW`, `CONV_3D`, `CONV_TRANSPOSE_1D/2D`, `IM2COL`, `IM2COL_3D`, `IM2COL_BACK`, `COL2IM_1D`, `POOL_1D`, `POOL_2D`, `POOL_2D_BACK`
-- **Recurrent, SSM & HyperConnections:** `SSM_CONV`, `SSM_SCAN`, `RWKV_WKV6`, `RWKV_WKV7`, `GATED_LINEAR_ATTN`, `GATED_DELTA_NET`, `DSV4_HC_COMB`, `DSV4_HC_PRE`, `DSV4_HC_POST`
-- **Misc, training & internal custom ops:** `CONCAT`, `REPEAT`, `REPEAT_BACK`, `SILU_BACK`, `SIGMOID_BACK`, `DIAG`, `OUT_PROD`, `ACC`, `SET`, `TRI`, `SOLVE_TRI`, `PAD`, `PAD_REFLECT_1D`, `ROLL`, `ARANGE`, `TIMESTEP_EMBEDDING`, `UPSCALE`, `WIN_PART`, `WIN_UNPART`, `GET_REL_POS`, `ADD_REL_POS`, `SLEEP`, `CROSS_ENTROPY_LOSS`, `CROSS_ENTROPY_LOSS_BACK`, `OPT_STEP_ADAMW`, `OPT_STEP_SGD`, `ggml_internal_saxpy`, `ggml_internal_top_k_rows`
-
-## Environment Variables & Profiling
-
-| Variable | Effect |
-| --- | --- |
-| `GGML_KFD_HSACO=<path>` | Override path to `kfd_kernels.hsaco` |
-| `GGML_KFD_CONFIG=<path>` | Load `key=value` tuning config (`elem`, `matmul`, `bench_warmup`, `bench_iters`) |
-| `GGML_KFD_ELEM=auto\|scalar\|v4` | Select elementwise kernel variant |
-| `GGML_KFD_MATMUL=auto\|lane0\|wave32` | Select legacy `k_mul_mat_f32` benchmark variant |
-| `GGML_KFD_TS=<graph_idx>` | Record zero-stall 100 MHz GPU hardware timestamps (`EV_BOTTOM_OF_PIPE_TS`) for graph `<graph_idx>` and print per-kernel breakdown |
-| `GGML_KFD_TIMING=1` | Print per-graph wall-clock timing & barrier/fusion statistics |
-| `GGML_KFD_TRACE=1` | Trace each KFD-assigned graph node |
-| `GGML_KFD_STRICT_BARRIER=1` | Force a compute barrier before every kernel launch (debug) |
-| `GGML_KFD_NO_WMMA=1` | Disable WMMA GEMM / MoE / FA prefill paths (debug/A-B) |
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `GGML_BACKEND_PATH=<path>` | *(unset)* | Path to `libggml-kfd.so` (used by `llama.cpp` dynamic loader) |
+| `GGML_KFD_HSACO=<path>` | *sibling of `.so`* | Override path to `kfd_kernels.hsaco` |
+| `GGML_KFD_LM_HEAD_2STAGE=0\|off` | **enabled (`1`)** | Disable Two-Stage 2-bit `lm_head` + 40-CU Top-K (use full exact `lm_head`) |
+| `GGML_KFD_LM_HEAD_TOPK=<n>` | `512` | Candidate shortlist size for Two-Stage `lm_head` (`64`–`1536`) |
+| `GGML_KFD_DETERMINISTIC=1` | `0` | Disable atomic-fadd MoE down WMMA prefill for bit-exact `0.0` multi-request prefill determinism |
+| `GGML_KFD_NO_PARAM_REPLAY=1` | `0` | Disable parameterized PM4 graph replay (debug/A-B) |
+| `GGML_KFD_NO_WMMA=1` | `0` | Disable WMMA GEMM / MoE / FA prefill paths (debug/A-B) |
+| `GGML_KFD_NO_NT=1` | `0` | Disable `slc=1` MALL streaming bypass hints |
+| `GGML_KFD_MALL_BUDGET_MB=<n>` | `20` | MALL pinning budget in MiB (`0`–`32`) |
+| `GGML_KFD_TS=<graph_idx>` | *(unset)* | Record zero-stall 100 MHz GPU hardware timestamps (`EV_BOTTOM_OF_PIPE_TS`) for graph `<graph_idx>` |
+| `GGML_KFD_TIMING=1` | `0` | Print per-graph wall-clock timing & barrier/fusion statistics |
+| `GGML_KFD_STRICT_BARRIER=1` | `0` | Force a compute barrier before every kernel launch (debug) |
 
 ## Current Limitations
 
 - `GGML_OP_MAP_CUSTOM1/2/3` and `GGML_OP_CUSTOM` with arbitrary host function pointers cannot run on the GPU and are rejected by `supports_op`.
-- PM4 commands are emitted to the ring per graph compute (no persistent indirect-buffer graph caching yet).
 - No host-pinned buffer type, host-pointer import, or cross-stream events/async copies.
