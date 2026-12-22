@@ -9333,6 +9333,129 @@ static inline void moe_warp_sum4_dpp_(float * o0, float * o1, float * o2, float 
     ]
     for tname in ("q4_k", "q5_1", "q8_0", "q4_0", "mxfp4"):
         for csfx, ld in (("", "moe_ld_rt"),):
+            if tname == "q8_0":
+                ld_ag = _moe_dlc_grp(lambda fn: (
+                    f"                d0_ = {fn}_so_b16_(rg0, o_d, sd0); d1_ = {fn}_so_b16_(rg1, o_d, sd1);\n"
+                    f"                d2_ = {fn}_so_b16_(rg2, o_d, sd2); d3_ = {fn}_so_b16_(rg3, o_d, sd3);\n"
+                    f"                q0_ = {fn}_b128_(rg0, qo_); q1_ = {fn}_b128_(rg1, qo_);\n"
+                    f"                q2_ = {fn}_b128_(rg2, qo_); q3_ = {fn}_b128_(rg3, qo_);"
+                ), "            ")
+                ld_au = _moe_dlc_grp(lambda fn: (
+                    f"                d0_ = {fn}_so_b16_(ru0, o_d, sd0); d1_ = {fn}_so_b16_(ru1, o_d, sd1);\n"
+                    f"                d2_ = {fn}_so_b16_(ru2, o_d, sd2); d3_ = {fn}_so_b16_(ru3, o_d, sd3);\n"
+                    f"                q0_ = {fn}_b128_(ru0, qo_); q1_ = {fn}_b128_(ru1, qo_);\n"
+                    f"                q2_ = {fn}_b128_(ru2, qo_); q3_ = {fn}_b128_(ru3, qo_);"
+                ), "            ")
+                body = f"""    const u32 lane = LID_X() & 31u;
+    const u32 wid  = uni_u32_(LID_X() >> 5);
+    const u32 n4   = (n + 3u) >> 2;
+    const u64 total = (u64)n4 * n_slots;
+    const u64 wave  = (u64)WG_X() * 2u + wid;
+    if (wave >= total) return;
+    u32 t = uni_u32_((u32)wave);
+    const u32 ni0  = uni_u32_((t % n4) * 4u);
+    const u32 slot = uni_u32_(t / n4);
+    const bool has1 = (ni0 + 1u < n), has2 = (ni0 + 2u < n), has3 = (ni0 + 3u < n);
+    const bool use_dlc = (uni_u32_(kfd_slc & 1u) != 0u);
+    const bool is_soa  = (uni_u32_(kfd_slc & 2u) != 0u);
+    const i32 expert = (i32)uni_u32_((u32)(*(const __attribute__((address_space(1))) i32 *)((moe_cptr_t)ids + (u64)slot * ids_nb0)));
+    float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
+    float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
+    if (expert >= 0) {{
+        const u32 rbytes = {rbytes_map["q8_0"]};
+        const u32 rb_r   = is_soa ? (rbytes * 4u) : rbytes;
+        moe_cptr_t ag0p = ag + (u64)ni0 * ag_nb1 + (u64)(u32)expert * ag_nb2;
+        moe_cptr_t au0p = au + (u64)ni0 * au_nb1 + (u64)(u32)expert * au_nb2;
+        __amdgpu_buffer_rsrc_t rg0 = moe_buf_rsrc_(ag0p, rb_r);
+        __amdgpu_buffer_rsrc_t rg1 = moe_buf_rsrc_(has1 ? (is_soa ? (ag0p + 64u)  : (ag0p + ag_nb1))      : ag0p, is_soa ? (has1 ? (rb_r - 64u)  : rb_r) : rbytes);
+        __amdgpu_buffer_rsrc_t rg2 = moe_buf_rsrc_(has2 ? (is_soa ? (ag0p + 128u) : (ag0p + ag_nb1 * 2u)) : ag0p, is_soa ? (has2 ? (rb_r - 128u) : rb_r) : rbytes);
+        __amdgpu_buffer_rsrc_t rg3 = moe_buf_rsrc_(has3 ? (is_soa ? (ag0p + 192u) : (ag0p + ag_nb1 * 3u)) : ag0p, is_soa ? (has3 ? (rb_r - 192u) : rb_r) : rbytes);
+        __amdgpu_buffer_rsrc_t ru0 = moe_buf_rsrc_(au0p, rb_r);
+        __amdgpu_buffer_rsrc_t ru1 = moe_buf_rsrc_(has1 ? (is_soa ? (au0p + 64u)  : (au0p + au_nb1))      : au0p, is_soa ? (has1 ? (rb_r - 64u)  : rb_r) : rbytes);
+        __amdgpu_buffer_rsrc_t ru2 = moe_buf_rsrc_(has2 ? (is_soa ? (au0p + 128u) : (au0p + au_nb1 * 2u)) : au0p, is_soa ? (has2 ? (rb_r - 128u) : rb_r) : rbytes);
+        __amdgpu_buffer_rsrc_t ru3 = moe_buf_rsrc_(has3 ? (is_soa ? (au0p + 192u) : (au0p + au_nb1 * 3u)) : au0p, is_soa ? (has3 ? (rb_r - 192u) : rb_r) : rbytes);
+        moe_cf32p_t bf = (moe_cf32p_t)(b + (u64)((b_ne1 == 1u) ? 0u : (slot % b_ne1)) * b_nb1);
+        const u32 nblocks = k >> 5;
+        const u32 bi_l    = lane >> 1;
+        const u32 half    = lane & 1u;
+        const u32 sub     = bi_l & 1u;
+        const u32 sd0 = uni_u32_(is_soa ? 256u : 0u);
+        const u32 sd1 = uni_u32_(is_soa ? 196u : 0u);
+        const u32 sd2 = uni_u32_(is_soa ? 136u : 0u);
+        const u32 sd3 = uni_u32_(is_soa ? 76u : 0u);
+        u32 o_d = is_soa ? ((bi_l >> 1) * 272u + sub * 2u) : (bi_l * 34u);
+        const u32 q_delta = (is_soa ? ((bi_l >> 1) * 272u + sub * 32u + half * 16u) : (bi_l * 34u + 2u + half * 16u)) - o_d;
+        const u32 step_o = uni_u32_(is_soa ? 2176u : 544u);
+        #pragma clang loop unroll(disable)
+        for (u32 b_c = bi_l; b_c < nblocks; b_c += 16u) {{
+            u32 qo_ = o_d + q_delta;
+            moe_cf32p_t bp_ = bf + b_c * 32u + half * 16u;
+            f32x4 b0_ = *(moe_cf32x4p_t)(bp_ + 0u), b1_ = *(moe_cf32x4p_t)(bp_ + 4u);
+            f32x4 b2_ = *(moe_cf32x4p_t)(bp_ + 8u), b3_ = *(moe_cf32x4p_t)(bp_ + 12u);
+            u16 d0_, d1_, d2_, d3_;
+            u32x4 q0_, q1_, q2_, q3_;
+{ld_ag}
+            __builtin_amdgcn_sched_barrier(0);
+            float bsum128_ = 128.0f * (((b0_[0]+b0_[1]+b0_[2]+b0_[3]) + (b1_[0]+b1_[1]+b1_[2]+b1_[3]))
+                                     + ((b2_[0]+b2_[1]+b2_[2]+b2_[3]) + (b3_[0]+b3_[1]+b3_[2]+b3_[3])));
+            #define W13D_Q8_GLU_ONE_(ACC_, D_, Q_) do {{ \\
+                float p_ = dot4_u8_f32x4_((Q_)[0] ^ 0x80808080u, b0_) \\
+                         + dot4_u8_f32x4_((Q_)[1] ^ 0x80808080u, b1_) \\
+                         + dot4_u8_f32x4_((Q_)[2] ^ 0x80808080u, b2_) \\
+                         + dot4_u8_f32x4_((Q_)[3] ^ 0x80808080u, b3_); \\
+                (ACC_) += fp16_to_f32(D_) * (p_ - bsum128_); \\
+            }} while (0)
+            W13D_Q8_GLU_ONE_(g0, d0_, q0_);
+            W13D_Q8_GLU_ONE_(g1, d1_, q1_);
+            __builtin_amdgcn_sched_barrier(0);
+            W13D_Q8_GLU_ONE_(g2, d2_, q2_);
+            W13D_Q8_GLU_ONE_(g3, d3_, q3_);
+{ld_au}
+            __builtin_amdgcn_sched_barrier(0);
+            W13D_Q8_GLU_ONE_(u0, d0_, q0_);
+            W13D_Q8_GLU_ONE_(u1, d1_, q1_);
+            __builtin_amdgcn_sched_barrier(0);
+            W13D_Q8_GLU_ONE_(u2, d2_, q2_);
+            W13D_Q8_GLU_ONE_(u3, d3_, q3_);
+            #undef W13D_Q8_GLU_ONE_
+            o_d += step_o;
+        }}
+    }}
+    float sg0, sg1, sg2, sg3, su0, su1, su2, su3;
+    w12_mall_warp_sum4_dpp_(&sg0, &sg1, &sg2, &sg3, g0, g1, g2, g3);
+    w12_mall_warp_sum4_dpp_(&su0, &su1, &su2, &su3, u0, u1, u2, u3);
+    if (lane == 0u) {{
+        u64 s_off = (u64)slot * c_nb1;
+        if (expert >= 0) {{
+            if (bg) {{
+                moe_cptr_t bgp = bg + (u64)(u32)expert * bg_nb1;
+                sg0 += *(moe_cf32p_t)(bgp + (u64)ni0 * 4u);
+                if (has1) sg1 += *(moe_cf32p_t)(bgp + (u64)(ni0 + 1u) * 4u);
+                if (has2) sg2 += *(moe_cf32p_t)(bgp + (u64)(ni0 + 2u) * 4u);
+                if (has3) sg3 += *(moe_cf32p_t)(bgp + (u64)(ni0 + 3u) * 4u);
+            }}
+            if (bu) {{
+                moe_cptr_t bup = bu + (u64)(u32)expert * bu_nb1;
+                su0 += *(moe_cf32p_t)(bup + (u64)ni0 * 4u);
+                if (has1) su1 += *(moe_cf32p_t)(bup + (u64)(ni0 + 1u) * 4u);
+                if (has2) su2 += *(moe_cf32p_t)(bup + (u64)(ni0 + 2u) * 4u);
+                if (has3) su3 += *(moe_cf32p_t)(bup + (u64)(ni0 + 3u) * 4u);
+            }}
+            *(moe_f32p_t)(c + (u64)ni0 * c_nb0 + s_off) = glu_eval_(sg0, su0, glu_op, alpha, limit);
+            if (has1) *(moe_f32p_t)(c + (u64)(ni0 + 1u) * c_nb0 + s_off) = glu_eval_(sg1, su1, glu_op, alpha, limit);
+            if (has2) *(moe_f32p_t)(c + (u64)(ni0 + 2u) * c_nb0 + s_off) = glu_eval_(sg2, su2, glu_op, alpha, limit);
+            if (has3) *(moe_f32p_t)(c + (u64)(ni0 + 3u) * c_nb0 + s_off) = glu_eval_(sg3, su3, glu_op, alpha, limit);
+        }} else {{
+            float zv = glu_eval_(0.0f, 0.0f, glu_op, alpha, limit);
+            *(moe_f32p_t)(c + (u64)ni0 * c_nb0 + s_off) = zv;
+            if (has1) *(moe_f32p_t)(c + (u64)(ni0 + 1u) * c_nb0 + s_off) = zv;
+            if (has2) *(moe_f32p_t)(c + (u64)(ni0 + 2u) * c_nb0 + s_off) = zv;
+            if (has3) *(moe_f32p_t)(c + (u64)(ni0 + 3u) * c_nb0 + s_off) = zv;
+        }}
+    }}
+"""
+                out.append(emit_kernel(f"k_moe_glu_m1_{tname}", core_glu_m1_params + ["u32 kfd_slc"], body, occ_64_w12))
+                continue
             body = f"""    const u32 lane = LID_X() & 31u;
     const u32 wid  = uni_u32_(LID_X() >> 5);
     const u32 n2   = (n + 1u) >> 1;

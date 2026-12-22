@@ -15646,6 +15646,15 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                     if (adj_raw[e] && raw_wave[v] < cur_wave + 1u) raw_wave[v] = cur_wave + 1u;
                 }
             };
+            // Prioritize WMMA MoE / uses_moe_buf units first within each RAW/non-RAW bucket so
+            // k_moe_group + its internal barrier() run before Shared-Expert ops in the same wave,
+            // allowing k_moe_wmma_64_glu to overlap barrier-free with Shared-Expert.
+            if (wave_buf.size() > 1u) {
+                std::stable_partition(wave_buf.begin(), wave_buf.end(), [&](uint32_t u) {
+                    const OpUnit& uu = op_units[u];
+                    return uu.uses_moe_buf || (uu.fuse_kind == FK_MOE_GLU && uu.moe_use_wmma);
+                });
+            }
             // Emit RAW-triggered ops FIRST in the wave so 1 full barrier() clears both dirty_writes & dirty_reads
             // instead of emitting barrier_flush_only() followed immediately by barrier()!
             for (uint32_t u : wave_buf) if (raw_wave[u] == cur_wave) emit_wave_u(u);
@@ -15810,9 +15819,9 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             }
         }
 
-        // Pre-zero fuse_out BEFORE Phase 3 RAW barrier for WMMA MoE Down+WSum so fill overlaps with Gate+Up GLU!
+        // Pre-zero fuse_out BEFORE Phase 3 RAW/flush barrier for WMMA MoE Down+WSum so fill overlaps with prior wave!
         bool moe_pre_zeroed = false;
-        if (need_inv_barrier && fuse_out && fuse_out->type == GGML_TYPE_F32 &&
+        if ((need_inv_barrier || need_flush_barrier) && fuse_out && fuse_out->type == GGML_TYPE_F32 &&
             ((fuse_kind == FK_MOE_DOWN && unit.moe_use_wmma) || fuse_kind == 29) &&
             ggml_is_contiguous(fuse_out)) {
             const uint64_t ne_pz = static_cast<uint64_t>(fuse_out->ne[0]) * static_cast<uint64_t>(fuse_out->ne[1]);
@@ -18289,7 +18298,8 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                     if (is_ext15) {
                         fused_ok = launch_args(runtime, kn, grid_for(n, 4u), n_slots, 1, 64, 1, 1, a);
                     } else {
-                        const uint64_t waves = static_cast<uint64_t>((n + 1u) >> 1) * n_slots;
+                        const uint32_t r_groups = (sw_ag->type == GGML_TYPE_Q8_0) ? ((n + 3u) >> 2) : ((n + 1u) >> 1);
+                        const uint64_t waves = static_cast<uint64_t>(r_groups) * n_slots;
                         fused_ok = launch_args(runtime, kn, grid_for(waves, 2u), 1, 1, 64, 1, 1, a);
                     }
                 } else {
