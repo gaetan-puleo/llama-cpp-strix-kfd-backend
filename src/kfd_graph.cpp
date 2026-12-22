@@ -1168,7 +1168,9 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
         cur_mall_base_gdn_ws = base_ws + gdn_res;
 
         // Tier 3 (1x DRAM ROI: hot reusable weights — shared experts, Zip3c streams, small dense/MoE weights)
-        if (kfd_nt_enabled() && kfd_mall_pin_enabled() && (g_nt_graph_large || g_nt_m8_graph_large)) {
+        // Skip Tier-3 weight pinning on GDN models (gdn_state_bytes > 0): 2x-ROI GDN recurrent states perform
+        // better with uncontested MALL residence (#273: +0.54-0.87% on qwen4_q4 without hurting non-GDN models).
+        if (kfd_nt_enabled() && kfd_mall_pin_enabled() && gdn_state_bytes == 0 && (g_nt_graph_large || g_nt_m8_graph_large)) {
             const size_t used_ws  = base_ws + gdn_res + kv_res;
             const size_t free_mall = ((26ULL << 20) > used_ws) ? ((26ULL << 20) - used_ws) : 0;
             const size_t avail_mall = std::min(mall_cap, free_mall);

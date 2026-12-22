@@ -228,6 +228,43 @@ static inline __attribute__((always_inline)) u32 mv_fp4_u8x4_(u32 q4) {
     u32 mask = 0x80808080u - sb;
     return pos ^ ((pos ^ neg) & mask);
 }
+/* Direct FP16 E2M1 LUT (high bytes of 2*E2M1 = {0,1,2,3,4,6,8,12}, all low bytes 0x00) + v_fma_mix_f32 */
+static inline __attribute__((always_inline)) float mv_fma_mix_lo_(u32 w_f16x2, float b, float acc) {
+    __asm__("v_fma_mix_f32 %0, %1, %2, %0 op_sel:[0,0,0] op_sel_hi:[1,0,0]" : "+v"(acc) : "v"(w_f16x2), "v"(b));
+    return acc;
+}
+static inline __attribute__((always_inline)) float mv_fma_mix_hi_(u32 w_f16x2, float b, float acc) {
+    __asm__("v_fma_mix_f32 %0, %1, %2, %0 op_sel:[1,0,0] op_sel_hi:[1,0,0]" : "+v"(acc) : "v"(w_f16x2), "v"(b));
+    return acc;
+}
+static inline __attribute__((always_inline)) void mv_fp4_dot4_lo_(u32 q, f32x4 v, float * s0, float * s1) {
+    u32 hi4 = __builtin_amdgcn_perm(0x4a484644u, 0x42403c00u, q & 0x07070707u) | ((q & 0x08080808u) << 4);
+    u32 h01 = __builtin_amdgcn_perm(0u, hi4, 0x010c000cu);
+    u32 h23 = __builtin_amdgcn_perm(0u, hi4, 0x030c020cu);
+    *s0 = mv_fma_mix_lo_(h01, v[0], *s0);
+    *s1 = mv_fma_mix_hi_(h01, v[1], *s1);
+    *s0 = mv_fma_mix_lo_(h23, v[2], *s0);
+    *s1 = mv_fma_mix_hi_(h23, v[3], *s1);
+}
+static inline __attribute__((always_inline)) void mv_fp4_dot4_hi_(u32 q, f32x4 v, float * s0, float * s1) {
+    u32 hi4 = __builtin_amdgcn_perm(0x4a484644u, 0x42403c00u, (q >> 4) & 0x07070707u) | (q & 0x80808080u);
+    u32 h01 = __builtin_amdgcn_perm(0u, hi4, 0x010c000cu);
+    u32 h23 = __builtin_amdgcn_perm(0u, hi4, 0x030c020cu);
+    *s0 = mv_fma_mix_lo_(h01, v[0], *s0);
+    *s1 = mv_fma_mix_hi_(h01, v[1], *s1);
+    *s0 = mv_fma_mix_lo_(h23, v[2], *s0);
+    *s1 = mv_fma_mix_hi_(h23, v[3], *s1);
+}
+/* Zero-ds_bpermute 32-lane warp sum via DPP (quad_perm + row_half_mirror + row_mirror) + v_permlanex16_b32 */
+static inline __attribute__((always_inline)) float mv_warp_sum_dpp_(float v) {
+    float t;
+    __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf" : "=v"(t) : "v"(v));
+    __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf" : "=v"(v) : "v"(t));
+    __asm__("v_add_f32_dpp %0, %1, %1 row_half_mirror row_mask:0xf bank_mask:0xf" : "=v"(t) : "v"(v));
+    __asm__("v_add_f32_dpp %0, %1, %1 row_mirror row_mask:0xf bank_mask:0xf" : "=v"(v) : "v"(t));
+    __asm__("v_permlanex16_b32 %0, %1, 0, 0" : "=v"(t) : "v"(v));
+    return v + t;
+}
 """)
 
     params = ["const u8 * a", "const u8 * b", "u8 * c", "const float * add_p",
@@ -297,7 +334,7 @@ __attribute__(({attr_s})) void {name}({sig}) {{
     const u32 step_start = 0u;
     const u32 step_inc = 1u;
 {lfn(is_dlc, False)}
-    float res = warp_sum_dpp_(acc);
+    float res = mv_warp_sum_dpp_(acc);
     if (lane == 0u) *(float *) (c + (u64) row * c_nb0) = add_p ? (res + add_p[row]) : res;
 """
         occ128 = None if tname == "mxfp4" else "amdgpu_flat_work_group_size(128, 128), amdgpu_waves_per_eu(8, 16)"
@@ -327,7 +364,7 @@ __attribute__(({attr_s})) void {name}({sig}) {{
     const u32 step_start = wid;
     const u32 step_inc = 4u;
 {lfn(is_dlc, True)}
-    float wsum = warp_sum_dpp_(acc);
+    float wsum = mv_warp_sum_dpp_(acc);
     if (lane == 0u) lds_red[wid] = wsum;
     BARRIER();
     if (LID_X() == 0u) {{
@@ -485,7 +522,7 @@ __attribute__(({attr_s})) void {name}({sig}) {{
     const u32 step_start = 0u;
     const u32 step_inc = 1u;
 {fp16_bf16_loop(cvt)(is_dlc, False)}
-    float res = warp_sum_dpp_(acc);
+    float res = mv_warp_sum_dpp_(acc);
     if (lane == 0u) *(float *) (c + (u64) row * c_nb0) = add_p ? (res + add_p[row]) : res;
 """
         def _mk_sk_body(cvt, is_dlc):
@@ -500,7 +537,7 @@ __attribute__(({attr_s})) void {name}({sig}) {{
     const u32 step_start = wid;
     const u32 step_inc = 4u;
 {fp16_bf16_loop(cvt)(is_dlc, True)}
-    float wsum = warp_sum_dpp_(acc);
+    float wsum = mv_warp_sum_dpp_(acc);
     if (lane == 0u) lds_red[wid] = wsum;
     BARRIER();
     if (LID_X() == 0u) {{
@@ -771,20 +808,19 @@ __attribute__(({attr_s})) void {name}({sig}) {{
         cond_soa_dlc="(u64)(k >> 6) * 768ULL <= 0x7fffffffULL"
     )
 
-    # --- MXFP4 (17B): 2 lanes/block, b8 e + b64 qs, zero-ds_bpermute SWAR mv_fp4_u8x4_ + mv_dot4_u8_, B-before-A_next (AoS + SoA) ---
+    # --- MXFP4 (17B): 2 lanes/block, b8 e + b64 qs, direct FP16 perm LUT + v_fma_mix_f32 (0 _bs, 0 ds_bpermute), B-before-A_next (AoS + SoA) ---
     emit_q32_2l_pair(
         "mxfp4", 17,
         decl_fn=lambda p: f"u8 e_{p} = 0u; u32x2 q_{p} = {{0u, 0u}};",
         load_dlc_fn=lambda p, b: f"u32 _o_{p} = ({b}) * 17u; e_{p} = mv_ld_dlc_b8_(ra, _o_{p}); q_{p} = mv_ld_dlc_b64_(ra, _o_{p} + q_add);",
         load_ca_fn=lambda p, b: f"const u8 * _p_{p} = arow + (u64)({b}) * 17u; e_{p} = _p_{p}[0]; q_{p} = *(const u32x2_u *)(_p_{p} + q_add);",
         comp_fn=lambda p, l0, l1, h0, h1: (
-            f"float _s = mv_dot4_u8_(mv_fp4_u8x4_(q_{p}[0] & 0x0f0f0f0fu), {l0}) "
-            f"+ mv_dot4_u8_(mv_fp4_u8x4_((q_{p}[0] >> 4) & 0x0f0f0f0fu), {h0}) "
-            f"+ mv_dot4_u8_(mv_fp4_u8x4_(q_{p}[1] & 0x0f0f0f0fu), {l1}) "
-            f"+ mv_dot4_u8_(mv_fp4_u8x4_((q_{p}[1] >> 4) & 0x0f0f0f0fu), {h1}); "
-            f"float _bs = (({l0}[0]+{l0}[1])+({l0}[2]+{l0}[3])) + (({l1}[0]+{l1}[1])+({l1}[2]+{l1}[3])) "
-            f"+ (({h0}[0]+{h0}[1])+({h0}[2]+{h0}[3])) + (({h1}[0]+{h1}[1])+({h1}[2]+{h1}[3])); "
-            f"acc += e8m0_half(e_{p}) * (_s - 12.0f * _bs);"
+            f"float _s0 = 0.0f, _s1 = 0.0f; "
+            f"mv_fp4_dot4_lo_(q_{p}[0], {l0}, &_s0, &_s1); "
+            f"mv_fp4_dot4_hi_(q_{p}[0], {h0}, &_s0, &_s1); "
+            f"mv_fp4_dot4_lo_(q_{p}[1], {l1}, &_s0, &_s1); "
+            f"mv_fp4_dot4_hi_(q_{p}[1], {h1}, &_s0, &_s1); "
+            f"acc += e8m0_half(e_{p}) * (_s0 + _s1);"
         ),
         asgn_fn=lambda d, s: f"e_{d} = e_{s}; q_{d} = q_{s};",
         extra_setup="    const u32 q_add = 1u + half * 8u;",
@@ -1235,7 +1271,7 @@ __attribute__(({attr_s})) void {name}({sig}) {{
             acc += fp16_to_f32(((const u16 *)arow)[kk]) * bf[kk];
         }
     }
-    float wsum = warp_sum_dpp_(acc);
+    float wsum = mv_warp_sum_dpp_(acc);
     if (lane == 0u) lds_red[wid] = wsum;
     BARRIER();
     if (LID_X() == 0u) {
@@ -1332,7 +1368,7 @@ __attribute__(({attr_s})) void {name}({sig}) {{
         GDN_BA_COMP_(d_t, q_t, t0_, t1_, t2_, t3_);
     }
     #undef GDN_BA_COMP_
-    float wsum = warp_sum_dpp_(acc);
+    float wsum = mv_warp_sum_dpp_(acc);
     if (lane == 0u) lds_red[wid] = wsum;
     BARRIER();
     if (LID_X() == 0u) {
@@ -2262,7 +2298,7 @@ static inline void w12_mvq_dot16_i8_pair_(u32x4 qg, u32x4 qu, const float * bp,
     }} else {{
 {_mvq_pipe_loop(s_decl, ld, s_asgn, s_comp, is_soa, "c", True)}
     }}
-    float wsum = warp_sum_dpp_(acc);
+    float wsum = mv_warp_sum_dpp_(acc);
     if (lane == 0u) lds_red[wid] = wsum;
     BARRIER();
     if (LID_X() == 0u) {{
@@ -4301,28 +4337,22 @@ static inline void w13e_warp_sum4_dpp_(float * o0, float * o1, float * o2, float
     __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf" : "=v"(v1) : "v"(t1));
     __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf" : "=v"(v2) : "v"(t2));
     __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf" : "=v"(v3) : "v"(t3));
-    __asm__("v_add_f32_dpp %0, %1, %1 row_shr:4 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "=v"(t0) : "v"(v0));
-    __asm__("v_add_f32_dpp %0, %1, %1 row_shr:4 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "=v"(t1) : "v"(v1));
-    __asm__("v_add_f32_dpp %0, %1, %1 row_shr:4 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "=v"(t2) : "v"(v2));
-    __asm__("v_add_f32_dpp %0, %1, %1 row_shr:4 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "=v"(t3) : "v"(v3));
-    __asm__("v_add_f32_dpp %0, %1, %1 row_shr:8 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "=v"(v0) : "v"(t0));
-    __asm__("v_add_f32_dpp %0, %1, %1 row_shr:8 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "=v"(v1) : "v"(t1));
-    __asm__("v_add_f32_dpp %0, %1, %1 row_shr:8 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "=v"(v2) : "v"(t2));
-    __asm__("v_add_f32_dpp %0, %1, %1 row_shr:8 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "=v"(v3) : "v"(t3));
-    union { float f; u32 u; } a0, a1, a2, a3, l0, h0, l1, h1, l2, h2, l3, h3;
-    a0.f = v0; a1.f = v1; a2.f = v2; a3.f = v3;
-    l0.u = (u32)__builtin_amdgcn_ds_bpermute(15 * 4, (int)a0.u);
-    h0.u = (u32)__builtin_amdgcn_ds_bpermute(31 * 4, (int)a0.u);
-    l1.u = (u32)__builtin_amdgcn_ds_bpermute(15 * 4, (int)a1.u);
-    h1.u = (u32)__builtin_amdgcn_ds_bpermute(31 * 4, (int)a1.u);
-    l2.u = (u32)__builtin_amdgcn_ds_bpermute(15 * 4, (int)a2.u);
-    h2.u = (u32)__builtin_amdgcn_ds_bpermute(31 * 4, (int)a2.u);
-    l3.u = (u32)__builtin_amdgcn_ds_bpermute(15 * 4, (int)a3.u);
-    h3.u = (u32)__builtin_amdgcn_ds_bpermute(31 * 4, (int)a3.u);
-    *o0 = l0.f + h0.f;
-    *o1 = l1.f + h1.f;
-    *o2 = l2.f + h2.f;
-    *o3 = l3.f + h3.f;
+    __asm__("v_add_f32_dpp %0, %1, %1 row_half_mirror row_mask:0xf bank_mask:0xf" : "=v"(t0) : "v"(v0));
+    __asm__("v_add_f32_dpp %0, %1, %1 row_half_mirror row_mask:0xf bank_mask:0xf" : "=v"(t1) : "v"(v1));
+    __asm__("v_add_f32_dpp %0, %1, %1 row_half_mirror row_mask:0xf bank_mask:0xf" : "=v"(t2) : "v"(v2));
+    __asm__("v_add_f32_dpp %0, %1, %1 row_half_mirror row_mask:0xf bank_mask:0xf" : "=v"(t3) : "v"(v3));
+    __asm__("v_add_f32_dpp %0, %1, %1 row_mirror row_mask:0xf bank_mask:0xf" : "=v"(v0) : "v"(t0));
+    __asm__("v_add_f32_dpp %0, %1, %1 row_mirror row_mask:0xf bank_mask:0xf" : "=v"(v1) : "v"(t1));
+    __asm__("v_add_f32_dpp %0, %1, %1 row_mirror row_mask:0xf bank_mask:0xf" : "=v"(v2) : "v"(t2));
+    __asm__("v_add_f32_dpp %0, %1, %1 row_mirror row_mask:0xf bank_mask:0xf" : "=v"(v3) : "v"(t3));
+    __asm__("v_permlanex16_b32 %0, %1, 0, 0" : "=v"(t0) : "v"(v0));
+    __asm__("v_permlanex16_b32 %0, %1, 0, 0" : "=v"(t1) : "v"(v1));
+    __asm__("v_permlanex16_b32 %0, %1, 0, 0" : "=v"(t2) : "v"(v2));
+    __asm__("v_permlanex16_b32 %0, %1, 0, 0" : "=v"(t3) : "v"(v3));
+    *o0 = v0 + t0;
+    *o1 = v1 + t1;
+    *o2 = v2 + t2;
+    *o3 = v3 + t3;
 }
 
 /* Fast 4x u8->f32 dot product via direct hardware v_cvt_f32_ubyte0..3. */
@@ -4533,7 +4563,7 @@ static inline float w13e_dot16_r1_(u32x4 q, const float * bp) {
 {_w13e_kloop(ld_dq, 'c', '            ')}
         }}
     }}
-    float wsum = warp_sum_dpp_(acc);
+    float wsum = mv_warp_sum_dpp_(acc);
     if (lane == 0u) lds_red[wid] = wsum;
     BARRIER();
     if (sub == 0u && lane == 0u && row_ok) {{
@@ -4662,7 +4692,7 @@ static inline float w13e_dot16_r1_(u32x4 q, const float * bp) {
         {ld_dq('dt', 'qt', 'b_tail')}
         acc += fp16_to_f32(dt) * dot16_i8_f32_(qt, bf + (u64)b_tail * 32u + b_off);
     }}
-    float wsum = warp_sum_dpp_(acc);
+    float wsum = mv_warp_sum_dpp_(acc);
     if (lane == 0u) lds_red[wid] = wsum;
     BARRIER();
     if (LID_X() == 0u) {{
@@ -4721,7 +4751,7 @@ static inline float w13e_dot16_r1_(u32x4 q, const float * bp) {
         {ld_dq('d_t', 'q_t', 'b_tail')}
         acc += fp16_to_f32(d_t) * w13e_dot16_r1_(q_t, bf + (u64)b_tail * 32u + b_off);
     }}
-    float wsum = warp_sum_dpp_(acc);
+    float wsum = mv_warp_sum_dpp_(acc);
     if (lane == 0u) lds_red[wid] = wsum;
     BARRIER();
     if (LID_X() == 0u) {{
@@ -4759,7 +4789,7 @@ static inline float w13e_dot16_r1_(u32x4 q, const float * bp) {
     }} else {{
 {_w13e_kloop(ld_dq, 'c', '        ')}
     }}
-    float wsum = warp_sum_dpp_(acc);
+    float wsum = mv_warp_sum_dpp_(acc);
     if (lane == 0u) lds_red[wid] = wsum;
     BARRIER();
     if (LID_X() == 0u) {{
@@ -4870,10 +4900,11 @@ static inline void w14d_u8x4_sgn_f16x2_(u32 g4, u32 s4, u32 * o01, u32 * o23) {
     a.h += nb;
     b.u = __builtin_amdgcn_perm(0x64646464u, g4, 0x04030402u);
     b.h += nb;
-    u32 m01 = ((s4 << 15) & 0x8000u) | ((s4 << 30) & 0x80000000u);
-    u32 m23 = ((s4 << 13) & 0x8000u) | ((s4 << 28) & 0x80000000u);
-    *o01 = a.u ^ m01;
-    *o23 = b.u ^ m23;
+    u32 r;
+    __asm__("v_mul_u32_u24 %0, %1, 0x00204081" : "=v"(r) : "v"(s4 & 15u));
+    u32 s8 = (r & 0x01010101u) << 7;
+    *o01 = a.u ^ __builtin_amdgcn_perm(0u, s8, 0x010c000cu);
+    *o23 = b.u ^ __builtin_amdgcn_perm(0u, s8, 0x030c020cu);
 }
 static inline void w14d_pack_f16_mul_u8_sgn_(f16x2 dbv, u32 g4, u32 s4, u32 * o01, u32 * o23) {
     u32 a, b;
@@ -4893,14 +4924,15 @@ static inline void w14d_pack_f16_fma_i8_(f16x2 dlv, f16x2 ov, u32 g4, u32 * o01,
     ub.h = dlv * ub.h + ov;
     *o01 = ua.u; *o23 = ub.u;
 }
-static inline float w14d_dot4_u8_sgn_(u32 g32, u32 s4, f32x4 b) {
-    union { float f; u32 u; } b0, b1, b2, b3;
-    b0.f = b[0]; b1.f = b[1]; b2.f = b[2]; b3.f = b[3];
-    b0.u ^= (s4 << 31);
-    b1.u ^= ((s4 << 30) & 0x80000000u);
-    b2.u ^= ((s4 << 29) & 0x80000000u);
-    b3.u ^= ((s4 << 28) & 0x80000000u);
-    return w14d_dot4_u8_(g32, (f32x4){b0.f, b1.f, b2.f, b3.f});
+static inline __attribute__((always_inline)) float w14d_dot4_u8_sgn_(u32 g32, u32 s4, f32x4 b) {
+    u32 a01, a23;
+    w14d_u8x4_sgn_f16x2_(g32, s4, &a01, &a23);
+    float s0 = 0.0f, s1 = 0.0f;
+    __asm__("v_fma_mix_f32 %0, %1, %2, %0 op_sel:[0,0,0] op_sel_hi:[1,0,0]" : "+v"(s0) : "v"(a01), "v"(b[0]));
+    __asm__("v_fma_mix_f32 %0, %1, %2, %0 op_sel:[1,0,0] op_sel_hi:[1,0,0]" : "+v"(s1) : "v"(a01), "v"(b[1]));
+    __asm__("v_fma_mix_f32 %0, %1, %2, %0 op_sel:[0,0,0] op_sel_hi:[1,0,0]" : "+v"(s0) : "v"(a23), "v"(b[2]));
+    __asm__("v_fma_mix_f32 %0, %1, %2, %0 op_sel:[1,0,0] op_sel_hi:[1,0,0]" : "+v"(s1) : "v"(a23), "v"(b[3]));
+    return s0 + s1;
 }
 static inline u32 w14d_q5_hb_(u32 h4) {
     u32 r;
@@ -4969,18 +5001,14 @@ static inline void w14d_warp_sum2_dpp_(float * o0, float * o1, float v0, float v
     __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf" : "=v"(t1) : "v"(v1));
     __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf" : "=v"(v0) : "v"(t0));
     __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf" : "=v"(v1) : "v"(t1));
-    __asm__("v_add_f32_dpp %0, %1, %1 row_shr:4 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "=v"(t0) : "v"(v0));
-    __asm__("v_add_f32_dpp %0, %1, %1 row_shr:4 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "=v"(t1) : "v"(v1));
-    __asm__("v_add_f32_dpp %0, %1, %1 row_shr:8 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "=v"(v0) : "v"(t0));
-    __asm__("v_add_f32_dpp %0, %1, %1 row_shr:8 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "=v"(v1) : "v"(t1));
-    union { float f; u32 u; } a0, a1, l0, h0, l1, h1;
-    a0.f = v0; a1.f = v1;
-    l0.u = (u32)__builtin_amdgcn_ds_bpermute(15 * 4, (int)a0.u);
-    h0.u = (u32)__builtin_amdgcn_ds_bpermute(31 * 4, (int)a0.u);
-    l1.u = (u32)__builtin_amdgcn_ds_bpermute(15 * 4, (int)a1.u);
-    h1.u = (u32)__builtin_amdgcn_ds_bpermute(31 * 4, (int)a1.u);
-    *o0 = l0.f + h0.f;
-    *o1 = l1.f + h1.f;
+    __asm__("v_add_f32_dpp %0, %1, %1 row_half_mirror row_mask:0xf bank_mask:0xf" : "=v"(t0) : "v"(v0));
+    __asm__("v_add_f32_dpp %0, %1, %1 row_half_mirror row_mask:0xf bank_mask:0xf" : "=v"(t1) : "v"(v1));
+    __asm__("v_add_f32_dpp %0, %1, %1 row_mirror row_mask:0xf bank_mask:0xf" : "=v"(v0) : "v"(t0));
+    __asm__("v_add_f32_dpp %0, %1, %1 row_mirror row_mask:0xf bank_mask:0xf" : "=v"(v1) : "v"(t1));
+    __asm__("v_permlanex16_b32 %0, %1, 0, 0" : "=v"(t0) : "v"(v0));
+    __asm__("v_permlanex16_b32 %0, %1, 0, 0" : "=v"(t1) : "v"(v1));
+    *o0 = v0 + t0;
+    *o1 = v1 + t1;
 }
 static inline void w14d_warp_sum4_dpp_(float * o0, float * o1, float * o2, float * o3,
                                        float v0, float v1, float v2, float v3) {
@@ -4993,28 +5021,22 @@ static inline void w14d_warp_sum4_dpp_(float * o0, float * o1, float * o2, float
     __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf" : "=v"(v1) : "v"(t1));
     __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf" : "=v"(v2) : "v"(t2));
     __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf" : "=v"(v3) : "v"(t3));
-    __asm__("v_add_f32_dpp %0, %1, %1 row_shr:4 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "=v"(t0) : "v"(v0));
-    __asm__("v_add_f32_dpp %0, %1, %1 row_shr:4 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "=v"(t1) : "v"(v1));
-    __asm__("v_add_f32_dpp %0, %1, %1 row_shr:4 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "=v"(t2) : "v"(v2));
-    __asm__("v_add_f32_dpp %0, %1, %1 row_shr:4 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "=v"(t3) : "v"(v3));
-    __asm__("v_add_f32_dpp %0, %1, %1 row_shr:8 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "=v"(v0) : "v"(t0));
-    __asm__("v_add_f32_dpp %0, %1, %1 row_shr:8 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "=v"(v1) : "v"(t1));
-    __asm__("v_add_f32_dpp %0, %1, %1 row_shr:8 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "=v"(v2) : "v"(t2));
-    __asm__("v_add_f32_dpp %0, %1, %1 row_shr:8 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "=v"(v3) : "v"(t3));
-    union { float f; u32 u; } a0, a1, a2, a3, l0, h0, l1, h1, l2, h2, l3, h3;
-    a0.f = v0; a1.f = v1; a2.f = v2; a3.f = v3;
-    l0.u = (u32)__builtin_amdgcn_ds_bpermute(15 * 4, (int)a0.u);
-    h0.u = (u32)__builtin_amdgcn_ds_bpermute(31 * 4, (int)a0.u);
-    l1.u = (u32)__builtin_amdgcn_ds_bpermute(15 * 4, (int)a1.u);
-    h1.u = (u32)__builtin_amdgcn_ds_bpermute(31 * 4, (int)a1.u);
-    l2.u = (u32)__builtin_amdgcn_ds_bpermute(15 * 4, (int)a2.u);
-    h2.u = (u32)__builtin_amdgcn_ds_bpermute(31 * 4, (int)a2.u);
-    l3.u = (u32)__builtin_amdgcn_ds_bpermute(15 * 4, (int)a3.u);
-    h3.u = (u32)__builtin_amdgcn_ds_bpermute(31 * 4, (int)a3.u);
-    *o0 = l0.f + h0.f;
-    *o1 = l1.f + h1.f;
-    *o2 = l2.f + h2.f;
-    *o3 = l3.f + h3.f;
+    __asm__("v_add_f32_dpp %0, %1, %1 row_half_mirror row_mask:0xf bank_mask:0xf" : "=v"(t0) : "v"(v0));
+    __asm__("v_add_f32_dpp %0, %1, %1 row_half_mirror row_mask:0xf bank_mask:0xf" : "=v"(t1) : "v"(v1));
+    __asm__("v_add_f32_dpp %0, %1, %1 row_half_mirror row_mask:0xf bank_mask:0xf" : "=v"(t2) : "v"(v2));
+    __asm__("v_add_f32_dpp %0, %1, %1 row_half_mirror row_mask:0xf bank_mask:0xf" : "=v"(t3) : "v"(v3));
+    __asm__("v_add_f32_dpp %0, %1, %1 row_mirror row_mask:0xf bank_mask:0xf" : "=v"(v0) : "v"(t0));
+    __asm__("v_add_f32_dpp %0, %1, %1 row_mirror row_mask:0xf bank_mask:0xf" : "=v"(v1) : "v"(t1));
+    __asm__("v_add_f32_dpp %0, %1, %1 row_mirror row_mask:0xf bank_mask:0xf" : "=v"(v2) : "v"(t2));
+    __asm__("v_add_f32_dpp %0, %1, %1 row_mirror row_mask:0xf bank_mask:0xf" : "=v"(v3) : "v"(t3));
+    __asm__("v_permlanex16_b32 %0, %1, 0, 0" : "=v"(t0) : "v"(v0));
+    __asm__("v_permlanex16_b32 %0, %1, 0, 0" : "=v"(t1) : "v"(v1));
+    __asm__("v_permlanex16_b32 %0, %1, 0, 0" : "=v"(t2) : "v"(v2));
+    __asm__("v_permlanex16_b32 %0, %1, 0, 0" : "=v"(t3) : "v"(v3));
+    *o0 = v0 + t0;
+    *o1 = v1 + t1;
+    *o2 = v2 + t2;
+    *o3 = v3 + t3;
 }
 """)
 
@@ -5893,7 +5915,7 @@ static inline void w14d_warp_sum4_dpp_(float * o0, float * o1, float * o2, float
                 qw = j >> 2
                 qsh = (j & 3) * 8
                 out_c.append(chunk4_sgn(nrows, m_cnt, f"({kb}) + {j*4}u", j, bpre,
-                    lambda r, qw=qw, qsh=qsh, j=j: (f"lds_g[((qs{r}_{s}[{qw}] >> {qsh}u) & 0xffu) | ((((u32)qh{r}_{s} >> {j}u) & 1u) << 8)]", f"sg{r}_{s} >> {j*4}u"),
+                    lambda r, qw=qw, qsh=qsh, j=j: (f"lds_g[__builtin_amdgcn_ubfe(qs{r}_{s}[{qw}], {qsh}u, 8u) | (((u32)qh{r}_{s} << {8-j}u) & 0x100u)]", f"sg{r}_{s} >> {j*4}u"),
                     "_s", end_bar=(not bpre and (m_cnt == 1 or (j & 1) == 1))))
             for r in range(nrows):
                 out_c.append(f"float _db{r} = fp16_to_f32(d{r}_{s}) * (float)(1u + 2u * (sc_hi ? (sc{r}_{s} >> 4) : (sc{r}_{s} & 15u)));")
@@ -7514,7 +7536,7 @@ static inline __attribute__((always_inline)) u32 w14d_warp_scan_incl_u32_(u32 v,
             }
         }
     }
-    float wsum = warp_sum_dpp_(acc);
+    float wsum = mv_warp_sum_dpp_(acc);
     if (lane == 0u) lds_red[wid] = wsum;
     BARRIER();
     if (LID_X() == 0u) {

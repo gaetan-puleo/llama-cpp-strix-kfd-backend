@@ -29,6 +29,58 @@ bool launch_fa_reduce(KfdRuntime& runtime, void* scratch, const ggml_tensor* sin
     return true;
 }
 
+static inline void kfd_choose_split_kv(
+    uint64_t base_wgs, uint32_t n_cols, uint32_t min_chunk,
+    uint32_t target_wgs, uint32_t align_cols, bool prefer_floor,
+    uint32_t& out_split, uint32_t& out_chunk) {
+    out_split = 1u;
+    out_chunk = n_cols;
+    if (base_wgs == 0 || base_wgs >= target_wgs || n_cols <= min_chunk) return;
+    uint64_t want = prefer_floor ? (target_wgs / base_wgs) : ((target_wgs + base_wgs - 1u) / base_wgs);
+    const uint32_t max_split = std::min<uint32_t>(128u, (n_cols + min_chunk - 1u) / min_chunk);
+    if (want > max_split) want = max_split;
+    if (want <= 1u) return;
+
+    auto eval_split = [&](uint32_t s, uint32_t& ch_out, uint32_t& eff_s_out) {
+        uint32_t ch = (n_cols + s - 1u) / s;
+        if (align_cols > 1u && n_cols >= 256u) {
+            ch = (ch + align_cols - 1u) & ~(align_cols - 1u);
+        }
+        ch_out = ch;
+        eff_s_out = (n_cols + ch - 1u) / ch;
+    };
+
+    uint32_t best_ch = n_cols, best_s = 1u;
+    eval_split(static_cast<uint32_t>(want), best_ch, best_s);
+
+    // For d >= 1024, snap grid = base_wgs * eff_s to a multiple of 40 CUs to avoid nearly-empty tail waves.
+    if (n_cols >= 1024u && best_s > 1u && ((base_wgs * best_s) % 40u) != 0u) {
+        uint64_t g = base_wgs, b40 = 40u;
+        while (b40 != 0u) { uint64_t t = g % b40; g = b40; b40 = t; }
+        const uint32_t s_step = static_cast<uint32_t>(40u / g);
+        if (s_step > 0u && s_step <= max_split) {
+            const uint32_t s_lo = (best_s / s_step) * s_step;
+            const uint32_t s_hi = std::min<uint32_t>(max_split, s_lo + s_step);
+            uint32_t cand_ch = 0u, cand_s = 0u;
+            bool picked = false;
+            if (s_hi > 1u && s_hi <= 128u && base_wgs * s_hi <= static_cast<uint64_t>(target_wgs) + 40u) {
+                eval_split(s_hi, cand_ch, cand_s);
+                if (((base_wgs * cand_s) % 40u) == 0u && cand_s > 1u) {
+                    best_ch = cand_ch; best_s = cand_s; picked = true;
+                }
+            }
+            if (!picked && s_lo > 1u && base_wgs * s_lo >= 40u) {
+                eval_split(s_lo, cand_ch, cand_s);
+                if (((base_wgs * cand_s) % 40u) == 0u && cand_s > 1u) {
+                    best_ch = cand_ch; best_s = cand_s; picked = true;
+                }
+            }
+        }
+    }
+    out_split = best_s;
+    out_chunk = best_ch;
+}
+
 bool launch_fa_pack_q_f16_d256(KfdRuntime& runtime, const void* q_data, void* q_f16_ptr,
                                       uint32_t dk_fa, uint32_t q_dpad, uint32_t n_q, uint32_t n_h,
                                       uint32_t k_h, uint32_t n_batch,
@@ -466,21 +518,8 @@ bool dispatch_fa_ext_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_t
                     uint32_t chunk_cols_d = n_cols;
                     const uint32_t min_chunk_d = (n_cols <= 256u) ? ((base_wgs_d >= 16u) ? 128u : 64u) : 32u;
                     const uint32_t target_wgs_d = 160u;
-                    if (base_wgs_d > 0 && base_wgs_d < target_wgs_d && n_cols > min_chunk_d) {
-                        uint64_t want = (target_wgs_d + base_wgs_d - 1u) / base_wgs_d;
-                        const uint32_t max_split = (n_cols + min_chunk_d - 1u) / min_chunk_d;
-                        if (want > max_split) want = max_split;
-                        if (want > 128u) want = 128u;
-                        if (want > 1u) {
-                            split_d = static_cast<uint32_t>(want);
-                            chunk_cols_d = (n_cols + split_d - 1u) / split_d;
-                            if (n_cols >= 256u) {
-                                const uint32_t al = is_dec128 ? 16u : 8u;
-                                chunk_cols_d = (chunk_cols_d + al - 1u) & ~(al - 1u);
-                            }
-                            split_d = (n_cols + chunk_cols_d - 1u) / chunk_cols_d;
-                        }
-                    }
+                    kfd_choose_split_kv(base_wgs_d, n_cols, min_chunk_d, target_wgs_d,
+                                        is_dec128 ? 16u : 8u, false, split_d, chunk_cols_d);
                     const uint64_t rows_total = static_cast<uint64_t>(n_batch) * n_h * n_q;
                     void * scratch = nullptr;
                     if (split_d > 1u) {
@@ -557,26 +596,15 @@ bool dispatch_fa_ext_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_t
                 uint32_t chunk_cols = n_cols;
                 const uint32_t min_chunk = use_wmma ? 128u : (n_cols <= 256u ? 64u : 32u);
                 const uint32_t target_wgs = use_wmma ? 320u : (any_dec_wmma ? 120u : 160u);
-                if (base_wgs > 0 && base_wgs < target_wgs && n_cols > min_chunk) {
-                    uint64_t want = any_dec_wmma ? (target_wgs / base_wgs) : ((target_wgs + base_wgs - 1u) / base_wgs);
-                    if (use_wmma && base_wgs >= 40u && n_cols <= 2048u) want = 1u;
-                    const uint32_t max_split = (n_cols + min_chunk - 1u) / min_chunk;
-                    if (want > max_split) want = max_split;
-                    if (want > 128u) want = 128u;
-                    if (want > 1u) {
-                        split = static_cast<uint32_t>(want);
-                        chunk_cols = (n_cols + split - 1u) / split;
-                        if (use_wmma) {
-                            const uint32_t bc = (dk_fa <= 128u && dv_fa <= 128u) ? 64u : 32u;
-                            chunk_cols = (chunk_cols + bc - 1u) & ~(bc - 1u);
-                            split = (n_cols + chunk_cols - 1u) / chunk_cols;
-                        } else if (any_dec_wmma && n_cols >= 256u) {
-                            chunk_cols = (chunk_cols + 7u) & ~7u;
-                            split = (n_cols + chunk_cols - 1u) / chunk_cols;
-                        } else {
-                            split = (n_cols + chunk_cols - 1u) / chunk_cols;
-                        }
+                if (use_wmma) {
+                    if (base_wgs > 0 && base_wgs < target_wgs && n_cols > min_chunk &&
+                        !(base_wgs >= 40u && n_cols <= 2048u)) {
+                        const uint32_t bc = (dk_fa <= 128u && dv_fa <= 128u) ? 64u : 32u;
+                        kfd_choose_split_kv(base_wgs, n_cols, min_chunk, target_wgs, bc, false, split, chunk_cols);
                     }
+                } else {
+                    kfd_choose_split_kv(base_wgs, n_cols, min_chunk, target_wgs,
+                                        any_dec_wmma ? 8u : 1u, any_dec_wmma, split, chunk_cols);
                 }
                 const uint64_t rows_total = static_cast<uint64_t>(n_batch) * n_h * n_q;
                 const uint32_t q_dpad = (dk_fa <= 128u && dv_fa <= 128u) ? 128u : 256u;
@@ -756,20 +784,7 @@ bool dispatch_fa_ext_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_t
                     uint32_t chunk_cols_dec = n_cols;
                     const uint32_t min_chunk_dec = (n_cols <= 256u) ? 64u : 32u;
                     const uint32_t target_wgs_dec = 80u;
-                    if (base_wgs_dec > 0 && base_wgs_dec < target_wgs_dec && n_cols > min_chunk_dec) {
-                        uint64_t want = target_wgs_dec / base_wgs_dec;
-                        const uint32_t max_split = (n_cols + min_chunk_dec - 1u) / min_chunk_dec;
-                        if (want > max_split) want = max_split;
-                        if (want > 128u) want = 128u;
-                        if (want > 1u) {
-                            split_dec = static_cast<uint32_t>(want);
-                            chunk_cols_dec = (n_cols + split_dec - 1u) / split_dec;
-                            if (n_cols >= 256u) {
-                                chunk_cols_dec = (chunk_cols_dec + 7u) & ~7u;
-                            }
-                            split_dec = (n_cols + chunk_cols_dec - 1u) / chunk_cols_dec;
-                        }
-                    }
+                    kfd_choose_split_kv(base_wgs_dec, n_cols, min_chunk_dec, target_wgs_dec, 8u, true, split_dec, chunk_cols_dec);
                     void * scratch = nullptr;
                     if (split_dec > 1u) {
                         const uint64_t part_bytes = rows_total * split_dec * (2u + dv_fa) * 4u;

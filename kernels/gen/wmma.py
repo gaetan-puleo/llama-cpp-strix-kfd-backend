@@ -1144,10 +1144,10 @@ static inline u32x4 wmma_dq8_any_f16_(const u8 * row_p, u32 k0, u32 k, u32 atype
             b_decl_f32, b_load_f16_f32 = b_f16_pass_code(64, 16, 4)
             def wmma_slice_f32(ks_val):
                 lines = [
-                    f"            f16x16 fa0 = lds_load_f16x16_bk64_(lds_a, wm * 32u + 0u + lane_rc, {ks_val}u);",
-                    f"            f16x16 fa1 = lds_load_f16x16_bk64_(lds_a, wm * 32u + 16u + lane_rc, {ks_val}u);",
-                    f"            f16x16 fb_cur = lds_load_f16x16_bk64_(lds_b, wn * 32u + lane_rc, {ks_val}u);",
-                    f"            f16x16 fb_nxt_0 = lds_load_f16x16_bk64_(lds_b, wn * 32u + 16u + lane_rc, {ks_val}u);",
+                    f"            f16x16 fa0 = lds_load_f16x16_bk64_s_(lds_a, wm * 32u + 0u + lane_rc, {ks_val}u);",
+                    f"            f16x16 fa1 = lds_load_f16x16_bk64_s_(lds_a, wm * 32u + 16u + lane_rc, {ks_val}u);",
+                    f"            f16x16 fb_cur = lds_load_f16x16_bk64_s_(lds_b, wn * 32u + lane_rc, {ks_val}u);",
+                    f"            f16x16 fb_nxt_0 = lds_load_f16x16_bk64_s_(lds_b, wn * 32u + 16u + lane_rc, {ks_val}u);",
                     "            __builtin_amdgcn_s_setprio(1);",
                     "            acc_0_0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fb_cur, fa0, acc_0_0);",
                     "            acc_0_1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fb_cur, fa1, acc_0_1);",
@@ -1160,10 +1160,10 @@ static inline u32x4 wmma_dq8_any_f16_(const u8 * row_p, u32 k0, u32 k, u32 atype
                 ]
                 return "\n".join(lines)
             commit_a_f32 = "\n".join(
-                f"            {{ u32 rl = sr0 + {p * 16}u; *(__attribute__((address_space(3))) u32x4 *)(lds_a + rl * 64u + (g8 ^ ((rl >> 1) & 7u)) * 8u) = pa{p}; }}"
+                f"            {{ u32 rl = sr0 + {p * 16}u; *(__attribute__((address_space(3))) u32x4 *)(lds_a + rl * 64u + (g8 ^ (rl & 7u)) * 8u) = pa{p}; }}"
                 for p in range(4))
             commit_b_f32 = "\n".join(
-                f"            {{ u32 rl = sr0 + {p * 16}u; *(__attribute__((address_space(3))) u32x4 *)(lds_b + rl * 64u + (g8 ^ ((rl >> 1) & 7u)) * 8u) = pb{p}; }}"
+                f"            {{ u32 rl = sr0 + {p * 16}u; *(__attribute__((address_space(3))) u32x4 *)(lds_b + rl * 64u + (g8 ^ (rl & 7u)) * 8u) = pb{p}; }}"
                 for p in range(4))
             prol_f32 = []
             for p in range(4):
@@ -2524,7 +2524,7 @@ static inline u32x4 wmma_dq8_any_f16_(const u8 * row_p, u32 k0, u32 k, u32 atype
     const u32 tid = LID_X(), wid = tid >> 5, lane = tid & 31u;
     const u32 sr8 = tid >> 3, g8 = tid & 7u;
     const u32 sr4 = tid >> 2, g4 = tid & 3u;
-    const u32 s_off_a = sr8 * 64u + (g8 ^ ((sr8 >> 1) & 7u)) * 8u;
+    const u32 s_off_a = sr8 * 64u + (g8 ^ (sr8 & 7u)) * 8u;
     const u32 s_off_b = sr4 * 32u + (g4 ^ ((sr4 >> 1) & 3u)) * 8u;
     const u32 wg = WG_X();
     const u32 m_tiles = (n + 127u) / 128u;
@@ -2545,7 +2545,7 @@ static inline u32x4 wmma_dq8_any_f16_(const u8 * row_p, u32 k0, u32 k, u32 atype
     const u32 lane_rc = lane & 15u, lane_half = lane >> 4;
     const u32 a_row_b = (wm * 64u + lane_rc) * 64u;
     const u32 b_row_b = (wn * 64u + lane_rc) * 32u;
-    const u32 sw_a = (lane_rc >> 1) & 7u;
+    const u32 sw_a = lane_rc & 7u;
     const u32 sw_b = (lane_rc >> 1) & 3u;
     const bool m_full = (m_tile * 128u + 128u <= n);
     const bool n_full = (n_tile * 256u + 256u <= m);
