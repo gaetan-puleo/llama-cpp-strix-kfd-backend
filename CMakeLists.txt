@@ -23,20 +23,39 @@ if(NOT EXISTS "${GGML_SOURCE_DIR}/ggml/include/ggml-backend.h")
         "GGML_SOURCE_DIR must point to a llama.cpp source tree: ${GGML_SOURCE_DIR}")
 endif()
 
-set(KFD_KERNELS_C "${CMAKE_CURRENT_BINARY_DIR}/kfd_kernels.c")
+set(KFD_SHARD_DIR "${CMAKE_CURRENT_BINARY_DIR}/kfd_shards")
 set(KFD_KERNELS_HSACO "${CMAKE_CURRENT_BINARY_DIR}/kfd_kernels.hsaco")
 
+set(KFD_KERNEL_SOURCES
+    "${CMAKE_CURRENT_SOURCE_DIR}/kernels/generate.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/kernels/build_kernels.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/kernels/iq_tables.inc"
+    "${CMAKE_CURRENT_SOURCE_DIR}/kernels/quant_funcs.inc"
+    "${CMAKE_CURRENT_SOURCE_DIR}/kernels/gen/__init__.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/kernels/gen/common.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/kernels/gen/elem.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/kernels/gen/norm_rope.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/kernels/gen/fa.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/kernels/gen/wmma.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/kernels/gen/moe.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/kernels/gen/mv.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/kernels/gen/ssm_gdn.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/kernels/gen/conv.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/kernels/gen/zip_mall.py"
+)
+
 add_custom_command(
-    OUTPUT "${KFD_KERNELS_C}" "${KFD_KERNELS_HSACO}"
-    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/kernels/generate.py" "${KFD_KERNELS_C}"
-    COMMAND "${GPU_CLANG}" -target amdgcn-amd-amdhsa -mcpu=gfx1151 -nostdlib -O3 -fno-math-errno -fno-trapping-math -fno-signed-zeros -freciprocal-math -ffp-contract=fast -x c "${KFD_KERNELS_C}" -o "${KFD_KERNELS_HSACO}"
-    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/generate.py"
-            "${CMAKE_CURRENT_SOURCE_DIR}/kernels/iq_tables.inc"
-            "${CMAKE_CURRENT_SOURCE_DIR}/kernels/quant_funcs.inc"
-    COMMENT "Generating and compiling gfx1151 KFD kernels"
+    OUTPUT "${KFD_KERNELS_HSACO}"
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/kernels/build_kernels.py"
+            --clang "${GPU_CLANG}"
+            --out-hsaco "${KFD_KERNELS_HSACO}"
+            --shard-dir "${KFD_SHARD_DIR}"
+            --jobs 0
+    DEPENDS ${KFD_KERNEL_SOURCES}
+    COMMENT "Generating and compiling gfx1151 KFD kernels (parallel sharded)"
     VERBATIM
 )
-add_custom_target(kfd-kernels ALL DEPENDS "${KFD_KERNELS_C}" "${KFD_KERNELS_HSACO}")
+add_custom_target(kfd-kernels ALL DEPENDS "${KFD_KERNELS_HSACO}")
 
 add_library(ggml-kfd SHARED
     src/ggml_kfd.cpp
