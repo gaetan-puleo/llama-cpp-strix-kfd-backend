@@ -16896,22 +16896,22 @@ static inline __amdgpu_buffer_rsrc_t w7_buf_rsrc_(const void * p, u32 nbytes) {
 }
 static inline u32x4 w7_ld_slc_b128_(__amdgpu_buffer_rsrc_t r, u32 voff) {
     union { w7_i32x4 iv; u32x4 uv; } u;
-    u.iv = __builtin_amdgcn_raw_buffer_load_b128(r, voff, 0, 2);
+    u.iv = __builtin_amdgcn_raw_buffer_load_b128(r, voff, 0, 4);
     return u.uv;
 }
 static inline u32x2 w7_ld_slc_b64_(__amdgpu_buffer_rsrc_t r, u32 voff) {
     union { w7_i32x2 iv; u32x2 uv; } u;
-    u.iv = __builtin_amdgcn_raw_buffer_load_b64(r, voff, 0, 2);
+    u.iv = __builtin_amdgcn_raw_buffer_load_b64(r, voff, 0, 4);
     return u.uv;
 }
 static inline u32 w7_ld_slc_b32_(__amdgpu_buffer_rsrc_t r, u32 voff) {
-    return (u32)__builtin_amdgcn_raw_buffer_load_b32(r, voff, 0, 2);
+    return (u32)__builtin_amdgcn_raw_buffer_load_b32(r, voff, 0, 4);
 }
 static inline u16 w7_ld_slc_b16_(__amdgpu_buffer_rsrc_t r, u32 voff) {
-    return (u16)__builtin_amdgcn_raw_buffer_load_b16(r, voff, 0, 2);
+    return (u16)__builtin_amdgcn_raw_buffer_load_b16(r, voff, 0, 4);
 }
 static inline u8 w7_ld_slc_b8_(__amdgpu_buffer_rsrc_t r, u32 voff) {
-    return (u8)__builtin_amdgcn_raw_buffer_load_b8(r, voff, 0, 2);
+    return (u8)__builtin_amdgcn_raw_buffer_load_b8(r, voff, 0, 4);
 }
 """)
 
@@ -19970,19 +19970,19 @@ static inline u16 w9b_ld_c_b16_(__amdgpu_buffer_rsrc_t r, u32 voff) {
 }
 static inline u32x4 w9b_ld_slc_b128_(__amdgpu_buffer_rsrc_t r, u32 voff) {
     union { w9b_i32x4 iv; u32x4 uv; } u;
-    u.iv = __builtin_amdgcn_raw_buffer_load_b128(r, voff, 0, 2);
+    u.iv = __builtin_amdgcn_raw_buffer_load_b128(r, voff, 0, 4);
     return u.uv;
 }
 static inline u32x2 w9b_ld_slc_b64_(__amdgpu_buffer_rsrc_t r, u32 voff) {
     union { w9b_i32x2 iv; u32x2 uv; } u;
-    u.iv = __builtin_amdgcn_raw_buffer_load_b64(r, voff, 0, 2);
+    u.iv = __builtin_amdgcn_raw_buffer_load_b64(r, voff, 0, 4);
     return u.uv;
 }
 static inline u32 w9b_ld_slc_b32_(__amdgpu_buffer_rsrc_t r, u32 voff) {
-    return (u32)__builtin_amdgcn_raw_buffer_load_b32(r, voff, 0, 2);
+    return (u32)__builtin_amdgcn_raw_buffer_load_b32(r, voff, 0, 4);
 }
 static inline u16 w9b_ld_slc_b16_(__amdgpu_buffer_rsrc_t r, u32 voff) {
-    return (u16)__builtin_amdgcn_raw_buffer_load_b16(r, voff, 0, 2);
+    return (u16)__builtin_amdgcn_raw_buffer_load_b16(r, voff, 0, 4);
 }
 #define w9b_ld_rt_b128_(r, o) (__builtin_expect(kfd_slc != 0u, 0) ? w9b_ld_slc_b128_((r), (o)) : w9b_ld_c_b128_((r), (o)))
 #define w9b_ld_rt_b64_(r, o)  (__builtin_expect(kfd_slc != 0u, 0) ? w9b_ld_slc_b64_((r), (o))  : w9b_ld_c_b64_((r), (o)))
@@ -20826,19 +20826,19 @@ static inline __amdgpu_buffer_rsrc_t w9a_buf_rsrc_(const void * p, u32 nbytes) {
     return __builtin_amdgcn_make_buffer_rsrc((void *)p, (short)0, (int)nbytes, 0x31004000);
 }
 static inline u32x4 w9a_ld_slc_b128_(__amdgpu_buffer_rsrc_t r, u32 off) {
-    return (u32x4)__builtin_amdgcn_raw_buffer_load_b128(r, (int)off, 0, 2);
+    return (u32x4)__builtin_amdgcn_raw_buffer_load_b128(r, (int)off, 0, 4);
 }
 static inline u32x2 w9a_ld_slc_b64_(__amdgpu_buffer_rsrc_t r, u32 off) {
-    return (u32x2)__builtin_amdgcn_raw_buffer_load_b64(r, (int)off, 0, 2);
+    return (u32x2)__builtin_amdgcn_raw_buffer_load_b64(r, (int)off, 0, 4);
 }
 static inline u32 w9a_ld_slc_b32_(__amdgpu_buffer_rsrc_t r, u32 off) {
-    return (u32)__builtin_amdgcn_raw_buffer_load_b32(r, (int)off, 0, 2);
+    return (u32)__builtin_amdgcn_raw_buffer_load_b32(r, (int)off, 0, 4);
 }
 static inline u16 w9a_ld_slc_b16_(__amdgpu_buffer_rsrc_t r, u32 off) {
-    return (u16)__builtin_amdgcn_raw_buffer_load_b16(r, (int)off, 0, 2);
+    return (u16)__builtin_amdgcn_raw_buffer_load_b16(r, (int)off, 0, 4);
 }
 static inline u8 w9a_ld_slc_b8_(__amdgpu_buffer_rsrc_t r, u32 off) {
-    return (u8)__builtin_amdgcn_raw_buffer_load_b8(r, (int)off, 0, 2);
+    return (u8)__builtin_amdgcn_raw_buffer_load_b8(r, (int)off, 0, 4);
 }
 static inline float w9a_warp_sum16_dpp_(float v) {
     float t;
@@ -23875,22 +23875,22 @@ static inline __amdgpu_buffer_rsrc_t w12_hc_buf_rsrc_(w8b_cptr_t p, u32 nbytes) 
 }
 static inline u32x4 w12_hc_ld_slc_b128_(__amdgpu_buffer_rsrc_t r, u32 voff) {
     union { w7_i32x4 iv; u32x4 uv; } u;
-    u.iv = __builtin_amdgcn_raw_buffer_load_b128(r, (int)voff, 0, 2);
+    u.iv = __builtin_amdgcn_raw_buffer_load_b128(r, (int)voff, 0, 4);
     return u.uv;
 }
 static inline u32x2 w12_hc_ld_slc_b64_(__amdgpu_buffer_rsrc_t r, u32 voff) {
     union { w7_i32x2 iv; u32x2 uv; } u;
-    u.iv = __builtin_amdgcn_raw_buffer_load_b64(r, (int)voff, 0, 2);
+    u.iv = __builtin_amdgcn_raw_buffer_load_b64(r, (int)voff, 0, 4);
     return u.uv;
 }
 static inline f32x2 w12_hc_ld_slc_f32x2_(__amdgpu_buffer_rsrc_t r, u32 voff) {
     union { w7_i32x2 iv; f32x2 fv; } u;
-    u.iv = __builtin_amdgcn_raw_buffer_load_b64(r, (int)voff, 0, 2);
+    u.iv = __builtin_amdgcn_raw_buffer_load_b64(r, (int)voff, 0, 4);
     return u.fv;
 }
 static inline f32x4 w12_hc_ld_slc_f32x4_(__amdgpu_buffer_rsrc_t r, u32 voff) {
     union { w7_i32x4 iv; f32x4 fv; } u;
-    u.iv = __builtin_amdgcn_raw_buffer_load_b128(r, (int)voff, 0, 2);
+    u.iv = __builtin_amdgcn_raw_buffer_load_b128(r, (int)voff, 0, 4);
     return u.fv;
 }
 static inline void w12_hc_st_nt_f32x4_(f32x4 v, w8b_ptr_t p) {
@@ -24683,19 +24683,19 @@ static inline __amdgpu_buffer_rsrc_t w12_dml_buf_rsrc_(w12_dml_cu8_p p, u32 nbyt
 }
 static inline u32x4 w12_dml_ld_slc_b128_(__amdgpu_buffer_rsrc_t r, u32 off) {
     union { w12_dml_i32x4 iv; u32x4 uv; } u;
-    u.iv = __builtin_amdgcn_raw_buffer_load_b128(r, (int)off, 0, 2);
+    u.iv = __builtin_amdgcn_raw_buffer_load_b128(r, (int)off, 0, 4);
     return u.uv;
 }
 static inline u32x2 w12_dml_ld_slc_b64_(__amdgpu_buffer_rsrc_t r, u32 off) {
     union { w12_dml_i32x2 iv; u32x2 uv; } u;
-    u.iv = __builtin_amdgcn_raw_buffer_load_b64(r, (int)off, 0, 2);
+    u.iv = __builtin_amdgcn_raw_buffer_load_b64(r, (int)off, 0, 4);
     return u.uv;
 }
 static inline u32 w12_dml_ld_slc_b32_(__amdgpu_buffer_rsrc_t r, u32 off) {
-    return (u32)__builtin_amdgcn_raw_buffer_load_b32(r, (int)off, 0, 2);
+    return (u32)__builtin_amdgcn_raw_buffer_load_b32(r, (int)off, 0, 4);
 }
 static inline u16 w12_dml_ld_slc_b16_(__amdgpu_buffer_rsrc_t r, u32 off) {
-    return (u16)__builtin_amdgcn_raw_buffer_load_b16(r, (int)off, 0, 2);
+    return (u16)__builtin_amdgcn_raw_buffer_load_b16(r, (int)off, 0, 4);
 }
 static inline float w12_dml_ld_glc_f32_(w12_dml_cf32_p p) {
     float v;
@@ -25248,16 +25248,16 @@ static inline __amdgpu_buffer_rsrc_t w12_mvq_buf_rsrc_(const void * p, u32 nbyte
 }
 static inline u32x4 w12_mvq_ld_b128_slc_(__amdgpu_buffer_rsrc_t r, u32 voff) {
     union { w12_mvq_i32x4 iv; u32x4 uv; } u;
-    u.iv = __builtin_amdgcn_raw_buffer_load_b128(r, voff, 0, 2);
+    u.iv = __builtin_amdgcn_raw_buffer_load_b128(r, voff, 0, 4);
     return u.uv;
 }
 static inline u32x2 w12_mvq_ld_b64_slc_(__amdgpu_buffer_rsrc_t r, u32 voff) {
     union { w12_mvq_i32x2 iv; u32x2 uv; } u;
-    u.iv = __builtin_amdgcn_raw_buffer_load_b64(r, voff, 0, 2);
+    u.iv = __builtin_amdgcn_raw_buffer_load_b64(r, voff, 0, 4);
     return u.uv;
 }
 static inline u16 w12_mvq_ld_b16_slc_(__amdgpu_buffer_rsrc_t r, u32 voff) {
-    return (u16)__builtin_amdgcn_raw_buffer_load_b16(r, voff, 0, 2);
+    return (u16)__builtin_amdgcn_raw_buffer_load_b16(r, voff, 0, 4);
 }
 static inline u32x4 w12_mvq_ld_b128_c_(__amdgpu_buffer_rsrc_t r, u32 voff) {
     union { w12_mvq_i32x4 iv; u32x4 uv; } u;
@@ -29865,15 +29865,15 @@ static inline __amdgpu_buffer_rsrc_t w12p_hc_buf_rsrc_(w12p_cptr_t p, u32 nbytes
         (short)0, (int)nbytes, 0x31004000);
 }
 static inline u32x4 w12p_hc_ld_slc_b128_(__amdgpu_buffer_rsrc_t r, u32 off) {
-    return (u32x4)__builtin_amdgcn_raw_buffer_load_b128(r, (int)off, 0, 2);
+    return (u32x4)__builtin_amdgcn_raw_buffer_load_b128(r, (int)off, 0, 4);
 }
 static inline f32x4 w12p_hc_ld_slc_f32x4_(__amdgpu_buffer_rsrc_t r, u32 off) {
     union { u32x4 u; f32x4 f; } v;
-    v.u = (u32x4)__builtin_amdgcn_raw_buffer_load_b128(r, (int)off, 0, 2);
+    v.u = (u32x4)__builtin_amdgcn_raw_buffer_load_b128(r, (int)off, 0, 4);
     return v.f;
 }
 static inline u16 w12p_hc_ld_slc_b16_(__amdgpu_buffer_rsrc_t r, u32 off) {
-    return (u16)__builtin_amdgcn_raw_buffer_load_b16(r, (int)off, 0, 2);
+    return (u16)__builtin_amdgcn_raw_buffer_load_b16(r, (int)off, 0, 4);
 }
 static inline void w12p_hc_st_nt_f32x4_(f32x4 v, __attribute__((address_space(1))) f32x4 * p) {
     __builtin_nontemporal_store(v, p);
@@ -33966,19 +33966,19 @@ static inline __amdgpu_buffer_rsrc_t w12sp_buf_rsrc_(const void * p, u32 nbytes)
     return __builtin_amdgcn_make_buffer_rsrc((void *)p, (short)0, (int)nbytes, 0x31004000);
 }
 static inline u32x4 w12sp_ld_slc_b128_(__amdgpu_buffer_rsrc_t r, u32 off) {
-    return (u32x4)__builtin_amdgcn_raw_buffer_load_b128(r, (int)off, 0, 2);
+    return (u32x4)__builtin_amdgcn_raw_buffer_load_b128(r, (int)off, 0, 4);
 }
 static inline u32x2 w12sp_ld_slc_b64_(__amdgpu_buffer_rsrc_t r, u32 off) {
-    return (u32x2)__builtin_amdgcn_raw_buffer_load_b64(r, (int)off, 0, 2);
+    return (u32x2)__builtin_amdgcn_raw_buffer_load_b64(r, (int)off, 0, 4);
 }
 static inline u32 w12sp_ld_slc_b32_(__amdgpu_buffer_rsrc_t r, u32 off) {
-    return (u32)__builtin_amdgcn_raw_buffer_load_b32(r, (int)off, 0, 2);
+    return (u32)__builtin_amdgcn_raw_buffer_load_b32(r, (int)off, 0, 4);
 }
 static inline u16 w12sp_ld_slc_b16_(__amdgpu_buffer_rsrc_t r, u32 off) {
-    return (u16)__builtin_amdgcn_raw_buffer_load_b16(r, (int)off, 0, 2);
+    return (u16)__builtin_amdgcn_raw_buffer_load_b16(r, (int)off, 0, 4);
 }
 static inline u8 w12sp_ld_slc_b8_(__amdgpu_buffer_rsrc_t r, u32 off) {
-    return (u8)__builtin_amdgcn_raw_buffer_load_b8(r, (int)off, 0, 2);
+    return (u8)__builtin_amdgcn_raw_buffer_load_b8(r, (int)off, 0, 4);
 }
 static inline u32x4 w12sp_ld_c_b128_(__amdgpu_buffer_rsrc_t r, u32 off) {
     return (u32x4)__builtin_amdgcn_raw_buffer_load_b128(r, (int)off, 0, 0);
@@ -36910,22 +36910,22 @@ static inline __amdgpu_buffer_rsrc_t w12z_buf_rsrc_(const void * p, u32 nbytes) 
 }
 static inline u32x4 w12z_ld_slc_b128_(__amdgpu_buffer_rsrc_t r, u32 voff) {
     union { w12z_i32x4 iv; u32x4 uv; } u;
-    u.iv = __builtin_amdgcn_raw_buffer_load_b128(r, (int)voff, 0, 2);
+    u.iv = __builtin_amdgcn_raw_buffer_load_b128(r, (int)voff, 0, 4);
     return u.uv;
 }
 static inline u32x2 w12z_ld_slc_b64_(__amdgpu_buffer_rsrc_t r, u32 voff) {
     union { w12z_i32x2 iv; u32x2 uv; } u;
-    u.iv = __builtin_amdgcn_raw_buffer_load_b64(r, (int)voff, 0, 2);
+    u.iv = __builtin_amdgcn_raw_buffer_load_b64(r, (int)voff, 0, 4);
     return u.uv;
 }
 static inline u32 w12z_ld_slc_b32_(__amdgpu_buffer_rsrc_t r, u32 voff) {
-    return (u32)__builtin_amdgcn_raw_buffer_load_b32(r, (int)voff, 0, 2);
+    return (u32)__builtin_amdgcn_raw_buffer_load_b32(r, (int)voff, 0, 4);
 }
 static inline u16 w12z_ld_slc_b16_(__amdgpu_buffer_rsrc_t r, u32 voff) {
-    return (u16)__builtin_amdgcn_raw_buffer_load_b16(r, (int)voff, 0, 2);
+    return (u16)__builtin_amdgcn_raw_buffer_load_b16(r, (int)voff, 0, 4);
 }
 static inline u8 w12z_ld_slc_b8_(__amdgpu_buffer_rsrc_t r, u32 voff) {
-    return (u8)__builtin_amdgcn_raw_buffer_load_b8(r, (int)voff, 0, 2);
+    return (u8)__builtin_amdgcn_raw_buffer_load_b8(r, (int)voff, 0, 4);
 }
 
 /* Scalar aligned u16 load via s_load_b32: 0 flat_*, 0 ds_bpermute, works for any ntiles <= 128! */
@@ -38020,19 +38020,19 @@ static inline u8 w12_mall_ld_c_b8_(__amdgpu_buffer_rsrc_t r, u32 off) {
     return (u8)__builtin_amdgcn_raw_buffer_load_b8(r, (int)off, 0, 0);
 }
 static inline u32x4 w12_mall_ld_slc_b128_(__amdgpu_buffer_rsrc_t r, u32 off) {
-    return (u32x4)__builtin_amdgcn_raw_buffer_load_b128(r, (int)off, 0, 2);
+    return (u32x4)__builtin_amdgcn_raw_buffer_load_b128(r, (int)off, 0, 4);
 }
 static inline u32x2 w12_mall_ld_slc_b64_(__amdgpu_buffer_rsrc_t r, u32 off) {
-    return (u32x2)__builtin_amdgcn_raw_buffer_load_b64(r, (int)off, 0, 2);
+    return (u32x2)__builtin_amdgcn_raw_buffer_load_b64(r, (int)off, 0, 4);
 }
 static inline u32 w12_mall_ld_slc_b32_(__amdgpu_buffer_rsrc_t r, u32 off) {
-    return (u32)__builtin_amdgcn_raw_buffer_load_b32(r, (int)off, 0, 2);
+    return (u32)__builtin_amdgcn_raw_buffer_load_b32(r, (int)off, 0, 4);
 }
 static inline u16 w12_mall_ld_slc_b16_(__amdgpu_buffer_rsrc_t r, u32 off) {
-    return (u16)__builtin_amdgcn_raw_buffer_load_b16(r, (int)off, 0, 2);
+    return (u16)__builtin_amdgcn_raw_buffer_load_b16(r, (int)off, 0, 4);
 }
 static inline u8 w12_mall_ld_slc_b8_(__amdgpu_buffer_rsrc_t r, u32 off) {
-    return (u8)__builtin_amdgcn_raw_buffer_load_b8(r, (int)off, 0, 2);
+    return (u8)__builtin_amdgcn_raw_buffer_load_b8(r, (int)off, 0, 4);
 }
 #define w12_mall_ld_rt_b128_(r, o) w12_mall_ld_slc_b128_((r), (o))
 #define w12_mall_ld_rt_b64_(r, o)  w12_mall_ld_slc_b64_((r), (o))
@@ -43270,10 +43270,24 @@ static inline u32 w13c_ld_slc_b32_(__amdgpu_buffer_rsrc_t r, u32 off) {
 static inline u8 w13c_ld_slc_b8_(__amdgpu_buffer_rsrc_t r, u32 off) {
     return (u8)__builtin_amdgcn_raw_buffer_load_b8(r, (int)off, 0, 2);
 }
-#define w13c_ld_rt_b128_(r, o) w13c_ld_slc_b128_((r), (o))
-#define w13c_ld_rt_b64_(r, o)  w13c_ld_slc_b64_((r), (o))
-#define w13c_ld_rt_b32_(r, o)  w13c_ld_slc_b32_((r), (o))
-#define w13c_ld_rt_b8_(r, o)   w13c_ld_slc_b8_((r), (o))
+static inline u32x4 w13c_ld_dec_slc_b128_(__amdgpu_buffer_rsrc_t r, u32 off) {
+    union { w13c_i32x4 iv; u32x4 uv; } u;
+    u.iv = __builtin_amdgcn_raw_buffer_load_b128(r, (int)off, 0, 4);
+    return u.uv;
+}
+static inline u32x2 w13c_ld_dec_slc_b64_(__amdgpu_buffer_rsrc_t r, u32 off) {
+    return (u32x2)__builtin_amdgcn_raw_buffer_load_b64(r, (int)off, 0, 4);
+}
+static inline u32 w13c_ld_dec_slc_b32_(__amdgpu_buffer_rsrc_t r, u32 off) {
+    return (u32)__builtin_amdgcn_raw_buffer_load_b32(r, (int)off, 0, 4);
+}
+static inline u8 w13c_ld_dec_slc_b8_(__amdgpu_buffer_rsrc_t r, u32 off) {
+    return (u8)__builtin_amdgcn_raw_buffer_load_b8(r, (int)off, 0, 4);
+}
+#define w13c_ld_rt_b128_(r, o) w13c_ld_dec_slc_b128_((r), (o))
+#define w13c_ld_rt_b64_(r, o)  w13c_ld_dec_slc_b64_((r), (o))
+#define w13c_ld_rt_b32_(r, o)  w13c_ld_dec_slc_b32_((r), (o))
+#define w13c_ld_rt_b8_(r, o)   w13c_ld_dec_slc_b8_((r), (o))
 
 /* Branchless 4-way SWAR FP4 E2M1 -> unsigned byte (+12 bias: [0..24]) via v_perm_b32. */
 static inline u32 w13c_fp4_u8x4_(u32 q4) {
@@ -44639,16 +44653,16 @@ static inline __amdgpu_buffer_rsrc_t w13e_buf_rsrc_(const void * p, u32 nbytes) 
 }
 static inline u32x4 w13e_ld_slc_b128_(__amdgpu_buffer_rsrc_t r, u32 voff) {
     union { w13e_i32x4 iv; u32x4 uv; } u;
-    u.iv = __builtin_amdgcn_raw_buffer_load_b128(r, (int)voff, 0, 2);
+    u.iv = __builtin_amdgcn_raw_buffer_load_b128(r, (int)voff, 0, 4);
     return u.uv;
 }
 static inline u32x2 w13e_ld_slc_b64_(__amdgpu_buffer_rsrc_t r, u32 voff) {
     union { w13e_i32x2 iv; u32x2 uv; } u;
-    u.iv = __builtin_amdgcn_raw_buffer_load_b64(r, (int)voff, 0, 2);
+    u.iv = __builtin_amdgcn_raw_buffer_load_b64(r, (int)voff, 0, 4);
     return u.uv;
 }
 static inline u16 w13e_ld_slc_b16_(__amdgpu_buffer_rsrc_t r, u32 voff) {
-    return (u16)__builtin_amdgcn_raw_buffer_load_b16(r, (int)voff, 0, 2);
+    return (u16)__builtin_amdgcn_raw_buffer_load_b16(r, (int)voff, 0, 4);
 }
 static inline u32x4 w13e_ld_c_b128_(__amdgpu_buffer_rsrc_t r, u32 voff) {
     union { w13e_i32x4 iv; u32x4 uv; } u;
@@ -44969,7 +44983,7 @@ typedef const __attribute__((address_space(1))) i32 * __restrict__ w14b_ri32_cpt
          "u64 x_nb2", "u64 x_nb3",
          "u64 dt_nb1", "u64 dt_nb2",
          "u64 b_nb2", "u64 b_nb3",
-         "u64 c_nb2", "u64 c_nb3"], r"""
+         "u64 c_nb2", "u64 c_nb3", "u32 kfd_slc"], r"""
     const u32 tid  = LID_X();
     const u32 lane = tid & 31u;
     const u32 wid  = tid >> 5;
@@ -44991,8 +45005,20 @@ typedef const __attribute__((address_space(1))) i32 * __restrict__ w14b_ri32_cpt
     if (nc == 256u && a_ne0 == 1u &&
         ((((u64)sp_in_b | (u64)sp_out_b | (u64)B | (u64)C | b_nb2 | b_nb3 | c_nb2 | c_nb3) & 15u) == 0u)) {
         const u32 c4 = lane * 4u;
-        f32x4 st0 = *(const __attribute__((address_space(1))) f32x4 *)(sp_in_b + (u64)c4 * 4u);
-        f32x4 st1 = *(const __attribute__((address_space(1))) f32x4 *)(sp_in_b + (u64)(c4 + 128u) * 4u);
+        f32x4 st0, st1;
+        if (kfd_slc) {
+            const u32 wg_rows = (nr - WG_X() * 4u < 4u) ? (nr - WG_X() * 4u) : 4u;
+            const __attribute__((address_space(1))) u8 * sp_wg = s_in + (u64)(u32)slot_in * s_nb3 + (u64)h * s_nb2 + (u64)(WG_X() * 4u) * 1024u;
+            const u32 vbase = uni_u32_(wid) * 1024u + c4 * 4u;
+            __amdgpu_buffer_rsrc_t rs = __builtin_amdgcn_make_buffer_rsrc((__attribute__((address_space(1))) void *)(u64)sp_wg, (short)0, (int)(wg_rows * 1024u), 0x31004000u);
+            union { w13e_i32x4 iv; f32x4 fv; } u0, u1;
+            u0.iv = __builtin_amdgcn_raw_buffer_load_b128(rs, (int)vbase, 0, 4);
+            u1.iv = __builtin_amdgcn_raw_buffer_load_b128(rs, (int)(vbase + 512u), 0, 4);
+            st0 = u0.fv; st1 = u1.fv;
+        } else {
+            st0 = *(const __attribute__((address_space(1))) f32x4 *)(sp_in_b + (u64)c4 * 4u);
+            st1 = *(const __attribute__((address_space(1))) f32x4 *)(sp_in_b + (u64)(c4 + 128u) * 4u);
+        }
         const float ah = Ap[h];
         const u64 b_g = (u64)g * 256u * 4u;
         const __attribute__((address_space(1))) u8 * x_row = x  + (u64)seq * x_nb3 + (u64)ii * 4u;
@@ -45028,7 +45054,18 @@ typedef const __attribute__((address_space(1))) i32 * __restrict__ w14b_ri32_cpt
     if (nc == 128u && a_ne0 == 1u &&
         ((((u64)sp_in_b | (u64)sp_out_b | (u64)B | (u64)C | b_nb2 | b_nb3 | c_nb2 | c_nb3) & 15u) == 0u)) {
         const u32 c4 = lane * 4u;
-        f32x4 st = *(const __attribute__((address_space(1))) f32x4 *)(sp_in_b + (u64)c4 * 4u);
+        f32x4 st;
+        if (kfd_slc) {
+            const u32 wg_rows = (nr - WG_X() * 4u < 4u) ? (nr - WG_X() * 4u) : 4u;
+            const __attribute__((address_space(1))) u8 * sp_wg = s_in + (u64)(u32)slot_in * s_nb3 + (u64)h * s_nb2 + (u64)(WG_X() * 4u) * 512u;
+            const u32 vbase = uni_u32_(wid) * 512u + c4 * 4u;
+            __amdgpu_buffer_rsrc_t rs = __builtin_amdgcn_make_buffer_rsrc((__attribute__((address_space(1))) void *)(u64)sp_wg, (short)0, (int)(wg_rows * 512u), 0x31004000u);
+            union { w13e_i32x4 iv; f32x4 fv; } u0;
+            u0.iv = __builtin_amdgcn_raw_buffer_load_b128(rs, (int)vbase, 0, 4);
+            st = u0.fv;
+        } else {
+            st = *(const __attribute__((address_space(1))) f32x4 *)(sp_in_b + (u64)c4 * 4u);
+        }
         const float ah = Ap[h];
         const u64 b_g = (u64)g * 128u * 4u;
         const __attribute__((address_space(1))) u8 * x_row = x  + (u64)seq * x_nb3 + (u64)ii * 4u;
@@ -45134,7 +45171,7 @@ typedef const __attribute__((address_space(1))) i32 * __restrict__ w14b_ri32_cpt
          "u64 x_nb2", "u64 x_nb3",
          "u64 dt_nb1", "u64 dt_nb2",
          "u64 b_nb2", "u64 b_nb3",
-         "u64 c_nb2", "u64 c_nb3"], r"""
+         "u64 c_nb2", "u64 c_nb3", "u32 kfd_slc"], r"""
     __attribute__((address_space(3), aligned(16))) static float lds_red[4];
 
     const u32 i1  = WG_X();
@@ -45164,7 +45201,15 @@ typedef const __attribute__((address_space(1))) i32 * __restrict__ w14b_ri32_cpt
         const bool vec_ok = align16_ok && (c_blk + 512u <= nc) && (a_ne0 == 1u);
         if (vec_ok) {
             const u32 c4 = c_blk + tid * 4u;
-            f32x4 st = *(const __attribute__((address_space(1))) f32x4 *)(sp_in_b + (u64)c4 * 4u);
+            f32x4 st;
+            if (kfd_slc) {
+                __amdgpu_buffer_rsrc_t rs = __builtin_amdgcn_make_buffer_rsrc((__attribute__((address_space(1))) void *)(u64)(sp_in_b + (u64)c_blk * 4u), (short)0, 2048, 0x31004000u);
+                union { w13e_i32x4 iv; f32x4 fv; } u0;
+                u0.iv = __builtin_amdgcn_raw_buffer_load_b128(rs, (int)(tid * 16u), 0, 4);
+                st = u0.fv;
+            } else {
+                st = *(const __attribute__((address_space(1))) f32x4 *)(sp_in_b + (u64)c4 * 4u);
+            }
             const u64 b_g = (u64)g * nc * 4u + (u64)c4 * 4u;
             for (u32 i2 = 0u; i2 < nt; ++i2) {
                 const float xv    = *(const __attribute__((address_space(1))) float *)(x  + (u64)i2 * x_nb2  + (u64)seq * x_nb3  + (u64)ii * 4u);
@@ -49516,11 +49561,28 @@ static inline u16 moe_ld_slc_b16_(__amdgpu_buffer_rsrc_t r, u32 off) {
 static inline u8 moe_ld_slc_b8_(__amdgpu_buffer_rsrc_t r, u32 off) {
     return (u8)__builtin_amdgcn_raw_buffer_load_b8(r, (int)off, 0, 2);
 }
-#define moe_ld_rt_b128_(r, o) moe_ld_slc_b128_((r), (o))
-#define moe_ld_rt_b64_(r, o)  moe_ld_slc_b64_((r), (o))
-#define moe_ld_rt_b32_(r, o)  moe_ld_slc_b32_((r), (o))
-#define moe_ld_rt_b16_(r, o)  moe_ld_slc_b16_((r), (o))
-#define moe_ld_rt_b8_(r, o)   moe_ld_slc_b8_((r), (o))
+static inline u32x4 moe_ld_dec_slc_b128_(__amdgpu_buffer_rsrc_t r, u32 off) {
+    union { moe_i32x4 iv; u32x4 uv; } u;
+    u.iv = __builtin_amdgcn_raw_buffer_load_b128(r, (int)off, 0, 4);
+    return u.uv;
+}
+static inline u32x2 moe_ld_dec_slc_b64_(__amdgpu_buffer_rsrc_t r, u32 off) {
+    return (u32x2)__builtin_amdgcn_raw_buffer_load_b64(r, (int)off, 0, 4);
+}
+static inline u32 moe_ld_dec_slc_b32_(__amdgpu_buffer_rsrc_t r, u32 off) {
+    return (u32)__builtin_amdgcn_raw_buffer_load_b32(r, (int)off, 0, 4);
+}
+static inline u16 moe_ld_dec_slc_b16_(__amdgpu_buffer_rsrc_t r, u32 off) {
+    return (u16)__builtin_amdgcn_raw_buffer_load_b16(r, (int)off, 0, 4);
+}
+static inline u8 moe_ld_dec_slc_b8_(__amdgpu_buffer_rsrc_t r, u32 off) {
+    return (u8)__builtin_amdgcn_raw_buffer_load_b8(r, (int)off, 0, 4);
+}
+#define moe_ld_rt_b128_(r, o) moe_ld_dec_slc_b128_((r), (o))
+#define moe_ld_rt_b64_(r, o)  moe_ld_dec_slc_b64_((r), (o))
+#define moe_ld_rt_b32_(r, o)  moe_ld_dec_slc_b32_((r), (o))
+#define moe_ld_rt_b16_(r, o)  moe_ld_dec_slc_b16_((r), (o))
+#define moe_ld_rt_b8_(r, o)   moe_ld_dec_slc_b8_((r), (o))
 
 static inline float moe_load_sa_(moe_cptr_t scale_as, u32 sa_mode, u32 exp_id, u32 row,
                                   u64 sa_nb0, u64 sa_nb1) {
@@ -53600,22 +53662,22 @@ static inline __amdgpu_buffer_rsrc_t w14d_buf_rsrc_(const void * p, u32 nbytes) 
 }
 static inline u32x4 w14d_ld_slc_b128_(__amdgpu_buffer_rsrc_t r, u32 voff) {
     union { w14d_i32x4 iv; u32x4 uv; } u;
-    u.iv = __builtin_amdgcn_raw_buffer_load_b128(r, (int)voff, 0, 2);
+    u.iv = __builtin_amdgcn_raw_buffer_load_b128(r, (int)voff, 0, 4);
     return u.uv;
 }
 static inline u32x2 w14d_ld_slc_b64_(__amdgpu_buffer_rsrc_t r, u32 voff) {
     union { w14d_i32x2 iv; u32x2 uv; } u;
-    u.iv = __builtin_amdgcn_raw_buffer_load_b64(r, (int)voff, 0, 2);
+    u.iv = __builtin_amdgcn_raw_buffer_load_b64(r, (int)voff, 0, 4);
     return u.uv;
 }
 static inline u32 w14d_ld_slc_b32_(__amdgpu_buffer_rsrc_t r, u32 voff) {
-    return (u32)__builtin_amdgcn_raw_buffer_load_b32(r, (int)voff, 0, 2);
+    return (u32)__builtin_amdgcn_raw_buffer_load_b32(r, (int)voff, 0, 4);
 }
 static inline u16 w14d_ld_slc_b16_(__amdgpu_buffer_rsrc_t r, u32 voff) {
-    return (u16)__builtin_amdgcn_raw_buffer_load_b16(r, (int)voff, 0, 2);
+    return (u16)__builtin_amdgcn_raw_buffer_load_b16(r, (int)voff, 0, 4);
 }
 static inline u8 w14d_ld_slc_b8_(__amdgpu_buffer_rsrc_t r, u32 voff) {
-    return (u8)__builtin_amdgcn_raw_buffer_load_b8(r, (int)voff, 0, 2);
+    return (u8)__builtin_amdgcn_raw_buffer_load_b8(r, (int)voff, 0, 4);
 }
 static inline u32x4 w14d_ld_c_b128_(__amdgpu_buffer_rsrc_t r, u32 voff) {
     union { w14d_i32x4 iv; u32x4 uv; } u;
@@ -55009,7 +55071,11 @@ static inline void w14d_warp_sum4_dpp_(float * o0, float * o1, float * o2, float
 {ra_m4}
 {bp4}
 {acc4}
-{emit_loop_body(sp, m4_rows, 4, ld, sp.get("pipe_m4", False), False)}
+    if (__builtin_expect(kfd_slc != 0u, 1)) {{
+{emit_loop_body(sp, m4_rows, 4, "w14d_ld_slc", sp.get("pipe_m4", False), False)}
+    }} else {{
+{emit_loop_body(sp, m4_rows, 4, "w14d_ld_c", sp.get("pipe_m4", False), False)}
+    }}
 {red_m4}
     if (lane == 0u) {{
         const u32 m_off = uni_u32_(WG_Y() * 4u);

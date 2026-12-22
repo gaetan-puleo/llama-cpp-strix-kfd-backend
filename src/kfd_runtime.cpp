@@ -204,6 +204,7 @@ struct KfdRuntime::Impl {
     bool stream_is_open = false;
     bool code_dirty = false;
     bool host_dirty = true;
+    bool gl2_clean = false;
     bool capturing = false;
     bool capture_overflow = false;
     uint64_t karg_gen = 0;
@@ -556,6 +557,7 @@ struct KfdRuntime::Impl {
         }
         koff = 0;
         stream_is_open = false;
+        gl2_clean = true;
         state.valid = false;
         return true;
     }
@@ -630,7 +632,7 @@ struct KfdRuntime::Impl {
             return;
         }
         stream_is_open = true;
-        const uint32_t gcr = AM_READ_INV | (host_dirty ? AM_GL2_INV : 0u) | (code_dirty ? AM_CODE_INV : 0u);
+        const uint32_t gcr = AM_READ_INV | ((host_dirty && !gl2_clean) ? AM_GL2_INV : 0u) | (code_dirty ? AM_CODE_INV : 0u);
         code_dirty = false;
         host_dirty = false;
         const uint32_t w[8] = {pkt3(PKT3_ACQUIRE_MEM, 6), 0, 0xffffffff, 0xffffff,
@@ -728,6 +730,7 @@ struct KfdRuntime::Impl {
         if (target >= fence && put == fence_put) {
             cached_rptr = put;
             koff = 0;
+            gl2_clean = true;
         }
         return true;
     }
@@ -1004,6 +1007,10 @@ struct KfdRuntime::Impl {
             words[nw++] = bx;
             words[nw++] = by;
             words[nw++] = bz;
+        } else if (state.bx != bx && state.by == by && state.bz == bz) {
+            words[nw++] = pkt3(PKT3_SET_SH_REG, 1);
+            words[nw++] = R_COMPUTE_NUM_THREAD_X - SH_REG_BASE;
+            words[nw++] = bx;
         } else if (state.bx != bx || state.by != by || state.bz != bz) {
             words[nw++] = pkt3(PKT3_SET_SH_REG, 3);
             words[nw++] = R_COMPUTE_NUM_THREAD_X - SH_REG_BASE;
@@ -1016,6 +1023,7 @@ struct KfdRuntime::Impl {
         words[nw++] = gy;
         words[nw++] = gz;
         words[nw++] = DISPATCH_INIT_W32;
+        gl2_clean = false;
         if (!emit_raw(words, nw)) {
             return false;
         }
@@ -1549,15 +1557,18 @@ bool KfdRuntime::replay(const std::vector<uint32_t>& pm4_words,
     impl_->error.clear();
     if (impl_->host_dirty) {
         impl_->host_dirty = false;
-        const uint32_t inv_w[8] = {pkt3(PKT3_ACQUIRE_MEM, 6), 0, 0xffffffff, 0xffffff,
-                                   0, 0, 0, AM_READ_INV | AM_GL2_INV};
-        if (!impl_->emit_raw(inv_w, 8)) {
-            last_error_ = impl_->error;
-            return false;
+        if (!impl_->gl2_clean) {
+            const uint32_t inv_w[8] = {pkt3(PKT3_ACQUIRE_MEM, 6), 0, 0xffffffff, 0xffffff,
+                                       0, 0, 0, AM_READ_INV | AM_GL2_INV};
+            if (!impl_->emit_raw(inv_w, 8)) {
+                last_error_ = impl_->error;
+                return false;
+            }
         }
     }
 
     // Single-shot packet-boundary-safe WC memcpy of entire cached PM4 stream (fits in 1 MiB ring).
+    impl_->gl2_clean = false;
     impl_->emit_raw(pm4_words.data(), pm4_words.size());
     if (!impl_->error.empty()) {
         impl_->koff = 0;
