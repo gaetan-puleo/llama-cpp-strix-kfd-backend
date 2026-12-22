@@ -690,7 +690,7 @@ __attribute__(({attr_s})) void {name}({sig}) {{
         extra_setup="    const u32 q_add = 4u + half * 8u;"
     )
 
-    # --- Q5_1 (24B): 2 lanes/block, b64 [dm, qh] + b64 qs, SWAR mv_q5_hb_ + mv_dot4_u8_, B-before-A_next ---
+    # --- Q5_1 (24B): 2 lanes/block, b64 [dm, qh] + b64 qs, SWAR mv_q5_hb_ + mv_dot4_u8_, B-before-A_next (AoS + SoA) ---
     emit_q32_2l_pair(
         "q5_1", 24,
         decl_fn=lambda p: f"u32x2 h_{p} = {{0u, 0u}}, q_{p} = {{0u, 0u}};",
@@ -706,7 +706,16 @@ __attribute__(({attr_s})) void {name}({sig}) {{
             f"acc += fp16_to_f32((u16)h_{p}[0]) * _s + fp16_to_f32((u16)(h_{p}[0] >> 16)) * _bs;"
         ),
         asgn_fn=lambda d, s: f"h_{d} = h_{s}; q_{d} = q_{s};",
-        extra_setup="    const u32 q_add = 8u + half * 8u;\n    const u32 sh_lo = half * 8u;\n    const u32 sh_hi = 16u + half * 8u;"
+        extra_setup="    const u32 q_add = 8u + half * 8u;\n    const u32 sh_lo = half * 8u;\n    const u32 sh_hi = 16u + half * 8u;",
+        soa_init_fn=lambda is_dlc: (
+            "const u64 rt_bytes = (u64)(k >> 6) * 192u;\n"
+            "    const u8 * rt_base = a + (u64)rt * rt_bytes;"
+            + ("\n    __amdgpu_buffer_rsrc_t ra = mv_buf_rsrc_(rt_base, (u32)rt_bytes);" if is_dlc else "")
+        ),
+        soa_load_dlc_fn=lambda p, b: f"u32 _t_{p} = (({b}) >> 1) * 192u, _s_{p} = ({b}) & 1u; h_{p} = mv_ld_dlc_b64_(ra, _t_{p} + rl_h + _s_{p} * 8u); q_{p} = mv_ld_dlc_b64_(ra, _t_{p} + rl_q + _s_{p} * 16u);",
+        soa_load_ca_fn=lambda p, b: f"u64 _t_{p} = (u64)(({b}) >> 1) * 192u; u32 _s_{p} = ({b}) & 1u; h_{p} = *(const u32x2 *)(rt_base + _t_{p} + rl_h + _s_{p} * 8u); q_{p} = *(const u32x2 *)(rt_base + _t_{p} + rl_q + _s_{p} * 16u);",
+        soa_extra_setup="    const u32 rt = uni_u32_(row >> 2);\n    const u32 rl = uni_u32_(row & 3u);\n    const u32 rl_q = rl * 32u + half * 8u;\n    const u32 rl_h = 128u + rl * 16u;\n    const u32 sh_lo = half * 8u;\n    const u32 sh_hi = 16u + half * 8u;",
+        cond_soa_dlc="(u64)(k >> 6) * 192ULL <= 0x7fffffffULL"
     )
 
     # --- MXFP4 (17B): 2 lanes/block, b8 e + b64 qs, zero-ds_bpermute SWAR mv_fp4_u8x4_ + mv_dot4_u8_, B-before-A_next (AoS + SoA) ---

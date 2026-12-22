@@ -1091,11 +1091,7 @@ def emit_wmma_gemm_kernels():
             }}"""
         if tname == "q5_1":
             cond = "true" if inb_fast else f"(row < n && ({kb_expr}) < k)"
-            return f"""            u32x4 {dst_var} = {{0,0,0,0}};
-            {{
-                const u32 row = m_tile * 128u + sr0 + {row_off}u;
-                if ({cond}) {{
-                    const u8 * bp = a_b + (u64)row * a_nb1 + (u64)(({kb_expr}) >> 5) * 24u;
+            aos_body = f"""                    const u8 * bp = a_b + (u64)row * {nb1_var} + (u64)(({kb_expr}) >> 5) * 24u;
                     f16 dh = *(const f16_u *)bp, mh = *(const f16_u *)(bp + 2u);
                     f16x2 dv = {{dh, dh}}, mv = {{mh, mh}};
                     u32 qh = (*(const u32_u *)(bp + 4u)) >> (g4 * 8u);
@@ -1106,9 +1102,23 @@ def emit_wmma_gemm_kernels():
                         pack_f16_fma_u4_(dv, mv, (w0&15u)|((qh&1u)<<4), ((w0>>8)&15u)|(((qh>>1)&1u)<<4)),
                         pack_f16_fma_u4_(dv, mv, ((w0>>16)&15u)|(((qh>>2)&1u)<<4), ((w0>>24)&15u)|(((qh>>3)&1u)<<4)),
                         pack_f16_fma_u4_(dv, mv, (w1&15u)|(((qh>>4)&1u)<<4), ((w1>>8)&15u)|(((qh>>5)&1u)<<4)),
-                        pack_f16_fma_u4_(dv, mv, ((w1>>16)&15u)|(((qh>>6)&1u)<<4), ((w1>>24)&15u)|(((qh>>7)&1u)<<4))}};
-                }}
-            }}"""
+                        pack_f16_fma_u4_(dv, mv, ((w1>>16)&15u)|(((qh>>6)&1u)<<4), ((w1>>24)&15u)|(((qh>>7)&1u)<<4))}};"""
+            soa_body = f"""                    const u32 kb_u = ({kb_expr});
+                    const u32 kt = kb_u >> 6, sub = (kb_u >> 5) & 1u, rl = row & 3u;
+                    const u8 * tbase = a_rt_base{pass_idx} + (u64)kt * 192u;
+                    u32x2 hdr = *(const u32x2 *)(tbase + 128u + rl * 16u + sub * 8u);
+                    union {{ u16 u; f16 f; }} hd_, hm_; hd_.u = (u16)hdr[0]; hm_.u = (u16)(hdr[0] >> 16);
+                    f16x2 dv = {{hd_.f, hd_.f}}, mv = {{hm_.f, hm_.f}};
+                    u32 qh = hdr[1] >> (g4 * 8u);
+                    u32x2 wv = *(const u32x2 *)(tbase + rl * 32u + sub * 16u + (g4 & 1u) * 8u);
+                    u32 sh = (g4 & 2u) ? 4u : 0u;
+                    u32 w0 = wv[0] >> sh, w1 = wv[1] >> sh;
+                    {dst_var} = (u32x4){{
+                        pack_f16_fma_u4_(dv, mv, (w0&15u)|((qh&1u)<<4), ((w0>>8)&15u)|(((qh>>1)&1u)<<4)),
+                        pack_f16_fma_u4_(dv, mv, ((w0>>16)&15u)|(((qh>>2)&1u)<<4), ((w0>>24)&15u)|(((qh>>3)&1u)<<4)),
+                        pack_f16_fma_u4_(dv, mv, (w1&15u)|(((qh>>4)&1u)<<4), ((w1>>8)&15u)|(((qh>>5)&1u)<<4)),
+                        pack_f16_fma_u4_(dv, mv, ((w1>>16)&15u)|(((qh>>6)&1u)<<4), ((w1>>24)&15u)|(((qh>>7)&1u)<<4))}};"""
+            return _wrap_soa(cond, aos_body, soa_body)
         if tname == "q3_k":
             cond = "true" if inb_fast else f"(row < n && ({kb_expr}) < k)"
             return f"""            u32x4 {dst_var} = {{0,0,0,0}};
@@ -1718,6 +1728,7 @@ def emit_wmma_gemm_kernels():
     SOA_128x256_CFG = {
         "q8_0":  (6, 272),
         "q4_0":  (6, 144),
+        "q5_1":  (6, 192),
         "mxfp4": (6, 136),
         "q4_k":  (8, 576),
         "q5_k":  (8, 704),

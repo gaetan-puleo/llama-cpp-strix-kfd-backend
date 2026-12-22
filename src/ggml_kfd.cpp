@@ -2044,7 +2044,8 @@ struct KfdRegistry {
     }
     static inline bool soa_type_ok(ggml_type t) {
         return t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q6_K ||
-               t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q4_0 || t == GGML_TYPE_MXFP4;
+               t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q4_0 || t == GGML_TYPE_Q5_1 ||
+               t == GGML_TYPE_MXFP4;
     }
     static inline void soa_pack_q45k_hdr(const uint8_t* aos_hdr, uint8_t* dst_hdr) {
         const uint8_t* s = aos_hdr + 4u;
@@ -2170,6 +2171,42 @@ struct KfdRegistry {
                             std::memcpy(db0 + 2u, tb + rl * 32u,           16u);
                             std::memcpy(db1,      tb + 128u + rl * 4u + 2u, 2u);
                             std::memcpy(db1 + 2u, tb + rl * 32u + 16u,     16u);
+                        }
+                    }
+                }
+            }
+        } else if (type == GGML_TYPE_Q5_1) {
+            const size_t nb2 = k >> 6;
+            const size_t rb  = nb2 * 48u; // 2 blocks * 24B
+            const size_t rt_bytes = nb2 * 192u;
+            for (uint32_t r = r0; r < r1; r += 4u) {
+                const uint32_t rt = r >> 2;
+                if (to_soa) {
+                    uint8_t* t_row = dst + static_cast<size_t>(rt) * rt_bytes;
+                    for (uint32_t rl = 0u; rl < 4u; ++rl) {
+                        const uint8_t* sr = src + static_cast<size_t>(r + rl) * rb;
+                        for (size_t kt = 0; kt < nb2; ++kt) {
+                            uint8_t* tb = t_row + kt * 192u;
+                            const uint8_t* sb0 = sr + kt * 48u;
+                            const uint8_t* sb1 = sb0 + 24u;
+                            std::memcpy(tb + rl * 32u,        sb0 + 8u, 16u);
+                            std::memcpy(tb + rl * 32u + 16u,  sb1 + 8u, 16u);
+                            std::memcpy(tb + 128u + rl * 16u,      sb0, 8u);
+                            std::memcpy(tb + 128u + rl * 16u + 8u, sb1, 8u);
+                        }
+                    }
+                } else {
+                    const uint8_t* t_row = src + static_cast<size_t>(rt) * rt_bytes;
+                    for (uint32_t rl = 0u; rl < 4u; ++rl) {
+                        uint8_t* dr = dst + static_cast<size_t>(r + rl) * rb;
+                        for (size_t kt = 0; kt < nb2; ++kt) {
+                            const uint8_t* tb = t_row + kt * 192u;
+                            uint8_t* db0 = dr + kt * 48u;
+                            uint8_t* db1 = db0 + 24u;
+                            std::memcpy(db0,      tb + 128u + rl * 16u,      8u);
+                            std::memcpy(db0 + 8u, tb + rl * 32u,            16u);
+                            std::memcpy(db1,      tb + 128u + rl * 16u + 8u, 8u);
+                            std::memcpy(db1 + 8u, tb + rl * 32u + 16u,      16u);
                         }
                     }
                 }
@@ -5057,7 +5094,8 @@ static bool moe_dispatch_mul_mat_id(
     // 1. Decode M=1: unified k_moe_down_wsum_m1_* with probs=nullptr (direct per-slot store, bd_nb1=out->nb[1])
     auto moe_m14_soa_ok = [](ggml_type tp) -> bool {
         return tp == GGML_TYPE_Q4_K || tp == GGML_TYPE_Q5_K || tp == GGML_TYPE_Q6_K ||
-               tp == GGML_TYPE_Q8_0 || tp == GGML_TYPE_Q4_0 || tp == GGML_TYPE_MXFP4;
+               tp == GGML_TYPE_Q8_0 || tp == GGML_TYPE_Q4_0 || tp == GGML_TYPE_Q5_1 ||
+               tp == GGML_TYPE_MXFP4;
     };
     if (n_tokens == 1u && moe_std_m1_ok(as->type, k) && f32_b_al16 && n_slots <= 65535u) {
         const bool slc = kfd_use_nt_for(static_cast<size_t>(n) * as->nb[1] * n_slots, as->data);
@@ -5384,7 +5422,8 @@ static bool dispatch_fast_mv_mm(
         const char* kname = mv_kernel_name(a->type, use_sk);
         if (!kname) return true;
         *handled = true;
-        const bool mv_soa_ok = (a->type == GGML_TYPE_Q8_0 || a->type == GGML_TYPE_Q4_0 || a->type == GGML_TYPE_MXFP4);
+        const bool mv_soa_ok = (a->type == GGML_TYPE_Q8_0 || a->type == GGML_TYPE_Q4_0 ||
+                                a->type == GGML_TYPE_Q5_1 || a->type == GGML_TYPE_MXFP4);
         const bool use_soa = mv_soa_ok && registry && registry->find_soa_exact(a, n, k);
         if (!use_soa) kfd_ensure_aos(registry, a, false);
         if (mv_kernel_has_rt_slc(a->type, use_sk)) fargs.u32((use_nt ? 1u : 0u) | (use_soa ? 2u : 0u));
@@ -10836,7 +10875,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 if (t->op == GGML_OP_MUL_MAT && t->src[0] && t->src[1] && !t->src[3] &&
                     op_i32(t, 1) == 0 && t->type == GGML_TYPE_F32 &&
                     KfdRegistry::soa_type_ok(t->src[0]->type) &&
-                    t->src[0]->type != GGML_TYPE_Q8_0 &&
+                    t->src[0]->type != GGML_TYPE_Q8_0 && t->src[0]->type != GGML_TYPE_Q5_1 &&
                     t->src[0]->op == GGML_OP_NONE && !is_tensor_written(t->src[0]) &&
                     t->src[0]->ne[2] == 1 && t->src[0]->ne[3] == 1 &&
                     t->src[1]->ne[2] == 1 && t->src[1]->ne[3] == 1) {
@@ -10849,6 +10888,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                     const bool m1_ok = (m_ == 1u && !t->src[2] && b_al16 &&
                         ((a->type == GGML_TYPE_Q8_0 && (k_ & 31u) == 0u) ||
                          (a->type == GGML_TYPE_Q4_0 && (k_ & 31u) == 0u) ||
+                         (a->type == GGML_TYPE_Q5_1 && (k_ & 31u) == 0u) ||
                          (a->type == GGML_TYPE_MXFP4 && (k_ & 31u) == 0u) ||
                          w12_mvq_type_ok(a->type, k_, n_, false)));
                     const bool m4_ok = (m_ >= 2u && m_ <= 8u &&
@@ -10874,7 +10914,8 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                     const uint32_t n_tok_ = static_cast<uint32_t>(ids->ne[1]);
                     const bool moe_m14_ok = (n_tok_ >= 1u && n_tok_ <= 8u) &&
                         (a->type == GGML_TYPE_Q4_K || a->type == GGML_TYPE_Q5_K || a->type == GGML_TYPE_Q6_K ||
-                         a->type == GGML_TYPE_Q8_0 || a->type == GGML_TYPE_Q4_0 || a->type == GGML_TYPE_MXFP4) &&
+                         a->type == GGML_TYPE_Q8_0 || a->type == GGML_TYPE_Q4_0 || a->type == GGML_TYPE_Q5_1 ||
+                         a->type == GGML_TYPE_MXFP4) &&
                         aligned16(t->src[1]->data) && ((t->src[1]->nb[1] | t->src[1]->nb[2]) & 15u) == 0u;
                     const bool moe_wmma_ok = (!no_wmma_soa && n_tok_ >= 8u);
                     if (n_exp_ > 0u && n_exp_ <= 512u && (moe_m14_ok || moe_wmma_ok) &&
@@ -18256,7 +18297,8 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             if (!unit.moe_use_wmma) {
                 const bool moe_m14_soa_tp = (sw_ag->type == GGML_TYPE_Q4_K || sw_ag->type == GGML_TYPE_Q5_K ||
                                              sw_ag->type == GGML_TYPE_Q6_K || sw_ag->type == GGML_TYPE_Q8_0 ||
-                                             sw_ag->type == GGML_TYPE_Q4_0 || sw_ag->type == GGML_TYPE_MXFP4);
+                                             sw_ag->type == GGML_TYPE_Q4_0 || sw_ag->type == GGML_TYPE_Q5_1 ||
+                                             sw_ag->type == GGML_TYPE_MXFP4);
                 const bool ag_off_ok = (sw_ag->nb[1] > 0u) && ((unit.moe_ag_off % (4u * sw_ag->nb[1])) == 0u);
                 const bool au_off_ok = (sw_au->nb[1] > 0u) && ((unit.moe_au_off % (4u * sw_au->nb[1])) == 0u);
                 const bool glu_soa = moe_m14_soa_tp && (n & 3u) == 0u && ag_off_ok && au_off_ok &&
@@ -18544,7 +18586,8 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             if (!unit.moe_use_wmma) {
                 const bool moe_m14_soa_tp = (as->type == GGML_TYPE_Q4_K || as->type == GGML_TYPE_Q5_K ||
                                              as->type == GGML_TYPE_Q6_K || as->type == GGML_TYPE_Q8_0 ||
-                                             as->type == GGML_TYPE_Q4_0 || as->type == GGML_TYPE_MXFP4);
+                                             as->type == GGML_TYPE_Q4_0 || as->type == GGML_TYPE_Q5_1 ||
+                                             as->type == GGML_TYPE_MXFP4);
                 const bool down_soa = moe_m14_soa_tp && ctx->registry->find_soa_exact(as, n, k);
                 if (!down_soa && ctx->registry->has_soa_overlap(as)) {
                     const uintptr_t alo = reinterpret_cast<uintptr_t>(as->data);
