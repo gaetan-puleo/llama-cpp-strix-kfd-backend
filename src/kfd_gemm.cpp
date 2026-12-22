@@ -1,0 +1,882 @@
+#include "kfd_internal.h"
+
+namespace kfd_backend {
+
+uint32_t w8b_wmma_sk64_factor(const ggml_tensor* a, uint32_t n, uint32_t m, uint32_t k, uint32_t bz) {
+    if (k < 2048u || m < 24u || n == 0u || bz == 0u) return 1u;
+    if (a->type != GGML_TYPE_BF16 && a->type != GGML_TYPE_F16 && a->type != GGML_TYPE_F32) return 1u;
+    const uint64_t nt64 = (m + 63u) / 64u;
+    const uint64_t mt64 = (n + 63u) / 64u;
+    const uint64_t wgs64 = nt64 * mt64 * bz;
+    const uint64_t max_wgs = 24u;
+    if (wgs64 == 0u || wgs64 > max_wgs) return 1u;
+    uint32_t sk = (wgs64 <= 12u) ? 8u : 4u;
+    while (sk > 1u && (k / sk < 512u || static_cast<uint64_t>(n) * m * bz * sk * sizeof(float) > (16ULL << 20))) sk >>= 1;
+    return sk;
+}
+
+bool launch_w12_pack_b_pad(
+    KfdRuntime& runtime, const void* src_ptr, ggml_type src_type, void* dst_ptr, bool dst_bf16,
+    uint32_t m, uint32_t k, uint32_t k_pad, uint32_t batch2, uint32_t batch3,
+    uint64_t s_nb1, uint64_t s_nb2, uint64_t s_nb3,
+    uint64_t d_nb1, uint64_t d_nb2, uint64_t d_nb3, uint64_t pbytes, uint32_t extra_flags) {
+    const uint32_t cpr = (k_pad + 255u) >> 8;
+    const uint64_t tw = static_cast<uint64_t>(m) * cpr;
+    const uint64_t src_bytes = static_cast<uint64_t>(m) * batch2 * batch3 * k * (src_type == GGML_TYPE_F32 ? 4ULL : 2ULL);
+    uint32_t flags = extra_flags;
+    if (src_bytes > (24ULL << 20)) flags |= 1u;
+    if (pbytes > (24ULL << 20))    flags |= 2u;
+    if (dst_bf16)                  flags |= 4u;
+    const uint32_t bz = batch2 * batch3;
+    ArgBuf pargs;
+    pargs.ptr(src_ptr); pargs.ptr(dst_ptr);
+    pargs.u32(static_cast<uint32_t>(type_code(src_type)));
+    pargs.u32(m); pargs.u32(k); pargs.u32(k_pad); pargs.u32(batch2); pargs.u32(batch3);
+    pargs.u64(s_nb1); pargs.u64(s_nb2); pargs.u64(s_nb3);
+    pargs.u64(d_nb1); pargs.u64(d_nb2); pargs.u64(d_nb3);
+    pargs.u32(flags);
+    return launch_args(runtime, "k_pack_b_pad", grid_for(tw, 8u), 1, bz, 256, 1, 1, pargs);
+}
+
+int kfd_pick_pack_victim(KfdRegistry* registry, int exclude_slot) {
+    int victim = -1;
+    for (int s = 0; s < KfdRegistry::kPackSlots; ++s) {
+        if (s == exclude_slot || registry->pack_slots[s].pin_uses > 0u) continue;
+        if (!registry->pack_slots[s].in_use && !registry->pack_slots[s].cache.valid) return s;
+        if (victim < 0) { victim = s; continue; }
+        if (!registry->pack_slots[s].in_use && registry->pack_slots[victim].in_use) { victim = s; continue; }
+        if (registry->pack_slots[s].in_use == registry->pack_slots[victim].in_use &&
+            registry->pack_slots[s].cache.lru < registry->pack_slots[victim].cache.lru) {
+            victim = s;
+        }
+    }
+    return victim;
+}
+
+bool kfd_will_use_wmma_pack_b(const ggml_tensor* mm, bool* out_need_bf16) {
+    static const bool no_wmma = std::getenv("GGML_KFD_NO_WMMA") != nullptr;
+    if (no_wmma || !mm || mm->op != GGML_OP_MUL_MAT || !mm->src[0] || !mm->src[1] || mm->src[2] || mm->src[3]) return false;
+    if (op_i32(mm, 1) != 0) return false;
+    const ggml_tensor* a = mm->src[0];
+    const ggml_tensor* b = mm->src[1];
+    const enum ggml_prec prec_s0 = ggml_prec_get_src(mm, 0);
+    const enum ggml_prec prec_s1 = ggml_prec_get_src(mm, 1);
+    const bool allow_f16_wmma = (prec_s0 == GGML_PREC_UNDEFINED || prec_s0 >= GGML_PREC_F16) &&
+                                (prec_s1 == GGML_PREC_UNDEFINED || prec_s1 >= GGML_PREC_F16);
+    if (!allow_f16_wmma || b->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32) return false;
+    if (a->type == GGML_TYPE_F32 && op_i32(mm, 0) == GGML_PREC_F32) return false;
+    const uint32_t k = static_cast<uint32_t>(a->ne[0]);
+    const uint32_t n = static_cast<uint32_t>(a->ne[1]);
+    const uint32_t m = static_cast<uint32_t>(b->ne[1]);
+    const uint32_t batch2 = static_cast<uint32_t>(b->ne[2]);
+    const uint32_t batch3 = static_cast<uint32_t>(b->ne[3]);
+    if (m < 24u || k < 64u || n == 0u || batch2 != 1u || batch3 != 1u) return false;
+    if (a->ne[2] != 1 || a->ne[3] != 1) return false;
+    if (a->type == GGML_TYPE_F32 && n <= 16u) return false;
+    if (b->nb[0] != sizeof(float) || mm->nb[0] != sizeof(float)) return false;
+    if (((reinterpret_cast<uintptr_t>(b->data) | b->nb[1] | b->nb[2] | b->nb[3]) & 15u) != 0u) return false;
+    const uint64_t a_al = reinterpret_cast<uintptr_t>(a->data) | a->nb[1] | a->nb[2] | a->nb[3];
+    bool wok = false;
+    switch (a->type) {
+        case GGML_TYPE_F16: case GGML_TYPE_BF16:
+            wok = (a_al & 15u) == 0u; break;
+        case GGML_TYPE_F32:
+            wok = (a_al & 15u) == 0u; break;
+        case GGML_TYPE_Q8_0: case GGML_TYPE_Q4_0: case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0: case GGML_TYPE_Q5_1: case GGML_TYPE_IQ4_NL:
+            wok = (k & 31u) == 0u && (a_al & 1u) == 0u; break;
+        case GGML_TYPE_MXFP4: case GGML_TYPE_F8_E4M3:
+            wok = (k & 31u) == 0u; break;
+        case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q6_K: case GGML_TYPE_IQ4_XS:
+            wok = (k & 255u) == 0u && (a_al & 1u) == 0u; break;
+        case GGML_TYPE_Q2_K: case GGML_TYPE_Q3_K:
+        case GGML_TYPE_TQ1_0: case GGML_TYPE_TQ2_0:
+        case GGML_TYPE_IQ2_XXS: case GGML_TYPE_IQ2_XS: case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ3_XXS: case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ1_S: case GGML_TYPE_IQ1_M:
+            wok = (k & 255u) == 0u; break;
+        case GGML_TYPE_NVFP4: case GGML_TYPE_Q2_0:
+            wok = (k & 63u) == 0u; break;
+        case GGML_TYPE_Q1_0: case GGML_TYPE_PTQ1_0:
+            wok = (k & 127u) == 0u; break;
+        default: wok = false; break;
+    }
+    if (!wok) return false;
+    const PackBLayout lay = kfd_compute_pack_b_layout(m, k, 1u, 1u);
+    constexpr uint64_t pack_b_cap = (512ULL << 20);
+    if (lay.pbytes > pack_b_cap) return false;
+    if (out_need_bf16) *out_need_bf16 = (a->type == GGML_TYPE_BF16);
+    return true;
+}
+
+int kfd_alloc_prepack_slot(KfdRuntime& runtime, KfdRegistry* registry,
+                                  const ggml_tensor* b_cons, bool is_bf16,
+                                  int exclude_slot, uint32_t pin_uses,
+                                  PackBLayout* out_lay, void** out_ptr) {
+    if (!registry || !b_cons || !b_cons->data) return -1;
+    const uint32_t m = static_cast<uint32_t>(b_cons->ne[1]);
+    const uint32_t k = static_cast<uint32_t>(b_cons->ne[0]);
+    const PackBLayout lay = kfd_compute_pack_b_layout(m, k, 1u, 1u);
+    constexpr uint64_t pack_b_cap = (512ULL << 20);
+    if (lay.pbytes > pack_b_cap) return -1;
+    const int vic = kfd_pick_pack_victim(registry, exclude_slot);
+    if (vic < 0) return -1;
+    void* ptr = registry->ensure_pack_slot(vic, static_cast<size_t>(lay.pbytes));
+    if (!ptr) return -1;
+    if (registry->pack_slots[vic].in_use) {
+        if (!runtime.barrier_flush_only()) return -1;
+        registry->clear_in_use();
+    }
+    const uintptr_t slo = reinterpret_cast<uintptr_t>(b_cons->data);
+    registry->pack_slots[vic].cache = {
+        true, is_bf16, b_cons->data, slo, slo + ggml_nbytes(b_cons), m, k, lay.k_pad, 1u, 1u,
+        b_cons->nb[1], b_cons->nb[2], b_cons->nb[3], lay.d_nb1, lay.d_nb2, lay.d_nb3,
+        ptr, ++registry->pack_lru_clock, static_cast<int>(b_cons->type), true};
+    registry->pack_slots[vic].in_use = true;
+    registry->pack_slots[vic].pin_uses = pin_uses;
+    if (out_lay) *out_lay = lay;
+    if (out_ptr) *out_ptr = ptr;
+    return vic;
+}
+
+bool dispatch_fast_mv_mm(
+    KfdRuntime& runtime, KfdRegistry* registry,
+    const ggml_tensor* mm, const ggml_tensor* dst, const ggml_tensor* add_other,
+    bool src0_readonly, bool* handled) {
+    *handled = false;
+    const ggml_tensor* a = mm->src[0];
+    const ggml_tensor* b = mm->src[1];
+    if (!a || !b || mm->src[2] || mm->src[3] || op_i32(mm, 1) != 0) return true;
+    const uint32_t n = static_cast<uint32_t>(a->ne[1]);
+    const uint32_t m = static_cast<uint32_t>(b->ne[1]);
+    const uint32_t k = static_cast<uint32_t>(a->ne[0]);
+    const uint32_t batch2 = static_cast<uint32_t>(b->ne[2]);
+    const uint32_t batch3 = static_cast<uint32_t>(b->ne[3]);
+    const uint32_t a_ne2 = static_cast<uint32_t>(a->ne[2]);
+    const uint32_t a_ne3 = static_cast<uint32_t>(a->ne[3]);
+    if (n == 0u || m == 0u || m > 8u || k == 0u || a_ne2 == 0u || a_ne3 == 0u) return true;
+    if (b->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+        b->nb[0] != sizeof(float) || b->nb[1] == 0 || dst->nb[0] != sizeof(float)) return true;
+    const uintptr_t b_addr = reinterpret_cast<uintptr_t>(b->data);
+    const uintptr_t a_addr = reinterpret_cast<uintptr_t>(a->data);
+    if ((b_addr & 15u) != 0u) return true;
+    const void* add_ptr = add_other ? add_other->data : nullptr;
+    const uint32_t add_sm = (!add_other || add_other->ne[1] == 1)
+        ? 0u : static_cast<uint32_t>(add_other->nb[1] / sizeof(float));
+
+    // ---- M = 1: Decode Matrix-Vector ----
+    if (m == 1u) {
+        if (batch2 != 1u || batch3 != 1u || a_ne2 != 1u || a_ne3 != 1u) return true;
+        bool mv_ok = false;
+        switch (a->type) {
+            case GGML_TYPE_F32:
+            case GGML_TYPE_F16:
+            case GGML_TYPE_BF16:   mv_ok = (a_addr & 15u) == 0 && (a->nb[1] & 15u) == 0; break;
+            case GGML_TYPE_Q8_0:
+            case GGML_TYPE_Q4_0:
+            case GGML_TYPE_Q4_1:
+            case GGML_TYPE_Q5_0:
+            case GGML_TYPE_Q5_1:
+            case GGML_TYPE_IQ4_NL: mv_ok = (k & 31u) == 0 && (a_addr & 1u) == 0 && (a->nb[1] & 1u) == 0; break;
+            case GGML_TYPE_MXFP4:  mv_ok = (k & 31u) == 0; break;
+            case GGML_TYPE_Q4_K:
+            case GGML_TYPE_Q5_K:
+            case GGML_TYPE_Q6_K:
+            case GGML_TYPE_IQ4_XS: mv_ok = (k & 255u) == 0 && (a_addr & 1u) == 0 && (a->nb[1] & 1u) == 0; break;
+            case GGML_TYPE_Q2_K:
+            case GGML_TYPE_Q3_K:
+            case GGML_TYPE_IQ2_XXS:
+            case GGML_TYPE_IQ2_XS:
+            case GGML_TYPE_IQ2_S:
+            case GGML_TYPE_IQ3_XXS:
+            case GGML_TYPE_IQ3_S:
+            case GGML_TYPE_IQ1_S:
+            case GGML_TYPE_IQ1_M:
+            case GGML_TYPE_TQ1_0:
+            case GGML_TYPE_TQ2_0:  mv_ok = (k & 255u) == 0; break;
+            default: break;
+        }
+        if (!mv_ok) return true;
+
+        if (src0_readonly && kfd_lmhead_2stage_enabled() && registry && !add_ptr &&
+            n >= 65536u && (k & 63u) == 0u && dst->nb[0] == sizeof(float) &&
+            (a->type == GGML_TYPE_Q8_0 || a->type == GGML_TYPE_BF16 ||
+             ((a->type == GGML_TYPE_Q6_K || a->type == GGML_TYPE_Q4_K) && (k & 255u) == 0u))) {
+            if (const auto ze = registry->find_lmhead_2bit(a)) {
+                void* cand_buf = registry->ensure_lmhead_cand_buf();
+                if (cand_buf) {
+                    *handled = true;
+                    const uint32_t n_cand = std::min(kfd_lmhead_topk(), n);
+                    const bool slc_scr = kfd_use_nt_for(ze->zip_bytes, ze->ptr);
+                    ArgBuf s1;
+                    s1.ptr(ze->ptr); s1.ptr(b->data); s1.ptr(dst->data); s1.ptr(nullptr);
+                    s1.u32(n); s1.u32(k); s1.u64(ze->row_stride); s1.u32(slc_scr ? 1u : 0u);
+                    if (!launch_args_static(runtime, "k_lmhead_2bit_screen", grid_for(n, 16u), 1, 1, 128, 1, 1, s1)) return false;
+                    if (!runtime.barrier()) return false;
+                    ArgBuf tk;
+                    tk.ptr(dst->data); tk.ptr(cand_buf);
+                    tk.u32(n); tk.u32(n_cand); tk.u32(1u); tk.u32(1u);
+                    tk.u64(0u); tk.u64(0u); tk.u64(0u); tk.u64(0u); tk.u64(0u); tk.u64(0u);
+                    tk.u32(1u); // is_large = 1
+                    if (!launch_args_static(runtime, "k_topk_radix_f32", 1, 1, 1, 256, 1, 1, tk)) return false;
+                    if (!runtime.barrier()) return false;
+                    const bool use_soa = registry->find_soa_exact(a, n, k);
+                    if (!use_soa) kfd_ensure_aos(registry, a, false);
+                    const bool use_nt_rs = kfd_use_nt_for(static_cast<size_t>(n_cand) * a->nb[1], a->data);
+                    ArgBuf s2;
+                    s2.ptr(a->data); s2.ptr(b->data); s2.ptr(dst->data); s2.ptr(nullptr);
+                    s2.ptr(cand_buf); s2.u32(n_cand); s2.u32(k); s2.u64(a->nb[1]);
+                    s2.u32(static_cast<uint32_t>(kv_type_id(a->type)));
+                    s2.u32((use_nt_rs ? 1u : 0u) | (use_soa ? 2u : 0u));
+                    return launch_args_static(runtime, "k_lmhead_exact_rescore", n_cand, 1, 1, 256, 1, 1, s2);
+                }
+            }
+        }
+        if (src0_readonly && !kfd_zip_disabled() && registry) {
+            if (a->type == GGML_TYPE_BF16) {
+                if (const auto ze = registry->find_zip(a)) {
+                    *handled = true;
+                    if (ze->fmt == 3) {
+                        ArgBuf zc;
+                        zc.ptr(ze->ptr); zc.ptr(b->data); zc.ptr(dst->data); zc.ptr(add_ptr);
+                        zc.u32(n); zc.u32(k);
+                        zc.u64(ze->esc_off_byte); zc.u32(static_cast<uint32_t>(ze->esc_dat_byte)); zc.u64(dst->nb[0]);
+                        zc.u32(kfd_use_nt_for(ze->zip_bytes, a->data) ? 1u : 0u);
+                        if (k == 2048u && n >= 4096u && n <= 16384u) {
+                            return launch_args_static(runtime, "k_mv_sk2_bx64_zip3c_bf16_slc", n, 1, 1, 64, 1, 1, zc);
+                        }
+                        const bool use_sk_zc = (k >= 1024u) && ((n <= 16384u) || k >= 8192u);
+                        zc.u32(use_sk_zc ? 4u : 1u);
+                        return launch_args_static(runtime, "k_mv_sk_zip3c_bf16_slc",
+                                                  use_sk_zc ? n : ((n + 3u) / 4u), 1, 1, 128, 1, 1, zc);
+                    }
+                    *handled = false;
+                }
+            } else if (a->type == GGML_TYPE_F32) {
+                if (const auto ze = registry->find_zip_f32(a)) {
+                    if (ze->fmt == 6) {
+                        *handled = true;
+                        ArgBuf zc;
+                        zc.ptr(ze->ptr); zc.ptr(b->data); zc.ptr(dst->data); zc.ptr(add_ptr);
+                        zc.u32(n); zc.u32(k);
+                        zc.u64(ze->esc_off_byte); zc.u32(static_cast<uint32_t>(ze->esc_dat_byte)); zc.u64(dst->nb[0]);
+                        zc.u32(kfd_use_nt_for(ze->zip_bytes, a->data) ? 1u : 0u);
+                        if ((k == 512u && n >= 1024u) || n > 16384u || k < 512u) {
+                            zc.u32(1u);
+                            return launch_args_static(runtime, "k_mv_sk_zip3c_bf16_slc", (n + 3u) / 4u, 1, 1, 128, 1, 1, zc);
+                        }
+                        if (n >= 2048u || k <= 1024u) {
+                            return launch_args_static(runtime, "k_mv_sk2_bx64_zip3c_bf16_slc", n, 1, 1, 64, 1, 1, zc);
+                        }
+                        zc.u32(4u);
+                        return launch_args_static(runtime, "k_mv_sk_zip3c_bf16_slc", n, 1, 1, 128, 1, 1, zc);
+                    }
+                }
+            }
+        }
+
+        ArgBuf fargs;
+        fargs.ptr(a->data); fargs.ptr(b->data); fargs.ptr(dst->data); fargs.ptr(add_ptr);
+        fargs.u32(n); fargs.u32(k);
+        fargs.u64(a->nb[1]); fargs.u64(dst->nb[0]);
+        const bool use_nt = kfd_use_nt_for(static_cast<size_t>(n) * a->nb[1], a->data);
+        if (w14d_type_ok(a->type, k, true, false)) {
+            *handled = true;
+            return launch_w14d_mv1(runtime, a->type, n, k, use_nt, fargs);
+        }
+        if (a->type == GGML_TYPE_Q8_0 && k >= 512u && (k & 31u) == 0u &&
+            static_cast<uint64_t>(k >> 5) * 34ULL <= 0x7fffffffULL) {
+            *handled = true;
+            const bool use_soa = registry && registry->find_soa_exact(a, n, k);
+            if (!use_soa) kfd_ensure_aos(registry, a, false);
+            return launch_w13e_q8_mv1(runtime, n, k, use_nt, fargs, use_soa);
+        }
+        if (w12_mvq_type_ok(a->type, k, n, false)) {
+            *handled = true;
+            const bool use_w12_sk = w12_mvq_use_sk(a->type, n, k);
+            const char* w12_kn = w12_mvq_kernel_name(a->type, use_w12_sk);
+            const bool use_soa = registry && registry->find_soa_exact(a, n, k);
+            if (!use_soa) kfd_ensure_aos(registry, a, false);
+            ArgBuf sargs = fargs;
+            sargs.u32((use_nt ? 1u : 0u) | (use_soa ? 2u : 0u));
+            return launch_args_static(runtime, w12_kn, use_w12_sk ? n : ((n + 3u) / 4u), 1, 1, 128, 1, 1, sargs);
+        }
+        const bool force_sk = (a->type == GGML_TYPE_F32 || a->type == GGML_TYPE_F16 || a->type == GGML_TYPE_BF16 ||
+                               a->type == GGML_TYPE_Q4_0 || a->type == GGML_TYPE_Q5_1);
+        const bool use_sk = force_sk || ((a->type != GGML_TYPE_Q8_0) && (k >= 1024u) && (n <= 4096u || k >= 8192u));
+        const char* kname = mv_kernel_name(a->type, use_sk);
+        if (!kname) return true;
+        *handled = true;
+        const bool mv_soa_ok = (a->type == GGML_TYPE_Q8_0 || a->type == GGML_TYPE_Q4_0 ||
+                                a->type == GGML_TYPE_Q5_1 || a->type == GGML_TYPE_MXFP4);
+        const bool use_soa = mv_soa_ok && registry && registry->find_soa_exact(a, n, k);
+        if (!use_soa) kfd_ensure_aos(registry, a, false);
+        if (mv_kernel_has_rt_slc(a->type, use_sk)) fargs.u32((use_nt ? 1u : 0u) | (use_soa ? 2u : 0u));
+        if (a->type == GGML_TYPE_F16 || a->type == GGML_TYPE_BF16) {
+            fargs.u32(a->type == GGML_TYPE_BF16 ? 1u : 0u);
+        }
+        return launch_args_static(runtime, kname, use_sk ? n : ((n + 3u) / 4u), 1, 1, 128, 1, 1, fargs);
+    }
+
+    // ---- M = 2..8: Small-Batch Register-Tiled MatMul ----
+    const bool m4_soa_cand = (w14d_prec_ok(mm) &&
+                             (a->type == GGML_TYPE_Q4_K || a->type == GGML_TYPE_Q5_K ||
+                              a->type == GGML_TYPE_Q6_K || a->type == GGML_TYPE_Q5_1) &&
+                             batch2 == 1u && batch3 == 1u && a_ne2 == 1u && a_ne3 == 1u &&
+                             ((b->nb[1] | b->nb[2] | b->nb[3]) & 15u) == 0u &&
+                             w14d_type_ok(a->type, k, false, false)) ||
+                             (m <= 4u && a->type == GGML_TYPE_MXFP4 && (k & 31u) == 0u &&
+                              batch2 == 1u && batch3 == 1u && a_ne2 == 1u && a_ne3 == 1u &&
+                              ((b->nb[1] | b->nb[2] | b->nb[3]) & 15u) == 0u);
+    if (!m4_soa_cand && registry && registry->has_soa_overlap(a)) {
+        const uintptr_t alo = reinterpret_cast<uintptr_t>(a->data);
+        registry->restore_aos_range(alo, alo + ggml_nbytes(a), false);
+    }
+    if (((b->nb[1] | b->nb[2] | b->nb[3]) & 15u) != 0u) return true;
+    if (static_cast<uint64_t>(batch2) * batch3 > 0xffffffffULL) return true;
+    if (add_other && (batch2 != 1u || batch3 != 1u || a_ne2 != 1u || a_ne3 != 1u)) return true;
+    const uint32_t r2 = batch2 / a_ne2;
+    const uint32_t r3 = batch3 / a_ne3;
+    const uint32_t bz = batch2 * batch3;
+
+    const bool use_sk_m4 = (k >= 1024u) && (n <= 4096u || k >= 8192u);
+    if (src0_readonly && !kfd_zip_disabled() && registry && bz == 1u && a_ne2 == 1u && a_ne3 == 1u &&
+        m <= 4u && !use_sk_m4 && n >= 256u) {
+        if (a->type == GGML_TYPE_BF16) {
+            if (const auto ze = registry->find_zip(a); ze && ze->fmt == 3) {
+                *handled = true;
+                ArgBuf zc;
+                zc.ptr(ze->ptr); zc.ptr(b->data); zc.ptr(dst->data); zc.ptr(add_ptr);
+                zc.u32(n); zc.u32(m); zc.u32(k);
+                zc.u64(ze->esc_off_byte); zc.u32(static_cast<uint32_t>(ze->esc_dat_byte));
+                zc.u64(b->nb[1]); zc.u64(dst->nb[0]); zc.u64(dst->nb[1]); zc.u32(add_sm);
+                const bool slc_z = kfd_use_slc_m4(ze->zip_bytes, a->data);
+                zc.u32(slc_z ? 1u : 0u);
+                return launch_args_static(runtime, "k_mall_mm_r2_zip3c_bf16_m4",
+                                          grid_for(n, 8), 1, 1, 128, 1, 1, zc);
+            }
+        }
+    }
+
+    const uint64_t a_al = a_addr | a->nb[1] | (batch2 > 1u ? a->nb[2] : 0ULL) | (batch3 > 1u ? a->nb[3] : 0ULL);
+    if (w14d_prec_ok(mm) && w14d_type_ok(a->type, k, false, false)) {
+        *handled = true;
+        const bool m4_soa_ok = m4_soa_cand && registry && registry->find_soa_exact(a, n, k);
+        if (!m4_soa_ok && registry && registry->has_soa_overlap(a)) {
+            const uintptr_t alo = reinterpret_cast<uintptr_t>(a->data);
+            registry->restore_aos_range(alo, alo + ggml_nbytes(a), false);
+        }
+        return launch_w14d_mm(runtime, a, b, dst, add_ptr, add_sm, n, m, k, batch2, r2, r3, bz, m4_soa_ok);
+    }
+    if (a->type == GGML_TYPE_Q8_0 && (k & 31u) == 0u && (a_al & 1u) == 0u) {
+        *handled = true;
+        kfd_ensure_aos(registry, a, false);
+        const uint32_t gy_m = (m + 3u) / 4u;
+        ArgBuf w9a;
+        w9a.ptr(a->data); w9a.ptr(b->data); w9a.ptr(dst->data); w9a.ptr(add_ptr);
+        w9a.u32(n); w9a.u32(m); w9a.u32(k);
+        w9a.u32(batch2); w9a.u32(r2); w9a.u32(r3);
+        w9a.u64(a->nb[1]); w9a.u64(a->nb[2]); w9a.u64(a->nb[3]);
+        w9a.u64(b->nb[1]); w9a.u64(b->nb[2]); w9a.u64(b->nb[3]);
+        w9a.u64(dst->nb[0]); w9a.u64(dst->nb[1]); w9a.u64(dst->nb[2]); w9a.u64(dst->nb[3]);
+        w9a.u32(add_sm);
+        return launch_args_static(runtime, "k_sp_mm_r4_q8_0_m4_slc",
+                                  (n + 3u) / 4u, gy_m, bz, 128, 1, 1, w9a);
+    }
+    if (m <= 4u && a->type == GGML_TYPE_MXFP4 && (k & 31u) == 0 && static_cast<uint64_t>(k >> 5) * 17u <= 0x7fffffffULL) {
+        *handled = true;
+        const bool mxfp4_soa = m4_soa_cand && registry && registry->find_soa_exact(a, n, k);
+        if (!mxfp4_soa && registry && registry->has_soa_overlap(a)) {
+            const uintptr_t alo = reinterpret_cast<uintptr_t>(a->data);
+            registry->restore_aos_range(alo, alo + ggml_nbytes(a), false);
+        }
+        const bool slc_m4 = kfd_use_slc_m4(static_cast<size_t>(n) * a->nb[1], a->data);
+        ArgBuf w12m4;
+        w12m4.ptr(a->data); w12m4.ptr(b->data); w12m4.ptr(dst->data); w12m4.ptr(add_ptr);
+        w12m4.u32(n); w12m4.u32(m); w12m4.u32(k);
+        w12m4.u32(batch2); w12m4.u32(r2); w12m4.u32(r3);
+        w12m4.u64(a->nb[1]); w12m4.u64(a->nb[2]); w12m4.u64(a->nb[3]);
+        w12m4.u64(b->nb[1]); w12m4.u64(b->nb[2]); w12m4.u64(b->nb[3]);
+        w12m4.u64(dst->nb[0]); w12m4.u64(dst->nb[1]); w12m4.u64(dst->nb[2]); w12m4.u64(dst->nb[3]);
+        w12m4.u32(add_sm);
+        w12m4.u32((slc_m4 ? 1u : 0u) | (mxfp4_soa ? 2u : 0u));
+        return launch_args_static(runtime, "k_mall_mm_r4_mxfp4_m4", grid_for(n, 16), 1, bz, 128, 1, 1, w12m4);
+    }
+    return true;
+}
+
+
+bool dispatch_mul_mat_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* node, bool src0_readonly, bool dual_pack_b) {
+    const ggml_tensor* src0 = node->src[0];
+    const ggml_tensor* src1 = node->src[1];
+    switch (node->op) {
+        case GGML_OP_MUL_MAT: {
+            const ggml_tensor* a = src0;
+            const ggml_tensor* b = src1;
+            if (op_i32(node, 1) == GGML_HINT_SRC0_IS_HADAMARD && node->type == GGML_TYPE_F32) {
+                const uint32_t n = static_cast<uint32_t>(b->ne[0]);
+                const uint32_t ne11 = static_cast<uint32_t>(b->ne[1]);
+                const uint32_t ne12 = static_cast<uint32_t>(b->ne[2]);
+                const uint32_t ne13 = static_cast<uint32_t>(b->ne[3]);
+                const uint64_t rows = static_cast<uint64_t>(ne11) * ne12 * ne13;
+                if (n == 0 || rows == 0) return true;
+                TboMathOpArgs m;
+                m.p0 = node->data; m.p1 = b->data;
+                m.u[0] = n; m.u[1] = ne11; m.u[2] = ne12; m.u[3] = ne13;
+                m.u[4] = (b->type == GGML_TYPE_F16) ? 1u : 0u;
+                m.s[0] = b->nb[1]; m.s[1] = b->nb[2]; m.s[2] = b->nb[3];
+                m.s[3] = node->nb[1]; m.s[4] = node->nb[2]; m.s[5] = node->nb[3];
+                m.opcode = (n <= 2048u) ? 14u : 15u;
+                return launch_tbo_math_op(runtime, static_cast<uint32_t>(rows), 256, m);
+            }
+            const ggml_tensor* sa = node->src[2];
+            const uint32_t n = static_cast<uint32_t>(a->ne[1]);
+            const uint32_t m = static_cast<uint32_t>(b->ne[1]);
+            const uint32_t k = static_cast<uint32_t>(a->ne[0]);
+            const uint32_t btype = static_cast<uint32_t>(type_code(b->type));
+            const uint32_t dtype = static_cast<uint32_t>(type_code(node->type));
+            const uint32_t batch2 = static_cast<uint32_t>(b->ne[2]);
+            const uint32_t batch3 = static_cast<uint32_t>(b->ne[3]);
+            const uint32_t a_ne2 = static_cast<uint32_t>(a->ne[2]);
+            const uint32_t a_ne3 = static_cast<uint32_t>(a->ne[3]);
+            if (a_ne2 == 0 || a_ne3 == 0) return false;
+            const ggml_tensor* sb = node->src[3];
+            const uintptr_t b_addr = reinterpret_cast<uintptr_t>(b->data);
+            const uintptr_t a_addr = reinterpret_cast<uintptr_t>(a->data);
+            if (m == 1u) {
+                bool fast_handled = false;
+                const bool fast_ok = dispatch_fast_mv_mm(runtime, registry, node, node, nullptr, src0_readonly, &fast_handled);
+                if (fast_handled) return fast_ok;
+            }
+            // WAVE-13A small F32 MUL_MAT consolidated into k_mm_generic
+            if (m >= 2u && m <= 8u) {
+                bool fast_handled = false;
+                const bool fast_ok = dispatch_fast_mv_mm(runtime, registry, node, node, nullptr, src0_readonly, &fast_handled);
+                if (fast_handled) return fast_ok;
+            }
+            static const bool no_wmma = std::getenv("GGML_KFD_NO_WMMA") != nullptr;
+            const enum ggml_prec prec_s0 = ggml_prec_get_src(node, 0);
+            const enum ggml_prec prec_s1 = ggml_prec_get_src(node, 1);
+            const bool allow_f16_wmma = (prec_s0 == GGML_PREC_UNDEFINED || prec_s0 >= GGML_PREC_F16) &&
+                                        (prec_s1 == GGML_PREC_UNDEFINED || prec_s1 >= GGML_PREC_F16);
+            const bool wmma_sa_ok = (!sa || sa->type == GGML_TYPE_F32);
+            const bool b_is_fp = (b->type == GGML_TYPE_F32 || b->type == GGML_TYPE_F16 || b->type == GGML_TYPE_BF16);
+            const size_t b_esz = ggml_type_size(b->type);
+            const bool wmma_layout = !no_wmma && allow_f16_wmma && wmma_sa_ok && !sb &&
+                                     b_is_fp && node->type == GGML_TYPE_F32 &&
+                                     b->nb[0] == b_esz && b->nb[1] > 0 &&
+                                     node->nb[0] == sizeof(float) &&
+                                     m >= 2u && n > 0 && k > 0 &&
+                                     (b->type != GGML_TYPE_F32 || ((b_addr & 15u) == 0 && (b->nb[1] & 15u) == 0 &&
+                                                                   (b->nb[2] & 15u) == 0 && (b->nb[3] & 15u) == 0)) &&
+                                     (static_cast<uint64_t>(batch2) * batch3) <= 0xffffffffULL;
+            if (wmma_layout) {
+                const char* wsfx = nullptr;
+                bool wok = false;
+                const uint64_t a_al = a_addr | a->nb[1] | a->nb[2] | a->nb[3];
+                switch (a->type) {
+                    case GGML_TYPE_F16:    wsfx = "f16";    wok = (a_al & 15u) == 0; break;
+                    case GGML_TYPE_BF16:   wsfx = "bf16";   wok = (a_al & 15u) == 0; break;
+                    case GGML_TYPE_F32:    wsfx = "f32";    wok = m >= 8u && (a_al & 15u) == 0 && op_i32(node, 0) != GGML_PREC_F32; break;
+                    case GGML_TYPE_Q8_0:   wsfx = "q8_0";   wok = (k & 31u) == 0 && (a_al & 1u) == 0; break;
+                    case GGML_TYPE_Q4_0:   wsfx = "q4_0";   wok = (k & 31u) == 0 && (a_al & 1u) == 0; break;
+                    case GGML_TYPE_Q4_1:   wsfx = "q4_1";   wok = (k & 31u) == 0 && (a_al & 1u) == 0; break;
+                    case GGML_TYPE_Q5_0:   wsfx = "q5_0";   wok = (k & 31u) == 0 && (a_al & 1u) == 0; break;
+                    case GGML_TYPE_Q5_1:   wsfx = "q5_1";   wok = (k & 31u) == 0 && (a_al & 1u) == 0; break;
+                    case GGML_TYPE_IQ4_NL: wsfx = "iq4_nl"; wok = (k & 31u) == 0 && (a_al & 1u) == 0; break;
+                    case GGML_TYPE_MXFP4:  wsfx = "mxfp4";  wok = (k & 31u) == 0; break;
+                    case GGML_TYPE_Q2_K:   wsfx = "q2_k";   wok = (k & 255u) == 0; break;
+                    case GGML_TYPE_Q3_K:   wsfx = "q3_k";   wok = (k & 255u) == 0; break;
+                    case GGML_TYPE_Q4_K:   wsfx = "q4_k";   wok = (k & 255u) == 0 && (a_al & 1u) == 0; break;
+                    case GGML_TYPE_Q5_K:   wsfx = "q5_k";   wok = (k & 255u) == 0 && (a_al & 1u) == 0; break;
+                    case GGML_TYPE_Q6_K:   wsfx = "q6_k";   wok = (k & 255u) == 0 && (a_al & 1u) == 0; break;
+                    case GGML_TYPE_IQ4_XS: wsfx = "iq4_xs"; wok = (k & 255u) == 0 && (a_al & 1u) == 0; break;
+                    case GGML_TYPE_NVFP4:  wsfx = "nvfp4";  wok = (k & 63u) == 0; break;
+                    case GGML_TYPE_F8_E4M3:wsfx = "f8_e4m3";wok = (k & 31u) == 0; break;
+                    case GGML_TYPE_Q1_0:   wsfx = "q1_0";   wok = (k & 127u) == 0; break;
+                    case GGML_TYPE_Q2_0:   wsfx = "q2_0";   wok = (k & 63u) == 0; break;
+                    case GGML_TYPE_TQ1_0:  wsfx = "tq1_0";  wok = (k & 255u) == 0; break;
+                    case GGML_TYPE_TQ2_0:  wsfx = "tq2_0";  wok = (k & 255u) == 0; break;
+                    case GGML_TYPE_PTQ1_0: wsfx = "ptq1_0"; wok = (k & 127u) == 0; break;
+                    case GGML_TYPE_IQ2_XXS:wsfx = "iq2_xxs";wok = (k & 255u) == 0; break;
+                    case GGML_TYPE_IQ2_XS: wsfx = "iq2_xs"; wok = (k & 255u) == 0; break;
+                    case GGML_TYPE_IQ2_S:  wsfx = "iq2_s";  wok = (k & 255u) == 0; break;
+                    case GGML_TYPE_IQ3_XXS:wsfx = "iq3_xxs";wok = (k & 255u) == 0; break;
+                    case GGML_TYPE_IQ3_S:  wsfx = "iq3_s";  wok = (k & 255u) == 0; break;
+                    case GGML_TYPE_IQ1_S:  wsfx = "iq1_s";  wok = (k & 255u) == 0; break;
+                    case GGML_TYPE_IQ1_M:  wsfx = "iq1_m";  wok = (k & 255u) == 0; break;
+                    default: break;
+                }
+                if (wsfx && wok) {
+                    const uint32_t bz = batch2 * batch3;
+                    const char* cfg = "64";
+                    uint32_t bx = 128u;
+                    uint32_t nt = (m + 63u) / 64u;
+                    uint32_t mt = (n + 63u) / 64u;
+                    const bool has_128x256 = true;
+                    static const bool no_256 = std::getenv("GGML_KFD_NO_256") != nullptr;
+                    const uint32_t nt256 = (m + 255u) / 256u;
+                    const uint32_t mt128 = (n + 127u) / 128u;
+                    const uint64_t wgs_256 = static_cast<uint64_t>(nt256) * mt128 * bz;
+                    const bool pow2_fp_alias = (a->type == GGML_TYPE_F16 || a->type == GGML_TYPE_BF16) &&
+                                               ((a->nb[1] & 2047u) == 0u);
+                    if (has_128x256 && !no_256 && m >= 256u && n >= 128u && k >= 128u &&
+                        (wgs_256 >= 20u || (wgs_256 >= 16u && k >= 1024u))) {
+                        cfg = "128x256"; bx = 256u; nt = nt256; mt = mt128;
+                    }
+                    const uint64_t gx = static_cast<uint64_t>(nt) * mt;
+                    if (gx > 0 && gx <= 0xffffffffULL) {
+                        const void* a_ptr = a->data;
+                        uint64_t a_nb1_eff = a->nb[1], a_nb2_eff = a->nb[2], a_nb3_eff = a->nb[3];
+                        const char* wsfx_eff = wsfx;
+                        int used_pack_a_slot = -1;
+                        const void* b_ptr = b->data;
+                        int used_pack_slot = -1;
+                        uint64_t b_nb1_eff = b->nb[1], b_nb2_eff = b->nb[2], b_nb3_eff = b->nb[3];
+                        bool need_pack_barrier = false;
+                        if (cfg[0] != 's') {
+                            const uint32_t k_pad = ((k + 63u) & ~63u);
+                            uint32_t k_stride = (k_pad + 127u) & ~127u;
+                            if ((k_stride & 128u) == 0u) k_stride += 128u;
+                            const uint64_t d_nb1 = static_cast<uint64_t>(k_stride) * 2u;
+                            const uint64_t d_nb2 = d_nb1 * m;
+                            const uint64_t d_nb3 = d_nb2 * batch2;
+                            const uint64_t pbytes = d_nb3 * batch3;
+                            const bool need_bf16 = (a->type == GGML_TYPE_BF16);
+                            auto pick_pack_victim = [&](int exclude_slot) {
+                                return kfd_pick_pack_victim(registry, exclude_slot);
+                            };
+                            const bool b_batch_contig =
+                                (batch2 == 1u || b->nb[2] == b->nb[1] * m) &&
+                                (batch3 == 1u || b->nb[3] == b->nb[2] * batch2);
+                            const uint64_t b_tot_rows = static_cast<uint64_t>(m) * batch2 * batch3;
+                            const int b_src_type = static_cast<int>(b->type);
+                            auto match_pack_b_slot = [&](bool target_bf16) -> int {
+                                for (int s = 0; s < KfdRegistry::kPackSlots; ++s) {
+                                    const auto& pc = registry->pack_slots[s].cache;
+                                    if (!pc.valid || pc.is_bf16 != target_bf16 ||
+                                        pc.src_ptr != b->data ||
+                                        pc.src_type != b_src_type || pc.k != k || pc.k_pad != k_pad) continue;
+                                    if (pc.m == m && pc.batch2 == batch2 && pc.batch3 == batch3 &&
+                                        (m == 1u || pc.s_nb1 == b->nb[1]) &&
+                                        (batch2 == 1u || pc.s_nb2 == b->nb[2]) &&
+                                        (batch3 == 1u || pc.s_nb3 == b->nb[3])) {
+                                        return s;
+                                    }
+                                    if (b_batch_contig && pc.batch_contig &&
+                                        static_cast<uint64_t>(pc.m) * pc.batch2 * pc.batch3 == b_tot_rows &&
+                                        (b_tot_rows == 1u || pc.s_nb1 == b->nb[1])) {
+                                        return s;
+                                    }
+                                }
+                                return -1;
+                            };
+                            const int hit_slot = match_pack_b_slot(need_bf16);
+                            if (hit_slot >= 0) {
+                                auto& sl = registry->pack_slots[hit_slot];
+                                sl.cache.lru = ++registry->pack_lru_clock;
+                                if (sl.pin_uses > 0u) --sl.pin_uses;
+                                b_ptr = sl.cache.dst_ptr;
+                                b_nb1_eff = sl.cache.d_nb1;
+                                b_nb2_eff = sl.cache.d_nb1 * m;
+                                b_nb3_eff = b_nb2_eff * batch2;
+                                used_pack_slot = hit_slot;
+                            } else {
+                                const int victim = pick_pack_victim(-1);
+                                const uint64_t pack_b_cap = (512ULL << 20);
+                                void* b_pad = (victim >= 0 && pbytes <= pack_b_cap) ? registry->ensure_pack_slot(victim, static_cast<size_t>(pbytes)) : nullptr;
+                                if (!b_pad) {
+                                    cfg = nullptr;
+                                } else {
+                                    const uint32_t cpr_b = (k_pad + 255u) >> 8;
+                                    const uint64_t tw_b = static_cast<uint64_t>(m) * cpr_b;
+                                    const bool b_al16 = ((reinterpret_cast<uintptr_t>(b->data) |
+                                                          (m > 1u ? b->nb[1] : 0ULL) |
+                                                          (batch2 > 1u ? b->nb[2] : 0ULL) |
+                                                          (batch3 > 1u ? b->nb[3] : 0ULL)) & 15u) == 0ULL;
+                                    const bool use_w12_b = b_al16 && tw_b > 0 && tw_b <= 0xffffffffULL;
+                                    const bool want_dual = use_w12_b && dual_pack_b && b->type == GGML_TYPE_F32 &&
+                                                           pbytes <= (32ULL << 20) && match_pack_b_slot(!need_bf16) < 0;
+                                    int victim2 = -1;
+                                    void* b_pad2 = nullptr;
+                                    if (want_dual) {
+                                        victim2 = pick_pack_victim(victim);
+                                        b_pad2 = (victim2 >= 0) ? registry->ensure_pack_slot(victim2, static_cast<size_t>(pbytes)) : nullptr;
+                                        if (!b_pad2) victim2 = -1;
+                                    }
+                                    if (registry->pack_slots[victim].in_use ||
+                                        (victim2 >= 0 && registry->pack_slots[victim2].in_use)) {
+                                        if (!runtime.barrier_flush_only()) return false;
+                                        registry->clear_in_use();
+                                    }
+                                    if (victim2 >= 0) {
+                                        if (!launch_w12_pack_b_pad(runtime, b->data, b->type, b_pad, need_bf16,
+                                                                   m, k, k_pad, batch2, batch3,
+                                                                   b->nb[1], b->nb[2], b->nb[3],
+                                                                   d_nb1, d_nb2, d_nb3, pbytes)) return false;
+                                        if (!launch_w12_pack_b_pad(runtime, b->data, b->type, b_pad2, !need_bf16,
+                                                                   m, k, k_pad, batch2, batch3,
+                                                                   b->nb[1], b->nb[2], b->nb[3],
+                                                                   d_nb1, d_nb2, d_nb3, pbytes)) return false;
+                                        const uintptr_t slo = reinterpret_cast<uintptr_t>(b->data);
+                                        registry->pack_slots[victim2].cache = {
+                                            true, !need_bf16, b->data, slo, slo + ggml_nbytes(b), m, k, k_pad, batch2, batch3,
+                                            b->nb[1], b->nb[2], b->nb[3], d_nb1, d_nb2, d_nb3, b_pad2,
+                                            ++registry->pack_lru_clock, b_src_type, b_batch_contig};
+                                    } else if (use_w12_b) {
+                                        if (!launch_w12_pack_b_pad(runtime, b->data, b->type, b_pad, need_bf16,
+                                                                   m, k, k_pad, batch2, batch3,
+                                                                   b->nb[1], b->nb[2], b->nb[3],
+                                                                   d_nb1, d_nb2, d_nb3, pbytes)) return false;
+                                    } else {
+                                        ArgBuf pargs;
+                                        pargs.ptr(b->data); pargs.ptr(b_pad);
+                                        pargs.u32(static_cast<uint32_t>(type_code(b->type)));
+                                        pargs.u32(m); pargs.u32(k); pargs.u32(k_pad); pargs.u32(batch2); pargs.u32(batch3);
+                                        pargs.u64(b->nb[1]); pargs.u64(b->nb[2]); pargs.u64(b->nb[3]);
+                                        pargs.u64(d_nb1); pargs.u64(d_nb2); pargs.u64(d_nb3);
+                                        pargs.u32((need_bf16 ? 4u : 0u) | 8u);
+                                        if (!launch_args(runtime, "k_pack_b_pad",
+                                                         grid_for(k_pad / 8u, 32), grid_for(m, 8), bz, 256, 1, 1, pargs)) return false;
+                                    }
+                                    need_pack_barrier = true;
+                                    const uintptr_t slo = reinterpret_cast<uintptr_t>(b->data);
+                                    registry->pack_slots[victim].cache = {
+                                        true, need_bf16, b->data, slo, slo + ggml_nbytes(b), m, k, k_pad, batch2, batch3,
+                                        b->nb[1], b->nb[2], b->nb[3], d_nb1, d_nb2, d_nb3, b_pad,
+                                        ++registry->pack_lru_clock, b_src_type, b_batch_contig};
+                                    b_ptr = b_pad;
+                                    b_nb1_eff = d_nb1; b_nb2_eff = d_nb2; b_nb3_eff = d_nb3;
+                                    used_pack_slot = victim;
+                                }
+                            }
+                            const bool has_ded_256 =
+                                a->type == GGML_TYPE_F16 || a->type == GGML_TYPE_BF16 ||
+                                a->type == GGML_TYPE_Q8_0 || a->type == GGML_TYPE_Q4_K ||
+                                a->type == GGML_TYPE_Q5_K || a->type == GGML_TYPE_Q6_K ||
+                                a->type == GGML_TYPE_TQ2_0 || a->type == GGML_TYPE_IQ3_S;
+                            const bool is_pack_a_q = (!has_ded_256 && a->type != GGML_TYPE_F32) ||
+                                a->type == GGML_TYPE_Q4_K || a->type == GGML_TYPE_Q5_K || a->type == GGML_TYPE_Q6_K;
+                            const bool can_dbA64 = pow2_fp_alias && (k & 63u) == 0u && k >= 128u && !(n >= 4096u && k >= 4096u && m >= 4096u);
+                            const bool a_is_soa_cand = registry && (a_ptr == a->data) && (a->ne[2] == 1 && a->ne[3] == 1) &&
+                                                       registry->find_soa_exact(a, n, k);
+                            const bool want_pack_a = cfg && (std::strcmp(cfg, "128x256") == 0) &&
+                                                     batch2 == 1u && batch3 == 1u &&
+                                                     (!has_ded_256 || (m >= 1024u && !a_is_soa_cand &&
+                                                      ((pow2_fp_alias && !can_dbA64) || is_pack_a_q)));
+                            if (want_pack_a) {
+                                const uint64_t a_pbytes = d_nb1 * n;
+                                const uint64_t pack_a_cap = (128ULL << 20);
+                                if (a_pbytes <= pack_a_cap) {
+                                    const int a_src_type = static_cast<int>(a->type);
+                                    int ahit = -1;
+                                    for (int s = 0; s < KfdRegistry::kPackSlots; ++s) {
+                                        if (s == used_pack_slot) continue;
+                                        const auto& pc = registry->pack_slots[s].cache;
+                                        if (pc.valid && pc.is_bf16 == need_bf16 && pc.src_type == a_src_type &&
+                                            pc.src_ptr == a->data &&
+                                            pc.m == n && pc.k == k && pc.k_pad == k_pad &&
+                                            pc.batch2 == 1u && pc.batch3 == 1u &&
+                                            (n == 1u || pc.s_nb1 == a->nb[1])) {
+                                            ahit = s;
+                                            break;
+                                        }
+                                    }
+                                    if (ahit >= 0) {
+                                        auto& sl = registry->pack_slots[ahit];
+                                        sl.cache.lru = ++registry->pack_lru_clock;
+                                        a_ptr = sl.cache.dst_ptr;
+                                        a_nb1_eff = sl.cache.d_nb1; a_nb2_eff = sl.cache.d_nb2; a_nb3_eff = sl.cache.d_nb3;
+                                        wsfx_eff = need_bf16 ? "bf16" : "f16";
+                                        used_pack_a_slot = ahit;
+                                    } else {
+                                        const int avic = pick_pack_victim(used_pack_slot);
+                                        void* a_pad = (avic >= 0) ? registry->ensure_pack_slot(avic, static_cast<size_t>(a_pbytes)) : nullptr;
+                                        if (a_pad) {
+                                            if (registry->pack_slots[avic].in_use) {
+                                                if (!runtime.barrier_flush_only()) return false;
+                                                registry->clear_in_use();
+                                            }
+                                            bool pok = false;
+                                            if (is_pack_a_q) {
+                                                kfd_ensure_aos(registry, a, false);
+                                                ArgBuf pargs;
+                                                pargs.ptr(a->data); pargs.ptr(a_pad);
+                                                pargs.u32(n); pargs.u32(k); pargs.u32(k_pad);
+                                                pargs.u64(a->nb[1]); pargs.u64(d_nb1);
+                                                pargs.u32(static_cast<uint32_t>(kv_type_id(a->type)));
+                                                pok = launch_args_static(runtime, "k_pack_a_generic_to_f16_pad",
+                                                                         grid_for(k_pad / 8u, 32), grid_for(n, 8), 1, 256, 1, 1, pargs);
+                                            } else {
+                                                pok = launch_w12_pack_b_pad(
+                                                    runtime, a->data, a->type, a_pad,
+                                                    (a->type != GGML_TYPE_F32) && need_bf16,
+                                                    n, k, k_pad, 1u, 1u,
+                                                    a->nb[1], a->nb[2], a->nb[3],
+                                                    d_nb1, a_pbytes, a_pbytes, a_pbytes, 1u);
+                                            }
+                                            if (!pok) return false;
+                                            need_pack_barrier = true;
+                                            const uintptr_t slo = reinterpret_cast<uintptr_t>(a->data);
+                                            registry->pack_slots[avic].cache = {
+                                                true, need_bf16, a->data, slo, slo + ggml_nbytes(a), n, k, k_pad, 1u, 1u,
+                                                a->nb[1], a->nb[2], a->nb[3], d_nb1, a_pbytes, a_pbytes, a_pad,
+                                                ++registry->pack_lru_clock, a_src_type, true};
+                                            a_ptr = a_pad;
+                                            a_nb1_eff = d_nb1; a_nb2_eff = a_pbytes; a_nb3_eff = a_pbytes;
+                                            wsfx_eff = need_bf16 ? "bf16" : "f16";
+                                            used_pack_a_slot = avic;
+                                        }
+                                    }
+                                }
+                            }
+                            if (need_pack_barrier) {
+                                if (!runtime.barrier()) return false;
+                                registry->clear_in_use();
+                            }
+                            if (cfg && (std::strcmp(cfg, "128x256") == 0) && a_ptr == a->data && !has_ded_256) {
+                                cfg = "64"; bx = 128u;
+                                nt = (m + 63u) / 64u;
+                                mt = (n + 63u) / 64u;
+                            }
+                        }
+                        const uint64_t gx_eff = static_cast<uint64_t>(nt) * mt;
+                        if (cfg) {
+                        const bool is_256 = (std::strcmp(cfg, "128x256") == 0);
+                        const bool is_64  = (std::strcmp(cfg, "64") == 0);
+                        const bool fold_sa_ok = (!sa || (sa->type == GGML_TYPE_F32 && ggml_nelements(sa) == 1));
+                        const uint32_t w8b_r2 = batch2 / a_ne2;
+                        const uint32_t w8b_r3 = batch3 / a_ne3;
+                        const bool w8b_fp_align4 = ((reinterpret_cast<uintptr_t>(a_ptr) & 3u) == 0u && (a_nb1_eff & 3u) == 0u &&
+                                                    (reinterpret_cast<uintptr_t>(b_ptr) & 3u) == 0u && (b_nb1_eff & 3u) == 0u);
+                        const bool w8b_a_need_align4 = (std::strcmp(wsfx_eff, "bf16") == 0 || std::strcmp(wsfx_eff, "f16") == 0 || std::strcmp(wsfx_eff, "f32") == 0);
+                        const bool w8b_align_ok = (!w8b_a_need_align4 || w8b_fp_align4) && ((reinterpret_cast<uintptr_t>(b_ptr) & 3u) == 0u && (b_nb1_eff & 3u) == 0u);
+                        // Wave-8B Target 3A: Double-buffered 64x64 Split-K WMMA for starved small-grid large-K GEMMs!
+                        if (is_64 && fold_sa_ok && w8b_align_ok && registry) {
+                            const uint32_t sk = w8b_wmma_sk64_factor(a, n, m, k, bz);
+                            if (sk > 1u) {
+                                if (a_ptr == a->data && registry->has_soa_overlap(a)) {
+                                    const uintptr_t alo = reinterpret_cast<uintptr_t>(a->data);
+                                    registry->restore_aos_range(alo, alo + ggml_nbytes(a), false);
+                                }
+                                const uint64_t plane = static_cast<uint64_t>(n) * m * bz;
+                                void* scr = registry->ensure_scratch(static_cast<size_t>(plane * sk * sizeof(float)));
+                                if (scr) {
+                                    const uint32_t sk_at = (std::strcmp(wsfx_eff, "f32") == 0) ? 0u :
+                                                           (std::strcmp(wsfx_eff, "f16") == 0 ? 1u : 2u);
+                                    ArgBuf ska;
+                                    ska.ptr(a_ptr); ska.ptr(b_ptr); ska.ptr(scr);
+                                    ska.u32(n); ska.u32(m); ska.u32(k); ska.u32(nt); ska.u32(sk); ska.u32(bz);
+                                    ska.u32(batch2); ska.u32(w8b_r2); ska.u32(w8b_r3);
+                                    ska.u64(a_nb1_eff); ska.u64(a_nb2_eff); ska.u64(a_nb3_eff);
+                                    ska.u64(b_nb1_eff); ska.u64(b_nb2_eff); ska.u64(b_nb3_eff);
+                                    ska.u32(sk_at);
+                                    if (!launch_args(runtime, "k_wmma_64_sk_any",
+                                                     static_cast<uint32_t>(gx_eff), sk, bz, 128, 1, 1, ska)) return false;
+                                    if (!runtime.barrier()) return false;
+                                    ArgBuf ra;
+                                    ra.ptr(scr); ra.ptr(node->data); ra.ptr(sa ? sa->data : nullptr);
+                                    ra.u32(n); ra.u32(m); ra.u32(bz); ra.u32(sk);
+                                    ra.u64(node->nb[0]); ra.u64(node->nb[1]); ra.u64(node->nb[2]); ra.u64(node->nb[3]);
+                                    ra.u32(batch2);
+                                    if (!launch_args(runtime, "k_splitk_reduce_f32", grid_for(plane, 256u), 1, 1, 256, 1, 1, ra)) return false;
+                                    if (used_pack_slot >= 0) registry->pack_slots[used_pack_slot].in_use = true;
+                                    if (used_pack_a_slot >= 0) registry->pack_slots[used_pack_a_slot].in_use = true;
+                                    return true;
+                                }
+                            }
+                        }
+                        const bool is_fp16_eff = (std::strcmp(wsfx_eff, "f16") == 0 || std::strcmp(wsfx_eff, "bf16") == 0);
+                        const uint32_t is_bf16_u = (std::strcmp(wsfx_eff, "bf16") == 0) ? 1u : 0u;
+                        const bool use_dbA64 = is_256 && is_fp16_eff;
+                        const bool use_64_fp16 = is_64 && is_fp16_eff;
+                        const bool has_ded_64_eff = is_fp16_eff ||
+                            a->type == GGML_TYPE_F32 || a->type == GGML_TYPE_Q8_0 ||
+                            a->type == GGML_TYPE_Q4_K;
+                        const bool use_64_generic = is_64 && !has_ded_64_eff;
+                        const bool fold_sa = is_256 && sa && sa->type == GGML_TYPE_F32 && ggml_nelements(sa) == 1;
+                        char wname[48];
+                        if (use_dbA64) {
+                            std::snprintf(wname, sizeof(wname), "k_wmma_128x256_dbA64_fp16");
+                        } else if (use_64_fp16) {
+                            std::snprintf(wname, sizeof(wname), "k_wmma_64_fp16");
+                        } else if (use_64_generic) {
+                            std::snprintf(wname, sizeof(wname), "k_wmma_64_generic");
+                        } else {
+                            std::snprintf(wname, sizeof(wname), "k_wmma_%s_%s", cfg, wsfx_eff);
+                        }
+                        const bool wmma256_soa_ok = is_256 && !use_dbA64 && (a_ptr == a->data) &&
+                                                    KfdRegistry::soa_type_ok(a->type) &&
+                                                    registry && registry->find_soa_exact(a, n, k);
+                        if (!wmma256_soa_ok && registry && a_ptr == a->data && registry->has_soa_overlap(a)) {
+                            const uintptr_t alo = reinterpret_cast<uintptr_t>(a->data);
+                            registry->restore_aos_range(alo, alo + ggml_nbytes(a), false);
+                        }
+                        const uint64_t a_nb1_arg = wmma256_soa_ok ? (a_nb1_eff | (1ULL << 63)) : a_nb1_eff;
+                        ArgBuf wargs;
+                        wargs.ptr(a_ptr); wargs.ptr(b_ptr); wargs.ptr(node->data);
+                        wargs.u32(n); wargs.u32(m); wargs.u32(k);
+                        wargs.u32(batch2); wargs.u32(batch2 / a_ne2); wargs.u32(batch3 / a_ne3); wargs.u32(nt);
+                        wargs.u64(a_nb1_arg); wargs.u64(a_nb2_eff); wargs.u64(a_nb3_eff);
+                        wargs.u64(b_nb1_eff); wargs.u64(b_nb2_eff); wargs.u64(b_nb3_eff);
+                        wargs.u64(node->nb[0]); wargs.u64(node->nb[1]); wargs.u64(node->nb[2]); wargs.u64(node->nb[3]);
+                        if (is_256) wargs.ptr(fold_sa ? sa->data : nullptr);
+                        if (use_dbA64 || use_64_fp16) wargs.u32(is_bf16_u);
+                        else if (use_64_generic) wargs.u32(static_cast<uint32_t>(kv_type_id(a->type)));
+                        if (!launch_args(runtime, wname, static_cast<uint32_t>(gx_eff), 1, bz, bx, 1, 1, wargs)) return false;
+                        if (used_pack_slot >= 0) registry->pack_slots[used_pack_slot].in_use = true;
+                        if (used_pack_a_slot >= 0) registry->pack_slots[used_pack_a_slot].in_use = true;
+                        if (sa && !fold_sa) {
+                            if (!runtime.barrier()) return false;
+                            const uint64_t c_tot = static_cast<uint64_t>(n) * m * batch2 * batch3;
+                            ArgBuf sargs;
+                            sargs.ptr(node->data); sargs.ptr(sa->data); sargs.ptr(node->data);
+                            sargs.u32(0u); sargs.u32(0u); sargs.u32(0u); sargs.u32(2u);
+                            sargs.u32(n); sargs.u32(m); sargs.u32(batch2); sargs.u32(batch3);
+                            sargs.u32(static_cast<uint32_t>(sa->ne[0])); sargs.u32(static_cast<uint32_t>(sa->ne[1]));
+                            sargs.u32(static_cast<uint32_t>(sa->ne[2])); sargs.u32(static_cast<uint32_t>(sa->ne[3]));
+                            sargs.u64(node->nb[0]); sargs.u64(node->nb[1]); sargs.u64(node->nb[2]); sargs.u64(node->nb[3]);
+                            sargs.u64(sa->nb[0]); sargs.u64(sa->nb[1]); sargs.u64(sa->nb[2]); sargs.u64(sa->nb[3]);
+                            sargs.u64(node->nb[0]); sargs.u64(node->nb[1]); sargs.u64(node->nb[2]); sargs.u64(node->nb[3]);
+                            sargs.f32(0.0f); sargs.u32(0u);
+                            return launch_args(runtime, "k_binary_generic", grid_for(c_tot, 256), 1, 1, 256, 1, 1, sargs);
+                        }
+                        return true;
+                        }
+                    }
+                }
+            }
+            if (registry && registry->has_soa_overlap(a)) {
+                const uintptr_t alo = reinterpret_cast<uintptr_t>(a->data);
+                registry->restore_aos_range(alo, alo + ggml_nbytes(a), false);
+            }
+            const uint64_t n_tiles = (static_cast<uint64_t>(n) + 7u) / 8u;
+            const uint64_t total_wgs = n_tiles * ((static_cast<uint64_t>(m) + 3u) / 4u) * batch2 * batch3;
+            const int atype_id = kv_type_id(a->type);
+            if (atype_id < 0) return false;
+            ArgBuf args;
+            args.ptr(a->data); args.ptr(b->data); args.ptr(node->data);
+            args.ptr(sa ? sa->data : nullptr);
+            args.u32(n); args.u32(m); args.u32(k);
+            args.u32(btype); args.u32(dtype);
+            args.u32(batch2); args.u32(batch3); args.u32(a_ne2); args.u32(a_ne3);
+            args.u32(b->type == GGML_TYPE_F32 ? 4u : 2u);
+            args.u32(sa ? static_cast<uint32_t>(sa->ne[0]) : 1u);
+            args.u32(sa ? static_cast<uint32_t>(sa->ne[1]) : 1u);
+            args.u32(sa ? static_cast<uint32_t>(sa->ne[2]) : 1u);
+            args.u32(sa ? static_cast<uint32_t>(sa->ne[3]) : 1u);
+            args.u64(a->nb[1]); args.u64(a->nb[2]); args.u64(a->nb[3]);
+            args.u64(b->nb[1]); args.u64(b->nb[2]); args.u64(b->nb[3]);
+            args.u64(node->nb[0]); args.u64(node->nb[1]); args.u64(node->nb[2]); args.u64(node->nb[3]);
+            args.u64(sa ? sa->nb[0] : 0u); args.u64(sa ? sa->nb[1] : 0u);
+            args.u64(sa ? sa->nb[2] : 0u); args.u64(sa ? sa->nb[3] : 0u);
+            args.u32(static_cast<uint32_t>(atype_id));
+            if (total_wgs == 0 || total_wgs > 0xffffffffULL) return total_wgs == 0;
+            return launch_args_static(runtime, "k_mm_generic", static_cast<uint32_t>(total_wgs),
+                                      1, 1, 256, 1, 1, args);
+        }
+        default: return false;
+    }
+}
+
+} // namespace kfd_backend

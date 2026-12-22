@@ -59,6 +59,11 @@ add_custom_target(kfd-kernels ALL DEPENDS "${KFD_KERNELS_HSACO}")
 
 add_library(ggml-kfd SHARED
     src/ggml_kfd.cpp
+    src/kfd_gemm.cpp
+    src/kfd_moe.cpp
+    src/kfd_fa.cpp
+    src/kfd_elem.cpp
+    src/kfd_graph.cpp
     src/kfd_runtime.cpp
     src/kfd_tuning.cpp
 )
