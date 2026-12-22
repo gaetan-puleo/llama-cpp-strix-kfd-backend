@@ -2456,6 +2456,7 @@ struct KfdRegistry {
                                        [](const SoaEntry& x, uintptr_t y) { return x.lo < y; });
             soa_entries.insert(it, e);
         }
+        zip_epoch.fetch_add(1u, std::memory_order_acq_rel);
         return true;
     }
     void restore_aos_range(uintptr_t lo, uintptr_t hi, bool mark_non_soa = false, bool finish_gpu = true) {
@@ -2477,6 +2478,7 @@ struct KfdRegistry {
             if (mark_non_soa) non_soa_ptrs.insert(lo);
         }
         if (hit.empty()) return;
+        zip_epoch.fetch_add(1u, std::memory_order_acq_rel);
         if (finish_gpu) runtime.finish();
         for (const auto& e : hit) {
             const size_t sb = static_cast<size_t>(e.ne1) * e.nb1;
@@ -2487,6 +2489,7 @@ struct KfdRegistry {
     void drop_soa_range(uintptr_t lo, uintptr_t hi) {
         if (lo >= hi) return;
         std::lock_guard<std::mutex> lk(soa_mutex);
+        bool dropped_any = false;
         if (!soa_entries.empty()) {
             auto it = std::upper_bound(soa_entries.begin(), soa_entries.end(), lo,
                                        [](uintptr_t x, const SoaEntry& e) { return x < e.hi; });
@@ -2494,8 +2497,10 @@ struct KfdRegistry {
                 non_soa_ptrs.erase(it->lo);
                 soa_restore_cnt.erase(it->lo);
                 it = soa_entries.erase(it);
+                dropped_any = true;
             }
         }
+        if (dropped_any) zip_epoch.fetch_add(1u, std::memory_order_acq_rel);
         if (!non_soa_ptrs.empty()) {
             for (auto it = non_soa_ptrs.begin(); it != non_soa_ptrs.end(); ) {
                 if (*it >= lo && *it < hi) it = non_soa_ptrs.erase(it);
