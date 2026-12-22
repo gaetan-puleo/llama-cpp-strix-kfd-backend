@@ -408,6 +408,14 @@ struct KfdRegistry {
     KfdAllocation moe_buf{};
     size_t moe_buf_bytes = 0;
     bool moe_buf_in_use = false;
+    KfdAllocation lmhead_cand_buf{};
+    void* ensure_lmhead_cand_buf() {
+        if (!lmhead_cand_buf.va) {
+            if (patch_no_realloc) return nullptr;
+            lmhead_cand_buf = runtime.alloc_vram(8192u); // up to 2048 i32 candidate indices
+        }
+        return lmhead_cand_buf.va ? runtime.address(lmhead_cand_buf) : nullptr;
+    }
     struct MoEGroupCache {
         bool valid = false;
         bool is_bf16 = false;
@@ -542,6 +550,7 @@ struct KfdRegistry {
 
     ~KfdRegistry() {
         drain_retired_scratch();
+        if (lmhead_cand_buf.va) runtime.release(lmhead_cand_buf);
         for (auto& e : zip_entries) {
             if (e.alloc.va) runtime.release(e.alloc);
         }
@@ -895,6 +904,219 @@ struct KfdRegistry {
                 hc_total_bytes += final_bytes;
                 hc_entries.push_back(e);
                 rebuild_hc_index_locked();
+                ++zip_epoch;
+            }
+        }
+        if (release_dup) { runtime.release(alloc); return false; }
+        created_any = true;
+        return true;
+    }
+
+    static inline float lmhead_f16_to_f32(uint16_t h) {
+        const uint32_t s = static_cast<uint32_t>(h >> 15) << 31;
+        uint32_t e = (h >> 10) & 0x1fu;
+        uint32_t m = h & 0x3ffu;
+        uint32_t f;
+        if (e == 0u) {
+            if (m == 0u) {
+                f = s;
+            } else {
+                e = 127u - 14u;
+                while ((m & 0x400u) == 0u) { m <<= 1; --e; }
+                m &= 0x3ffu;
+                f = s | (e << 23) | (m << 13);
+            }
+        } else if (e == 31u) {
+            f = s | 0x7f800000u | (m << 13);
+        } else {
+            f = s | ((e + (127u - 15u)) << 23) | (m << 13);
+        }
+        float out;
+        std::memcpy(&out, &f, 4);
+        return out;
+    }
+    static inline uint16_t lmhead_f32_to_f16(float v) {
+        uint32_t f;
+        std::memcpy(&f, &v, 4);
+        const uint32_t s = (f >> 16) & 0x8000u;
+        const int32_t e = static_cast<int32_t>((f >> 23) & 0xffu) - 127;
+        uint32_t m = f & 0x7fffffu;
+        if (e > 15) {
+            if (e == 128 && m != 0u) return static_cast<uint16_t>(s | 0x7e00u | (m >> 13));
+            return static_cast<uint16_t>(s | 0x7c00u);
+        }
+        if (e < -14) {
+            if (e < -24) return static_cast<uint16_t>(s);
+            m |= 0x800000u;
+            const uint32_t sh = static_cast<uint32_t>(-14 - e) + 13u;
+            const uint32_t rnd = 1u << (sh - 1u);
+            return static_cast<uint16_t>(s | ((m + rnd) >> sh));
+        }
+        const uint32_t m_r = m + 0x0fffu + ((m >> 13) & 1u);
+        if (m_r & 0x800000u) {
+            const int32_t e2 = e + 1;
+            if (e2 > 15) return static_cast<uint16_t>(s | 0x7c00u);
+            return static_cast<uint16_t>(s | (static_cast<uint32_t>(e2 + 15) << 10));
+        }
+        return static_cast<uint16_t>(s | (static_cast<uint32_t>(e + 15) << 10) | (m_r >> 13));
+    }
+
+    std::optional<ZipEntry> find_lmhead_2bit(const ggml_tensor* a) {
+        if (!a || !a->data || a->ne[2] != 1 || a->ne[3] != 1) return std::nullopt;
+        std::lock_guard<std::mutex> lk(zip_mutex);
+        auto it = zip_by_ptr.find(a->data);
+        if (it == zip_by_ptr.end()) return std::nullopt;
+        const ZipEntry& e = zip_entries[it->second];
+        if (e.fmt != 10 || e.ne2 != 1u) return std::nullopt;
+        if (e.n != static_cast<uint32_t>(a->ne[1]) ||
+            e.k != static_cast<uint32_t>(a->ne[0]) ||
+            e.nb1 != a->nb[1] ||
+            e.type != static_cast<int>(a->type)) return std::nullopt;
+        return e;
+    }
+
+    bool ensure_lmhead_2bit(const ggml_tensor* a, bool& created_any) {
+        if (!a || !a->data || a->ne[2] != 1 || a->ne[3] != 1) return false;
+        if (a->type != GGML_TYPE_Q8_0 && a->type != GGML_TYPE_Q6_K) return false;
+        const uint32_t k = static_cast<uint32_t>(a->ne[0]);
+        const uint32_t n = static_cast<uint32_t>(a->ne[1]);
+        if (n < 65536u || (k & 127u) != 0u) return false;
+        if (a->type == GGML_TYPE_Q6_K && (k & 255u) != 0u) return false;
+        const size_t rb = ggml_row_size(a->type, k);
+        if (a->nb[0] != ggml_type_size(a->type) || a->nb[1] < rb) return false;
+        const uintptr_t lo = reinterpret_cast<uintptr_t>(a->data);
+        const uintptr_t hi = lo + static_cast<size_t>(n - 1u) * a->nb[1] + rb;
+        {
+            std::lock_guard<std::mutex> lk(zip_mutex);
+            auto it = zip_by_ptr.find(a->data);
+            if (it != zip_by_ptr.end()) {
+                const auto& e = zip_entries[it->second];
+                return e.fmt == 10 && e.n == n && e.k == k && e.nb1 == a->nb[1] && e.type == static_cast<int>(a->type);
+            }
+        }
+        const uint32_t nblocks = k >> 7;
+        const uint64_t row_stride = (static_cast<uint64_t>(nblocks) * 34u + 15u) & ~15ULL;
+        const size_t total_bytes = static_cast<size_t>(row_stride) * n;
+        KfdAllocation alloc = runtime.alloc_vram(total_bytes);
+        if (!alloc.va) return false;
+        uint8_t* dst_base = static_cast<uint8_t*>(runtime.address(alloc));
+        const uint8_t* src_base = static_cast<const uint8_t*>(a->data);
+        const size_t src_nb1 = a->nb[1];
+        const bool is_soa = find_soa_exact(a, n, k);
+        const ggml_type atype = a->type;
+        const uint32_t n_threads = std::min<uint32_t>(16u, std::max<uint32_t>(1u, std::thread::hardware_concurrency()));
+        auto encode_rows = [&](uint32_t r_beg, uint32_t r_end) {
+            std::vector<uint8_t> aos_panel;
+            if (is_soa) aos_panel.resize(16u * rb);
+            std::vector<uint8_t> row_out(static_cast<size_t>(row_stride), 0u);
+            float w[128];
+            uint8_t c[128];
+            for (uint32_t r_grp = r_beg; r_grp < r_end; ) {
+                const uint32_t grp_end = is_soa ? std::min(r_end, (r_grp & ~15u) + 16u) : r_end;
+                if (is_soa) {
+                    const uint32_t panel_r0 = r_grp & ~15u;
+                    const uint8_t* tile_src = src_base + static_cast<size_t>(panel_r0) * rb;
+                    soa_transform_rows(atype, tile_src, aos_panel.data(), 16u, k, 0u, 16u, false);
+                }
+                for (uint32_t r = r_grp; r < grp_end; ++r) {
+                    const uint8_t* srow = is_soa
+                        ? (aos_panel.data() + static_cast<size_t>(r & 15u) * rb)
+                        : (src_base + static_cast<size_t>(r) * src_nb1);
+                    uint8_t* qs_dst = row_out.data();
+                    uint16_t* d_dst = reinterpret_cast<uint16_t*>(row_out.data() + static_cast<size_t>(nblocks) * 32u);
+                    for (uint32_t bi = 0u; bi < nblocks; ++bi) {
+                        if (atype == GGML_TYPE_Q8_0) {
+                            for (uint32_t sb = 0u; sb < 4u; ++sb) {
+                                const uint8_t* bp = srow + static_cast<size_t>(bi * 4u + sb) * 34u;
+                                uint16_t dh;
+                                std::memcpy(&dh, bp, 2);
+                                const float df = lmhead_f16_to_f32(dh);
+                                const int8_t* qp = reinterpret_cast<const int8_t*>(bp + 2u);
+                                for (uint32_t i = 0u; i < 32u; ++i) w[sb * 32u + i] = df * static_cast<float>(qp[i]);
+                            }
+                        } else {
+                            // GGML_TYPE_Q6_K: 210B per 256 elems, bi & 1 selects half 0 or 1
+                            const uint8_t* bp = srow + static_cast<size_t>(bi >> 1) * 210u;
+                            const uint32_t h = bi & 1u;
+                            uint16_t dh;
+                            std::memcpy(&dh, bp + 208u, 2);
+                            const float df = lmhead_f16_to_f32(dh);
+                            const uint8_t* ql = bp + h * 64u;
+                            const uint8_t* qh = bp + 128u + h * 32u;
+                            const int8_t* sc = reinterpret_cast<const int8_t*>(bp + 192u + h * 8u);
+                            for (uint32_t l = 0u; l < 32u; ++l) {
+                                const uint32_t is = l >> 4;
+                                const int q1 = static_cast<int>((ql[l +  0u] & 0x0fu) | (((qh[l] >> 0) & 3u) << 4)) - 32;
+                                const int q2 = static_cast<int>((ql[l + 32u] & 0x0fu) | (((qh[l] >> 2) & 3u) << 4)) - 32;
+                                const int q3 = static_cast<int>((ql[l +  0u] >> 4)    | (((qh[l] >> 4) & 3u) << 4)) - 32;
+                                const int q4 = static_cast<int>((ql[l + 32u] >> 4)    | (((qh[l] >> 6) & 3u) << 4)) - 32;
+                                w[l +  0u] = df * static_cast<float>(sc[is + 0u] * q1);
+                                w[l + 32u] = df * static_cast<float>(sc[is + 2u] * q2);
+                                w[l + 64u] = df * static_cast<float>(sc[is + 4u] * q3);
+                                w[l + 96u] = df * static_cast<float>(sc[is + 6u] * q4);
+                            }
+                        }
+                        float sum_sq = 0.0f;
+                        for (uint32_t i = 0u; i < 128u; ++i) sum_sq += w[i] * w[i];
+                        const float rms = std::sqrt(sum_sq * (1.0f / 128.0f));
+                        if (rms == 0.0f) {
+                            std::memset(c, 1, 128u);
+                            d_dst[bi] = 0u;
+                        } else {
+                            float num = 0.0f, den = 0.0f;
+                            for (uint32_t i = 0u; i < 128u; ++i) {
+                                const uint8_t ci = (w[i] < -rms) ? 0u : ((w[i] < 0.0f) ? 1u : ((w[i] < rms) ? 2u : 3u));
+                                c[i] = ci;
+                                const float q = static_cast<float>(static_cast<int>(ci) * 2 - 3);
+                                num += w[i] * q;
+                                den += q * q;
+                            }
+                            d_dst[bi] = lmhead_f32_to_f16(den > 0.0f ? (num / den) : 0.0f);
+                        }
+                        uint8_t* qb = qs_dst + static_cast<size_t>(bi) * 32u;
+                        for (uint32_t wi = 0u; wi < 8u; ++wi) {
+                            const uint32_t e = wi * 16u;
+                            for (uint32_t b = 0u; b < 4u; ++b) {
+                                qb[wi * 4u + b] = static_cast<uint8_t>(
+                                    c[e + b] | (c[e + b + 4u] << 2) | (c[e + b + 8u] << 4) | (c[e + b + 12u] << 6));
+                            }
+                        }
+                    }
+                    nt_memcpy_to_gtt(dst_base + static_cast<size_t>(r) * static_cast<size_t>(row_stride),
+                                     row_out.data(), static_cast<size_t>(row_stride));
+                }
+                r_grp = grp_end;
+            }
+        };
+        if (n_threads <= 1u) {
+            encode_rows(0u, n);
+        } else {
+            const uint32_t n_p16 = (n + 15u) >> 4;
+            const uint32_t ch = ((n_p16 + n_threads - 1u) / n_threads) << 4;
+            std::vector<std::thread> ws;
+            for (uint32_t t = 1u; t < n_threads; ++t) {
+                const uint32_t a_r = std::min(n, t * ch), b_r = std::min(n, (t + 1u) * ch);
+                if (a_r < b_r) ws.emplace_back(encode_rows, a_r, b_r);
+            }
+            encode_rows(0u, std::min(n, ch));
+            for (auto& th : ws) th.join();
+        }
+        bool release_dup = false;
+        {
+            std::lock_guard<std::mutex> lk(zip_mutex);
+            if (zip_by_ptr.find(a->data) != zip_by_ptr.end()) {
+                release_dup = true;
+            } else {
+                ZipEntry e{};
+                e.src_ptr = a->data; e.src_lo = lo; e.src_hi = hi;
+                e.n = n; e.k = k; e.ne2 = 1u; e.nb1 = src_nb1; e.type = static_cast<int>(atype);
+                e.fmt = 10; e.alloc = alloc; e.ptr = dst_base;
+                e.row_stride = row_stride;
+                e.orig_bytes = static_cast<size_t>(n) * rb;
+                e.zip_bytes = total_bytes;
+                zip_total_bytes += total_bytes;
+                zip_entries.push_back(e);
+                rebuild_zip_index_locked();
                 ++zip_epoch;
             }
         }
@@ -2157,41 +2379,41 @@ struct KfdRegistry {
     static void soa_transform_rows(ggml_type type, const uint8_t* src, uint8_t* dst,
                                    uint32_t n, uint32_t k, uint32_t r0, uint32_t r1, bool to_soa) {
         (void)n;
-        // Canonical In-Place Iso-Size R=4 AoSoA (zero L2/MALL power-of-2 aliasing, zero TLB/DRAM split!)
-        // Every 4-row group rt = r >> 2 is contiguous along K: tile_ptr = base + (rt * n_ktiles + kt) * TILE_BYTES.
-        // r0, r1 are guaranteed multiples of 4.
+        // Canonical In-Place Iso-Size R=16 (Panel16) AoSoA (zero L2/MALL power-of-2 aliasing, zero TLB/DRAM split!)
+        // Every 16-row group rt = r >> 4 is contiguous along K: tile_ptr = base + (rt * n_ktiles + kt) * TILE_BYTES.
+        // r0, r1 are guaranteed multiples of 16.
         if (type == GGML_TYPE_Q8_0) {
             const size_t nb2 = k >> 6;
             const size_t rb  = nb2 * 68u; // 2 blocks * 34B
-            const size_t rt_bytes = nb2 * 272u;
-            for (uint32_t r = r0; r < r1; r += 4u) {
-                const uint32_t rt = r >> 2;
+            const size_t rt_bytes = nb2 * 1088u;
+            for (uint32_t r = r0; r < r1; r += 16u) {
+                const uint32_t rt = r >> 4;
                 if (to_soa) {
                     uint8_t* t_row = dst + static_cast<size_t>(rt) * rt_bytes;
-                    for (uint32_t rl = 0u; rl < 4u; ++rl) {
+                    for (uint32_t rl = 0u; rl < 16u; ++rl) {
                         const uint8_t* sr = src + static_cast<size_t>(r + rl) * rb;
                         for (size_t kt = 0; kt < nb2; ++kt) {
-                            uint8_t* tb = t_row + kt * 272u;
+                            uint8_t* tb = t_row + kt * 1088u;
                             const uint8_t* sb0 = sr + kt * 68u;
                             const uint8_t* sb1 = sb0 + 34u;
-                            std::memcpy(tb + rl * 64u,       sb0 + 2u, 32u);
-                            std::memcpy(tb + rl * 64u + 32u, sb1 + 2u, 32u);
-                            std::memcpy(tb + 256u + rl * 4u,       sb0, 2u);
-                            std::memcpy(tb + 256u + rl * 4u + 2u,  sb1, 2u);
+                            std::memcpy(tb + rl * 64u,        sb0 + 2u, 32u);
+                            std::memcpy(tb + rl * 64u + 32u,  sb1 + 2u, 32u);
+                            std::memcpy(tb + 1024u + rl * 4u,      sb0, 2u);
+                            std::memcpy(tb + 1024u + rl * 4u + 2u, sb1, 2u);
                         }
                     }
                 } else {
                     const uint8_t* t_row = src + static_cast<size_t>(rt) * rt_bytes;
-                    for (uint32_t rl = 0u; rl < 4u; ++rl) {
+                    for (uint32_t rl = 0u; rl < 16u; ++rl) {
                         uint8_t* dr = dst + static_cast<size_t>(r + rl) * rb;
                         for (size_t kt = 0; kt < nb2; ++kt) {
-                            const uint8_t* tb = t_row + kt * 272u;
+                            const uint8_t* tb = t_row + kt * 1088u;
                             uint8_t* db0 = dr + kt * 68u;
                             uint8_t* db1 = db0 + 34u;
-                            std::memcpy(db0,      tb + 256u + rl * 4u,      2u);
-                            std::memcpy(db0 + 2u, tb + rl * 64u,           32u);
-                            std::memcpy(db1,      tb + 256u + rl * 4u + 2u, 2u);
-                            std::memcpy(db1 + 2u, tb + rl * 64u + 32u,     32u);
+                            std::memcpy(db0,      tb + 1024u + rl * 4u,      2u);
+                            std::memcpy(db0 + 2u, tb + rl * 64u,            32u);
+                            std::memcpy(db1,      tb + 1024u + rl * 4u + 2u, 2u);
+                            std::memcpy(db1 + 2u, tb + rl * 64u + 32u,      32u);
                         }
                     }
                 }
@@ -2199,34 +2421,34 @@ struct KfdRegistry {
         } else if (type == GGML_TYPE_Q4_0) {
             const size_t nb2 = k >> 6;
             const size_t rb  = nb2 * 36u; // 2 blocks * 18B
-            const size_t rt_bytes = nb2 * 144u;
-            for (uint32_t r = r0; r < r1; r += 4u) {
-                const uint32_t rt = r >> 2;
+            const size_t rt_bytes = nb2 * 576u;
+            for (uint32_t r = r0; r < r1; r += 16u) {
+                const uint32_t rt = r >> 4;
                 if (to_soa) {
                     uint8_t* t_row = dst + static_cast<size_t>(rt) * rt_bytes;
-                    for (uint32_t rl = 0u; rl < 4u; ++rl) {
+                    for (uint32_t rl = 0u; rl < 16u; ++rl) {
                         const uint8_t* sr = src + static_cast<size_t>(r + rl) * rb;
                         for (size_t kt = 0; kt < nb2; ++kt) {
-                            uint8_t* tb = t_row + kt * 144u;
+                            uint8_t* tb = t_row + kt * 576u;
                             const uint8_t* sb0 = sr + kt * 36u;
                             const uint8_t* sb1 = sb0 + 18u;
                             std::memcpy(tb + rl * 32u,       sb0 + 2u, 16u);
                             std::memcpy(tb + rl * 32u + 16u, sb1 + 2u, 16u);
-                            std::memcpy(tb + 128u + rl * 4u,      sb0, 2u);
-                            std::memcpy(tb + 128u + rl * 4u + 2u, sb1, 2u);
+                            std::memcpy(tb + 512u + rl * 4u,      sb0, 2u);
+                            std::memcpy(tb + 512u + rl * 4u + 2u, sb1, 2u);
                         }
                     }
                 } else {
                     const uint8_t* t_row = src + static_cast<size_t>(rt) * rt_bytes;
-                    for (uint32_t rl = 0u; rl < 4u; ++rl) {
+                    for (uint32_t rl = 0u; rl < 16u; ++rl) {
                         uint8_t* dr = dst + static_cast<size_t>(r + rl) * rb;
                         for (size_t kt = 0; kt < nb2; ++kt) {
-                            const uint8_t* tb = t_row + kt * 144u;
+                            const uint8_t* tb = t_row + kt * 576u;
                             uint8_t* db0 = dr + kt * 36u;
                             uint8_t* db1 = db0 + 18u;
-                            std::memcpy(db0,      tb + 128u + rl * 4u,      2u);
+                            std::memcpy(db0,      tb + 512u + rl * 4u,      2u);
                             std::memcpy(db0 + 2u, tb + rl * 32u,           16u);
-                            std::memcpy(db1,      tb + 128u + rl * 4u + 2u, 2u);
+                            std::memcpy(db1,      tb + 512u + rl * 4u + 2u, 2u);
                             std::memcpy(db1 + 2u, tb + rl * 32u + 16u,     16u);
                         }
                     }
@@ -2235,34 +2457,34 @@ struct KfdRegistry {
         } else if (type == GGML_TYPE_Q5_1) {
             const size_t nb2 = k >> 6;
             const size_t rb  = nb2 * 48u; // 2 blocks * 24B
-            const size_t rt_bytes = nb2 * 192u;
-            for (uint32_t r = r0; r < r1; r += 4u) {
-                const uint32_t rt = r >> 2;
+            const size_t rt_bytes = nb2 * 768u;
+            for (uint32_t r = r0; r < r1; r += 16u) {
+                const uint32_t rt = r >> 4;
                 if (to_soa) {
                     uint8_t* t_row = dst + static_cast<size_t>(rt) * rt_bytes;
-                    for (uint32_t rl = 0u; rl < 4u; ++rl) {
+                    for (uint32_t rl = 0u; rl < 16u; ++rl) {
                         const uint8_t* sr = src + static_cast<size_t>(r + rl) * rb;
                         for (size_t kt = 0; kt < nb2; ++kt) {
-                            uint8_t* tb = t_row + kt * 192u;
+                            uint8_t* tb = t_row + kt * 768u;
                             const uint8_t* sb0 = sr + kt * 48u;
                             const uint8_t* sb1 = sb0 + 24u;
                             std::memcpy(tb + rl * 32u,        sb0 + 8u, 16u);
                             std::memcpy(tb + rl * 32u + 16u,  sb1 + 8u, 16u);
-                            std::memcpy(tb + 128u + rl * 16u,      sb0, 8u);
-                            std::memcpy(tb + 128u + rl * 16u + 8u, sb1, 8u);
+                            std::memcpy(tb + 512u + rl * 16u,      sb0, 8u);
+                            std::memcpy(tb + 512u + rl * 16u + 8u, sb1, 8u);
                         }
                     }
                 } else {
                     const uint8_t* t_row = src + static_cast<size_t>(rt) * rt_bytes;
-                    for (uint32_t rl = 0u; rl < 4u; ++rl) {
+                    for (uint32_t rl = 0u; rl < 16u; ++rl) {
                         uint8_t* dr = dst + static_cast<size_t>(r + rl) * rb;
                         for (size_t kt = 0; kt < nb2; ++kt) {
-                            const uint8_t* tb = t_row + kt * 192u;
+                            const uint8_t* tb = t_row + kt * 768u;
                             uint8_t* db0 = dr + kt * 48u;
                             uint8_t* db1 = db0 + 24u;
-                            std::memcpy(db0,      tb + 128u + rl * 16u,      8u);
+                            std::memcpy(db0,      tb + 512u + rl * 16u,      8u);
                             std::memcpy(db0 + 8u, tb + rl * 32u,            16u);
-                            std::memcpy(db1,      tb + 128u + rl * 16u + 8u, 8u);
+                            std::memcpy(db1,      tb + 512u + rl * 16u + 8u, 8u);
                             std::memcpy(db1 + 8u, tb + rl * 32u + 16u,      16u);
                         }
                     }
@@ -2307,28 +2529,28 @@ struct KfdRegistry {
         } else if (type == GGML_TYPE_Q4_K) {
             const size_t nb = k >> 8;
             const size_t rb = nb * 144u;
-            const size_t rt_bytes = nb * 576u;
-            for (uint32_t r = r0; r < r1; r += 4u) {
-                const uint32_t rt = r >> 2;
+            const size_t rt_bytes = nb * 2304u;
+            for (uint32_t r = r0; r < r1; r += 16u) {
+                const uint32_t rt = r >> 4;
                 if (to_soa) {
                     uint8_t* t_row = dst + static_cast<size_t>(rt) * rt_bytes;
-                    for (uint32_t rl = 0u; rl < 4u; ++rl) {
+                    for (uint32_t rl = 0u; rl < 16u; ++rl) {
                         const uint8_t* sr = src + static_cast<size_t>(r + rl) * rb;
                         for (size_t b = 0; b < nb; ++b) {
-                            uint8_t* tb = t_row + b * 576u;
+                            uint8_t* tb = t_row + b * 2304u;
                             const uint8_t* sb = sr + b * 144u;
                             std::memcpy(tb + rl * 128u, sb + 16u, 128u);
-                            soa_pack_q45k_hdr(sb, tb + 512u + rl * 16u);
+                            soa_pack_q45k_hdr(sb, tb + 2048u + rl * 16u);
                         }
                     }
                 } else {
                     const uint8_t* t_row = src + static_cast<size_t>(rt) * rt_bytes;
-                    for (uint32_t rl = 0u; rl < 4u; ++rl) {
+                    for (uint32_t rl = 0u; rl < 16u; ++rl) {
                         uint8_t* dr = dst + static_cast<size_t>(r + rl) * rb;
                         for (size_t b = 0; b < nb; ++b) {
-                            const uint8_t* tb = t_row + b * 576u;
+                            const uint8_t* tb = t_row + b * 2304u;
                             uint8_t* db = dr + b * 144u;
-                            soa_unpack_q45k_hdr(tb + 512u + rl * 16u, db);
+                            soa_unpack_q45k_hdr(tb + 2048u + rl * 16u, db);
                             std::memcpy(db + 16u, tb + rl * 128u, 128u);
                         }
                     }
@@ -2337,31 +2559,31 @@ struct KfdRegistry {
         } else if (type == GGML_TYPE_Q5_K) {
             const size_t nb = k >> 8;
             const size_t rb = nb * 176u;
-            const size_t rt_bytes = nb * 704u;
-            for (uint32_t r = r0; r < r1; r += 4u) {
-                const uint32_t rt = r >> 2;
+            const size_t rt_bytes = nb * 2816u;
+            for (uint32_t r = r0; r < r1; r += 16u) {
+                const uint32_t rt = r >> 4;
                 if (to_soa) {
                     uint8_t* t_row = dst + static_cast<size_t>(rt) * rt_bytes;
-                    for (uint32_t rl = 0u; rl < 4u; ++rl) {
+                    for (uint32_t rl = 0u; rl < 16u; ++rl) {
                         const uint8_t* sr = src + static_cast<size_t>(r + rl) * rb;
                         for (size_t b = 0; b < nb; ++b) {
-                            uint8_t* tb = t_row + b * 704u;
+                            uint8_t* tb = t_row + b * 2816u;
                             const uint8_t* sb = sr + b * 176u;
-                            std::memcpy(tb + rl * 128u,        sb + 48u, 128u);
-                            std::memcpy(tb + 512u + rl * 32u,  sb + 16u, 32u);
-                            soa_pack_q45k_hdr(sb, tb + 640u + rl * 16u);
+                            std::memcpy(tb + rl * 128u,         sb + 48u, 128u);
+                            std::memcpy(tb + 2048u + rl * 32u,  sb + 16u, 32u);
+                            soa_pack_q45k_hdr(sb, tb + 2560u + rl * 16u);
                         }
                     }
                 } else {
                     const uint8_t* t_row = src + static_cast<size_t>(rt) * rt_bytes;
-                    for (uint32_t rl = 0u; rl < 4u; ++rl) {
+                    for (uint32_t rl = 0u; rl < 16u; ++rl) {
                         uint8_t* dr = dst + static_cast<size_t>(r + rl) * rb;
                         for (size_t b = 0; b < nb; ++b) {
-                            const uint8_t* tb = t_row + b * 704u;
+                            const uint8_t* tb = t_row + b * 2816u;
                             uint8_t* db = dr + b * 176u;
-                            soa_unpack_q45k_hdr(tb + 640u + rl * 16u, db);
-                            std::memcpy(db + 16u, tb + 512u + rl * 32u, 32u);
-                            std::memcpy(db + 48u, tb + rl * 128u,       128u);
+                            soa_unpack_q45k_hdr(tb + 2560u + rl * 16u, db);
+                            std::memcpy(db + 16u, tb + 2048u + rl * 32u, 32u);
+                            std::memcpy(db + 48u, tb + rl * 128u,        128u);
                         }
                     }
                 }
@@ -2369,38 +2591,41 @@ struct KfdRegistry {
         } else if (type == GGML_TYPE_Q6_K) {
             const size_t nb = k >> 8;
             const size_t rb = nb * 210u;
-            const size_t rt_bytes = nb * 840u;
-            for (uint32_t r = r0; r < r1; r += 4u) {
-                const uint32_t rt = r >> 2;
+            const size_t rt_bytes = nb * 3360u;
+            for (uint32_t r = r0; r < r1; r += 16u) {
+                const uint32_t rt = r >> 4;
                 if (to_soa) {
                     uint8_t* t_row = dst + static_cast<size_t>(rt) * rt_bytes;
-                    for (uint32_t rl = 0u; rl < 4u; ++rl) {
+                    for (uint32_t rl = 0u; rl < 16u; ++rl) {
                         const uint8_t* sr = src + static_cast<size_t>(r + rl) * rb;
                         for (size_t b = 0; b < nb; ++b) {
-                            uint8_t* tb = t_row + b * 840u;
+                            uint8_t* tb = t_row + b * 3360u;
                             const uint8_t* sb = sr + b * 210u;
-                            std::memcpy(tb + rl * 128u,        sb,        128u);
-                            std::memcpy(tb + 512u + rl * 64u,  sb + 128u, 64u);
-                            std::memcpy(tb + 768u + rl * 16u,  sb + 192u, 16u);
-                            std::memcpy(tb + 832u + rl * 2u,   sb + 208u, 2u);
+                            std::memcpy(tb + rl * 128u,         sb,        128u);
+                            std::memcpy(tb + 2048u + rl * 64u,  sb + 128u, 64u);
+                            std::memcpy(tb + 3072u + rl * 16u,  sb + 192u, 16u);
+                            std::memcpy(tb + 3328u + rl * 2u,   sb + 208u, 2u);
                         }
                     }
                 } else {
                     const uint8_t* t_row = src + static_cast<size_t>(rt) * rt_bytes;
-                    for (uint32_t rl = 0u; rl < 4u; ++rl) {
+                    for (uint32_t rl = 0u; rl < 16u; ++rl) {
                         uint8_t* dr = dst + static_cast<size_t>(r + rl) * rb;
                         for (size_t b = 0; b < nb; ++b) {
-                            const uint8_t* tb = t_row + b * 840u;
+                            const uint8_t* tb = t_row + b * 3360u;
                             uint8_t* db = dr + b * 210u;
-                            std::memcpy(db,        tb + rl * 128u,       128u);
-                            std::memcpy(db + 128u, tb + 512u + rl * 64u, 64u);
-                            std::memcpy(db + 192u, tb + 768u + rl * 16u, 16u);
-                            std::memcpy(db + 208u, tb + 832u + rl * 2u,  2u);
+                            std::memcpy(db,        tb + rl * 128u,        128u);
+                            std::memcpy(db + 128u, tb + 2048u + rl * 64u, 64u);
+                            std::memcpy(db + 192u, tb + 3072u + rl * 16u, 16u);
+                            std::memcpy(db + 208u, tb + 3328u + rl * 2u,  2u);
                         }
                     }
                 }
             }
         }
+    }
+    static inline uint32_t soa_panel_rows(ggml_type type) {
+        return (type == GGML_TYPE_MXFP4) ? 4u : 16u;
     }
     static void soa_repack_inplace(ggml_type type, uint8_t* base, uint32_t n, uint32_t k,
                                    uint32_t n_slices, size_t slice_bytes, bool to_soa) {
@@ -2408,13 +2633,14 @@ struct KfdRegistry {
         const uint32_t hw_t = std::max<uint32_t>(1u, std::min<uint32_t>(16u, std::thread::hardware_concurrency()));
         if (n_slices == 1u) {
             std::vector<uint8_t> tmp(slice_bytes);
-            const uint32_t n_rt = n >> 2;
-            const uint32_t nt = (slice_bytes >= (2ULL << 20)) ? std::min<uint32_t>(hw_t, std::max<uint32_t>(1u, n_rt / 16u)) : 1u;
+            const uint32_t r_sh = (type == GGML_TYPE_MXFP4) ? 2u : 4u;
+            const uint32_t n_rt = n >> r_sh;
+            const uint32_t nt = (slice_bytes >= (2ULL << 20)) ? std::min<uint32_t>(hw_t, std::max<uint32_t>(1u, n_rt / 4u)) : 1u;
             if (nt <= 1u) {
                 soa_transform_rows(type, base, tmp.data(), n, k, 0u, n, to_soa);
             } else {
                 std::vector<std::thread> ws;
-                const uint32_t ch = ((n_rt + nt - 1u) / nt) << 2;
+                const uint32_t ch = ((n_rt + nt - 1u) / nt) << r_sh;
                 for (uint32_t t = 1u; t < nt; ++t) {
                     const uint32_t a = std::min(n, t * ch), b = std::min(n, (t + 1u) * ch);
                     if (a < b) ws.emplace_back(soa_transform_rows, type, base, tmp.data(), n, k, a, b, to_soa);
@@ -2481,7 +2707,8 @@ struct KfdRegistry {
     bool ensure_soa_tensor(const ggml_tensor* t, bool finish_gpu = true) {
         if (!soa_enabled() || !t || !t->data || t->op != GGML_OP_NONE) return false;
         if (!soa_type_ok(t->type)) return false;
-        if (t->ne[3] != 1 || t->ne[2] < 1 || t->ne[1] < 16 || (t->ne[1] & 3) != 0) return false;
+        const uint32_t p_rows = soa_panel_rows(t->type);
+        if (t->ne[3] != 1 || t->ne[2] < 1 || t->ne[1] < 16 || (static_cast<uint32_t>(t->ne[1]) & (p_rows - 1u)) != 0u) return false;
         const uint32_t blk = static_cast<uint32_t>(ggml_blck_size(t->type));
         const uint32_t k_gran = (blk == 32u) ? 64u : blk;
         const uint32_t k = static_cast<uint32_t>(t->ne[0]);
@@ -3168,6 +3395,24 @@ static uint32_t w8b_wmma_sk64_factor(const ggml_tensor* a, uint32_t n, uint32_t 
 static inline bool kfd_nt_enabled() {
     static const bool enabled = (std::getenv("GGML_KFD_NO_NT") == nullptr);
     return enabled;
+}
+static inline bool kfd_lmhead_2stage_enabled() {
+    static const bool enabled = []() {
+        const char* e = std::getenv("GGML_KFD_LM_HEAD_2STAGE");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    return enabled;
+}
+static inline uint32_t kfd_lmhead_topk() {
+    static const uint32_t k = []() -> uint32_t {
+        const char* e = std::getenv("GGML_KFD_LM_HEAD_TOPK");
+        if (!e || !e[0]) return 512u;
+        const int v = std::atoi(e);
+        if (v < 64) return 64u;
+        if (v > 1536) return 1536u;
+        return static_cast<uint32_t>(v);
+    }();
+    return k;
 }
 static inline bool w12_mvq_type_ok(ggml_type t, uint32_t k, uint32_t n, bool for_swiglu = false) {
     switch (t) {
@@ -5272,6 +5517,39 @@ static bool dispatch_fast_mv_mm(
         }
         if (!mv_ok) return true;
 
+        if (src0_readonly && kfd_lmhead_2stage_enabled() && registry && !add_ptr &&
+            n >= 65536u && (k & 127u) == 0u && dst->nb[0] == sizeof(float) &&
+            (a->type == GGML_TYPE_Q8_0 || (a->type == GGML_TYPE_Q6_K && (k & 255u) == 0u))) {
+            if (const auto ze = registry->find_lmhead_2bit(a)) {
+                void* cand_buf = registry->ensure_lmhead_cand_buf();
+                if (cand_buf) {
+                    *handled = true;
+                    const uint32_t n_cand = std::min(kfd_lmhead_topk(), n);
+                    const bool slc_scr = kfd_use_nt_for(ze->zip_bytes, ze->ptr);
+                    ArgBuf s1;
+                    s1.ptr(ze->ptr); s1.ptr(b->data); s1.ptr(dst->data); s1.ptr(nullptr);
+                    s1.u32(n); s1.u32(k); s1.u64(ze->row_stride); s1.u32(slc_scr ? 1u : 0u);
+                    if (!launch_args_static(runtime, "k_lmhead_2bit_screen", grid_for(n, 8u), 1, 1, 256, 1, 1, s1)) return false;
+                    if (!runtime.barrier()) return false;
+                    ArgBuf tk;
+                    tk.ptr(dst->data); tk.ptr(cand_buf);
+                    tk.u32(n); tk.u32(n_cand); tk.u32(1u); tk.u32(1u);
+                    tk.u64(0u); tk.u64(0u); tk.u64(0u); tk.u64(0u); tk.u64(0u); tk.u64(0u);
+                    tk.u32(1u); // is_large = 1
+                    if (!launch_args_static(runtime, "k_topk_radix_f32", 1, 1, 1, 256, 1, 1, tk)) return false;
+                    if (!runtime.barrier()) return false;
+                    const bool use_soa = registry->find_soa_exact(a, n, k);
+                    if (!use_soa) kfd_ensure_aos(registry, a, false);
+                    const bool use_nt_rs = kfd_use_nt_for(static_cast<size_t>(n_cand) * a->nb[1], a->data);
+                    ArgBuf s2;
+                    s2.ptr(a->data); s2.ptr(b->data); s2.ptr(dst->data); s2.ptr(nullptr);
+                    s2.ptr(cand_buf); s2.u32(n_cand); s2.u32(k); s2.u64(a->nb[1]);
+                    s2.u32(static_cast<uint32_t>(kv_type_id(a->type)));
+                    s2.u32((use_nt_rs ? 1u : 0u) | (use_soa ? 2u : 0u));
+                    return launch_args_static(runtime, "k_lmhead_exact_rescore", n_cand, 1, 1, 256, 1, 1, s2);
+                }
+            }
+        }
         if (src0_readonly && !kfd_zip_disabled() && registry) {
             if (a->type == GGML_TYPE_BF16) {
                 if (const auto ze = registry->find_zip(a)) {
@@ -5359,11 +5637,15 @@ static bool dispatch_fast_mv_mm(
     }
 
     // ---- M = 2..8: Small-Batch Register-Tiled MatMul ----
-    const bool m4_soa_cand = w14d_prec_ok(mm) &&
-                             (a->type == GGML_TYPE_Q4_K || a->type == GGML_TYPE_Q5_K || a->type == GGML_TYPE_Q6_K) &&
+    const bool m4_soa_cand = (w14d_prec_ok(mm) &&
+                             (a->type == GGML_TYPE_Q4_K || a->type == GGML_TYPE_Q5_K ||
+                              a->type == GGML_TYPE_Q6_K || a->type == GGML_TYPE_Q5_1) &&
                              batch2 == 1u && batch3 == 1u && a_ne2 == 1u && a_ne3 == 1u &&
                              ((b->nb[1] | b->nb[2] | b->nb[3]) & 15u) == 0u &&
-                             w14d_type_ok(a->type, k, false, false);
+                             w14d_type_ok(a->type, k, false, false)) ||
+                             (m <= 4u && a->type == GGML_TYPE_MXFP4 && (k & 31u) == 0u &&
+                              batch2 == 1u && batch3 == 1u && a_ne2 == 1u && a_ne3 == 1u &&
+                              ((b->nb[1] | b->nb[2] | b->nb[3]) & 15u) == 0u);
     if (!m4_soa_cand && registry && registry->has_soa_overlap(a)) {
         const uintptr_t alo = reinterpret_cast<uintptr_t>(a->data);
         registry->restore_aos_range(alo, alo + ggml_nbytes(a), false);
@@ -5421,6 +5703,11 @@ static bool dispatch_fast_mv_mm(
     }
     if (m <= 4u && a->type == GGML_TYPE_MXFP4 && (k & 31u) == 0 && static_cast<uint64_t>(k >> 5) * 17u <= 0x7fffffffULL) {
         *handled = true;
+        const bool mxfp4_soa = m4_soa_cand && registry && registry->find_soa_exact(a, n, k);
+        if (!mxfp4_soa && registry && registry->has_soa_overlap(a)) {
+            const uintptr_t alo = reinterpret_cast<uintptr_t>(a->data);
+            registry->restore_aos_range(alo, alo + ggml_nbytes(a), false);
+        }
         const bool slc_m4 = kfd_use_slc_m4(static_cast<size_t>(n) * a->nb[1], a->data);
         ArgBuf w12m4;
         w12m4.ptr(a->data); w12m4.ptr(b->data); w12m4.ptr(dst->data); w12m4.ptr(add_ptr);
@@ -5430,7 +5717,7 @@ static bool dispatch_fast_mv_mm(
         w12m4.u64(b->nb[1]); w12m4.u64(b->nb[2]); w12m4.u64(b->nb[3]);
         w12m4.u64(dst->nb[0]); w12m4.u64(dst->nb[1]); w12m4.u64(dst->nb[2]); w12m4.u64(dst->nb[3]);
         w12m4.u32(add_sm);
-        w12m4.u32(slc_m4 ? 1u : 0u);
+        w12m4.u32((slc_m4 ? 1u : 0u) | (mxfp4_soa ? 2u : 0u));
         return launch_args_static(runtime, "k_mall_mm_r4_mxfp4_m4", grid_for(n, 16), 1, bz, 128, 1, 1, w12m4);
     }
     return true;
@@ -10909,7 +11196,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 if (t->op == GGML_OP_MUL_MAT && t->src[0] && t->src[1] && !t->src[3] &&
                     op_i32(t, 1) == 0 && t->type == GGML_TYPE_F32 &&
                     KfdRegistry::soa_type_ok(t->src[0]->type) &&
-                    t->src[0]->type != GGML_TYPE_Q8_0 && t->src[0]->type != GGML_TYPE_Q5_1 &&
+                    t->src[0]->type != GGML_TYPE_Q8_0 &&
                     t->src[0]->op == GGML_OP_NONE && !is_tensor_written(t->src[0]) &&
                     t->src[0]->ne[2] == 1 && t->src[0]->ne[3] == 1 &&
                     t->src[1]->ne[2] == 1 && t->src[1]->ne[3] == 1) {
@@ -10925,10 +11212,11 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                          (a->type == GGML_TYPE_Q5_1 && (k_ & 31u) == 0u) ||
                          (a->type == GGML_TYPE_MXFP4 && (k_ & 31u) == 0u) ||
                          w12_mvq_type_ok(a->type, k_, n_, false)));
-                    const bool m4_ok = (m_ >= 2u && m_ <= 8u &&
-                        (a->type == GGML_TYPE_Q4_K || a->type == GGML_TYPE_Q5_K || a->type == GGML_TYPE_Q6_K) &&
-                        b_al16 && ((b->nb[1] | b->nb[2] | b->nb[3]) & 15u) == 0u &&
-                        w14d_prec_ok(t) && w14d_type_ok(a->type, k_, false, false));
+                    const bool m4_ok = (m_ >= 2u && m_ <= 8u && b_al16 && ((b->nb[1] | b->nb[2] | b->nb[3]) & 15u) == 0u &&
+                        (((a->type == GGML_TYPE_Q4_K || a->type == GGML_TYPE_Q5_K ||
+                           a->type == GGML_TYPE_Q6_K || a->type == GGML_TYPE_Q5_1) &&
+                          w14d_prec_ok(t) && w14d_type_ok(a->type, k_, false, false)) ||
+                         (m_ <= 4u && a->type == GGML_TYPE_MXFP4 && (k_ & 31u) == 0u)));
                     const bool wmma_ok = (!no_wmma_soa && m_ >= 128u && n_ >= 128u && k_ >= 64u &&
                         b->type == GGML_TYPE_F32 && b->nb[0] == 4u &&
                         (ggml_prec_get_src(t, 0) == GGML_PREC_UNDEFINED || ggml_prec_get_src(t, 0) >= GGML_PREC_F16) &&
@@ -10954,7 +11242,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                     const bool moe_wmma_ok = (!no_wmma_soa && n_tok_ >= 8u);
                     if (n_exp_ > 0u && n_exp_ <= 512u && (moe_m14_ok || moe_wmma_ok) &&
                         t->src[1]->type == GGML_TYPE_F32 && t->src[1]->nb[0] == 4u &&
-                        a->ne[1] >= 16 && (a->ne[1] & 3) == 0 &&
+                        a->ne[1] >= 16 && (static_cast<uint32_t>(a->ne[1]) & (KfdRegistry::soa_panel_rows(a->type) - 1u)) == 0u &&
                         a->nb[1] == ggml_row_size(a->type, a->ne[0])) {
                         s0_soa_ok = true;
                         if (KfdRegistry::soa_enabled()) soa_cands.push_back(a);
@@ -10985,6 +11273,17 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             }
         }
         bool zip_created = false;
+        if (kfd_lmhead_2stage_enabled()) for (int idx_r : real_nodes) {
+            const ggml_tensor* t = cgraph->nodes[idx_r];
+            if (!t || t->op != GGML_OP_MUL_MAT || !t->src[0] || !t->src[1] || t->src[2] || t->src[3]) continue;
+            const ggml_tensor* a = t->src[0];
+            const ggml_tensor* b = t->src[1];
+            if (b->type != GGML_TYPE_F32 || t->type != GGML_TYPE_F32) continue;
+            if (b->ne[1] != 1 || a->ne[1] < 65536 || a->ne[2] != 1 || a->ne[3] != 1 || b->ne[2] != 1 || b->ne[3] != 1) continue;
+            if (a->type != GGML_TYPE_Q8_0 && a->type != GGML_TYPE_Q6_K) continue;
+            if (is_tensor_written(a)) continue;
+            ctx->registry->ensure_lmhead_2bit(a, zip_created);
+        }
         if (!kfd_zip_disabled()) for (int idx_r : real_nodes) {
             const ggml_tensor* t = cgraph->nodes[idx_r];
             if (!t) continue;
@@ -18008,9 +18307,10 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 const bool glu_ded_m1 = moe_has_ded_glu_m1_wmma(sw_ag->type);
                 const bool glu_ded_m4 = moe_has_ded_glu_m4(sw_ag->type);
                 const bool moe_m14_soa_tp = glu_ded_m1 && KfdRegistry::soa_type_ok(sw_ag->type);
-                const bool ag_off_ok = (sw_ag->nb[1] > 0u) && ((unit.moe_ag_off % (4u * sw_ag->nb[1])) == 0u);
-                const bool au_off_ok = (sw_au->nb[1] > 0u) && ((unit.moe_au_off % (4u * sw_au->nb[1])) == 0u);
-                const bool glu_soa = moe_m14_soa_tp && (n & 3u) == 0u && ag_off_ok && au_off_ok &&
+                const uint32_t p_rows_g = KfdRegistry::soa_panel_rows(sw_ag->type);
+                const bool ag_off_ok = (sw_ag->nb[1] > 0u) && ((unit.moe_ag_off % (p_rows_g * sw_ag->nb[1])) == 0u);
+                const bool au_off_ok = (sw_au->nb[1] > 0u) && ((unit.moe_au_off % (p_rows_g * sw_au->nb[1])) == 0u);
+                const bool glu_soa = moe_m14_soa_tp && (n & (p_rows_g - 1u)) == 0u && ag_off_ok && au_off_ok &&
                                      ctx->registry->find_soa_exact(sw_ag, static_cast<uint32_t>(sw_ag->ne[1]), k) &&
                                      ctx->registry->find_soa_exact(sw_au, static_cast<uint32_t>(sw_au->ne[1]), k);
                 if (!glu_soa) {
@@ -18259,13 +18559,14 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                         uint32_t fl = (b_is_unique ? 4u : 0u) | (unit.moe_f16_bridge ? 32u : 0u);
                         if (kfd_nt_enabled() && !multi_tile_sw && wbytes_sw > (16ULL << 20) &&
                             !kfd_is_mall_pinned(sw_ag->data) && !kfd_is_mall_pinned(sw_au->data)) fl |= 1u;
-                        const bool ag_off_ok = (sw_ag->nb[1] > 0u) && ((unit.moe_ag_off % (4u * sw_ag->nb[1])) == 0u);
-                        const bool au_off_ok = (sw_au->nb[1] > 0u) && ((unit.moe_au_off % (4u * sw_au->nb[1])) == 0u);
+                        const uint32_t p_rows_w = KfdRegistry::soa_panel_rows(sw_ag->type);
+                        const bool ag_off_ok = (sw_ag->nb[1] > 0u) && ((unit.moe_ag_off % (p_rows_w * sw_ag->nb[1])) == 0u);
+                        const bool au_off_ok = (sw_au->nb[1] > 0u) && ((unit.moe_au_off % (p_rows_w * sw_au->nb[1])) == 0u);
                         const bool glu_wmma_ded = moe_has_ded_glu_m1_wmma(sw_ag->type);
-                        bool ag_soa = glu_wmma_ded && ((n & 3u) == 0u) && ag_off_ok &&
+                        bool ag_soa = glu_wmma_ded && ((n & (p_rows_w - 1u)) == 0u) && ag_off_ok &&
                                       KfdRegistry::soa_type_ok(sw_ag->type) &&
                                       ctx->registry->find_soa_exact(sw_ag, static_cast<uint32_t>(sw_ag->ne[1]), k);
-                        bool au_soa = glu_wmma_ded && ((n & 3u) == 0u) && au_off_ok &&
+                        bool au_soa = glu_wmma_ded && ((n & (p_rows_w - 1u)) == 0u) && au_off_ok &&
                                       KfdRegistry::soa_type_ok(sw_au->type) &&
                                       ctx->registry->find_soa_exact(sw_au, static_cast<uint32_t>(sw_au->ne[1]), k);
                         if (ag_soa && au_soa) {

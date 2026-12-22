@@ -1959,33 +1959,107 @@ static inline __attribute__((always_inline)) void w12_mall_zip3_unpack8_(
     const u32 bi_l    = lane >> 2;
     const u32 g       = lane & 3u;
     const u32 q_add   = 1u + g * 4u;
-    if (nsteps > 0u) {{
-        u32 b_c = bi_l;
-        u32 o_c = b_c * 17u;
-        u8  e0_c = {ld}_b8_(ra0, o_c), e1_c = {ld}_b8_(ra1, o_c);
-        u8  e2_c = {ld}_b8_(ra2, o_c), e3_c = {ld}_b8_(ra3, o_c);
-        u32 q0_c = {ld}_b32_(ra0, o_c + q_add), q1_c = {ld}_b32_(ra1, o_c + q_add);
-        u32 q2_c = {ld}_b32_(ra2, o_c + q_add), q3_c = {ld}_b32_(ra3, o_c + q_add);
-        #pragma clang loop unroll(disable)
-        for (u32 s = 1u; s < nsteps; ++s) {{
+    if (uni_u32_(kfd_slc & 2u) != 0u) {{
+        const u32 rt       = uni_u32_(r0 >> 2);
+        const u32 rl0      = uni_u32_(r0 & 3u);
+        const u32 rt_bytes = (k >> 6) * 136u;
+        const u8 * a_t     = a + (u64)ia2 * a_nb2 + (u64)ia3 * a_nb3 + (u64)rt * (u64)rt_bytes;
+        __amdgpu_buffer_rsrc_t ra = w12_mall_buf_rsrc_(a_t, rt_bytes);
+        const u32 rl_q     = rl0 * 32u + g * 4u;
+        const u32 rl_e     = 128u + rl0 * 2u;
+        if (nsteps > 0u) {{
+            u32 b_c = bi_l;
+            u32 t_c = (b_c >> 1) * 136u, sub_c = b_c & 1u;
+            u32 oq_c = t_c + rl_q + sub_c * 16u, oe_c = t_c + rl_e + sub_c;
+            u8  e0_c = {ld}_b8_(ra, oe_c), e1_c = {ld}_b8_(ra, oe_c + 2u);
+            u8  e2_c = {ld}_b8_(ra, oe_c + 4u), e3_c = {ld}_b8_(ra, oe_c + 6u);
+            u32 q0_c = {ld}_b32_(ra, oq_c), q1_c = {ld}_b32_(ra, oq_c + 32u);
+            u32 q2_c = {ld}_b32_(ra, oq_c + 64u), q3_c = {ld}_b32_(ra, oq_c + 96u);
+            #pragma clang loop unroll(disable)
+            for (u32 s = 1u; s < nsteps; ++s) {{
+                u32 kb = b_c * 32u + g * 4u;
+                f32x4 bl0 = *(const f32x4 *)(bp0 + kb), bh0 = *(const f32x4 *)(bp0 + kb + 16u);
+                f32x4 bl1 = *(const f32x4 *)(bp1 + kb), bh1 = *(const f32x4 *)(bp1 + kb + 16u);
+                f32x4 bl2 = *(const f32x4 *)(bp2 + kb), bh2 = *(const f32x4 *)(bp2 + kb + 16u);
+                f32x4 bl3 = *(const f32x4 *)(bp3 + kb), bh3 = *(const f32x4 *)(bp3 + kb + 16u);
+                __builtin_amdgcn_sched_barrier(0);
+                u32 b_n = s * 8u + bi_l;
+                u32 t_n = (b_n >> 1) * 136u, sub_n = b_n & 1u;
+                u32 oq_n = t_n + rl_q + sub_n * 16u, oe_n = t_n + rl_e + sub_n;
+                u8  e0_n = {ld}_b8_(ra, oe_n), e1_n = {ld}_b8_(ra, oe_n + 2u);
+                u8  e2_n = {ld}_b8_(ra, oe_n + 4u), e3_n = {ld}_b8_(ra, oe_n + 6u);
+                u32 q0_n = {ld}_b32_(ra, oq_n), q1_n = {ld}_b32_(ra, oq_n + 32u);
+                u32 q2_n = {ld}_b32_(ra, oq_n + 64u), q3_n = {ld}_b32_(ra, oq_n + 96u);
+                __builtin_amdgcn_sched_barrier(0);
+{mxfp4_m4_dot}
+                b_c = b_n; e0_c = e0_n; e1_c = e1_n; e2_c = e2_n; e3_c = e3_n;
+                q0_c = q0_n; q1_c = q1_n; q2_c = q2_n; q3_c = q3_n;
+            }}
+            {{
+                u32 kb = b_c * 32u + g * 4u;
+                f32x4 bl0 = *(const f32x4 *)(bp0 + kb), bh0 = *(const f32x4 *)(bp0 + kb + 16u);
+                f32x4 bl1 = *(const f32x4 *)(bp1 + kb), bh1 = *(const f32x4 *)(bp1 + kb + 16u);
+                f32x4 bl2 = *(const f32x4 *)(bp2 + kb), bh2 = *(const f32x4 *)(bp2 + kb + 16u);
+                f32x4 bl3 = *(const f32x4 *)(bp3 + kb), bh3 = *(const f32x4 *)(bp3 + kb + 16u);
+{mxfp4_m4_dot}
+            }}
+        }}
+        for (u32 b_c = (nsteps << 3) + bi_l; b_c < nblocks; b_c += 8u) {{
+            u32 t_c = (b_c >> 1) * 136u, sub_c = b_c & 1u;
+            u32 oq_c = t_c + rl_q + sub_c * 16u, oe_c = t_c + rl_e + sub_c;
+            u8  e0_c = {ld}_b8_(ra, oe_c), e1_c = {ld}_b8_(ra, oe_c + 2u);
+            u8  e2_c = {ld}_b8_(ra, oe_c + 4u), e3_c = {ld}_b8_(ra, oe_c + 6u);
+            u32 q0_c = {ld}_b32_(ra, oq_c), q1_c = {ld}_b32_(ra, oq_c + 32u);
+            u32 q2_c = {ld}_b32_(ra, oq_c + 64u), q3_c = {ld}_b32_(ra, oq_c + 96u);
             u32 kb = b_c * 32u + g * 4u;
             f32x4 bl0 = *(const f32x4 *)(bp0 + kb), bh0 = *(const f32x4 *)(bp0 + kb + 16u);
             f32x4 bl1 = *(const f32x4 *)(bp1 + kb), bh1 = *(const f32x4 *)(bp1 + kb + 16u);
             f32x4 bl2 = *(const f32x4 *)(bp2 + kb), bh2 = *(const f32x4 *)(bp2 + kb + 16u);
             f32x4 bl3 = *(const f32x4 *)(bp3 + kb), bh3 = *(const f32x4 *)(bp3 + kb + 16u);
-            __builtin_amdgcn_sched_barrier(0);
-            u32 b_n = s * 8u + bi_l;
-            u32 o_n = b_n * 17u;
-            u8  e0_n = {ld}_b8_(ra0, o_n), e1_n = {ld}_b8_(ra1, o_n);
-            u8  e2_n = {ld}_b8_(ra2, o_n), e3_n = {ld}_b8_(ra3, o_n);
-            u32 q0_n = {ld}_b32_(ra0, o_n + q_add), q1_n = {ld}_b32_(ra1, o_n + q_add);
-            u32 q2_n = {ld}_b32_(ra2, o_n + q_add), q3_n = {ld}_b32_(ra3, o_n + q_add);
-            __builtin_amdgcn_sched_barrier(0);
 {mxfp4_m4_dot}
-            b_c = b_n; e0_c = e0_n; e1_c = e1_n; e2_c = e2_n; e3_c = e3_n;
-            q0_c = q0_n; q1_c = q1_n; q2_c = q2_n; q3_c = q3_n;
         }}
-        {{
+    }} else {{
+        if (nsteps > 0u) {{
+            u32 b_c = bi_l;
+            u32 o_c = b_c * 17u;
+            u8  e0_c = {ld}_b8_(ra0, o_c), e1_c = {ld}_b8_(ra1, o_c);
+            u8  e2_c = {ld}_b8_(ra2, o_c), e3_c = {ld}_b8_(ra3, o_c);
+            u32 q0_c = {ld}_b32_(ra0, o_c + q_add), q1_c = {ld}_b32_(ra1, o_c + q_add);
+            u32 q2_c = {ld}_b32_(ra2, o_c + q_add), q3_c = {ld}_b32_(ra3, o_c + q_add);
+            #pragma clang loop unroll(disable)
+            for (u32 s = 1u; s < nsteps; ++s) {{
+                u32 kb = b_c * 32u + g * 4u;
+                f32x4 bl0 = *(const f32x4 *)(bp0 + kb), bh0 = *(const f32x4 *)(bp0 + kb + 16u);
+                f32x4 bl1 = *(const f32x4 *)(bp1 + kb), bh1 = *(const f32x4 *)(bp1 + kb + 16u);
+                f32x4 bl2 = *(const f32x4 *)(bp2 + kb), bh2 = *(const f32x4 *)(bp2 + kb + 16u);
+                f32x4 bl3 = *(const f32x4 *)(bp3 + kb), bh3 = *(const f32x4 *)(bp3 + kb + 16u);
+                __builtin_amdgcn_sched_barrier(0);
+                u32 b_n = s * 8u + bi_l;
+                u32 o_n = b_n * 17u;
+                u8  e0_n = {ld}_b8_(ra0, o_n), e1_n = {ld}_b8_(ra1, o_n);
+                u8  e2_n = {ld}_b8_(ra2, o_n), e3_n = {ld}_b8_(ra3, o_n);
+                u32 q0_n = {ld}_b32_(ra0, o_n + q_add), q1_n = {ld}_b32_(ra1, o_n + q_add);
+                u32 q2_n = {ld}_b32_(ra2, o_n + q_add), q3_n = {ld}_b32_(ra3, o_n + q_add);
+                __builtin_amdgcn_sched_barrier(0);
+{mxfp4_m4_dot}
+                b_c = b_n; e0_c = e0_n; e1_c = e1_n; e2_c = e2_n; e3_c = e3_n;
+                q0_c = q0_n; q1_c = q1_n; q2_c = q2_n; q3_c = q3_n;
+            }}
+            {{
+                u32 kb = b_c * 32u + g * 4u;
+                f32x4 bl0 = *(const f32x4 *)(bp0 + kb), bh0 = *(const f32x4 *)(bp0 + kb + 16u);
+                f32x4 bl1 = *(const f32x4 *)(bp1 + kb), bh1 = *(const f32x4 *)(bp1 + kb + 16u);
+                f32x4 bl2 = *(const f32x4 *)(bp2 + kb), bh2 = *(const f32x4 *)(bp2 + kb + 16u);
+                f32x4 bl3 = *(const f32x4 *)(bp3 + kb), bh3 = *(const f32x4 *)(bp3 + kb + 16u);
+{mxfp4_m4_dot}
+            }}
+        }}
+        for (u32 b_c = (nsteps << 3) + bi_l; b_c < nblocks; b_c += 8u) {{
+            u32 o_c = b_c * 17u;
+            u8  e0_c = {ld}_b8_(ra0, o_c), e1_c = {ld}_b8_(ra1, o_c);
+            u8  e2_c = {ld}_b8_(ra2, o_c), e3_c = {ld}_b8_(ra3, o_c);
+            u32 q0_c = {ld}_b32_(ra0, o_c + q_add), q1_c = {ld}_b32_(ra1, o_c + q_add);
+            u32 q2_c = {ld}_b32_(ra2, o_c + q_add), q3_c = {ld}_b32_(ra3, o_c + q_add);
             u32 kb = b_c * 32u + g * 4u;
             f32x4 bl0 = *(const f32x4 *)(bp0 + kb), bh0 = *(const f32x4 *)(bp0 + kb + 16u);
             f32x4 bl1 = *(const f32x4 *)(bp1 + kb), bh1 = *(const f32x4 *)(bp1 + kb + 16u);
@@ -1993,19 +2067,6 @@ static inline __attribute__((always_inline)) void w12_mall_zip3_unpack8_(
             f32x4 bl3 = *(const f32x4 *)(bp3 + kb), bh3 = *(const f32x4 *)(bp3 + kb + 16u);
 {mxfp4_m4_dot}
         }}
-    }}
-    for (u32 b_c = (nsteps << 3) + bi_l; b_c < nblocks; b_c += 8u) {{
-        u32 o_c = b_c * 17u;
-        u8  e0_c = {ld}_b8_(ra0, o_c), e1_c = {ld}_b8_(ra1, o_c);
-        u8  e2_c = {ld}_b8_(ra2, o_c), e3_c = {ld}_b8_(ra3, o_c);
-        u32 q0_c = {ld}_b32_(ra0, o_c + q_add), q1_c = {ld}_b32_(ra1, o_c + q_add);
-        u32 q2_c = {ld}_b32_(ra2, o_c + q_add), q3_c = {ld}_b32_(ra3, o_c + q_add);
-        u32 kb = b_c * 32u + g * 4u;
-        f32x4 bl0 = *(const f32x4 *)(bp0 + kb), bh0 = *(const f32x4 *)(bp0 + kb + 16u);
-        f32x4 bl1 = *(const f32x4 *)(bp1 + kb), bh1 = *(const f32x4 *)(bp1 + kb + 16u);
-        f32x4 bl2 = *(const f32x4 *)(bp2 + kb), bh2 = *(const f32x4 *)(bp2 + kb + 16u);
-        f32x4 bl3 = *(const f32x4 *)(bp3 + kb), bh3 = *(const f32x4 *)(bp3 + kb + 16u);
-{mxfp4_m4_dot}
     }}
 {mm_r4_epilogue}"""
         out.append(emit_kernel("k_mall_mm_r4_mxfp4_m4", mm_params + ["u32 kfd_slc"], body_m4_mxfp4, occ_128))

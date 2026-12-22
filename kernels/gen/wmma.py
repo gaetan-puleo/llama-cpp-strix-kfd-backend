@@ -1857,9 +1857,9 @@ static inline u32x4 wmma_dq8_any_f16_(const u8 * row_p, u32 k0, u32 k, u32 atype
                     u32x2 p0 = w9b_pack_q8_(q0, d2), p1 = w9b_pack_q8_(q1, d2);
                     {dst_var} = (u32x4){{p0[0], p0[1], p1[0], p1[1]}};"""
             soa_body = f"""                    const u32 kb_u = ({kb_expr});
-                    const u32 kt = kb_u >> 6, sub = (kb_u >> 5) & 1u, rl = row & 3u;
-                    const u8 * tbase = a_rt_base{pass_idx} + (u64)kt * 272u;
-                    f16 dh = *(const f16 *)(tbase + 256u + rl * 4u + sub * 2u);
+                    const u32 kt = kb_u >> 6, sub = (kb_u >> 5) & 1u, rl = row & 15u;
+                    const u8 * tbase = a_rt_base{pass_idx} + (u64)kt * 1088u;
+                    f16 dh = *(const f16 *)(tbase + 1024u + rl * 4u + sub * 2u);
                     f16x2 d2 = {{dh, dh}};
                     u32x2 qv = *(const u32x2 *)(tbase + rl * 64u + sub * 32u + g4 * 8u);
                     u32x2 p0 = w9b_pack_q8_(qv[0], d2), p1 = w9b_pack_q8_(qv[1], d2);
@@ -1876,9 +1876,9 @@ static inline u32x4 wmma_dq8_any_f16_(const u8 * row_p, u32 k0, u32 k, u32 atype
                     u32x2 p1 = (g4 & 2u) ? w9b_pack_q4_hi_(w1, d2) : w9b_pack_q4_lo_(w1, d2);
                     {dst_var} = (u32x4){{p0[0], p0[1], p1[0], p1[1]}};"""
             soa_body = f"""                    const u32 kb_u = ({kb_expr});
-                    const u32 kt = kb_u >> 6, sub = (kb_u >> 5) & 1u, rl = row & 3u;
-                    const u8 * tbase = a_rt_base{pass_idx} + (u64)kt * 144u;
-                    f16 dh = *(const f16 *)(tbase + 128u + rl * 4u + sub * 2u);
+                    const u32 kt = kb_u >> 6, sub = (kb_u >> 5) & 1u, rl = row & 15u;
+                    const u8 * tbase = a_rt_base{pass_idx} + (u64)kt * 576u;
+                    f16 dh = *(const f16 *)(tbase + 512u + rl * 4u + sub * 2u);
                     f16x2 d2 = {{dh, dh}};
                     u32x2 wv = *(const u32x2 *)(tbase + rl * 32u + sub * 16u + (g4 & 1u) * 8u);
                     u32x2 p0 = (g4 & 2u) ? w9b_pack_q4_hi_(wv[0], d2) : w9b_pack_q4_lo_(wv[0], d2);
@@ -1936,9 +1936,9 @@ static inline u32x4 wmma_dq8_any_f16_(const u8 * row_p, u32 k0, u32 k, u32 atype
                         pack_f16_fma_u4_(dv, mv, (w1&15u)|(((qh>>4)&1u)<<4), ((w1>>8)&15u)|(((qh>>5)&1u)<<4)),
                         pack_f16_fma_u4_(dv, mv, ((w1>>16)&15u)|(((qh>>6)&1u)<<4), ((w1>>24)&15u)|(((qh>>7)&1u)<<4))}};"""
             soa_body = f"""                    const u32 kb_u = ({kb_expr});
-                    const u32 kt = kb_u >> 6, sub = (kb_u >> 5) & 1u, rl = row & 3u;
-                    const u8 * tbase = a_rt_base{pass_idx} + (u64)kt * 192u;
-                    u32x2 hdr = *(const u32x2 *)(tbase + 128u + rl * 16u + sub * 8u);
+                    const u32 kt = kb_u >> 6, sub = (kb_u >> 5) & 1u, rl = row & 15u;
+                    const u8 * tbase = a_rt_base{pass_idx} + (u64)kt * 768u;
+                    u32x2 hdr = *(const u32x2 *)(tbase + 512u + rl * 16u + sub * 8u);
                     union {{ u16 u; f16 f; }} hd_, hm_; hd_.u = (u16)hdr[0]; hm_.u = (u16)(hdr[0] >> 16);
                     f16x2 dv = {{hd_.f, hd_.f}}, mv = {{hm_.f, hm_.f}};
                     u32 qh = hdr[1] >> (g4 * 8u);
@@ -1992,10 +1992,10 @@ static inline u32x4 wmma_dq8_any_f16_(const u8 * row_p, u32 k0, u32 k, u32 atype
                     u32x2 p0 = w9b_pack_u8_fma_(w0, dscv, dmnv), p1 = w9b_pack_u8_fma_(w1, dscv, dmnv);
                     {dst_var} = (u32x4){{p0[0], p0[1], p1[0], p1[1]}};"""
             soa_body = f"""                    const u32 kb_u = ({kb_expr});
-                    const u32 sb = kb_u >> 8, rl = row & 3u;
+                    const u32 sb = kb_u >> 8, rl = row & 15u;
                     const u32 is = (kb_u >> 5) & 7u, chunk = is >> 1;
-                    const u8 * tbase = a_rt_base{pass_idx} + (u64)sb * 576u;
-                    u32x4 hdr = *(const u32x4 *)(tbase + 512u + rl * 16u);
+                    const u8 * tbase = a_rt_base{pass_idx} + (u64)sb * 2304u;
+                    u32x4 hdr = *(const u32x4 *)(tbase + 2048u + rl * 16u);
                     union {{ u32 u; f16x2 f; }} h0u; h0u.u = hdr[0];
                     u32 p01 = (chunk == 0u) ? hdr[1] : __builtin_amdgcn_alignbit(hdr[2], hdr[1], 24u);
                     u32 p23 = (chunk == 2u) ? __builtin_amdgcn_alignbit(hdr[3], hdr[2], 16u) : (hdr[3] >> 8u);
@@ -2030,10 +2030,10 @@ static inline u32x4 wmma_dq8_any_f16_(const u8 * row_p, u32 k0, u32 k, u32 atype
                     u32x2 p0 = w9b_pack_u8_fma_(q0, dscv, dmnv), p1 = w9b_pack_u8_fma_(q1, dscv, dmnv);
                     {dst_var} = (u32x4){{p0[0], p0[1], p1[0], p1[1]}};"""
             soa_body = f"""                    const u32 kb_u = ({kb_expr});
-                    const u32 sb = kb_u >> 8, rl = row & 3u;
+                    const u32 sb = kb_u >> 8, rl = row & 15u;
                     const u32 sbi = (kb_u >> 5) & 7u, j = sbi >> 1, is_hi = sbi & 1u;
-                    const u8 * tbase = a_rt_base{pass_idx} + (u64)sb * 704u;
-                    u32x4 hdr = *(const u32x4 *)(tbase + 640u + rl * 16u);
+                    const u8 * tbase = a_rt_base{pass_idx} + (u64)sb * 2816u;
+                    u32x4 hdr = *(const u32x4 *)(tbase + 2560u + rl * 16u);
                     union {{ u32 u; f16x2 f; }} h0u; h0u.u = hdr[0];
                     u32 p01 = (j == 0u) ? hdr[1] : __builtin_amdgcn_alignbit(hdr[2], hdr[1], 24u);
                     u32 p23 = (j == 2u) ? __builtin_amdgcn_alignbit(hdr[3], hdr[2], 16u) : (hdr[3] >> 8u);
@@ -2045,7 +2045,7 @@ static inline u32x4 wmma_dq8_any_f16_(const u8 * row_p, u32 k0, u32 k, u32 atype
                     u32 qoff = g4 * 8u;
                     u32 sh = is_hi ? 4u : 0u;
                     u32x2 wv = *(const u32x2 *)(tbase + rl * 128u + j * 32u + qoff);
-                    u32x2 hv = *(const u32x2 *)(tbase + 512u + rl * 32u + qoff);
+                    u32x2 hv = *(const u32x2 *)(tbase + 2048u + rl * 32u + qoff);
                     u32 w0 = wv[0] >> sh, w1 = wv[1] >> sh;
                     u32 q0 = (w0 & 0x0f0f0f0fu) | (((hv[0] >> sbi) & 0x01010101u) << 4);
                     u32 q1 = (w1 & 0x0f0f0f0fu) | (((hv[1] >> sbi) & 0x01010101u) << 4);
@@ -2070,14 +2070,14 @@ static inline u32x4 wmma_dq8_any_f16_(const u8 * row_p, u32 k0, u32 k, u32 atype
                     u32x2 p0 = w9b_pack_u8_fma_(q0, dshv, m32v), p1 = w9b_pack_u8_fma_(q1, dshv, m32v);
                     {dst_var} = (u32x4){{p0[0], p0[1], p1[0], p1[1]}};"""
             soa_body = f"""                    const u32 kb_u = ({kb_expr});
-                    const u32 sb = kb_u >> 8, rl = row & 3u;
+                    const u32 sb = kb_u >> 8, rl = row & 15u;
                     const u32 h = (kb_u >> 7) & 1u, q_idx = (kb_u >> 5) & 3u, l0 = g4 * 8u;
-                    const u8 * tbase = a_rt_base{pass_idx} + (u64)sb * 840u;
-                    f16 dsh = (*(const f16 *)(tbase + 832u + rl * 2u)) * (f16)((const i8 *)(tbase + 768u + rl * 16u))[((kb_u >> 4) & 14u) + (g4 >> 1)];
+                    const u8 * tbase = a_rt_base{pass_idx} + (u64)sb * 3360u;
+                    f16 dsh = (*(const f16 *)(tbase + 3328u + rl * 2u)) * (f16)((const i8 *)(tbase + 3072u + rl * 16u))[((kb_u >> 4) & 14u) + (g4 >> 1)];
                     f16 m32 = dsh * (f16)(-32.0f);
                     f16x2 dshv = {{dsh, dsh}}, m32v = {{m32, m32}};
                     u32x2 qlv = *(const u32x2 *)(tbase + rl * 128u + h * 64u + ((q_idx & 1u) ? 32u : 0u) + l0);
-                    u32x2 qhv = *(const u32x2 *)(tbase + 512u + rl * 64u + h * 32u + l0);
+                    u32x2 qhv = *(const u32x2 *)(tbase + 2048u + rl * 64u + h * 32u + l0);
                     const u32 ql_sh = (q_idx >= 2u) ? 4u : 0u, qh_sh = q_idx * 2u;
                     u32 ql0 = qlv[0] >> ql_sh, ql1 = qlv[1] >> ql_sh;
                     u32 qh0 = qhv[0] >> qh_sh, qh1 = qhv[1] >> qh_sh;
@@ -2562,15 +2562,15 @@ static inline u32x4 wmma_dq8_any_f16_(const u8 * row_p, u32 k0, u32 k, u32 atype
         "__attribute__((amdgpu_kernel))",
         "__attribute__((amdgpu_kernel, amdgpu_flat_work_group_size(256, 256)))"))
 
-    # f16/bf16 unified into k_wmma_128x256_dbA64_fp16; keep 4 hot AoSoA quant formats dedicated
+    # f16/bf16 unified into k_wmma_128x256_dbA64_fp16; keep 4 hot AoSoA quant formats dedicated (R=16 Panel16)
     SOA_128x256_CFG = {
-        "q8_0":  (6, 272),
-        "q4_0":  (6, 144),
-        "q5_1":  (6, 192),
+        "q8_0":  (6, 1088),
+        "q4_0":  (6, 576),
+        "q5_1":  (6, 768),
         "mxfp4": (6, 136),
-        "q4_k":  (8, 576),
-        "q5_k":  (8, 704),
-        "q6_k":  (8, 840),
+        "q4_k":  (8, 2304),
+        "q5_k":  (8, 2816),
+        "q6_k":  (8, 3360),
     }
     DB256_PIPE_TYPES = ("q8_0", "q4_k", "q5_k", "q6_k")
     DB256_DIRECT_A_TYPES = ()
@@ -2580,11 +2580,18 @@ static inline u32x4 wmma_dq8_any_f16_(const u8 * row_p, u32 k0, u32 k, u32 atype
         nb1_v = "a_nb1_eff" if soa_ok else "a_nb1"
         if soa_ok:
             k_sh, tile_bytes = SOA_128x256_CFG[tname]
-            soa_setup = f"""    const bool is_soa = (uni_u32_((u32)(a_nb1 >> 63)) != 0u);
+            if tname == "mxfp4":
+                soa_setup = f"""    const bool is_soa = (uni_u32_((u32)(a_nb1 >> 63)) != 0u);
     const u64 a_nb1_eff = a_nb1 & ~(1ULL << 63);
     const u64 a_rt_stride = (u64)(k >> {k_sh}) * {tile_bytes}ULL;
     const u8 * a_rt_base0 = a_b + (u64)((m_tile * 128u + sr0) >> 2) * a_rt_stride;
     const u8 * a_rt_base1 = a_rt_base0 + 16ULL * a_rt_stride;"""
+            else:
+                soa_setup = f"""    const bool is_soa = (uni_u32_((u32)(a_nb1 >> 63)) != 0u);
+    const u64 a_nb1_eff = a_nb1 & ~(1ULL << 63);
+    const u64 a_rt_stride = (u64)(k >> {k_sh}) * {tile_bytes}ULL;
+    const u8 * a_rt_base0 = a_b + (u64)(m_tile * 8u + uni_u32_(wid >> 1)) * a_rt_stride;
+    const u8 * a_rt_base1 = a_rt_base0 + 4ULL * a_rt_stride;"""
         else:
             soa_setup = ""
         def commit_a(la_nm):
