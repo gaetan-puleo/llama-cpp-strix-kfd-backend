@@ -11627,22 +11627,30 @@ static inline void moe_warp_sum4_dpp_(float * o0, float * o1, float * o2, float 
             }}"""
         epilogue = """    BARRIER();
     {
+        const bool out_sorted_f16 = ((flags & 32u) != 0u);
         __attribute__((address_space(3))) u32 * lds_pr = (__attribute__((address_space(3))) u32 *)lds_b[0];
-        if (tid < m) lds_pr[tid] = sorted_pairs[t_start + tid];
-        BARRIER();
+        if (!out_sorted_f16) {
+            if (tid < m) lds_pr[tid] = sorted_pairs[t_start + tid];
+            BARRIER();
+        }
         const u32 row = m0 + wm * 16u + lane_rc;
         if (wave_active && row < n) {
             const u64 roff = (u64)row * c_nb0;
             const float bg_v = bg ? *(moe_cf32p_t)(bg + (u64)exp_id * bg_nb1 + (u64)row * 4u) : 0.0f;
             const float bu_v = bu ? *(moe_cf32p_t)(bu + (u64)exp_id * bu_nb1 + (u64)row * 4u) : 0.0f;
+            __attribute__((address_space(1))) f16 * cf16 = (__attribute__((address_space(1))) f16 *)c;
             #pragma unroll
             for (u32 ii = 0u; ii < 8u; ++ii) {
                 u32 tok = n_base + lane_half + ii * 2u;
                 if (tok < m) {
-                    u32 pair = lds_pr[tok];
                     float val = glu_eval_(ag_0[ii] + bg_v, au_0[ii] + bu_v, glu_op, alpha, limit);
-                    moe_f32p_t cp = (moe_f32p_t)(c + roff + (u64)(pair & 0xffffu) * c_nb1 + (u64)(pair >> 16) * c_nb2);
-                    if (use_nt_c) __builtin_nontemporal_store(val, cp); else *cp = val;
+                    if (out_sorted_f16) {
+                        cf16[(u64)(t_start + tok) * n + row] = (f16)val;
+                    } else {
+                        u32 pair = lds_pr[tok];
+                        moe_f32p_t cp = (moe_f32p_t)(c + roff + (u64)(pair & 0xffffu) * c_nb1 + (u64)(pair >> 16) * c_nb2);
+                        if (use_nt_c) __builtin_nontemporal_store(val, cp); else *cp = val;
+                    }
                 }
             }
             if (has_tn1) {
@@ -11650,10 +11658,14 @@ static inline void moe_warp_sum4_dpp_(float * o0, float * o1, float * o2, float 
                 for (u32 ii = 0u; ii < 8u; ++ii) {
                     u32 tok = n_base + 16u + lane_half + ii * 2u;
                     if (tok < m) {
-                        u32 pair = lds_pr[tok];
                         float val = glu_eval_(ag_1[ii] + bg_v, au_1[ii] + bu_v, glu_op, alpha, limit);
-                        moe_f32p_t cp = (moe_f32p_t)(c + roff + (u64)(pair & 0xffffu) * c_nb1 + (u64)(pair >> 16) * c_nb2);
-                        if (use_nt_c) __builtin_nontemporal_store(val, cp); else *cp = val;
+                        if (out_sorted_f16) {
+                            cf16[(u64)(t_start + tok) * n + row] = (f16)val;
+                        } else {
+                            u32 pair = lds_pr[tok];
+                            moe_f32p_t cp = (moe_f32p_t)(c + roff + (u64)(pair & 0xffffu) * c_nb1 + (u64)(pair >> 16) * c_nb2);
+                            if (use_nt_c) __builtin_nontemporal_store(val, cp); else *cp = val;
+                        }
                     }
                 }
             }
@@ -11743,12 +11755,21 @@ static inline void moe_warp_sum4_dpp_(float * o0, float * o1, float * o2, float 
     const u32 m0      = m_tile * 64u;
     if (exp_id == 0xffffffffu) {{
         const float zv = glu_eval_(0.0f, 0.0f, glu_op, alpha, limit);
+        const bool sf16_z = ((flags & 32u) != 0u);
+        __attribute__((address_space(1))) f16 * cf16 = (__attribute__((address_space(1))) f16 *)c;
         for (u32 tok = tid >> 4; tok < m; tok += {bx // 16}u) {{
-            u32 pair = sorted_pairs[t_start + tok];
-            u64 poff = (u64)(pair & 0xffffu) * c_nb1 + (u64)(pair >> 16) * c_nb2;
-            for (u32 r = (tid & 15u); r < 64u; r += 16u) {{
-                u32 row = m0 + r;
-                if (row < n) *(moe_f32p_t)(c + (u64)row * c_nb0 + poff) = zv;
+            if (sf16_z) {{
+                for (u32 r = (tid & 15u); r < 64u; r += 16u) {{
+                    u32 row = m0 + r;
+                    if (row < n) cf16[(u64)(t_start + tok) * n + row] = (f16)zv;
+                }}
+            }} else {{
+                u32 pair = sorted_pairs[t_start + tok];
+                u64 poff = (u64)(pair & 0xffffu) * c_nb1 + (u64)(pair >> 16) * c_nb2;
+                for (u32 r = (tid & 15u); r < 64u; r += 16u) {{
+                    u32 row = m0 + r;
+                    if (row < n) *(moe_f32p_t)(c + (u64)row * c_nb0 + poff) = zv;
+                }}
             }}
         }}
         return;
@@ -11899,20 +11920,31 @@ static inline void moe_warp_sum4_dpp_(float * o0, float * o1, float * o2, float 
         }"""
 
         b_ld_step = lambda kb_e: f"""            if (bp0) {{
-                moe_cptr_t p_ = bp0 + (u64)({kb_e}) * 4u;
-                b0a = *(const __attribute__((address_space(1))) moe_f32x4_u *)(p_);
-                b0b = *(const __attribute__((address_space(1))) moe_f32x4_u *)(p_ + 16u);
+                if (b_sorted_f16) {{
+                    b0a.u = *(const __attribute__((address_space(1))) moe_u32x4_u *)(bp0 + (u64)({kb_e}) * 2u);
+                }} else {{
+                    moe_cptr_t p_ = bp0 + (u64)({kb_e}) * 4u;
+                    b0a.f = *(const __attribute__((address_space(1))) moe_f32x4_u *)(p_);
+                    b0b   = *(const __attribute__((address_space(1))) moe_f32x4_u *)(p_ + 16u);
+                }}
             }}"""
-        b_cm_step = lambda buf_e: f"""            if (b_wr_wave) *(__attribute__((address_space(3))) u32x4 *)(lds_b[{buf_e}] + lb_o0) = (u32x4){{
-                pack_f16x2_(b0a[0], b0a[1]), pack_f16x2_(b0a[2], b0a[3]),
-                pack_f16x2_(b0b[0], b0b[1]), pack_f16x2_(b0b[2], b0b[3])}};"""
+        b_cm_step = lambda buf_e: f"""            if (b_wr_wave) {{
+                if (b_sorted_f16) {{
+                    *(__attribute__((address_space(3))) u32x4 *)(lds_b[{buf_e}] + lb_o0) = b0a.u;
+                }} else {{
+                    *(__attribute__((address_space(3))) u32x4 *)(lds_b[{buf_e}] + lb_o0) = (u32x4){{
+                        pack_f16x2_(b0a.f[0], b0a.f[1]), pack_f16x2_(b0a.f[2], b0a.f[3]),
+                        pack_f16x2_(b0b[0], b0b[1]), pack_f16x2_(b0b[2], b0b[3])}};
+                }}
+            }}"""
 
         if is_sb:
             kloop = f"""    const u32 nsb = k >> 8;
     const u32 sb_off = (nsb >= 8u) ? ((exp_id * 5u) & 7u) : 0u;
     if (nsb > 0u) {{
         {da_decl}
-        f32x4 b0a = {{0,0,0,0}}, b0b = {{0,0,0,0}};
+        union {{ f32x4 f; u32x4 u; }} b0a; b0a.u = (u32x4){{0,0,0,0}};
+        f32x4 b0b = {{0,0,0,0}};
         {{
             const u32 sb0 = sb_off;
             {da_load("sb0", "0u", True)}
@@ -11946,7 +11978,8 @@ static inline void moe_warp_sum4_dpp_(float * o0, float * o1, float * o2, float 
                     : ((nk > 8u) ? ((exp_id * 5u) & 7u) : 0u);
     if (nk > 0u) {{
         {da_decl}
-        f32x4 b0a = {{0,0,0,0}}, b0b = {{0,0,0,0}};
+        union {{ f32x4 f; u32x4 u; }} b0a; b0a.u = (u32x4){{0,0,0,0}};
+        f32x4 b0b = {{0,0,0,0}};
         {{
             const u32 kb0 = k_off << 5;
             {da_load("k_off", "0u", True)}
@@ -12022,15 +12055,20 @@ static inline void moe_warp_sum4_dpp_(float * o0, float * o1, float * o2, float 
     const bool use_slc_a = ((flags & 1u) != 0u) && (a_tile_sz > 0u) && (a_tile_sz <= 0x7fffffffULL);
     moe_cptr_t a_tile   = as + (u64)exp_id * a_nb2 + (u64)m0 * a_nb1;
     const __amdgpu_buffer_rsrc_t rsrc_a = moe_buf_rsrc_(a_tile, use_slc_a ? (u32)a_tile_sz : 0u);{soa_setup}
+    const bool b_sorted_f16 = (uni_u32_(flags & 32u) != 0u);
     const u32 sr4 = tid >> 2, g4 = tid & 3u;
     const bool b_wr_wave = (wid * 8u < ((m + 15u) & ~15u));
     const bool b_active = (sr4 < {bn}u) && (sr4 < m);
     moe_cptr_t bp0 = (moe_cptr_t)0;
     if (b_active) {{
-        u32 pair = sorted_pairs[t_start + sr4];
-        u32 sl = pair & 0xffffu, tk = pair >> 16;
-        u32 b_sl = (b_ne1 == 1u) ? 0u : ((sl < b_ne1) ? sl : (sl % b_ne1));
-        bp0 = b + (u64)b_sl * b_nb1 + (u64)tk * b_nb2 + (u64)g4 * 32u;
+        if (b_sorted_f16) {{
+            bp0 = b + (u64)(t_start + sr4) * ((u64)k * 2u) + (u64)g4 * 16u;
+        }} else {{
+            u32 pair = sorted_pairs[t_start + sr4];
+            u32 sl = pair & 0xffffu, tk = pair >> 16;
+            u32 b_sl = (b_ne1 == 1u) ? 0u : ((sl < b_ne1) ? sl : (sl % b_ne1));
+            bp0 = b + (u64)b_sl * b_nb1 + (u64)tk * b_nb2 + (u64)g4 * 32u;
+        }}
     }}
     const u32 lb_o0 = sr4 * 32u + (g4 ^ ((sr4 >> 1) & 3u)) * 8u;
 {acc_i}

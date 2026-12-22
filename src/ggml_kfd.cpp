@@ -11288,6 +11288,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
         uint64_t moe_bg_off = 0, moe_bu_off = 0;
         uint32_t moe_glu_op = 0;
         bool moe_use_wmma = false;
+        bool moe_f16_bridge = false;
         // Wave-13F elementwise chain (f51) fields (up to 6 ops!)
         uint64_t f41_ops = 0;
         uint32_t f41_n   = 0;
@@ -15585,6 +15586,61 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 u.pack_elide_f32 = !has_non_pack_reader;
             }
         }
+        // Sorted-Order Direct F16 Bridge: FK_MOE_GLU(WMMA) -> FK_MOE_DOWN(WMMA) / MXFP4 f29(BN=64)
+        // Eliminates F32 scatter in GLU + 16-23x random F32 gather & F32->F16 conversion in Down+WSum!
+        for (size_t ui = 0; ui < op_units.size(); ++ui) {
+            OpUnit& ug = op_units[ui];
+            if (ug.mega_dead || ug.fuse_kind != FK_MOE_GLU || !ug.moe_use_wmma || !ug.fuse_out) continue;
+            const ggml_tensor* glu_out = ug.fuse_out;
+            const ggml_tensor* gnode = cgraph->nodes[ug.node_idx];
+            const ggml_tensor* g_ids = gnode ? gnode->src[2] : nullptr;
+            if (!g_ids || !ug.sw_ag) continue;
+            const uint32_t g_nt = static_cast<uint32_t>(g_ids->ne[1]);
+            const uint32_t g_ns = static_cast<uint32_t>(g_ids->ne[0]);
+            const uint32_t g_ne = static_cast<uint32_t>(ug.sw_ag->ne[2]);
+            const uint32_t g_n  = static_cast<uint32_t>(glu_out->ne[0]);
+            if (g_nt < 8u || glu_out->type != GGML_TYPE_F32 || glu_out->nb[0] != 4u ||
+                (g_n & 31u) != 0u || !aligned16(glu_out->data) ||
+                (glu_out->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+                glu_out->view_src != nullptr || get_use_cnt(glu_out) != 1u) continue;
+            const MemRange gr = tensor_range(glu_out);
+            for (size_t uj_i = ui + 1u; uj_i < op_units.size(); ++uj_i) {
+                OpUnit& ud = op_units[uj_i];
+                if (ud.mega_dead) continue;
+                const ggml_tensor* dnode = cgraph->nodes[ud.node_idx];
+                if (!dnode) continue;
+                const bool is_dn45 = (ud.fuse_kind == FK_MOE_DOWN && ud.moe_use_wmma && ud.fuse_out != nullptr);
+                const bool is_dn29_mx4 = (ud.fuse_kind == 29 && ud.fuse_out != nullptr &&
+                                          dnode->src[0] && dnode->src[0]->type == GGML_TYPE_MXFP4);
+                if ((is_dn45 || is_dn29_mx4) && dnode->src[1] == glu_out &&
+                    dnode->src[2] == g_ids && dnode->src[0] &&
+                    static_cast<uint32_t>(dnode->src[0]->ne[0]) == g_n &&
+                    static_cast<uint32_t>(dnode->src[0]->ne[2]) == g_ne) {
+                    const ggml_tensor* d_as = dnode->src[0];
+                    const ggml_tensor* d_probs = ud.extra_srcs[0];
+                    const ggml_tensor* d_out = ud.fuse_out;
+                    if (is_dn29_mx4) {
+                        const uint32_t P_t = g_ns * g_nt;
+                        const uint32_t avg_t = (P_t + g_ne - 1u) / g_ne;
+                        const ggml_tensor* bias29 = (ud.extra_cnt >= 2u) ? ud.extra_srcs[1] : nullptr;
+                        if (kfd_w13c_tile_bn(avg_t, static_cast<uint32_t>(d_as->ne[1])) != 64u ||
+                            (bias29 && bias29->nb[0] != 4u)) break;
+                    }
+                    if (!d_probs || !d_out) break;
+                    const MemRange dor = tensor_range(d_out);
+                    if (ranges_overlap(gr, dor) || ranges_overlap(gr, tensor_range(d_as)) ||
+                        ranges_overlap(gr, tensor_range(g_ids)) || ranges_overlap(gr, tensor_range(d_probs)) ||
+                        ranges_overlap(tensor_range(d_probs), dor) || ranges_overlap(tensor_range(g_ids), dor)) break;
+                    ug.moe_f16_bridge = true;
+                    ud.moe_f16_bridge = true;
+                    break;
+                }
+                if (ud.uses_moe_buf || ud.fuse_kind == FK_MOE_GLU || ud.fuse_kind == FK_MOE_DOWN ||
+                    ud.fuse_kind == 29 || ud.fuse_kind == 10 || dnode->op == GGML_OP_MUL_MAT_ID) break;
+                if (ud.w_min < gr.hi && gr.lo < ud.w_max) break;
+                if (ud.r_min < gr.hi && gr.lo < ud.r_max) break;
+            }
+        }
     }
 
     // Phase 2: Universal Dependency-Preserving Wave-Level Local List Scheduler (DAG Barrier Coalescing!)
@@ -18059,13 +18115,15 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                         const uint32_t m_tiles = (n + 127u) / 128u;
                         const uint64_t exp_bytes_dn = static_cast<uint64_t>(n) * as->nb[1];
                         const uint64_t wbytes_dn = static_cast<uint64_t>(n_experts) * exp_bytes_dn;
-                        const bool multi_tile_dn = (avg_t_29 * 4u >= tile_bn_13c * 3u) && (exp_bytes_dn <= (12ULL << 20));
+                        const bool multi_tile_dn = ((avg_t_29 * 4u >= tile_bn_13c * 3u) && (exp_bytes_dn <= (12ULL << 20))) ||
+                                                   ((avg_t_29 >= 24u) && (exp_bytes_dn <= (4ULL << 20)));
                         const bool use_lds_mx4 = (tile_bn_13c == 64u) && (b->type == GGML_TYPE_F32) &&
                                                  ((k & 31u) == 0u) && (!bias29 || bias29->nb[0] == 4u) &&
                                                  aligned16(b->data) && ((b->nb[1] | b->nb[2]) & 15u) == 0u;
                         const bool use_nt_dn = kfd_nt_enabled() && !multi_tile_dn && wbytes_dn > (16ULL << 20) && !kfd_is_mall_pinned(as->data);
                         if (use_lds_mx4) {
-                            const uint32_t fl = (use_nt_dn ? 1u : 0u) | (f29_mx4_soa ? 16u : 0u);
+                            const uint32_t fl = (use_nt_dn ? 1u : 0u) | (f29_mx4_soa ? 16u : 0u)
+                                              | ((unit.moe_f16_bridge && ids_hit) ? 32u : 0u);
                             ArgBuf wargs;
                             wargs.ptr(as->data); wargs.ptr(b->data); wargs.ptr(probs_ptr); wargs.ptr(fuse_out->data);
                             wargs.ptr(p_meta); wargs.ptr(p_pairs); wargs.ptr(p_desc);
@@ -18537,8 +18595,9 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                         const uint64_t exp_bytes_sw = static_cast<uint64_t>(n) * (sw_ag->nb[1] + sw_au->nb[1]);
                         const uint64_t wbytes_sw = static_cast<uint64_t>(n_experts) * exp_bytes_sw;
                         const uint32_t avg_t_glu = (n_experts > 0u) ? ((P_tot + n_experts - 1u) / n_experts) : 0u;
-                        const bool multi_tile_sw = (avg_t_glu * 4u >= tile_bn * 3u) && (exp_bytes_sw <= (12ULL << 20));
-                        uint32_t fl = b_is_unique ? 4u : 0u;
+                        const bool multi_tile_sw = ((avg_t_glu * 4u >= tile_bn * 3u) && (exp_bytes_sw <= (12ULL << 20))) ||
+                                                   ((avg_t_glu >= 24u) && (exp_bytes_sw <= (4ULL << 20)));
+                        uint32_t fl = (b_is_unique ? 4u : 0u) | (unit.moe_f16_bridge ? 32u : 0u);
                         if (kfd_nt_enabled() && !multi_tile_sw && wbytes_sw > (16ULL << 20) &&
                             !kfd_is_mall_pinned(sw_ag->data) && !kfd_is_mall_pinned(sw_au->data)) fl |= 1u;
                         const bool ag_off_ok = (sw_ag->nb[1] > 0u) && ((unit.moe_ag_off % (4u * sw_ag->nb[1])) == 0u);
@@ -18799,7 +18858,8 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                         const uint64_t exp_bytes_dn = static_cast<uint64_t>(n) * as->nb[1];
                         const uint64_t wbytes_dn = static_cast<uint64_t>(n_experts) * exp_bytes_dn;
                         const uint32_t avg_t_dn = (n_experts > 0u) ? ((P_tot + n_experts - 1u) / n_experts) : 0u;
-                        const bool multi_tile_dn = (avg_t_dn * 4u >= tile_bn * 3u) && (exp_bytes_dn <= (12ULL << 20));
+                        const bool multi_tile_dn = ((avg_t_dn * 4u >= tile_bn * 3u) && (exp_bytes_dn <= (12ULL << 20))) ||
+                                                   ((avg_t_dn >= 24u) && (exp_bytes_dn <= (4ULL << 20)));
                         const bool as_soa = KfdRegistry::soa_type_ok(as->type) && ctx->registry->find_soa_exact(as, n, k);
                         if (!as_soa && ctx->registry->has_soa_overlap(as)) {
                             const uintptr_t alo = reinterpret_cast<uintptr_t>(as->data);
@@ -18807,7 +18867,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                         }
                         const uint32_t fl =
                             ((kfd_nt_enabled() && !multi_tile_dn && wbytes_dn > (16ULL << 20) && !kfd_is_mall_pinned(as->data)) ? 1u : 0u)
-                            | (as_soa ? 16u : 0u);
+                            | (as_soa ? 16u : 0u) | ((unit.moe_f16_bridge && ids_hit) ? 32u : 0u);
                         ArgBuf wargs;
                         wargs.ptr(as->data); wargs.ptr(b->data); wargs.ptr(probs_ptr); wargs.ptr(fuse_out->data);
                         wargs.ptr(p_meta); wargs.ptr(p_pairs); wargs.ptr(p_desc);
