@@ -458,7 +458,7 @@ def emit_fused_decode_kernels():
     ((f32x4 *) dst)[idx] = vr;
 """))
     out.append(emit_kernel("k_moe_router_topk_f32",
-        ["const float * logits", "i32 * idx_dst", "float * probs_dst",
+        ["const float * logits", "const float * bias", "i32 * idx_dst", "float * probs_dst",
          "u32 n_exp", "u32 k_top", "u32 n_rows", "float sm_scale", "float clamp_min", "float clamp_max",
          "u64 l_nb1", "u64 i_nb1", "u64 p_nb1"], r"""
     const u32 lane = LID_X();
@@ -469,45 +469,65 @@ def emit_fused_decode_kernels():
     float * pr = (float *)((u8 *)probs_dst + (u64)row * p_nb1);
     // Each lane owns 8 CONTIGUOUS experts [base .. base+7] so lane_a < lane_b => idx_a < idx_b!
     const u32 base = lane * 8u;
+    const bool pre_sm = (clamp_min >= 0.0f);
     float v0, v1, v2, v3, v4, v5, v6, v7;
     if (base + 7u < n_exp && (((u64)lr) & 15u) == 0u) {
-        const f32x4 a = *(const f32x4 *)(lr + base);
-        const f32x4 b = *(const f32x4 *)(lr + base + 4u);
-        v0 = a[0] * sm_scale; v1 = a[1] * sm_scale; v2 = a[2] * sm_scale; v3 = a[3] * sm_scale;
-        v4 = b[0] * sm_scale; v5 = b[1] * sm_scale; v6 = b[2] * sm_scale; v7 = b[3] * sm_scale;
+        f32x4 a = *(const f32x4 *)(lr + base);
+        f32x4 b = *(const f32x4 *)(lr + base + 4u);
+        if (bias) {
+            if ((((u64)bias) & 15u) == 0u) {
+                a += *(const f32x4 *)(bias + base);
+                b += *(const f32x4 *)(bias + base + 4u);
+            } else {
+                a[0]+=bias[base+0u]; a[1]+=bias[base+1u]; a[2]+=bias[base+2u]; a[3]+=bias[base+3u];
+                b[0]+=bias[base+4u]; b[1]+=bias[base+5u]; b[2]+=bias[base+6u]; b[3]+=bias[base+7u];
+            }
+        }
+        v0 = a[0]; v1 = a[1]; v2 = a[2]; v3 = a[3];
+        v4 = b[0]; v5 = b[1]; v6 = b[2]; v7 = b[3];
     } else {
-        v0 = (base + 0u < n_exp) ? (lr[base + 0u] * sm_scale) : neg_inf_f();
-        v1 = (base + 1u < n_exp) ? (lr[base + 1u] * sm_scale) : neg_inf_f();
-        v2 = (base + 2u < n_exp) ? (lr[base + 2u] * sm_scale) : neg_inf_f();
-        v3 = (base + 3u < n_exp) ? (lr[base + 3u] * sm_scale) : neg_inf_f();
-        v4 = (base + 4u < n_exp) ? (lr[base + 4u] * sm_scale) : neg_inf_f();
-        v5 = (base + 5u < n_exp) ? (lr[base + 5u] * sm_scale) : neg_inf_f();
-        v6 = (base + 6u < n_exp) ? (lr[base + 6u] * sm_scale) : neg_inf_f();
-        v7 = (base + 7u < n_exp) ? (lr[base + 7u] * sm_scale) : neg_inf_f();
+        v0 = (base + 0u < n_exp) ? (lr[base + 0u] + (bias ? bias[base + 0u] : 0.0f)) : neg_inf_f();
+        v1 = (base + 1u < n_exp) ? (lr[base + 1u] + (bias ? bias[base + 1u] : 0.0f)) : neg_inf_f();
+        v2 = (base + 2u < n_exp) ? (lr[base + 2u] + (bias ? bias[base + 2u] : 0.0f)) : neg_inf_f();
+        v3 = (base + 3u < n_exp) ? (lr[base + 3u] + (bias ? bias[base + 3u] : 0.0f)) : neg_inf_f();
+        v4 = (base + 4u < n_exp) ? (lr[base + 4u] + (bias ? bias[base + 4u] : 0.0f)) : neg_inf_f();
+        v5 = (base + 5u < n_exp) ? (lr[base + 5u] + (bias ? bias[base + 5u] : 0.0f)) : neg_inf_f();
+        v6 = (base + 6u < n_exp) ? (lr[base + 6u] + (bias ? bias[base + 6u] : 0.0f)) : neg_inf_f();
+        v7 = (base + 7u < n_exp) ? (lr[base + 7u] + (bias ? bias[base + 7u] : 0.0f)) : neg_inf_f();
     }
-    float m01 = v0 > v1 ? v0 : v1, m23 = v2 > v3 ? v2 : v3;
-    float m45 = v4 > v5 ? v4 : v5, m67 = v6 > v7 ? v6 : v7;
-    float lmax = (m01 > m23 ? m01 : m23);
-    float rmax = (m45 > m67 ? m45 : m67);
-    float gmax = warp_max_dpp_(lmax > rmax ? lmax : rmax);
-    float e0 = (base + 0u < n_exp) ? fast_expf_(v0 - gmax) : 0.0f;
-    float e1 = (base + 1u < n_exp) ? fast_expf_(v1 - gmax) : 0.0f;
-    float e2 = (base + 2u < n_exp) ? fast_expf_(v2 - gmax) : 0.0f;
-    float e3 = (base + 3u < n_exp) ? fast_expf_(v3 - gmax) : 0.0f;
-    float e4 = (base + 4u < n_exp) ? fast_expf_(v4 - gmax) : 0.0f;
-    float e5 = (base + 5u < n_exp) ? fast_expf_(v5 - gmax) : 0.0f;
-    float e6 = (base + 6u < n_exp) ? fast_expf_(v6 - gmax) : 0.0f;
-    float e7 = (base + 7u < n_exp) ? fast_expf_(v7 - gmax) : 0.0f;
-    float gsum = warp_sum_dpp_(((e0 + e1) + (e2 + e3)) + ((e4 + e5) + (e6 + e7)));
-    float inv_g = (gsum > 0.0f) ? (1.0f / gsum) : 0.0f;
-    v0 = (base + 0u < n_exp && gsum > 0.0f) ? (e0 * inv_g) : neg_inf_f();
-    v1 = (base + 1u < n_exp && gsum > 0.0f) ? (e1 * inv_g) : neg_inf_f();
-    v2 = (base + 2u < n_exp && gsum > 0.0f) ? (e2 * inv_g) : neg_inf_f();
-    v3 = (base + 3u < n_exp && gsum > 0.0f) ? (e3 * inv_g) : neg_inf_f();
-    v4 = (base + 4u < n_exp && gsum > 0.0f) ? (e4 * inv_g) : neg_inf_f();
-    v5 = (base + 5u < n_exp && gsum > 0.0f) ? (e5 * inv_g) : neg_inf_f();
-    v6 = (base + 6u < n_exp && gsum > 0.0f) ? (e6 * inv_g) : neg_inf_f();
-    v7 = (base + 7u < n_exp && gsum > 0.0f) ? (e7 * inv_g) : neg_inf_f();
+    if (pre_sm) {
+        if (base + 0u < n_exp) v0 *= sm_scale;
+        if (base + 1u < n_exp) v1 *= sm_scale;
+        if (base + 2u < n_exp) v2 *= sm_scale;
+        if (base + 3u < n_exp) v3 *= sm_scale;
+        if (base + 4u < n_exp) v4 *= sm_scale;
+        if (base + 5u < n_exp) v5 *= sm_scale;
+        if (base + 6u < n_exp) v6 *= sm_scale;
+        if (base + 7u < n_exp) v7 *= sm_scale;
+        float m01 = v0 > v1 ? v0 : v1, m23 = v2 > v3 ? v2 : v3;
+        float m45 = v4 > v5 ? v4 : v5, m67 = v6 > v7 ? v6 : v7;
+        float lmax = (m01 > m23 ? m01 : m23);
+        float rmax = (m45 > m67 ? m45 : m67);
+        float gmax = warp_max_dpp_(lmax > rmax ? lmax : rmax);
+        float e0 = (base + 0u < n_exp) ? fast_expf_(v0 - gmax) : 0.0f;
+        float e1 = (base + 1u < n_exp) ? fast_expf_(v1 - gmax) : 0.0f;
+        float e2 = (base + 2u < n_exp) ? fast_expf_(v2 - gmax) : 0.0f;
+        float e3 = (base + 3u < n_exp) ? fast_expf_(v3 - gmax) : 0.0f;
+        float e4 = (base + 4u < n_exp) ? fast_expf_(v4 - gmax) : 0.0f;
+        float e5 = (base + 5u < n_exp) ? fast_expf_(v5 - gmax) : 0.0f;
+        float e6 = (base + 6u < n_exp) ? fast_expf_(v6 - gmax) : 0.0f;
+        float e7 = (base + 7u < n_exp) ? fast_expf_(v7 - gmax) : 0.0f;
+        float gsum = warp_sum_dpp_(((e0 + e1) + (e2 + e3)) + ((e4 + e5) + (e6 + e7)));
+        float inv_g = (gsum > 0.0f) ? (1.0f / gsum) : 0.0f;
+        v0 = (base + 0u < n_exp && gsum > 0.0f) ? (e0 * inv_g) : neg_inf_f();
+        v1 = (base + 1u < n_exp && gsum > 0.0f) ? (e1 * inv_g) : neg_inf_f();
+        v2 = (base + 2u < n_exp && gsum > 0.0f) ? (e2 * inv_g) : neg_inf_f();
+        v3 = (base + 3u < n_exp && gsum > 0.0f) ? (e3 * inv_g) : neg_inf_f();
+        v4 = (base + 4u < n_exp && gsum > 0.0f) ? (e4 * inv_g) : neg_inf_f();
+        v5 = (base + 5u < n_exp && gsum > 0.0f) ? (e5 * inv_g) : neg_inf_f();
+        v6 = (base + 6u < n_exp && gsum > 0.0f) ? (e6 * inv_g) : neg_inf_f();
+        v7 = (base + 7u < n_exp && gsum > 0.0f) ? (e7 * inv_g) : neg_inf_f();
+    }
 
     // Find initial local max (lm, li) with smaller-index tie-breaking
     float lm = v0; u32 li = base;
@@ -547,14 +567,26 @@ def emit_fused_decode_kernels():
             if (v7 > lm) { lm = v7; li = base + 7u; }
         }
     }
-    float psum = warp_sum_dpp_(lane < k_top ? out_v : 0.0f);
-    float denom = psum;
-    if (denom < clamp_min) denom = clamp_min;
-    if (denom > clamp_max) denom = clamp_max;
-    float inv = 1.0f / denom;
-    if (lane < k_top) {
-        ir[lane] = (i32) out_i;
-        pr[lane] = out_v * inv;
+    if (pre_sm) {
+        float psum = warp_sum_dpp_(lane < k_top ? out_v : 0.0f);
+        float denom = psum;
+        if (denom < clamp_min) denom = clamp_min;
+        if (denom > clamp_max) denom = clamp_max;
+        float inv = 1.0f / denom;
+        if (lane < k_top) {
+            ir[lane] = (i32) out_i;
+            pr[lane] = out_v * inv;
+        }
+    } else {
+        float sv = (lane < k_top) ? (out_v * sm_scale) : neg_inf_f();
+        float km = warp_max_dpp_(sv);
+        float ke = (lane < k_top) ? fast_expf_(sv - km) : 0.0f;
+        float ks = warp_sum_dpp_(ke);
+        float kinv = (ks > 0.0f) ? (1.0f / ks) : 0.0f;
+        if (lane < k_top) {
+            ir[lane] = (i32) out_i;
+            pr[lane] = ke * kinv;
+        }
     }
 """))
 

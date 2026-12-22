@@ -83,6 +83,62 @@ static inline f16x16 lds_load_f16x16_b64_(const __attribute__((address_space(3))
     r.u[4] = a2[0]; r.u[5] = a2[1]; r.u[6] = a3[0]; r.u[7] = a3[1];
     return r.f;
 }
+static inline u32 w11_warp_min_u32_(u32 v, u32 lane) {
+    u32 o;
+    o = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^ 16u) * 4u), (int)v); if (o < v) v = o;
+    o = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^  8u) * 4u), (int)v); if (o < v) v = o;
+    o = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^  4u) * 4u), (int)v); if (o < v) v = o;
+    o = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^  2u) * 4u), (int)v); if (o < v) v = o;
+    o = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^  1u) * 4u), (int)v); if (o < v) v = o;
+    return v;
+}
+static inline u32 w11_warp_max_u32_(u32 v, u32 lane) {
+    u32 o;
+    o = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^ 16u) * 4u), (int)v); if (o > v) v = o;
+    o = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^  8u) * 4u), (int)v); if (o > v) v = o;
+    o = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^  4u) * 4u), (int)v); if (o > v) v = o;
+    o = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^  2u) * 4u), (int)v); if (o > v) v = o;
+    o = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^  1u) * 4u), (int)v); if (o > v) v = o;
+    return v;
+}
+static inline f16x16 w14e_ld_q_f16x16_bperm_(
+    const float * qp, u32 d0, u32 dk_, bool row_active, u32 lane, u32 half) {
+    u32x4 my8 = {0u, 0u, 0u, 0u};
+    const u32 d_my = d0 + half * 8u;
+    if (row_active && d_my < dk_) {
+        if (d_my + 8u <= dk_ && ((((u64)(qp + d_my)) & 15u) == 0u)) {
+            f32x4 a_ = *(const f32x4 *)(qp + d_my);
+            f32x4 b_ = *(const f32x4 *)(qp + d_my + 4u);
+            my8 = (u32x4){pack_f16x2_(a_[0], a_[1]), pack_f16x2_(a_[2], a_[3]),
+                          pack_f16x2_(b_[0], b_[1]), pack_f16x2_(b_[2], b_[3])};
+        } else {
+            float f0 = (d_my + 0u < dk_) ? qp[d_my + 0u] : 0.0f;
+            float f1 = (d_my + 1u < dk_) ? qp[d_my + 1u] : 0.0f;
+            float f2 = (d_my + 2u < dk_) ? qp[d_my + 2u] : 0.0f;
+            float f3 = (d_my + 3u < dk_) ? qp[d_my + 3u] : 0.0f;
+            float f4 = (d_my + 4u < dk_) ? qp[d_my + 4u] : 0.0f;
+            float f5 = (d_my + 5u < dk_) ? qp[d_my + 5u] : 0.0f;
+            float f6 = (d_my + 6u < dk_) ? qp[d_my + 6u] : 0.0f;
+            float f7 = (d_my + 7u < dk_) ? qp[d_my + 7u] : 0.0f;
+            my8 = (u32x4){pack_f16x2_(f0, f1), pack_f16x2_(f2, f3),
+                          pack_f16x2_(f4, f5), pack_f16x2_(f6, f7)};
+        }
+    }
+    int peer = (int)((lane ^ 16u) * 4u);
+    u32 o0 = (u32)__builtin_amdgcn_ds_bpermute(peer, (int)my8[0]);
+    u32 o1 = (u32)__builtin_amdgcn_ds_bpermute(peer, (int)my8[1]);
+    u32 o2 = (u32)__builtin_amdgcn_ds_bpermute(peer, (int)my8[2]);
+    u32 o3 = (u32)__builtin_amdgcn_ds_bpermute(peer, (int)my8[3]);
+    union { u32 u[8]; f16x16 f; } res;
+    if (half == 0u) {
+        res.u[0] = my8[0]; res.u[1] = my8[1]; res.u[2] = my8[2]; res.u[3] = my8[3];
+        res.u[4] = o0;     res.u[5] = o1;     res.u[6] = o2;     res.u[7] = o3;
+    } else {
+        res.u[0] = o0;     res.u[1] = o1;     res.u[2] = o2;     res.u[3] = o3;
+        res.u[4] = my8[0]; res.u[5] = my8[1]; res.u[6] = my8[2]; res.u[7] = my8[3];
+    }
+    return res.f;
+}
 typedef _Float16 f16x2 __attribute__((ext_vector_type(2)));
 typedef u32 u32_u __attribute__((aligned(1)));
 typedef u64 u64_u __attribute__((aligned(1)));
@@ -1969,7 +2025,6 @@ def qmeta(name):
         if entry[0] == name:
             return entry
     raise KeyError(name)
-
 
 __all__ = [
     "Path", "Template", "math", "re", "sys",

@@ -4185,7 +4185,7 @@ static inline float w9b_tq1_dot4_(u32 q4, u32 p3, f32x4 b) {
             out.append(emit_kernel(f"k_fa_dec_wmma128_{kvname}", fa_params + ["u32 kfd_slc"], body_d128,
                                    "amdgpu_flat_work_group_size(128, 128), amdgpu_waves_per_eu(6, 8)"))
 
-            # --- 1B: Cooperative Split-D D <= 256 Quantized WMMA Decode (unified V-stage + 6 waves/SIMD!) ---
+            # --- 1B: Cooperative Split-D D <= 256 Quantized WMMA Decode (br=8 = 3 WGs/CU + SWA pre-scan + fast_zero_tile!) ---
             body_d256 = f"""
     __attribute__((address_space(3), aligned(16))) static f16 lds_q[8 * 256];
     __attribute__((address_space(3), aligned(16))) static f16 lds_kv[4 * 2048];
@@ -4214,6 +4214,74 @@ static inline float w9b_tq1_dot4_(u32 q4, u32 p3, f32x4 b) {
     u32 ng = rows_group > rbase ? (rows_group - rbase) : 0u;
     if (ng > 8u) ng = 8u;
     if (ng == 0u) return;
+
+    u32 col_start = split_id * chunk_cols;
+    u32 col_end = col_start + chunk_cols;
+    if (col_end > n_cols) col_end = n_cols;
+
+    // 1-time 128-thread Active-Range Mask Pre-Scan (skips ALL dead SWA splits in ~200ns!)
+    if (mask && col_end > col_start && (col_end - col_start) > 64u) {{
+        u32 my_first = col_end, my_last = col_start;
+        const u64 m_boff = (u64)(b % mask_ne3) * m_nb3;
+        for (u32 r = 0u; r < ng; ++r) {{
+            u32 rid = rbase + r;
+            u32 rt = rid / rk2;
+            if (r > 0u && rt == ((rid - 1u) / rk2)) continue;
+            const u8 * mr = mask + (u64)rt * m_nb1 + m_boff;
+            if (mask_type == 1u && ((((u64)(mr + (u64)col_start * 2u)) & 15u) == 0u)) {{
+                for (u32 ic = col_start + tid * 8u; ic < col_end; ic += 128u * 8u) {{
+                    if (ic + 8u <= col_end) {{
+                        u32x4 v = *(const u32x4 *)(mr + (u64)ic * 2u);
+                        bool lv = ((v[0]&0xffffu)!=0xfc00u)||((v[0]>>16)!=0xfc00u)||((v[1]&0xffffu)!=0xfc00u)||((v[1]>>16)!=0xfc00u)
+                               || ((v[2]&0xffffu)!=0xfc00u)||((v[2]>>16)!=0xfc00u)||((v[3]&0xffffu)!=0xfc00u)||((v[3]>>16)!=0xfc00u);
+                        if (lv) {{ if (ic < my_first) my_first = ic; if (ic + 8u > my_last) my_last = ic + 8u; }}
+                    }} else {{
+                        for (u32 jj = 0u; ic + jj < col_end; ++jj) {{
+                            if (*(const u16 *)(mr + (u64)(ic + jj) * 2u) != 0xfc00u) {{
+                                if (ic + jj < my_first) my_first = ic + jj;
+                                if (ic + jj + 1u > my_last) my_last = ic + jj + 1u;
+                            }}
+                        }}
+                    }}
+                }}
+            }} else {{
+                for (u32 ic = col_start + tid; ic < col_end; ic += 128u) {{
+                    float mv = (mask_type == 1u) ? fp16_to_f32(*(const u16 *)(mr + (u64)ic * 2u)) : *(const float *)(mr + (u64)ic * 4u);
+                    if (mv != neg_inf_f()) {{ if (ic < my_first) my_first = ic; if (ic + 1u > my_last) my_last = ic + 1u; }}
+                }}
+            }}
+        }}
+        u32 wmin = w11_warp_min_u32_(my_first, lane), wmax = w11_warp_max_u32_(my_last, lane);
+        __attribute__((address_space(3))) u32 * lds_sc = (__attribute__((address_space(3))) u32 *)lds_kv;
+        if (lane == 0u) {{ lds_sc[wid] = wmin; lds_sc[4u + wid] = wmax; }}
+        BARRIER();
+        u32 gf = __builtin_amdgcn_readfirstlane(lds_sc[0]), gl = __builtin_amdgcn_readfirstlane(lds_sc[4]);
+        #pragma unroll
+        for (u32 w = 1u; w < 4u; ++w) {{
+            u32 fw = __builtin_amdgcn_readfirstlane(lds_sc[w]), lw = __builtin_amdgcn_readfirstlane(lds_sc[4u + w]);
+            if (fw < gf) gf = fw; if (lw > gl) gl = lw;
+        }}
+        BARRIER();
+        if (gf >= gl) {{
+            if (write_partials) {{
+                if (tid < ng) {{
+                    u32 rid = rbase + tid;
+                    u32 hg = kh * rk2 + (rid % rk2), tg = rid / rk2;
+                    u64 row_global = ((u64)b * n_h + hg) * n_q + tg;
+                    float * pp = (float *)(scratch + ((row_global * split + split_id) * (2u + dv_)) * 4u);
+                    pp[0] = neg_inf_f(); pp[1] = 0.0f;
+                }}
+                return;
+            }}
+            col_start = col_end;
+        }} else {{
+            u32 cs0 = col_start;
+            col_start = __builtin_amdgcn_readfirstlane(cs0 + ((gf - cs0) & ~31u));
+            u32 ce0 = cs0 + ((gl - cs0 + 31u) & ~31u);
+            if (ce0 > col_end) ce0 = col_end;
+            col_end = __builtin_amdgcn_readfirstlane(ce0);
+        }}
+    }}
 
     for (u32 idx = tid; idx < 256u; idx += 128u) {{
         u32 g = idx >> 5;
@@ -4253,35 +4321,37 @@ static inline float w9b_tq1_dot4_(u32 q4, u32 p3, f32x4 b) {
     float S = 0.0f;
     __attribute__((address_space(3))) f16 * lds_w = lds_kv + wid * 2048u;
     __attribute__((address_space(3))) u32 * lds_sh_p = lds_sh + pair * 128u;
-    const u32 col_start = split_id * chunk_cols;
-    u32 col_end = col_start + chunk_cols;
-    if (col_end > n_cols) col_end = n_cols;
 
     for (u32 ktile_base = col_start; ktile_base < col_end; ktile_base += 32u) {{
         const u32 ktile = ktile_base + pair * 16u;
         const u32 nt = (ktile < col_end) ? ((col_end - ktile > 16u) ? 16u : (col_end - ktile)) : 0u;
         bool pair_live = (nt > 0u);
+        bool fast_zero_tile = (!mask && !rows && nt == 16u);
         if (pair_live && mask) {{
-            bool any_v = false;
             if (n_q == 1u && mask_type == 1u && !rows) {{
                 const u8 * mb = mask + (u64)(b % mask_ne3) * m_nb3;
-                if (q_l < nt) any_v = (*(const u16 *)(mb + (u64)(ktile + q_l) * 2u) != 0xfc00u);
-            }} else if (row_active) {{
-                #pragma unroll
-                for (u32 ii = 0u; ii < 8u; ++ii) {{
-                    u32 k0 = half + ii * 2u;
-                    if (k0 < nt) {{
-                        u32 ic = ktile + k0;
-                        i32 ik1 = rows ? rows[ic] : (i32)ic;
-                        if (ik1 >= 0) {{
-                            float mv = (mask_type == 1u) ? fp16_to_f32(*(const u16 *)(mrow + (u64)ic * 2u))
-                                                         : *(const float *)(mrow + (u64)ic * 4u);
-                            if (mv != neg_inf_f()) {{ any_v = true; break; }}
+                u16 m16 = (q_l < nt) ? *(const u16 *)(mb + (u64)(ktile + q_l) * 2u) : 0xfc00u;
+                pair_live = (__builtin_amdgcn_ballot_w32(m16 != 0xfc00u) != 0u);
+                if (pair_live && nt == 16u && __builtin_amdgcn_ballot_w32((m16 & 0x7fffu) != 0u) == 0u) fast_zero_tile = true;
+            }} else {{
+                bool any_v = false;
+                if (row_active) {{
+                    #pragma unroll
+                    for (u32 ii = 0u; ii < 8u; ++ii) {{
+                        u32 k0 = half + ii * 2u;
+                        if (k0 < nt) {{
+                            u32 ic = ktile + k0;
+                            i32 ik1 = rows ? rows[ic] : (i32)ic;
+                            if (ik1 >= 0) {{
+                                float mv = (mask_type == 1u) ? fp16_to_f32(*(const u16 *)(mrow + (u64)ic * 2u))
+                                                             : *(const float *)(mrow + (u64)ic * 4u);
+                                if (mv != neg_inf_f()) {{ any_v = true; break; }}
+                            }}
                         }}
                     }}
                 }}
+                pair_live = (__builtin_amdgcn_ballot_w32(any_v) != 0u);
             }}
-            pair_live = (__builtin_amdgcn_ballot_w32(any_v) != 0u);
         }}
         f32x8 s0 = {{0,0,0,0,0,0,0,0}};
         if (pair_live && d_off < dk_) {{
@@ -4318,7 +4388,7 @@ static inline float w9b_tq1_dot4_(u32 q4, u32 p3, f32x4 b) {
             float ms_old = 1.0f;
             if (pair_live) {{
                 float m_loc = neg_inf_f();
-                if (!mask && !rows && nt == 16u) {{
+                if (fast_zero_tile) {{
                     s0 *= sc_l2;
                     m_loc = max_f32x8_(s0);
                 }} else if (row_active) {{
@@ -4485,20 +4555,55 @@ def emit_wave11b_f16_kv_kernels():
         "u64 bias_nb1", "u64 bias_nb2", "u64 bins_nb1", "u64 rows_nb1",
     ]
 
-    def emit_w11_f16_k_stage(d_off_expr, ld_p):
+    def emit_w11_f16_k_stage(d_off_expr, ld_p, allow_d64=True, hoist_slc=True):
+        d64_branch = f"""
+            }} else if (!rows && nt == 16u && ({d_off_expr} + 64u == dk_)) {{
+                u32 g4k = lane & 7u;
+                u32 tk4 = lane >> 3;
+                u32 da4 = {d_off_expr} + g4k * 8u;
+                if (__builtin_expect(kfd_slc != 0u, 0)) {{
+                    #pragma unroll
+                    for (u32 st = 0u; st < 4u; ++st) {{
+                        u32 tk = tk4 + st * 4u;
+                        u32 off = (u32)((u64)(ktile + tk) * k_nb1) + da4 * 2u;
+                        *(__attribute__((address_space(3))) u32x4 *)(lds_w + tk * 128u + (g4k ^ tk) * 8u) = w9b_ld_slc_b128_(r_k, off);
+                    }}
+                }} else {{
+                    #pragma unroll
+                    for (u32 st = 0u; st < 4u; ++st) {{
+                        u32 tk = tk4 + st * 4u;
+                        u32 off = (u32)((u64)(ktile + tk) * k_nb1) + da4 * 2u;
+                        *(__attribute__((address_space(3))) u32x4 *)(lds_w + tk * 128u + (g4k ^ tk) * 8u) = w9b_ld_c_b128_(r_k, off);
+                    }}
+                }}""" if allow_d64 else ""
+        fast_k_body = f"""
+                if (__builtin_expect(kfd_slc != 0u, 0)) {{
+                    #pragma unroll
+                    for (u32 st = 0u; st < 8u; ++st) {{
+                        u32 tk = tk_b + st * 2u;
+                        u32 off = (u32)((u64)(ktile + tk) * k_nb1) + d_abs * 2u;
+                        *(__attribute__((address_space(3))) u32x4 *)(lds_w + tk * 128u + (g8 ^ tk) * 8u) = w9b_ld_slc_b128_(r_k, off);
+                    }}
+                }} else {{
+                    #pragma unroll
+                    for (u32 st = 0u; st < 8u; ++st) {{
+                        u32 tk = tk_b + st * 2u;
+                        u32 off = (u32)((u64)(ktile + tk) * k_nb1) + d_abs * 2u;
+                        *(__attribute__((address_space(3))) u32x4 *)(lds_w + tk * 128u + (g8 ^ tk) * 8u) = w9b_ld_c_b128_(r_k, off);
+                    }}
+                }}""" if hoist_slc else f"""
+                #pragma unroll
+                for (u32 st = 0u; st < 8u; ++st) {{
+                    u32 tk = tk_b + st * 2u;
+                    u32 off = (u32)((u64)(ktile + tk) * k_nb1) + d_abs * 2u;
+                    *(__attribute__((address_space(3))) u32x4 *)(lds_w + tk * 128u + (g8 ^ tk) * 8u) = {ld_p}b128_(r_k, off);
+                }}"""
         return f"""
         {{
             u32 g8 = lane & 15u;
             u32 tk_b = lane >> 4;
             u32 d_abs = {d_off_expr} + g8 * 8u;
-            if (!rows && nt == 16u && ({d_off_expr} + 128u <= dk_)) {{
-                #pragma unroll
-                for (u32 st = 0u; st < 8u; ++st) {{
-                    u32 tk = tk_b + st * 2u;
-                    u32 off = (u32)((u64)(ktile + tk) * k_nb1) + d_abs * 2u;
-                    u32x4 vk = {ld_p}b128_(r_k, off);
-                    *(__attribute__((address_space(3))) u32x4 *)(lds_w + tk * 128u + (g8 ^ tk) * 8u) = vk;
-                }}
+            if (!rows && nt == 16u && ({d_off_expr} + 128u <= dk_)) {{{fast_k_body}{d64_branch}
             }} else {{
                 for (u32 st = 0u; st < 8u; ++st) {{
                     u32 tk = tk_b + st * 2u;
@@ -4511,8 +4616,8 @@ def emit_wave11b_f16_kv_kernels():
                                 vk = {ld_p}b128_(r_k, off);
                             }} else {{
                                 u16 t16[8] = {{0,0,0,0,0,0,0,0}};
-                                const u8 * kp = kbase + (u64)(u32)ik * k_nb1;
-                                for (u32 jj = 0u; jj < 8u; ++jj) if (d_abs + jj < dk_) t16[jj] = *(const u16 *)(kp + (u64)(d_abs + jj) * 2u);
+                                u32 kbo_ = (u32)((u64)(u32)ik * k_nb1) + d_abs * 2u;
+                                for (u32 jj = 0u; jj < 8u; ++jj) if (d_abs + jj < dk_) t16[jj] = w9b_ld_c_b16_(r_k, kbo_ + jj * 2u);
                                 vk = (u32x4){{(u32)t16[0]|((u32)t16[1]<<16),(u32)t16[2]|((u32)t16[3]<<16),(u32)t16[4]|((u32)t16[5]<<16),(u32)t16[6]|((u32)t16[7]<<16)}};
                             }}
                         }}
@@ -4522,8 +4627,25 @@ def emit_wave11b_f16_kv_kernels():
             }}
         }}"""
 
-    # Zero-bank-conflict ds_store_b64 F16 V-stage (100% coalesced 128B global loads, 0.00 LDS bank conflicts!)
-    def emit_w11_f16_v_stage(d_off_expr, ld_p):
+    # Zero-bank-conflict ds_store_b64 F16 V-stage (100% coalesced 128B global loads, 0.00 LDS bank conflicts, D=64 fast path!)
+    def emit_w11_f16_v_stage(d_off_expr, ld_p, allow_d64=True, hoist_slc=True):
+        d64_brk = f"if (ch == 1u && ({d_off_expr} + 64u >= dv_)) break;\n                " if allow_d64 else ""
+        fast_v_ld = f"""
+                    if (__builtin_expect(kfd_slc != 0u, 0)) {{
+                        r0 = w9b_ld_slc_b128_(r_v, off0);
+                        r1 = w9b_ld_slc_b128_(r_v, off1);
+                        r2 = w9b_ld_slc_b128_(r_v, off2);
+                        r3 = w9b_ld_slc_b128_(r_v, off3);
+                    }} else {{
+                        r0 = w9b_ld_c_b128_(r_v, off0);
+                        r1 = w9b_ld_c_b128_(r_v, off1);
+                        r2 = w9b_ld_c_b128_(r_v, off2);
+                        r3 = w9b_ld_c_b128_(r_v, off3);
+                    }}""" if hoist_slc else f"""
+                    r0 = {ld_p}b128_(r_v, off0);
+                    r1 = {ld_p}b128_(r_v, off1);
+                    r2 = {ld_p}b128_(r_v, off2);
+                    r3 = {ld_p}b128_(r_v, off3);"""
         return f"""
         {{
             u32 g4 = lane & 7u;
@@ -4531,21 +4653,17 @@ def emit_wave11b_f16_kv_kernels():
             u32 t0 = t_quad * 4u;
             u32 half8 = t_quad >> 1;
             u32 t_lo = (t_quad & 1u) * 4u;
-            const bool fast_v = (!rows && nt == 16u && ({d_off_expr} + 128u <= dv_));
             #pragma clang loop unroll(disable)
             for (u32 ch = 0u; ch < 2u; ++ch) {{
-                u32 d_loc = (ch * 8u + g4) * 8u;
+                {d64_brk}u32 d_loc = (ch * 8u + g4) * 8u;
                 u32 d_abs = {d_off_expr} + d_loc;
+                const bool fast_v = (!rows && nt == 16u && ({d_off_expr} + ch * 64u + 64u <= dv_));
                 u32x4 r0 = {{0,0,0,0}}, r1 = {{0,0,0,0}}, r2 = {{0,0,0,0}}, r3 = {{0,0,0,0}};
                 if (fast_v) {{
                     u32 off0 = (u32)((u64)(ktile + t0 + 0u) * v_nb1) + d_abs * 2u;
                     u32 off1 = (u32)((u64)(ktile + t0 + 1u) * v_nb1) + d_abs * 2u;
                     u32 off2 = (u32)((u64)(ktile + t0 + 2u) * v_nb1) + d_abs * 2u;
-                    u32 off3 = (u32)((u64)(ktile + t0 + 3u) * v_nb1) + d_abs * 2u;
-                    r0 = {ld_p}b128_(r_v, off0);
-                    r1 = {ld_p}b128_(r_v, off1);
-                    r2 = {ld_p}b128_(r_v, off2);
-                    r3 = {ld_p}b128_(r_v, off3);
+                    u32 off3 = (u32)((u64)(ktile + t0 + 3u) * v_nb1) + d_abs * 2u;{fast_v_ld}
                 }} else if (d_abs < dv_) {{
                     #define W11_LD_VROW_(TK_, DST_) do {{ \\
                         if ((TK_) < nt) {{ \\
@@ -4555,8 +4673,8 @@ def emit_wave11b_f16_kv_kernels():
                                     (DST_) = {ld_p}b128_(r_v, (u32)((u64)(u32)ik_ * v_nb1) + d_abs * 2u); \\
                                 }} else {{ \\
                                     u16 t16_[8] = {{0,0,0,0,0,0,0,0}}; \\
-                                    const u8 * vp_ = vbase + (u64)(u32)ik_ * v_nb1; \\
-                                    for (u32 jj = 0u; jj < 8u; ++jj) if (d_abs + jj < dv_) t16_[jj] = *(const u16 *)(vp_ + (u64)(d_abs + jj) * 2u); \\
+                                    u32 vbo_ = (u32)((u64)(u32)ik_ * v_nb1) + d_abs * 2u; \\
+                                    for (u32 jj = 0u; jj < 8u; ++jj) if (d_abs + jj < dv_) t16_[jj] = w9b_ld_c_b16_(r_v, vbo_ + jj * 2u); \\
                                     (DST_) = (u32x4){{(u32)t16_[0]|((u32)t16_[1]<<16),(u32)t16_[2]|((u32)t16_[3]<<16),(u32)t16_[4]|((u32)t16_[5]<<16),(u32)t16_[6]|((u32)t16_[7]<<16)}}; \\
                                 }} \\
                             }} \\
@@ -4694,33 +4812,101 @@ def emit_wave11b_f16_kv_kernels():
     float M = neg_inf_f();
     float S = 0.0f;
     __attribute__((address_space(3))) f16 * lds_w = lds_kv + wid * 2048u;
-    const u32 col_start = split_id * chunk_cols;
+    u32 col_start = split_id * chunk_cols;
     u32 col_end = col_start + chunk_cols;
     if (col_end > n_cols) col_end = n_cols;
 
-    for (u32 ktile = col_start + wid * 16u; ktile < col_end; ktile += 64u) {{
-        const u32 nt = (col_end - ktile > 16u) ? 16u : (col_end - ktile);
-        if (mask) {{
-            bool any_v = false;
-            if (n_q == 1u && mask_type == 1u && !rows) {{
-                const u8 * mb = mask + (u64)(b % mask_ne3) * m_nb3;
-                if (q_l < nt) any_v = (*(const u16 *)(mb + (u64)(ktile + q_l) * 2u) != 0xfc00u);
-            }} else if (row_active) {{
-                #pragma unroll
-                for (u32 ii = 0u; ii < 8u; ++ii) {{
-                    u32 k0 = half + ii * 2u;
-                    if (k0 < nt) {{
-                        u32 ic = ktile + k0;
-                        i32 ik1 = rows ? rows[ic] : (i32)ic;
-                        if (ik1 >= 0) {{
-                            float mv = (mask_type == 1u) ? fp16_to_f32(*(const u16 *)(mrow + (u64)ic * 2u))
-                                                         : *(const float *)(mrow + (u64)ic * 4u);
-                            if (mv != neg_inf_f()) {{ any_v = true; break; }}
+    if (mask && col_end > col_start && (col_end - col_start) > 64u) {{
+        u32 my_first = col_end, my_last = col_start;
+        const u64 m_boff = (u64)(b % mask_ne3) * m_nb3;
+        for (u32 r = 0u; r < ng; ++r) {{
+            u32 rid = rbase + r;
+            u32 rt = rid / rk2;
+            if (r > 0u && rt == ((rid - 1u) / rk2)) continue;
+            const u8 * mr = mask + (u64)rt * m_nb1 + m_boff;
+            if (mask_type == 1u && ((((u64)(mr + (u64)col_start * 2u)) & 15u) == 0u)) {{
+                for (u32 ic = col_start + tid * 8u; ic < col_end; ic += 128u * 8u) {{
+                    if (ic + 8u <= col_end) {{
+                        u32x4 v = *(const u32x4 *)(mr + (u64)ic * 2u);
+                        bool lv = ((v[0]&0xffffu)!=0xfc00u)||((v[0]>>16)!=0xfc00u)||((v[1]&0xffffu)!=0xfc00u)||((v[1]>>16)!=0xfc00u)
+                               || ((v[2]&0xffffu)!=0xfc00u)||((v[2]>>16)!=0xfc00u)||((v[3]&0xffffu)!=0xfc00u)||((v[3]>>16)!=0xfc00u);
+                        if (lv) {{ if (ic < my_first) my_first = ic; if (ic + 8u > my_last) my_last = ic + 8u; }}
+                    }} else {{
+                        for (u32 jj = 0u; ic + jj < col_end; ++jj) {{
+                            if (*(const u16 *)(mr + (u64)(ic + jj) * 2u) != 0xfc00u) {{
+                                if (ic + jj < my_first) my_first = ic + jj;
+                                if (ic + jj + 1u > my_last) my_last = ic + jj + 1u;
+                            }}
                         }}
                     }}
                 }}
+            }} else {{
+                for (u32 ic = col_start + tid; ic < col_end; ic += 128u) {{
+                    float mv = (mask_type == 1u) ? fp16_to_f32(*(const u16 *)(mr + (u64)ic * 2u)) : *(const float *)(mr + (u64)ic * 4u);
+                    if (mv != neg_inf_f()) {{ if (ic < my_first) my_first = ic; if (ic + 1u > my_last) my_last = ic + 1u; }}
+                }}
             }}
-            if (__builtin_amdgcn_ballot_w32(any_v) == 0u) continue;
+        }}
+        u32 wmin = w11_warp_min_u32_(my_first, lane), wmax = w11_warp_max_u32_(my_last, lane);
+        __attribute__((address_space(3))) u32 * lds_sc = (__attribute__((address_space(3))) u32 *)lds_kv;
+        if (lane == 0u) {{ lds_sc[wid] = wmin; lds_sc[4u + wid] = wmax; }}
+        BARRIER();
+        u32 gf = __builtin_amdgcn_readfirstlane(lds_sc[0]), gl = __builtin_amdgcn_readfirstlane(lds_sc[4]);
+        #pragma unroll
+        for (u32 w = 1u; w < 4u; ++w) {{
+            u32 fw = __builtin_amdgcn_readfirstlane(lds_sc[w]), lw = __builtin_amdgcn_readfirstlane(lds_sc[4u + w]);
+            if (fw < gf) gf = fw; if (lw > gl) gl = lw;
+        }}
+        BARRIER();
+        if (gf >= gl) {{
+            if (write_partials) {{
+                if (tid < ng) {{
+                    u32 rid = rbase + tid;
+                    u32 hg = kh * rk2 + (rid % rk2), tg = rid / rk2;
+                    u64 row_global = ((u64)b * n_h + hg) * n_q + tg;
+                    float * pp = (float *)(scratch + ((row_global * split + split_id) * (2u + dv_)) * 4u);
+                    pp[0] = neg_inf_f(); pp[1] = 0.0f;
+                }}
+                return;
+            }}
+            col_start = col_end;
+        }} else {{
+            u32 cs0 = col_start;
+            col_start = __builtin_amdgcn_readfirstlane(cs0 + ((gf - cs0) & ~15u));
+            u32 ce0 = cs0 + ((gl - cs0 + 15u) & ~15u);
+            if (ce0 > col_end) ce0 = col_end;
+            col_end = __builtin_amdgcn_readfirstlane(ce0);
+        }}
+    }}
+
+    for (u32 ktile = col_start + wid * 16u; ktile < col_end; ktile += 64u) {{
+        const u32 nt = (col_end - ktile > 16u) ? 16u : (col_end - ktile);
+        bool fast_zero_tile = (!mask && !rows && nt == 16u);
+        if (mask) {{
+            if (n_q == 1u && mask_type == 1u && !rows) {{
+                const u8 * mb = mask + (u64)(b % mask_ne3) * m_nb3;
+                u16 m16 = (q_l < nt) ? *(const u16 *)(mb + (u64)(ktile + q_l) * 2u) : 0xfc00u;
+                if (__builtin_amdgcn_ballot_w32(m16 != 0xfc00u) == 0u) continue;
+                if (nt == 16u && __builtin_amdgcn_ballot_w32((m16 & 0x7fffu) != 0u) == 0u) fast_zero_tile = true;
+            }} else {{
+                bool any_v = false;
+                if (row_active) {{
+                    #pragma unroll
+                    for (u32 ii = 0u; ii < 8u; ++ii) {{
+                        u32 k0 = half + ii * 2u;
+                        if (k0 < nt) {{
+                            u32 ic = ktile + k0;
+                            i32 ik1 = rows ? rows[ic] : (i32)ic;
+                            if (ik1 >= 0) {{
+                                float mv = (mask_type == 1u) ? fp16_to_f32(*(const u16 *)(mrow + (u64)ic * 2u))
+                                                             : *(const float *)(mrow + (u64)ic * 4u);
+                                if (mv != neg_inf_f()) {{ any_v = true; break; }}
+                            }}
+                        }}
+                    }}
+                }}
+                if (__builtin_amdgcn_ballot_w32(any_v) == 0u) continue;
+            }}
         }}
 {emit_w11_f16_k_stage("0u", ld_p)}
         WAVE_LDS_SYNC();
@@ -4733,7 +4919,7 @@ def emit_wave11b_f16_kv_kernels():
         }}
         __builtin_amdgcn_s_setprio(0);
         float m_loc = neg_inf_f();
-        if (!mask && !rows && nt == 16u) {{
+        if (fast_zero_tile) {{
             s0 *= sc_l2;
             m_loc = max_f32x8_(s0);
         }} else if (row_active) {{
@@ -4843,7 +5029,7 @@ def emit_wave11b_f16_kv_kernels():
         out.append(emit_kernel("k_fa_dec_wmma128_f16", fa_dec_params + ["u32 kfd_slc"], body_d128,
                                "amdgpu_flat_work_group_size(128, 128), amdgpu_waves_per_eu(6, 8)"))
 
-        # 1B: Cooperative Split-D D <= 256 Default F16 KV Decode (0-bank-conflict V-stage + unified V + SLC=1)
+        # 1B: Cooperative Split-D D <= 256 Default F16 KV Decode (br=8 = 3 WGs/CU + SWA pre-scan + fast_zero_tile!)
         body_d256 = f"""
     __attribute__((address_space(3), aligned(16))) static f16 lds_q[8 * 256];
     __attribute__((address_space(3), aligned(16))) static f16 lds_kv[4 * 2048];
@@ -4872,6 +5058,73 @@ def emit_wave11b_f16_kv_kernels():
     u32 ng = rows_group > rbase ? (rows_group - rbase) : 0u;
     if (ng > 8u) ng = 8u;
     if (ng == 0u) return;
+
+    u32 col_start = split_id * chunk_cols;
+    u32 col_end = col_start + chunk_cols;
+    if (col_end > n_cols) col_end = n_cols;
+
+    if (mask && col_end > col_start && (col_end - col_start) > 64u) {{
+        u32 my_first = col_end, my_last = col_start;
+        const u64 m_boff = (u64)(b % mask_ne3) * m_nb3;
+        for (u32 r = 0u; r < ng; ++r) {{
+            u32 rid = rbase + r;
+            u32 rt = rid / rk2;
+            if (r > 0u && rt == ((rid - 1u) / rk2)) continue;
+            const u8 * mr = mask + (u64)rt * m_nb1 + m_boff;
+            if (mask_type == 1u && ((((u64)(mr + (u64)col_start * 2u)) & 15u) == 0u)) {{
+                for (u32 ic = col_start + tid * 8u; ic < col_end; ic += 128u * 8u) {{
+                    if (ic + 8u <= col_end) {{
+                        u32x4 v = *(const u32x4 *)(mr + (u64)ic * 2u);
+                        bool lv = ((v[0]&0xffffu)!=0xfc00u)||((v[0]>>16)!=0xfc00u)||((v[1]&0xffffu)!=0xfc00u)||((v[1]>>16)!=0xfc00u)
+                               || ((v[2]&0xffffu)!=0xfc00u)||((v[2]>>16)!=0xfc00u)||((v[3]&0xffffu)!=0xfc00u)||((v[3]>>16)!=0xfc00u);
+                        if (lv) {{ if (ic < my_first) my_first = ic; if (ic + 8u > my_last) my_last = ic + 8u; }}
+                    }} else {{
+                        for (u32 jj = 0u; ic + jj < col_end; ++jj) {{
+                            if (*(const u16 *)(mr + (u64)(ic + jj) * 2u) != 0xfc00u) {{
+                                if (ic + jj < my_first) my_first = ic + jj;
+                                if (ic + jj + 1u > my_last) my_last = ic + jj + 1u;
+                            }}
+                        }}
+                    }}
+                }}
+            }} else {{
+                for (u32 ic = col_start + tid; ic < col_end; ic += 128u) {{
+                    float mv = (mask_type == 1u) ? fp16_to_f32(*(const u16 *)(mr + (u64)ic * 2u)) : *(const float *)(mr + (u64)ic * 4u);
+                    if (mv != neg_inf_f()) {{ if (ic < my_first) my_first = ic; if (ic + 1u > my_last) my_last = ic + 1u; }}
+                }}
+            }}
+        }}
+        u32 wmin = w11_warp_min_u32_(my_first, lane), wmax = w11_warp_max_u32_(my_last, lane);
+        __attribute__((address_space(3))) u32 * lds_sc = (__attribute__((address_space(3))) u32 *)lds_kv;
+        if (lane == 0u) {{ lds_sc[wid] = wmin; lds_sc[4u + wid] = wmax; }}
+        BARRIER();
+        u32 gf = __builtin_amdgcn_readfirstlane(lds_sc[0]), gl = __builtin_amdgcn_readfirstlane(lds_sc[4]);
+        #pragma unroll
+        for (u32 w = 1u; w < 4u; ++w) {{
+            u32 fw = __builtin_amdgcn_readfirstlane(lds_sc[w]), lw = __builtin_amdgcn_readfirstlane(lds_sc[4u + w]);
+            if (fw < gf) gf = fw; if (lw > gl) gl = lw;
+        }}
+        BARRIER();
+        if (gf >= gl) {{
+            if (write_partials) {{
+                if (tid < ng) {{
+                    u32 rid = rbase + tid;
+                    u32 hg = kh * rk2 + (rid % rk2), tg = rid / rk2;
+                    u64 row_global = ((u64)b * n_h + hg) * n_q + tg;
+                    float * pp = (float *)(scratch + ((row_global * split + split_id) * (2u + dv_)) * 4u);
+                    pp[0] = neg_inf_f(); pp[1] = 0.0f;
+                }}
+                return;
+            }}
+            col_start = col_end;
+        }} else {{
+            u32 cs0 = col_start;
+            col_start = __builtin_amdgcn_readfirstlane(cs0 + ((gf - cs0) & ~31u));
+            u32 ce0 = cs0 + ((gl - cs0 + 31u) & ~31u);
+            if (ce0 > col_end) ce0 = col_end;
+            col_end = __builtin_amdgcn_readfirstlane(ce0);
+        }}
+    }}
 
     for (u32 idx = tid; idx < 256u; idx += 128u) {{
         u32 g = idx >> 5;
@@ -4911,39 +5164,41 @@ def emit_wave11b_f16_kv_kernels():
     float S = 0.0f;
     __attribute__((address_space(3))) f16 * lds_w = lds_kv + wid * 2048u;
     __attribute__((address_space(3))) u32 * lds_sh_p = lds_sh + pair * 128u;
-    const u32 col_start = split_id * chunk_cols;
-    u32 col_end = col_start + chunk_cols;
-    if (col_end > n_cols) col_end = n_cols;
 
     for (u32 ktile_base = col_start; ktile_base < col_end; ktile_base += 32u) {{
         const u32 ktile = ktile_base + pair * 16u;
         const u32 nt = (ktile < col_end) ? ((col_end - ktile > 16u) ? 16u : (col_end - ktile)) : 0u;
         bool pair_live = (nt > 0u);
+        bool fast_zero_tile = (!mask && !rows && nt == 16u);
         if (pair_live && mask) {{
-            bool any_v = false;
             if (n_q == 1u && mask_type == 1u && !rows) {{
                 const u8 * mb = mask + (u64)(b % mask_ne3) * m_nb3;
-                if (q_l < nt) any_v = (*(const u16 *)(mb + (u64)(ktile + q_l) * 2u) != 0xfc00u);
-            }} else if (row_active) {{
-                #pragma unroll
-                for (u32 ii = 0u; ii < 8u; ++ii) {{
-                    u32 k0 = half + ii * 2u;
-                    if (k0 < nt) {{
-                        u32 ic = ktile + k0;
-                        i32 ik1 = rows ? rows[ic] : (i32)ic;
-                        if (ik1 >= 0) {{
-                            float mv = (mask_type == 1u) ? fp16_to_f32(*(const u16 *)(mrow + (u64)ic * 2u))
-                                                         : *(const float *)(mrow + (u64)ic * 4u);
-                            if (mv != neg_inf_f()) {{ any_v = true; break; }}
+                u16 m16 = (q_l < nt) ? *(const u16 *)(mb + (u64)(ktile + q_l) * 2u) : 0xfc00u;
+                pair_live = (__builtin_amdgcn_ballot_w32(m16 != 0xfc00u) != 0u);
+                if (pair_live && nt == 16u && __builtin_amdgcn_ballot_w32((m16 & 0x7fffu) != 0u) == 0u) fast_zero_tile = true;
+            }} else {{
+                bool any_v = false;
+                if (row_active) {{
+                    #pragma unroll
+                    for (u32 ii = 0u; ii < 8u; ++ii) {{
+                        u32 k0 = half + ii * 2u;
+                        if (k0 < nt) {{
+                            u32 ic = ktile + k0;
+                            i32 ik1 = rows ? rows[ic] : (i32)ic;
+                            if (ik1 >= 0) {{
+                                float mv = (mask_type == 1u) ? fp16_to_f32(*(const u16 *)(mrow + (u64)ic * 2u))
+                                                             : *(const float *)(mrow + (u64)ic * 4u);
+                                if (mv != neg_inf_f()) {{ any_v = true; break; }}
+                            }}
                         }}
                     }}
                 }}
+                pair_live = (__builtin_amdgcn_ballot_w32(any_v) != 0u);
             }}
-            pair_live = (__builtin_amdgcn_ballot_w32(any_v) != 0u);
         }}
         f32x8 s0 = {{0,0,0,0,0,0,0,0}};
         if (pair_live && d_off < dk_) {{
-{emit_w11_f16_k_stage("d_off", ld_p)}
+{emit_w11_f16_k_stage("d_off", ld_p, allow_d64=False, hoist_slc=False)}
             WAVE_LDS_SYNC();
             __builtin_amdgcn_s_setprio(1);
             for (u32 dd = 0u; dd < 128u && (d_off + dd) < dk_; dd += 16u) {{
@@ -4976,7 +5231,7 @@ def emit_wave11b_f16_kv_kernels():
             float ms_old = 1.0f;
             if (pair_live) {{
                 float m_loc = neg_inf_f();
-                if (!mask && !rows && nt == 16u) {{
+                if (fast_zero_tile) {{
                     s0 *= sc_l2;
                     m_loc = max_f32x8_(s0);
                 }} else if (row_active) {{
@@ -5029,7 +5284,7 @@ def emit_wave11b_f16_kv_kernels():
             }}
         }}
         if (pair_live && d_off < dv_) {{
-{emit_w11_f16_v_stage("d_off", ld_p)}
+{emit_w11_f16_v_stage("d_off", ld_p, allow_d64=False, hoist_slc=False)}
         }}
         BARRIER();
         if (pair_live && d_half == 1u) {{
@@ -5466,8 +5721,10 @@ static inline void w12_fa_v_perm_store_bk32_s_(
     __attribute__((address_space(3), aligned(16))) static f16   lds_kv[32 * 256];
     __attribute__((address_space(3), aligned(16))) static float lds_sh[64 * 32];
     __attribute__((address_space(3), aligned(16))) static float lds_ms[64];
-    __attribute__((address_space(3), aligned(16))) static u32   lds_any[4];
-    __attribute__((address_space(3), aligned(16))) static u32   lds_scan[16];
+    __attribute__((address_space(3), aligned(16))) static u32   lds_meta[84];
+    __attribute__((address_space(3))) u32 * const lds_any    = lds_meta;
+    __attribute__((address_space(3))) u32 * const lds_scan   = lds_meta + 4u;
+    __attribute__((address_space(3))) u32 * const lds_tflags = lds_meta + 20u;
     const u32 tid    = LID_X();
     const u32 wid    = uni_u32_(tid >> 5);
     const u32 lane   = tid & 31u;
@@ -5568,14 +5825,19 @@ static inline void w12_fa_v_perm_store_bk32_s_(
             float e = -max_bias / (float)n_head_log2;
             slope = (my_h < n_head_log2) ? exp2f(e * (float)(my_h + 1u)) : exp2f(e * 0.5f * (float)(2u * (my_h - n_head_log2) + 1u));
         }}
-        float sc_raw_ = (logit_softcap != 0.0f) ? (scale / logit_softcap) : scale;
-        union {{ float f; u32 u; }} sc_u_; sc_u_.f = sc_raw_;
-        sc_u_.u = __builtin_amdgcn_readfirstlane(sc_u_.u);
-        const float sc = sc_u_.f;
-        const float sc_l2 = scale * 1.4426950408889634f;
+        const float sc = (logit_softcap != 0.0f) ? (scale / logit_softcap) : scale;
         u32 col_lo = col_start;
         u32 col_hi = col_end;
+        bool use_tflags = false;
         if (mask && !bias && max_bias == 0.0f && col_end > col_start && (col_end - col_start) > 64u) {{
+            use_tflags = (!kv_rows && logit_softcap == 0.0f && mask_type == 1u &&
+                          (((col_end - col_start + 31u) >> 5) <= 1024u) &&
+                          ((((u64)(mask + (u64)col_start * 2u)) & 15u) == 0u) &&
+                          ((m_nb1 | m_nb2 | m_nb3) & 15u) == 0u);
+            if (use_tflags) {{
+                if (tid < 64u) lds_tflags[tid] = 0u;
+                BARRIER();
+            }}
             u32 my_first = col_end;
             u32 my_last  = col_start;
             u32 ng = (rows_group > row_base) ? ((rows_group - row_base > 64u) ? 64u : (rows_group - row_base)) : 0u;
@@ -5598,12 +5860,27 @@ static inline void w12_fa_v_perm_store_bk32_s_(
                                 if (ic < my_first) my_first = ic;
                                 if (ic + 8u > my_last) my_last = ic + 8u;
                             }}
+                            if (use_tflags) {{
+                                bool nz = ((v[0] & 0x7fff7fffu) != 0u) || ((v[1] & 0x7fff7fffu) != 0u)
+                                       || ((v[2] & 0x7fff7fffu) != 0u) || ((v[3] & 0x7fff7fffu) != 0u);
+                                u32 bits = (live ? 1u : 0u) | (nz ? 2u : 0u);
+                                if (bits) {{
+                                    u32 tidx = (ic - col_start) >> 5;
+                                    __atomic_fetch_or(&lds_tflags[tidx >> 4], bits << ((tidx & 15u) * 2u), __ATOMIC_RELAXED);
+                                }}
+                            }}
                         }} else {{
+                            bool live = false;
                             for (u32 jj = 0u; ic + jj < col_end; ++jj) {{
                                 if (*(const u16 *)(mr + (u64)(ic + jj) * 2u) != 0xfc00u) {{
+                                    live = true;
                                     if (ic + jj < my_first) my_first = ic + jj;
                                     if (ic + jj + 1u > my_last) my_last = ic + jj + 1u;
                                 }}
+                            }}
+                            if (use_tflags) {{
+                                u32 tidx = (ic - col_start) >> 5;
+                                __atomic_fetch_or(&lds_tflags[tidx >> 4], (live ? 3u : 2u) << ((tidx & 15u) * 2u), __ATOMIC_RELAXED);
                             }}
                         }}
                     }}
@@ -5646,13 +5923,18 @@ static inline void w12_fa_v_perm_store_bk32_s_(
             if (tid < 4u) lds_any[tid] = 0u;
             BARRIER();
         }}
-        u32 ping = 0u;
+        u32 tf_st = use_tflags ? (0x80000000u | ((col_lo - col_start) >> 5)) : 0u;
         for (u32 ktile = col_lo; ktile < col_hi; ktile += 32u) {{
             const u32 nt = (col_hi - ktile > 32u) ? 32u : (col_hi - ktile);
             bool zero_mask = false;
-            if (mask && !bias) {{
-                const u32 pbase = ping * 2u;
-                const u32 nbase = (ping ^ 1u) * 2u;
+            if ((tf_st & 0x80000000u) != 0u) {{
+                u32 tidx = (tf_st++) & 0x7fffffffu;
+                u32 tf = (__builtin_amdgcn_readfirstlane(lds_tflags[tidx >> 4]) >> ((tidx & 15u) * 2u)) & 3u;
+                if ((tf & 1u) == 0u) continue;
+                zero_mask = ((tf & 2u) == 0u) && (nt == 32u);
+            }} else if (mask && !bias) {{
+                const u32 pbase = tf_st * 2u;
+                const u32 nbase = (tf_st ^ 1u) * 2u;
                 bool live = false, nz = (nt != 32u || kv_rows != 0 || logit_softcap != 0.0f || max_bias != 0.0f);
                 if (row_active && d_half == 0u) {{
                     if (mask_type == 1u && nt == 32u && ((((u64)(mrow + (u64)ktile * 2u)) & 15u) == 0u)) {{
@@ -5687,7 +5969,7 @@ static inline void w12_fa_v_perm_store_bk32_s_(
                 BARRIER();
                 u32 any_v = __builtin_amdgcn_readfirstlane(lds_any[pbase]);
                 zero_mask = (__builtin_amdgcn_readfirstlane(lds_any[pbase + 1u]) == 0u);
-                ping ^= 1u;
+                tf_st ^= 1u;
                 if (any_v == 0u) continue;
             }}
 {make_w12_k256_qkv(True)}
@@ -5704,6 +5986,7 @@ static inline void w12_fa_v_perm_store_bk32_s_(
 {sh_add_bc32}
                 float ms_old = 1.0f;
                 if (zero_mask) {{
+                    const float sc_l2 = scale * 1.4426950408889634f;
                     s0 *= sc_l2; s1 *= sc_l2;
                     float m_loc = fmax_hw_(max_f32x8_(s0), max_f32x8_(s1));
                     union {{ float f; u32 u; }} mu_, mo_; mu_.f = m_loc;
@@ -7790,79 +8073,25 @@ static inline u32x4 w13b_ld_f16_8_tail_buf_rt_fn_(__amdgpu_buffer_rsrc_t r, u32 
 """)
 
     # =========================================================================
-    # 1. k_fa_pack_q_f16_d512: Fast 32-bit F32->F16 Q-Packer (d_pad <= 512)
-    # =========================================================================
-    out.append(emit_kernel("k_fa_pack_q_f16_d512",
-        ["const u8 * q", "u8 * q_f16",
-         "u32 dk_", "u32 d_pad", "u32 n_q", "u32 n_h", "u32 k_h", "u32 n_batch",
-         "u64 q_nb1", "u64 q_nb2", "u64 q_nb3"], r"""
-    const u32 tid = LID_X();
-    const u32 g8_shift = (d_pad <= 128u) ? 4u : ((d_pad <= 256u) ? 5u : 6u);
-    const u32 g8_mask  = (1u << g8_shift) - 1u;
-    const u32 rows_per_wg = 256u >> g8_shift;
-    const u32 rk2 = n_h / k_h;
-    const u32 rows_group = rk2 * n_q;
-    const u64 total_rows = (u64)n_batch * k_h * rows_group;
-    const u32 row_in_wg = tid >> g8_shift;
-    const u32 g8 = tid & g8_mask;
-    const u64 row_idx = (u64)WG_X() * rows_per_wg + row_in_wg;
-    if (row_idx >= total_rows) return;
-    u32 rid, kh, b;
-    if (total_rows <= 0xffffffffULL) {
-        u32 r32 = (u32)row_idx;
-        rid = r32 % rows_group;
-        u32 t32 = r32 / rows_group;
-        kh = t32 % k_h;
-        b  = t32 / k_h;
-    } else {
-        rid = (u32)(row_idx % rows_group);
-        u64 tmp = row_idx / rows_group;
-        kh = (u32)(tmp % k_h);
-        b  = (u32)(tmp / k_h);
-    }
-    const u32 h = kh * rk2 + (rid % rk2);
-    const u32 t = rid / rk2;
-    const u32 d8 = g8 * 8u;
-    const float * qp = (const float *)(q + (u64)t * q_nb1 + (u64)h * q_nb2 + (u64)b * q_nb3);
-    u32x4 packed = {0u, 0u, 0u, 0u};
-    if (d8 + 8u <= dk_ && ((((u64)(qp + d8)) & 15u) == 0u)) {
-        f32x4 a_ = *(const f32x4 *)(qp + d8);
-        f32x4 b_ = *(const f32x4 *)(qp + d8 + 4u);
-        packed = (u32x4){pack_f16x2_(a_[0], a_[1]), pack_f16x2_(a_[2], a_[3]),
-                         pack_f16x2_(b_[0], b_[1]), pack_f16x2_(b_[2], b_[3])};
-    } else if (d8 < dk_) {
-        float f0 = (d8 + 0u < dk_) ? qp[d8 + 0u] : 0.0f;
-        float f1 = (d8 + 1u < dk_) ? qp[d8 + 1u] : 0.0f;
-        float f2 = (d8 + 2u < dk_) ? qp[d8 + 2u] : 0.0f;
-        float f3 = (d8 + 3u < dk_) ? qp[d8 + 3u] : 0.0f;
-        float f4 = (d8 + 4u < dk_) ? qp[d8 + 4u] : 0.0f;
-        float f5 = (d8 + 5u < dk_) ? qp[d8 + 5u] : 0.0f;
-        float f6 = (d8 + 6u < dk_) ? qp[d8 + 6u] : 0.0f;
-        float f7 = (d8 + 7u < dk_) ? qp[d8 + 7u] : 0.0f;
-        packed = (u32x4){pack_f16x2_(f0, f1), pack_f16x2_(f2, f3),
-                         pack_f16x2_(f4, f5), pack_f16x2_(f6, f7)};
-    }
-    ((u32x4 *)q_f16)[(row_idx << g8_shift) | g8] = packed;
-""", attrs="amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(8, 16)"))
-
-    # =========================================================================
     # 2. Universal Prefill WMMA D<=512: k_fa_wmma512_{f16,q8_0,q4_0}
-    #    bx=512 (16 warps), Br=64, Bc=32, 4-way Split-D x 4 Q-groups, LDS=57,872 B
+    #    Direct F32 Q -> registers (fq0..fq7, ZERO k_fa_pack_q_f16_d512, ZERO Q DRAM/MALL reload!)
+    #    bx=512 (16 warps, 4 waves/SIMD = 1 WG/CU), Br=64, Bc=32, 4-way Split-D x 4 Q-groups
     # =========================================================================
     w13b_pre_params = [
-        "const u8 * q_f16", "const u8 * k", "const u8 * v",
+        "const u8 * q", "const u8 * k", "const u8 * v",
         "const u8 * mask", "const float * sinks", "const i32 * kv_rows",
         "const float * bias", "const i32 * bias_idxs", "const u8 * gate", "u8 * dst", "u8 * scratch",
-        "u32 dk_", "u32 dv_", "u32 n_q", "u32 n_h", "u32 n_batch", "u32 n_cols",
-        "u32 k_h", "u32 k_b", "u32 mask_ne2", "u32 mask_ne3", "u32 mask_type", "u32 n_head_log2",
-        "u32 split", "u32 write_partials", "u32 row_tiles", "u32 chunk_cols", "u32 g_mode",
+        "u32 d_kv", "u32 flags", "u32 n_q", "u32 n_h", "u32 n_batch", "u32 n_cols",
+        "u32 k_h", "u32 k_b", "u32 mask_ne2", "u32 mask_ne3",
+        "u32 split", "u32 row_tiles", "u32 chunk_cols",
         "float scale", "float max_bias", "float logit_softcap",
-        "u64 k_nb1", "u64 k_nb2", "u64 k_nb3",
-        "u64 v_nb1", "u64 v_nb2", "u64 v_nb3",
-        "u64 g_nb1", "u64 g_nb2", "u64 g_nb3",
-        "u64 d_nb1", "u64 d_nb2", "u64 d_nb3",
-        "u64 m_nb1", "u64 m_nb2", "u64 m_nb3",
-        "u64 bias_nb1", "u64 bias_nb2", "u64 bins_nb1", "u64 rows_nb1",
+        "u32 q_nb1", "u32 q_nb2", "u32 q_nb3",
+        "u32 k_nb1", "u32 k_nb2", "u32 k_nb3",
+        "u32 v_nb1", "u32 v_nb2", "u32 v_nb3",
+        "u32 g_nb1", "u32 g_nb2", "u32 g_nb3",
+        "u32 d_nb1", "u32 d_nb2", "u32 d_nb3",
+        "u32 m_nb1", "u32 m_nb2", "u32 m_nb3",
+        "u32 bias_nb1", "u32 bias_nb2", "u32 bins_nb1", "u32 rows_nb1",
     ]
 
     acc_decl8 = "\n".join(f"    f32x8 acc{i} = {{0,0,0,0,0,0,0,0}};" for i in range(8))
@@ -7874,55 +8103,24 @@ static inline u32x4 w13b_ld_f16_8_tail_buf_rt_fn_(__amdgpu_buffer_rsrc_t r, u32 
         f"            #pragma unroll\n            for (u32 ii = 0u; ii < 8u; ++ii) {{ u32 d = d_off + {i * 16}u + half + ii * 2u; if (d < dv_) {{ float ov_ = acc{i}[ii] * invS; if (grow) {{ float gv_ = grow[d]; ov_ *= (g_mode == 0u) ? (1.0f/(1.0f+fast_expf_(-gv_))) : silu_f32_(gv_); }} drow[d] = ov_; }} }}"
         for i in range(8))
 
-    qk512_bc32_f16 = r"""
-                u32 ql_qk_ = q_l;
-                __asm__ volatile("" : "+v"(ql_qk_));
-                if (d_off + 128u <= dk_) {
-                    f16x16 fq_c = row_active ? w8a_ld_q_f16x16_(qrow_p) : (f16x16){0};
-                    #pragma clang loop unroll(disable)
-                    for (u32 dd = 0u; dd < 128u; dd += 16u) {
-                        f16x16 fk0 = w13b_lds_load_f16x16_bk512_(lds_kv,  0u + ql_qk_, d_off + dd);
-                        f16x16 fk1 = w13b_lds_load_f16x16_bk512_(lds_kv, 16u + ql_qk_, d_off + dd);
-                        f16x16 fq_n = (row_active && dd + 16u < 128u) ? w8a_ld_q_f16x16_(qrow_p + (dd + 16u) * 2u) : (f16x16){0};
-                        __builtin_amdgcn_s_setprio(1);
-                        s0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fk0, fq_c, s0);
-                        s1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fk1, fq_c, s1);
-                        __builtin_amdgcn_s_setprio(0);
-                        fq_c = fq_n;
-                    }
-                } else {
-                    #pragma clang loop unroll(disable)
-                    for (u32 dd = 0u; dd < 128u; dd += 16u) {
-                        if (d_off + dd < dk_) {
-                            f16x16 fq  = row_active ? w8a_ld_q_f16x16_(qrow_p + dd * 2u) : (f16x16){0};
-                            f16x16 fk0 = w13b_lds_load_f16x16_bk512_(lds_kv,  0u + ql_qk_, d_off + dd);
-                            f16x16 fk1 = w13b_lds_load_f16x16_bk512_(lds_kv, 16u + ql_qk_, d_off + dd);
-                            __builtin_amdgcn_s_setprio(1);
-                            s0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fk0, fq, s0);
-                            s1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fk1, fq, s1);
-                            __builtin_amdgcn_s_setprio(0);
-                        }
-                    }
-                }"""
-
-    qk512_bc32_qkv = r"""
-                u32 ql_qk_ = q_l;
-                __asm__ volatile("" : "+v"(ql_qk_));
-                #pragma clang loop unroll(disable)
-                for (u32 dd = 0u; dd < 128u; dd += 16u) {
-                    if (d_off + dd < dk_) {
-                        f16x16 fq  = row_active ? w8a_ld_q_f16x16_(qrow_p + dd * 2u) : (f16x16){0};
-                        f16x16 fk0 = w13b_lds_load_f16x16_bk512_(lds_kv,  0u + ql_qk_, d_off + dd);
-                        __builtin_amdgcn_s_setprio(1);
-                        s0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fk0, fq, s0);
-                        f16x16 fk1 = w13b_lds_load_f16x16_bk512_(lds_kv, 16u + ql_qk_, d_off + dd);
-                        s1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fk1, fq, s1);
-                        __builtin_amdgcn_s_setprio(0);
-                    }
-                }"""
+    qk512_bc32_f16 = "\n".join(
+        ["                u32 ql_qk_ = q_l;",
+         "                u32 doff_qk_ = ((tid >> 5) & 3u) * 128u;",
+         "                __asm__ volatile(\"\" : \"+v\"(ql_qk_), \"+v\"(doff_qk_));"] +
+        [f"                {{\n"
+         f"                    f16x16 fk0 = w13b_lds_load_f16x16_bk512_(lds_kv,  0u + ql_qk_, doff_qk_ + {d}u);\n"
+         f"                    f16x16 fk1 = w13b_lds_load_f16x16_bk512_(lds_kv, 16u + ql_qk_, doff_qk_ + {d}u);\n"
+         f"                    __builtin_amdgcn_s_setprio(1);\n"
+         f"                    s0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fk0, fq{d//16}, s0);\n"
+         f"                    s1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fk1, fq{d//16}, s1);\n"
+         f"                    __builtin_amdgcn_s_setprio(0);\n"
+         f"                }}" for d in range(0, 128, 16)])
+    qk512_bc32_qkv = qk512_bc32_f16
 
     sh_store512 = r"""
-                __attribute__((address_space(3))) float * sh_g = lds_sh + (q_grp * 3u + (d_qtr - 1u)) * 512u;
+                u32 sh_idx_ = ((tid >> 7) * 3u + (((tid >> 5) & 3u) - 1u)) * 512u;
+                __asm__ volatile("" : "+v"(sh_idx_));
+                __attribute__((address_space(3))) float * sh_g = lds_sh + sh_idx_;
                 *(__attribute__((address_space(3))) f32x4 *)(sh_g + 0u * 128u + lane * 4u) = (f32x4){s0[0], s0[1], s0[2], s0[3]};
                 *(__attribute__((address_space(3))) f32x4 *)(sh_g + 1u * 128u + lane * 4u) = (f32x4){s0[4], s0[5], s0[6], s0[7]};
                 *(__attribute__((address_space(3))) f32x4 *)(sh_g + 2u * 128u + lane * 4u) = (f32x4){s1[0], s1[1], s1[2], s1[3]};
@@ -7930,10 +8128,12 @@ static inline u32x4 w13b_ld_f16_8_tail_buf_rt_fn_(__amdgpu_buffer_rsrc_t r, u32 
 
     sh_add512 = r"""
                 if (row_active) {
+                    u32 qg_a_ = tid >> 7;
+                    __asm__ volatile("" : "+v"(qg_a_));
                     #pragma clang loop unroll(disable)
                     for (u32 qtr = 1u; qtr < 4u; ++qtr) {
                         if (qtr * 128u < dk_) {
-                            const __attribute__((address_space(3))) float * sh_g = lds_sh + (q_grp * 3u + (qtr - 1u)) * 512u;
+                            const __attribute__((address_space(3))) float * sh_g = lds_sh + (qg_a_ * 3u + (qtr - 1u)) * 512u;
                             f32x4 h0 = *(const __attribute__((address_space(3))) f32x4 *)(sh_g + 0u * 128u + lane * 4u);
                             f32x4 h1 = *(const __attribute__((address_space(3))) f32x4 *)(sh_g + 1u * 128u + lane * 4u);
                             f32x4 h2 = *(const __attribute__((address_space(3))) f32x4 *)(sh_g + 2u * 128u + lane * 4u);
@@ -7948,26 +8148,28 @@ static inline u32x4 w13b_ld_f16_8_tail_buf_rt_fn_(__amdgpu_buffer_rsrc_t r, u32 
 
     pv512_bc32 = r"""
                 u32 ql_pv_ = q_l;
-                __asm__ volatile("" : "+v"(ql_pv_));
-                const __attribute__((address_space(3))) f16 * lds_p_grp = ((const __attribute__((address_space(3))) f16 *)lds_sh) + q_grp * 3072u;
+                u32 doff_pv_ = ((tid >> 5) & 3u) * 128u;
+                u32 qg_pv_ = tid >> 7;
+                __asm__ volatile("" : "+v"(ql_pv_), "+v"(doff_pv_), "+v"(qg_pv_));
+                const __attribute__((address_space(3))) f16 * lds_p_grp = ((const __attribute__((address_space(3))) f16 *)lds_sh) + qg_pv_ * 3072u;
                 #pragma unroll
                 for (u32 ks = 0u; ks < 32u; ks += 16u) {
                     f16x16 fp_  = lds_load_f16x16_bk32_s_(lds_p_grp, ql_pv_, ks);
-                    f16x16 fv_a = lds_load_f16x16_bk32_s_(lds_kv, d_off +   0u + ql_pv_, ks);
-                    f16x16 fv_b = lds_load_f16x16_bk32_s_(lds_kv, d_off +  16u + ql_pv_, ks);
+                    f16x16 fv_a = lds_load_f16x16_bk32_s_(lds_kv, doff_pv_ +   0u + ql_pv_, ks);
+                    f16x16 fv_b = lds_load_f16x16_bk32_s_(lds_kv, doff_pv_ +  16u + ql_pv_, ks);
                     __builtin_amdgcn_s_setprio(1);
                     acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fv_a, fp_, acc0);
-                    fv_a = lds_load_f16x16_bk32_s_(lds_kv, d_off +  32u + ql_pv_, ks);
+                    fv_a = lds_load_f16x16_bk32_s_(lds_kv, doff_pv_ +  32u + ql_pv_, ks);
                     acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fv_b, fp_, acc1);
-                    fv_b = lds_load_f16x16_bk32_s_(lds_kv, d_off +  48u + ql_pv_, ks);
+                    fv_b = lds_load_f16x16_bk32_s_(lds_kv, doff_pv_ +  48u + ql_pv_, ks);
                     acc2 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fv_a, fp_, acc2);
-                    fv_a = lds_load_f16x16_bk32_s_(lds_kv, d_off +  64u + ql_pv_, ks);
+                    fv_a = lds_load_f16x16_bk32_s_(lds_kv, doff_pv_ +  64u + ql_pv_, ks);
                     acc3 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fv_b, fp_, acc3);
-                    fv_b = lds_load_f16x16_bk32_s_(lds_kv, d_off +  80u + ql_pv_, ks);
+                    fv_b = lds_load_f16x16_bk32_s_(lds_kv, doff_pv_ +  80u + ql_pv_, ks);
                     acc4 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fv_a, fp_, acc4);
-                    fv_a = lds_load_f16x16_bk32_s_(lds_kv, d_off +  96u + ql_pv_, ks);
+                    fv_a = lds_load_f16x16_bk32_s_(lds_kv, doff_pv_ +  96u + ql_pv_, ks);
                     acc5 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fv_b, fp_, acc5);
-                    fv_b = lds_load_f16x16_bk32_s_(lds_kv, d_off + 112u + ql_pv_, ks);
+                    fv_b = lds_load_f16x16_bk32_s_(lds_kv, doff_pv_ + 112u + ql_pv_, ks);
                     acc6 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fv_a, fp_, acc6);
                     acc7 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fv_b, fp_, acc7);
                     __builtin_amdgcn_s_setprio(0);
@@ -8084,13 +8286,15 @@ static inline u32x4 w13b_ld_f16_8_tail_buf_rt_fn_(__amdgpu_buffer_rsrc_t r, u32 
                 return f"""
                 {{
                     u32 l_v = lane;
-                    __asm__ volatile("" : "+v"(l_v));
+                    u32 dq_v = (tid >> 5) & 3u;
+                    u32 qg_v = tid >> 7;
+                    __asm__ volatile("" : "+v"(l_v), "+v"(dq_v), "+v"(qg_v));
                     u32 dg_v = l_v & 7u;
                     u32 kg_sub = l_v >> 3;
-                    u32 v_chunk = (d_qtr == 1u) ? 0u : 1u;
-                    u32 d8_v = (q_grp * 16u + v_chunk * 8u + dg_v) * 8u;
-                    u32 st_lo = (d_qtr == 3u) ? 1u : 0u;
-                    u32 st_hi = (d_qtr == 2u) ? 1u : 2u;
+                    u32 v_chunk = (dq_v == 1u) ? 0u : 1u;
+                    u32 d8_v = (qg_v * 16u + v_chunk * 8u + dg_v) * 8u;
+                    u32 st_lo = (dq_v == 3u) ? 1u : 0u;
+                    u32 st_hi = (dq_v == 2u) ? 1u : 2u;
                     #pragma clang loop unroll(disable)
                     for (u32 st = st_lo; st < st_hi; ++st) {{
                         u32 k0_v = (st * 4u + kg_sub) * 4u;
@@ -8143,13 +8347,15 @@ static inline u32x4 w13b_ld_f16_8_tail_buf_rt_fn_(__amdgpu_buffer_rsrc_t r, u32 
                 return f"""
                 {{
                     u32 l_v = lane;
-                    __asm__ volatile("" : "+v"(l_v));
+                    u32 dq_v = (tid >> 5) & 3u;
+                    u32 qg_v = tid >> 7;
+                    __asm__ volatile("" : "+v"(l_v), "+v"(dq_v), "+v"(qg_v));
                     u32 dg_v = l_v & 7u;
                     u32 kg_sub = l_v >> 3;
-                    u32 v_chunk = (d_qtr == 1u) ? 0u : 1u;
-                    u32 d8_v = (q_grp * 16u + v_chunk * 8u + dg_v) * 8u;
-                    u32 st_lo = (d_qtr == 3u) ? 1u : 0u;
-                    u32 st_hi = (d_qtr == 2u) ? 1u : 2u;
+                    u32 v_chunk = (dq_v == 1u) ? 0u : 1u;
+                    u32 d8_v = (qg_v * 16u + v_chunk * 8u + dg_v) * 8u;
+                    u32 st_lo = (dq_v == 3u) ? 1u : 0u;
+                    u32 st_hi = (dq_v == 2u) ? 1u : 2u;
                     {v_hdr}
                     #pragma clang loop unroll(disable)
                     for (u32 st = st_lo; st < st_hi; ++st) {{
@@ -8170,14 +8376,19 @@ static inline u32x4 w13b_ld_f16_8_tail_buf_rt_fn_(__amdgpu_buffer_rsrc_t r, u32 
     __attribute__((address_space(3), aligned(16))) static float lds_sh[4 * 3 * 512];
     __attribute__((address_space(3), aligned(16))) static float lds_ms[64];
     __attribute__((address_space(3), aligned(16))) static i32   lds_rows[32];
-    __attribute__((address_space(3), aligned(16))) static u32   lds_any[4];
-    __attribute__((address_space(3), aligned(16))) static u32   lds_scan[32];
+    __attribute__((address_space(3), aligned(16))) static u32   lds_meta[100];
+    __attribute__((address_space(3))) u32 * const lds_any    = lds_meta;
+    __attribute__((address_space(3))) u32 * const lds_scan   = lds_meta + 4u;
+    __attribute__((address_space(3))) u32 * const lds_tflags = lds_meta + 36u;
+    const u32 dk_ = d_kv & 0xffffu;
+    const u32 dv_ = d_kv >> 16;
+    const u32 mask_type = flags & 3u;
     const u32 tid    = LID_X();
     const u32 wid    = uni_u32_(tid >> 5);
     const u32 lane   = tid & 31u;
     const u32 q_l    = lane & 15u;
     const u32 half   = lane >> 4;
-    const u32 q_grp  = uni_u32_(wid >> 2);
+    const u32 q_grp  = tid >> 7;
     const u32 d_qtr  = uni_u32_(wid & 3u);
     const u32 d_off  = d_qtr * 128u;
     const u32 wg     = WG_X();
@@ -8193,8 +8404,24 @@ static inline u32x4 w13b_ld_f16_8_tail_buf_rt_fn_(__amdgpu_buffer_rsrc_t r, u32 
     const u32 row_base = r_tile * 64u;
     const u32 my_row_id = row_base + q_grp * 16u + q_l;
     const bool row_active = my_row_id < rows_group;
-    const bool any_q_active = (row_base + q_grp * 16u) < rows_group;
-    const u8 * qrow_p = q_f16 + (((u64)b * k_h + kh) * rows_group + (row_active ? my_row_id : 0u)) * 1024u + (u64)d_off * 2u;
+    const bool any_q_active = __builtin_amdgcn_readfirstlane((row_base + q_grp * 16u) < rows_group);
+    f16x16 fq0, fq1, fq2, fq3, fq4, fq5, fq6, fq7;
+    {{
+        const float * qp_row = 0;
+        if (row_active) {{
+            u32 mh0 = kh * rk2 + (my_row_id % rk2);
+            u32 mt0 = my_row_id / rk2;
+            qp_row = (const float *)(q + (u64)mt0 * q_nb1 + (u64)mh0 * q_nb2 + (u64)b * q_nb3);
+        }}
+        fq0 = w14e_ld_q_f16x16_bperm_(qp_row, d_off +   0u, dk_, row_active, lane, half);
+        fq1 = w14e_ld_q_f16x16_bperm_(qp_row, d_off +  16u, dk_, row_active, lane, half);
+        fq2 = w14e_ld_q_f16x16_bperm_(qp_row, d_off +  32u, dk_, row_active, lane, half);
+        fq3 = w14e_ld_q_f16x16_bperm_(qp_row, d_off +  48u, dk_, row_active, lane, half);
+        fq4 = w14e_ld_q_f16x16_bperm_(qp_row, d_off +  64u, dk_, row_active, lane, half);
+        fq5 = w14e_ld_q_f16x16_bperm_(qp_row, d_off +  80u, dk_, row_active, lane, half);
+        fq6 = w14e_ld_q_f16x16_bperm_(qp_row, d_off +  96u, dk_, row_active, lane, half);
+        fq7 = w14e_ld_q_f16x16_bperm_(qp_row, d_off + 112u, dk_, row_active, lane, half);
+    }}
     const u8 * kbase = k + (u64)kh * k_nb2 + (u64)kb_ * k_nb3;
     const u8 * vbase = v + (u64)kh * v_nb2 + (u64)kb_ * v_nb3;{fast_align_decl}
 {acc_decl8}
@@ -8246,10 +8473,12 @@ static inline u32x4 w13b_ld_f16_8_tail_buf_rt_fn_(__amdgpu_buffer_rsrc_t r, u32 
                 S = S * ms_old + sum_loc + so_.f;
                 M = Mnew;
                 WAVE_LDS_SYNC();
-                __attribute__((address_space(3))) f16 * lds_p_grp = ((__attribute__((address_space(3))) f16 *)lds_sh) + q_grp * 3072u;
+                u32 qg_p_ = tid >> 7;
+                __asm__ volatile("" : "+v"(qg_p_));
+                __attribute__((address_space(3))) f16 * lds_p_grp = ((__attribute__((address_space(3))) f16 *)lds_sh) + qg_p_ * 3072u;
                 {{ f16x16 wp_ = wmma_acc_to_f16x16_(s0, lane); if (half == 0u) lds_store_f16x16_bk32_s_(lds_p_grp, q_l,  0u, wp_); }}
                 {{ f16x16 wp_ = wmma_acc_to_f16x16_(s1, lane); if (half == 0u) lds_store_f16x16_bk32_s_(lds_p_grp, q_l, 16u, wp_); }}
-                if (half == 0u) lds_ms[q_grp * 16u + q_l] = ms_old;
+                if (half == 0u) lds_ms[qg_p_ * 16u + q_l] = ms_old;
             }} else {{
 {make_w13b_v512(False)}
             }}
@@ -8269,6 +8498,7 @@ static inline u32x4 w13b_ld_f16_8_tail_buf_rt_fn_(__amdgpu_buffer_rsrc_t r, u32 
             ? (mask + (u64)my_t * m_nb1 + (u64)(my_h % mask_ne2) * m_nb2 + (u64)(b % mask_ne3) * m_nb3) : 0;
         float slope = 1.0f;
         if (max_bias > 0.0f) {{
+            const u32 n_head_log2 = flags >> 12;
             float e = -max_bias / (float)n_head_log2;
             slope = (my_h < n_head_log2) ? exp2f(e * (float)(my_h + 1u)) : exp2f(e * 0.5f * (float)(2u * (my_h - n_head_log2) + 1u));
         }}
@@ -8276,11 +8506,19 @@ static inline u32x4 w13b_ld_f16_8_tail_buf_rt_fn_(__amdgpu_buffer_rsrc_t r, u32 
         union {{ float f; u32 u; }} sc_u_; sc_u_.f = sc_raw_;
         sc_u_.u = __builtin_amdgcn_readfirstlane(sc_u_.u);
         const float sc = sc_u_.f;
-        const float sc_l2 = scale * 1.4426950408889634f;
         u32 col_lo = col_start;
         u32 col_hi = col_end;
-        // Exact 1-time 512-thread Active-Range Mask Pre-Scan (skips ALL dead causal/SWA tiles!)
+        bool use_tflags = false;
+        // Exact 1-time 512-thread Active-Range Mask Pre-Scan + 2-bit Tile Bitmap (-1 barrier/tile!)
         if (mask && !bias && max_bias == 0.0f && col_end > col_start && (col_end - col_start) > 64u) {{
+            use_tflags = (!kv_rows && logit_softcap == 0.0f && mask_type == 1u &&
+                          (((col_end - col_start + 31u) >> 5) <= 1024u) &&
+                          ((((u64)(mask + (u64)col_start * 2u)) & 15u) == 0u) &&
+                          ((m_nb1 | m_nb2 | m_nb3) & 15u) == 0u);
+            if (use_tflags) {{
+                if (tid < 64u) lds_tflags[tid] = 0u;
+                BARRIER();
+            }}
             u32 my_first = col_end;
             u32 my_last  = col_start;
             u32 ng = (rows_group > row_base) ? ((rows_group - row_base > 64u) ? 64u : (rows_group - row_base)) : 0u;
@@ -8303,12 +8541,27 @@ static inline u32x4 w13b_ld_f16_8_tail_buf_rt_fn_(__amdgpu_buffer_rsrc_t r, u32 
                                 if (ic < my_first) my_first = ic;
                                 if (ic + 8u > my_last) my_last = ic + 8u;
                             }}
+                            if (use_tflags) {{
+                                bool nz = ((v[0] & 0x7fff7fffu) != 0u) || ((v[1] & 0x7fff7fffu) != 0u)
+                                       || ((v[2] & 0x7fff7fffu) != 0u) || ((v[3] & 0x7fff7fffu) != 0u);
+                                u32 bits = (live ? 1u : 0u) | (nz ? 2u : 0u);
+                                if (bits) {{
+                                    u32 tidx = (ic - col_start) >> 5;
+                                    __atomic_fetch_or(&lds_tflags[tidx >> 4], bits << ((tidx & 15u) * 2u), __ATOMIC_RELAXED);
+                                }}
+                            }}
                         }} else {{
+                            bool live = false;
                             for (u32 jj = 0u; ic + jj < col_end; ++jj) {{
                                 if (*(const u16 *)(mr + (u64)(ic + jj) * 2u) != 0xfc00u) {{
+                                    live = true;
                                     if (ic + jj < my_first) my_first = ic + jj;
                                     if (ic + jj + 1u > my_last) my_last = ic + jj + 1u;
                                 }}
+                            }}
+                            if (use_tflags) {{
+                                u32 tidx = (ic - col_start) >> 5;
+                                __atomic_fetch_or(&lds_tflags[tidx >> 4], (live ? 3u : 2u) << ((tidx & 15u) * 2u), __ATOMIC_RELAXED);
                             }}
                         }}
                     }}
@@ -8351,13 +8604,18 @@ static inline u32x4 w13b_ld_f16_8_tail_buf_rt_fn_(__amdgpu_buffer_rsrc_t r, u32 
             if (tid < 4u) lds_any[tid] = 0u;
             BARRIER();
         }}
-        u32 ping = 0u;
+        u32 tf_st = use_tflags ? (0x80000000u | ((col_lo - col_start) >> 5)) : 0u;
         for (u32 ktile = col_lo; ktile < col_hi; ktile += 32u) {{
             const u32 nt = (col_hi - ktile > 32u) ? 32u : (col_hi - ktile);
             bool zero_mask = false;
-            {{
-                const u32 pbase = ping * 2u;
-                const u32 nbase = (ping ^ 1u) * 2u;
+            if ((tf_st & 0x80000000u) != 0u) {{
+                u32 tidx = (tf_st++) & 0x7fffffffu;
+                u32 tf = (__builtin_amdgcn_readfirstlane(lds_tflags[tidx >> 4]) >> ((tidx & 15u) * 2u)) & 3u;
+                if ((tf & 1u) == 0u) continue;
+                zero_mask = ((tf & 2u) == 0u) && (nt == 32u);
+            }} else {{
+                const u32 pbase = tf_st * 2u;
+                const u32 nbase = (tf_st ^ 1u) * 2u;
                 if (kv_rows && wid == 0u) {{
                     i32 r_ = (lane < nt) ? rows[ktile + lane] : -1;
                     lds_rows[lane] = r_;
@@ -8404,7 +8662,7 @@ static inline u32x4 w13b_ld_f16_8_tail_buf_rt_fn_(__amdgpu_buffer_rsrc_t r, u32 
                 BARRIER();
                 u32 any_v = __builtin_amdgcn_readfirstlane(lds_any[pbase]);
                 zero_mask = (__builtin_amdgcn_readfirstlane(lds_any[pbase + 1u]) == 0u);
-                ping ^= 1u;
+                tf_st ^= 1u;
                 if (any_v == 0u) continue;
             }}
 {make_w13b_k512(True)}
@@ -8421,6 +8679,7 @@ static inline u32x4 w13b_ld_f16_8_tail_buf_rt_fn_(__amdgpu_buffer_rsrc_t r, u32 
 {sh_add512}
                 float ms_old = 1.0f;
                 if (zero_mask) {{
+                    const float sc_l2 = scale * 1.4426950408889634f;
                     s0 *= sc_l2; s1 *= sc_l2;
                     float m_loc = fmax_hw_(max_f32x8_(s0), max_f32x8_(s1));
                     union {{ float f; u32 u; }} mu_, mo_; mu_.f = m_loc;
@@ -8484,10 +8743,12 @@ static inline u32x4 w13b_ld_f16_8_tail_buf_rt_fn_(__amdgpu_buffer_rsrc_t r, u32 
                     }}
                 }}
                 WAVE_LDS_SYNC();
-                __attribute__((address_space(3))) f16 * lds_p_grp = ((__attribute__((address_space(3))) f16 *)lds_sh) + q_grp * 3072u;
+                u32 qg_p_ = tid >> 7;
+                __asm__ volatile("" : "+v"(qg_p_));
+                __attribute__((address_space(3))) f16 * lds_p_grp = ((__attribute__((address_space(3))) f16 *)lds_sh) + qg_p_ * 3072u;
                 {{ f16x16 wp_ = wmma_acc_to_f16x16_(s0, lane); if (half == 0u) lds_store_f16x16_bk32_s_(lds_p_grp, q_l,  0u, wp_); }}
                 {{ f16x16 wp_ = wmma_acc_to_f16x16_(s1, lane); if (half == 0u) lds_store_f16x16_bk32_s_(lds_p_grp, q_l, 16u, wp_); }}
-                if (half == 0u) lds_ms[q_grp * 16u + q_l] = ms_old;
+                if (half == 0u) lds_ms[qg_p_ * 16u + q_l] = ms_old;
             }} else {{
 {make_w13b_v512(True)}
             }}
@@ -8501,7 +8762,7 @@ static inline u32x4 w13b_ld_f16_8_tail_buf_rt_fn_(__amdgpu_buffer_rsrc_t r, u32 
         }}
     }}
     if (M != neg_inf_f()) M *= 0.6931471805599453f;
-    if (write_partials) {{
+    if ((flags >> 8) & 1u) {{
         if (row_active) {{
             u32 my_h = kh * rk2 + (my_row_id % rk2);
             u32 my_t = my_row_id / rk2;
@@ -8528,6 +8789,7 @@ static inline u32x4 w13b_ld_f16_8_tail_buf_rt_fn_(__amdgpu_buffer_rsrc_t r, u32 
         }}
         BARRIER();
         if (row_active) {{
+            const u32 g_mode = (flags >> 4) & 3u;
             u32 my_h = kh * rk2 + (my_row_id % rk2);
             u32 my_t = my_row_id / rk2;
             float invS = lds_ms[q_grp * 16u + q_l];
@@ -8538,7 +8800,7 @@ static inline u32x4 w13b_ld_f16_8_tail_buf_rt_fn_(__amdgpu_buffer_rsrc_t r, u32 
     }}
 """
         out.append(emit_kernel(f"k_fa_wmma512_{kvname}", w13b_pre_params, body_pre512,
-                               attrs="amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(8, 8)"))
+                               attrs="amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(4, 8)"))
 
     # =========================================================================
     # 3. Universal Decode Split-D WMMA D<=512:
@@ -9199,6 +9461,16 @@ static inline u32x4 w13b_ld_f16_8_tail_buf_rt_fn_(__amdgpu_buffer_rsrc_t r, u32 
             }}
             col_lo = __builtin_amdgcn_readfirstlane(col_lo);
             col_hi = __builtin_amdgcn_readfirstlane(col_hi);
+            if (col_lo >= col_hi && write_partials) {{
+                if (wid == 0u && half == 0u && row_active) {{
+                    u32 rid = rbase + q_l;
+                    u32 hg = kh * rk2 + (rid % rk2), tg = rid / rk2;
+                    u64 row_global = ((u64)b * n_h + hg) * n_q + tg;
+                    float * pp = (float *)(scratch + ((row_global * split + split_id) * (2u + dv_)) * 4u);
+                    pp[0] = neg_inf_f(); pp[1] = 0.0f;
+                }}
+                return;
+            }}
         }}
 
         for (u32 ktile = col_lo; ktile < col_hi; ktile += 32u) {{
@@ -9449,45 +9721,6 @@ static inline void w14e_fa_v_perm_store_bk64_s_(
         *(__attribute__((address_space(3))) u32x2 *)(lds_dst + ra * 64u + col_a) = va;
         *(__attribute__((address_space(3))) u32x2 *)(lds_dst + rb * 64u + col_b) = vb;
     }
-}
-
-static inline f16x16 w14e_ld_q_f16x16_bperm_(
-    const float * qp, u32 d0, u32 dk_, bool row_active, u32 lane, u32 half) {
-    u32x4 my8 = {0u, 0u, 0u, 0u};
-    const u32 d_my = d0 + half * 8u;
-    if (row_active && d_my < dk_) {
-        if (d_my + 8u <= dk_ && ((((u64)(qp + d_my)) & 15u) == 0u)) {
-            f32x4 a_ = *(const f32x4 *)(qp + d_my);
-            f32x4 b_ = *(const f32x4 *)(qp + d_my + 4u);
-            my8 = (u32x4){pack_f16x2_(a_[0], a_[1]), pack_f16x2_(a_[2], a_[3]),
-                          pack_f16x2_(b_[0], b_[1]), pack_f16x2_(b_[2], b_[3])};
-        } else {
-            float f0 = (d_my + 0u < dk_) ? qp[d_my + 0u] : 0.0f;
-            float f1 = (d_my + 1u < dk_) ? qp[d_my + 1u] : 0.0f;
-            float f2 = (d_my + 2u < dk_) ? qp[d_my + 2u] : 0.0f;
-            float f3 = (d_my + 3u < dk_) ? qp[d_my + 3u] : 0.0f;
-            float f4 = (d_my + 4u < dk_) ? qp[d_my + 4u] : 0.0f;
-            float f5 = (d_my + 5u < dk_) ? qp[d_my + 5u] : 0.0f;
-            float f6 = (d_my + 6u < dk_) ? qp[d_my + 6u] : 0.0f;
-            float f7 = (d_my + 7u < dk_) ? qp[d_my + 7u] : 0.0f;
-            my8 = (u32x4){pack_f16x2_(f0, f1), pack_f16x2_(f2, f3),
-                          pack_f16x2_(f4, f5), pack_f16x2_(f6, f7)};
-        }
-    }
-    int peer = (int)((lane ^ 16u) * 4u);
-    u32 o0 = (u32)__builtin_amdgcn_ds_bpermute(peer, (int)my8[0]);
-    u32 o1 = (u32)__builtin_amdgcn_ds_bpermute(peer, (int)my8[1]);
-    u32 o2 = (u32)__builtin_amdgcn_ds_bpermute(peer, (int)my8[2]);
-    u32 o3 = (u32)__builtin_amdgcn_ds_bpermute(peer, (int)my8[3]);
-    union { u32 u[8]; f16x16 f; } res;
-    if (half == 0u) {
-        res.u[0] = my8[0]; res.u[1] = my8[1]; res.u[2] = my8[2]; res.u[3] = my8[3];
-        res.u[4] = o0;     res.u[5] = o1;     res.u[6] = o2;     res.u[7] = o3;
-    } else {
-        res.u[0] = o0;     res.u[1] = o1;     res.u[2] = o2;     res.u[3] = o3;
-        res.u[4] = my8[0]; res.u[5] = my8[1]; res.u[6] = my8[2]; res.u[7] = my8[3];
-    }
-    return res.f;
 }
 
 static inline float w14e_sub16_sum_dpp_(float v) {
@@ -10389,39 +10622,36 @@ static inline float w14e_alibi_slope_(u32 h, u32 n_head_log2, float max_bias) {
                 *(__attribute__((address_space(3))) u32x4 *)(lds_k + key * 128u + (((g8_0 + ord) ^ sw) * 8u)) = wa;
                 *(__attribute__((address_space(3))) u32x4 *)(lds_k + key * 128u + (((g8_0 + (ord ^ 1u)) ^ sw) * 8u)) = wb;
             }}"""
-        else:  # q4_0
+        else:  # q4_0 — all 8 warps (256 threads: 2 threads/block, lo/hi split -> 2x K-stage throughput!)
             ik_expr = f"kv_rows ? lds_rows[key] : (i32)(({kt_expr}) + key)" if use_rows else f"(i32)(({kt_expr}) + key)"
             return f"""
-            if (wid < 4u) {{
+            {{
                 u32 t_k = tid;
                 __asm__ volatile("" : "+v"(t_k));
-                const u32 key = t_k >> 2;
-                const u32 blk = t_k & 3u;
-                const u32 ord2 = blk & 2u;
-                u32x4 v0 = {{0u,0u,0u,0u}}, v1 = {{0u,0u,0u,0u}}, v2 = {{0u,0u,0u,0u}}, v3 = {{0u,0u,0u,0u}};
+                const u32 key  = t_k >> 3;
+                const u32 blk  = (t_k >> 1) & 3u;
+                const u32 h2   = t_k & 1u;
+                const u32 g8_0 = blk * 4u + h2 * 2u;
+                const u32 ord  = (blk >> 1) & 1u;
+                u32x4 v0 = {{0u,0u,0u,0u}}, v1 = {{0u,0u,0u,0u}};
                 if (key < ({nt_expr}) && blk * 32u < dk_) {{
                     i32 ik1 = {ik_expr};
                     if (ik1 >= 0) {{
                         const u8 * bp = kbase + (u64)(u32)ik1 * k_nb1 + (u64)blk * 18u;
                         union {{ u16 u; f16 f; }} cu; cu.u = *(const u16_u *)bp; f16x2 d2 = {{cu.f, cu.f}};
                         u32x4 qv = *(const u32x4_u *)(bp + 2u);
-                        u32x2 lo0 = w9b_pack_q4_lo_(qv[0], d2), lo1 = w9b_pack_q4_lo_(qv[1], d2);
-                        u32x2 lo2 = w9b_pack_q4_lo_(qv[2], d2), lo3 = w9b_pack_q4_lo_(qv[3], d2);
-                        u32x2 hi0 = w9b_pack_q4_hi_(qv[0], d2), hi1 = w9b_pack_q4_hi_(qv[1], d2);
-                        u32x2 hi2 = w9b_pack_q4_hi_(qv[2], d2), hi3 = w9b_pack_q4_hi_(qv[3], d2);
-                        v0 = (u32x4){{lo0[0], lo0[1], lo1[0], lo1[1]}};
-                        v1 = (u32x4){{lo2[0], lo2[1], lo3[0], lo3[1]}};
-                        v2 = (u32x4){{hi0[0], hi0[1], hi1[0], hi1[1]}};
-                        v3 = (u32x4){{hi2[0], hi2[1], hi3[0], hi3[1]}};
+                        u32x2 p0 = h2 ? w9b_pack_q4_hi_(qv[0], d2) : w9b_pack_q4_lo_(qv[0], d2);
+                        u32x2 p1 = h2 ? w9b_pack_q4_hi_(qv[1], d2) : w9b_pack_q4_lo_(qv[1], d2);
+                        u32x2 p2 = h2 ? w9b_pack_q4_hi_(qv[2], d2) : w9b_pack_q4_lo_(qv[2], d2);
+                        u32x2 p3 = h2 ? w9b_pack_q4_hi_(qv[3], d2) : w9b_pack_q4_lo_(qv[3], d2);
+                        v0 = (u32x4){{p0[0], p0[1], p1[0], p1[1]}};
+                        v1 = (u32x4){{p2[0], p2[1], p3[0], p3[1]}};
                     }}
                 }}
-                const bool sw2 = (ord2 != 0u);
-                u32x4 w0 = sw2 ? v2 : v0, w1 = sw2 ? v3 : v1, w2 = sw2 ? v0 : v2, w3 = sw2 ? v1 : v3;
+                u32x4 wa = ord ? v1 : v0, wb = ord ? v0 : v1;
                 const u32 sw = key & 15u;
-                *(__attribute__((address_space(3))) u32x4 *)(lds_k + key * 128u + (((blk * 4u + (0u ^ ord2)) ^ sw) * 8u)) = w0;
-                *(__attribute__((address_space(3))) u32x4 *)(lds_k + key * 128u + (((blk * 4u + (1u ^ ord2)) ^ sw) * 8u)) = w1;
-                *(__attribute__((address_space(3))) u32x4 *)(lds_k + key * 128u + (((blk * 4u + (2u ^ ord2)) ^ sw) * 8u)) = w2;
-                *(__attribute__((address_space(3))) u32x4 *)(lds_k + key * 128u + (((blk * 4u + (3u ^ ord2)) ^ sw) * 8u)) = w3;
+                *(__attribute__((address_space(3))) u32x4 *)(lds_k + key * 128u + (((g8_0 + ord) ^ sw) * 8u)) = wa;
+                *(__attribute__((address_space(3))) u32x4 *)(lds_k + key * 128u + (((g8_0 + (ord ^ 1u)) ^ sw) * 8u)) = wb;
             }}"""
 
     def emit_w14e_v128_sd_stage(kvname, kt_expr, nt_expr, use_rows):
@@ -11435,17 +11665,17 @@ static inline float w14e_alibi_slope_(u32 h, u32 n_head_log2, float max_bias) {
                 if (cmv == neg_inf_f()) continue;
             }}
 {ldg_km}
+{ldg_vm}
 {ldg_k}
             #define W14E_QDOT3_(G) ((q0[G]*k0_g + q1[G]*k1_g + q2[G]*k2_g + q3[G]*k3_g + q4[G]*k4_g + q5[G]*k5_g + q6[G]*k6_g + q7[G]*k7_g){dk_mul('g')})
             float p0 = W14E_QDOT3_(0u);
             float p1 = (ng > 1u) ? W14E_QDOT3_(1u) : 0.0f;
             float p2 = (ng > 2u) ? W14E_QDOT3_(2u) : 0.0f;
             #undef W14E_QDOT3_
-{ldg_vm}
+{ldg_v}
             float d0 = {sum_fn("p0")};
             float d1 = (ng > 1u) ? {sum_fn("p1")} : 0.0f;
             float d2 = (ng > 2u) ? {sum_fn("p2")} : 0.0f;
-{ldg_v}
             #define W14E_UPD3_(G, DVAL) do {{ \
                 if ((G) < ng) {{ \
                     float mv_ = cmv * sl_l2[G]; \
@@ -11493,17 +11723,17 @@ static inline float w14e_alibi_slope_(u32 h, u32 n_head_log2, float max_bias) {
             }}
             if (mv0 == neg_inf_f() && mv1 == neg_inf_f() && mv2 == neg_inf_f()) continue;
 {ldg_km}
+{ldg_vm}
 {ldg_k}
             #define W14E_QDOT3G_(G) ((q0[G]*k0_g + q1[G]*k1_g + q2[G]*k2_g + q3[G]*k3_g + q4[G]*k4_g + q5[G]*k5_g + q6[G]*k6_g + q7[G]*k7_g){dk_mul('g')})
             float p0 = W14E_QDOT3G_(0u);
             float p1 = (ng > 1u) ? W14E_QDOT3G_(1u) : 0.0f;
             float p2 = (ng > 2u) ? W14E_QDOT3G_(2u) : 0.0f;
             #undef W14E_QDOT3G_
-{ldg_vm}
+{ldg_v}
             float d0 = {sum_fn("p0")};
             float d1 = (ng > 1u) ? {sum_fn("p1")} : 0.0f;
             float d2 = (ng > 2u) ? {sum_fn("p2")} : 0.0f;
-{ldg_v}
             #define W14E_UPD3G_(G, DVAL, MV) do {{ \
                 if ((G) < ng && (MV) != neg_inf_f()) {{ \
                     float dv_s = (DVAL); \

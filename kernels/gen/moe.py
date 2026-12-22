@@ -637,48 +637,59 @@ def emit_mul_mat_id_kernels():
     # =========================================================================
 
     router_epilogue_glc = r"""
-    // Last-arriving WG wave 0: exact 1-wave Softmax + TopK + Clamp + Renorm
+    // Last-arriving WG wave 0: exact 1-wave Softmax + TopK (+ Clamp/Renorm OR TopK-then-Softmax when clamp_min < 0)
     // Uses global_load ... glc to read directly from GL2 (ZERO buffer_gl1_inv!).
     const u32 base = lane * 8u;
+    const bool pre_sm = (clamp_min >= 0.0f);
     float v0, v1, v2, v3, v4, v5, v6, v7;
     if (base + 7u < n_exp && (((u64)logits) & 15u) == 0u) {
         f32x4 la, lb;
         ld_glc_f32x4_2_((const f32x4 *)(logits + base), (const f32x4 *)(logits + base + 4u), &la, &lb);
-        v0 = la[0] * sm_scale; v1 = la[1] * sm_scale; v2 = la[2] * sm_scale; v3 = la[3] * sm_scale;
-        v4 = lb[0] * sm_scale; v5 = lb[1] * sm_scale; v6 = lb[2] * sm_scale; v7 = lb[3] * sm_scale;
+        v0 = la[0]; v1 = la[1]; v2 = la[2]; v3 = la[3];
+        v4 = lb[0]; v5 = lb[1]; v6 = lb[2]; v7 = lb[3];
     } else {
-        v0 = (base + 0u < n_exp) ? (ld_glc_f32_(logits + base + 0u) * sm_scale) : neg_inf_f();
-        v1 = (base + 1u < n_exp) ? (ld_glc_f32_(logits + base + 1u) * sm_scale) : neg_inf_f();
-        v2 = (base + 2u < n_exp) ? (ld_glc_f32_(logits + base + 2u) * sm_scale) : neg_inf_f();
-        v3 = (base + 3u < n_exp) ? (ld_glc_f32_(logits + base + 3u) * sm_scale) : neg_inf_f();
-        v4 = (base + 4u < n_exp) ? (ld_glc_f32_(logits + base + 4u) * sm_scale) : neg_inf_f();
-        v5 = (base + 5u < n_exp) ? (ld_glc_f32_(logits + base + 5u) * sm_scale) : neg_inf_f();
-        v6 = (base + 6u < n_exp) ? (ld_glc_f32_(logits + base + 6u) * sm_scale) : neg_inf_f();
-        v7 = (base + 7u < n_exp) ? (ld_glc_f32_(logits + base + 7u) * sm_scale) : neg_inf_f();
+        v0 = (base + 0u < n_exp) ? ld_glc_f32_(logits + base + 0u) : neg_inf_f();
+        v1 = (base + 1u < n_exp) ? ld_glc_f32_(logits + base + 1u) : neg_inf_f();
+        v2 = (base + 2u < n_exp) ? ld_glc_f32_(logits + base + 2u) : neg_inf_f();
+        v3 = (base + 3u < n_exp) ? ld_glc_f32_(logits + base + 3u) : neg_inf_f();
+        v4 = (base + 4u < n_exp) ? ld_glc_f32_(logits + base + 4u) : neg_inf_f();
+        v5 = (base + 5u < n_exp) ? ld_glc_f32_(logits + base + 5u) : neg_inf_f();
+        v6 = (base + 6u < n_exp) ? ld_glc_f32_(logits + base + 6u) : neg_inf_f();
+        v7 = (base + 7u < n_exp) ? ld_glc_f32_(logits + base + 7u) : neg_inf_f();
     }
-    float m01 = v0 > v1 ? v0 : v1, m23 = v2 > v3 ? v2 : v3;
-    float m45 = v4 > v5 ? v4 : v5, m67 = v6 > v7 ? v6 : v7;
-    float lmax = (m01 > m23 ? m01 : m23);
-    float rmax = (m45 > m67 ? m45 : m67);
-    float gmax = warp_max_dpp_(lmax > rmax ? lmax : rmax);
-    float e0 = (base + 0u < n_exp) ? fast_expf_(v0 - gmax) : 0.0f;
-    float e1 = (base + 1u < n_exp) ? fast_expf_(v1 - gmax) : 0.0f;
-    float e2 = (base + 2u < n_exp) ? fast_expf_(v2 - gmax) : 0.0f;
-    float e3 = (base + 3u < n_exp) ? fast_expf_(v3 - gmax) : 0.0f;
-    float e4 = (base + 4u < n_exp) ? fast_expf_(v4 - gmax) : 0.0f;
-    float e5 = (base + 5u < n_exp) ? fast_expf_(v5 - gmax) : 0.0f;
-    float e6 = (base + 6u < n_exp) ? fast_expf_(v6 - gmax) : 0.0f;
-    float e7 = (base + 7u < n_exp) ? fast_expf_(v7 - gmax) : 0.0f;
-    float gsum = warp_sum_dpp_(((e0 + e1) + (e2 + e3)) + ((e4 + e5) + (e6 + e7)));
-    float inv_g = (gsum > 0.0f) ? (1.0f / gsum) : 0.0f;
-    v0 = (base + 0u < n_exp && gsum > 0.0f) ? (e0 * inv_g) : neg_inf_f();
-    v1 = (base + 1u < n_exp && gsum > 0.0f) ? (e1 * inv_g) : neg_inf_f();
-    v2 = (base + 2u < n_exp && gsum > 0.0f) ? (e2 * inv_g) : neg_inf_f();
-    v3 = (base + 3u < n_exp && gsum > 0.0f) ? (e3 * inv_g) : neg_inf_f();
-    v4 = (base + 4u < n_exp && gsum > 0.0f) ? (e4 * inv_g) : neg_inf_f();
-    v5 = (base + 5u < n_exp && gsum > 0.0f) ? (e5 * inv_g) : neg_inf_f();
-    v6 = (base + 6u < n_exp && gsum > 0.0f) ? (e6 * inv_g) : neg_inf_f();
-    v7 = (base + 7u < n_exp && gsum > 0.0f) ? (e7 * inv_g) : neg_inf_f();
+    if (pre_sm) {
+        if (base + 0u < n_exp) v0 *= sm_scale;
+        if (base + 1u < n_exp) v1 *= sm_scale;
+        if (base + 2u < n_exp) v2 *= sm_scale;
+        if (base + 3u < n_exp) v3 *= sm_scale;
+        if (base + 4u < n_exp) v4 *= sm_scale;
+        if (base + 5u < n_exp) v5 *= sm_scale;
+        if (base + 6u < n_exp) v6 *= sm_scale;
+        if (base + 7u < n_exp) v7 *= sm_scale;
+        float m01 = v0 > v1 ? v0 : v1, m23 = v2 > v3 ? v2 : v3;
+        float m45 = v4 > v5 ? v4 : v5, m67 = v6 > v7 ? v6 : v7;
+        float lmax = (m01 > m23 ? m01 : m23);
+        float rmax = (m45 > m67 ? m45 : m67);
+        float gmax = warp_max_dpp_(lmax > rmax ? lmax : rmax);
+        float e0 = (base + 0u < n_exp) ? fast_expf_(v0 - gmax) : 0.0f;
+        float e1 = (base + 1u < n_exp) ? fast_expf_(v1 - gmax) : 0.0f;
+        float e2 = (base + 2u < n_exp) ? fast_expf_(v2 - gmax) : 0.0f;
+        float e3 = (base + 3u < n_exp) ? fast_expf_(v3 - gmax) : 0.0f;
+        float e4 = (base + 4u < n_exp) ? fast_expf_(v4 - gmax) : 0.0f;
+        float e5 = (base + 5u < n_exp) ? fast_expf_(v5 - gmax) : 0.0f;
+        float e6 = (base + 6u < n_exp) ? fast_expf_(v6 - gmax) : 0.0f;
+        float e7 = (base + 7u < n_exp) ? fast_expf_(v7 - gmax) : 0.0f;
+        float gsum = warp_sum_dpp_(((e0 + e1) + (e2 + e3)) + ((e4 + e5) + (e6 + e7)));
+        float inv_g = (gsum > 0.0f) ? (1.0f / gsum) : 0.0f;
+        v0 = (base + 0u < n_exp && gsum > 0.0f) ? (e0 * inv_g) : neg_inf_f();
+        v1 = (base + 1u < n_exp && gsum > 0.0f) ? (e1 * inv_g) : neg_inf_f();
+        v2 = (base + 2u < n_exp && gsum > 0.0f) ? (e2 * inv_g) : neg_inf_f();
+        v3 = (base + 3u < n_exp && gsum > 0.0f) ? (e3 * inv_g) : neg_inf_f();
+        v4 = (base + 4u < n_exp && gsum > 0.0f) ? (e4 * inv_g) : neg_inf_f();
+        v5 = (base + 5u < n_exp && gsum > 0.0f) ? (e5 * inv_g) : neg_inf_f();
+        v6 = (base + 6u < n_exp && gsum > 0.0f) ? (e6 * inv_g) : neg_inf_f();
+        v7 = (base + 7u < n_exp && gsum > 0.0f) ? (e7 * inv_g) : neg_inf_f();
+    }
 
     float lm = v0; u32 li = base;
     if (v1 > lm) { lm = v1; li = base + 1u; }
@@ -717,14 +728,26 @@ def emit_mul_mat_id_kernels():
             if (v7 > lm) { lm = v7; li = base + 7u; }
         }
     }
-    float psum = warp_sum_dpp_(lane < k_top ? out_v : 0.0f);
-    float denom = psum;
-    if (denom < clamp_min) denom = clamp_min;
-    if (denom > clamp_max) denom = clamp_max;
-    float inv = 1.0f / denom;
-    if (lane < k_top) {
-        idx_dst[lane] = (i32)out_i;
-        probs_dst[lane] = out_v * inv;
+    if (pre_sm) {
+        float psum = warp_sum_dpp_(lane < k_top ? out_v : 0.0f);
+        float denom = psum;
+        if (denom < clamp_min) denom = clamp_min;
+        if (denom > clamp_max) denom = clamp_max;
+        float inv = 1.0f / denom;
+        if (lane < k_top) {
+            idx_dst[lane] = (i32)out_i;
+            probs_dst[lane] = out_v * inv;
+        }
+    } else {
+        float sv = (lane < k_top) ? (out_v * sm_scale) : neg_inf_f();
+        float km = warp_max_dpp_(sv);
+        float ke = (lane < k_top) ? fast_expf_(sv - km) : 0.0f;
+        float ks = warp_sum_dpp_(ke);
+        float kinv = (ks > 0.0f) ? (1.0f / ks) : 0.0f;
+        if (lane < k_top) {
+            idx_dst[lane] = (i32)out_i;
+            probs_dst[lane] = ke * kinv;
+        }
     }
     if (lane == 0u) {
         __atomic_store_n((__attribute__((address_space(1))) u32 *)sync, 0u, __ATOMIC_RELAXED);
@@ -733,7 +756,7 @@ def emit_mul_mat_id_kernels():
 """
 
     router_params = [
-        "const u8 * a", "const u8 * b", "float * logits",
+        "const u8 * a", "const u8 * b", "const float * bias", "float * logits",
         "i32 * idx_dst", "float * probs_dst", "u32 * sync",
         "u32 n_exp", "u32 k", "u32 k_top", "u32 num_wgs",
         "float sm_scale", "float clamp_min", "float clamp_max", "u64 a_nb1"
@@ -779,8 +802,9 @@ def emit_mul_mat_id_kernels():
     if (wid != 0u) return;
     u32 is_last = 0u;
     if (lane == 0u) {
-        logits[row] = ((lds_r[0] + lds_r[1]) + (lds_r[2] + lds_r[3]))
-                    + ((lds_r[4] + lds_r[5]) + (lds_r[6] + lds_r[7]));
+        float rv = ((lds_r[0] + lds_r[1]) + (lds_r[2] + lds_r[3]))
+                 + ((lds_r[4] + lds_r[5]) + (lds_r[6] + lds_r[7]));
+        logits[row] = bias ? (rv + bias[row]) : rv;
         __atomic_thread_fence(__ATOMIC_RELEASE);
         u32 old = __atomic_fetch_add((__attribute__((address_space(1))) u32 *)sync, 1u, __ATOMIC_RELEASE);
         is_last = (old == num_wgs - 1u) ? 1u : 0u;
@@ -844,7 +868,8 @@ def emit_mul_mat_id_kernels():
     if (lane == 0u) lds_r[wid] = ws;
     BARRIER();
     if (LID_X() == 0u) {
-        logits[row] = (lds_r[0] + lds_r[1]) + (lds_r[2] + lds_r[3]);
+        float rv = (lds_r[0] + lds_r[1]) + (lds_r[2] + lds_r[3]);
+        logits[row] = bias ? (rv + bias[row]) : rv;
         __atomic_thread_fence(__ATOMIC_RELEASE);
         u32 old = __atomic_fetch_add((__attribute__((address_space(1))) u32 *)sync, 1u, __ATOMIC_RELEASE);
         lds_last = (old == num_wgs - 1u) ? 1u : 0u;
@@ -855,7 +880,7 @@ def emit_mul_mat_id_kernels():
 
     # 3) Lossless Bit-Exact ZipBF16-3 MoE Router + TopK Megakernel (4-wave Split-K, gx=n_exp, bx=128 -> ~2.87x less DRAM than F32!)
     router_z3_params = [
-        "const u8 * zbuf", "const u8 * b", "float * logits",
+        "const u8 * zbuf", "const u8 * b", "const float * bias", "float * logits",
         "i32 * idx_dst", "float * probs_dst", "u32 * sync",
         "u32 n_exp", "u32 k", "u32 k_top", "u32 num_wgs",
         "float sm_scale", "float clamp_min", "float clamp_max",
@@ -923,7 +948,8 @@ def emit_mul_mat_id_kernels():
     if (lane == 0u) lds_r[wid] = ws;
     BARRIER();
     if (LID_X() == 0u) {
-        logits[row] = (lds_r[0] + lds_r[1]) + (lds_r[2] + lds_r[3]);
+        float rv = (lds_r[0] + lds_r[1]) + (lds_r[2] + lds_r[3]);
+        logits[row] = bias ? (rv + bias[row]) : rv;
         __atomic_thread_fence(__ATOMIC_RELEASE);
         u32 old = __atomic_fetch_add((__attribute__((address_space(1))) u32 *)sync, 1u, __ATOMIC_RELEASE);
         lds_last = (old == num_wgs - 1u) ? 1u : 0u;
@@ -3063,24 +3089,6 @@ static inline float w11_ld_slc_f32_(__amdgpu_buffer_rsrc_t r, u32 off) {
     v.u = (u32)__builtin_amdgcn_raw_buffer_load_b32(r, (int)off, 0, 2);
     return v.f;
 }
-static inline u32 w11_warp_min_u32_(u32 v, u32 lane) {
-    u32 o;
-    o = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^ 16u) * 4u), (int)v); if (o < v) v = o;
-    o = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^  8u) * 4u), (int)v); if (o < v) v = o;
-    o = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^  4u) * 4u), (int)v); if (o < v) v = o;
-    o = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^  2u) * 4u), (int)v); if (o < v) v = o;
-    o = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^  1u) * 4u), (int)v); if (o < v) v = o;
-    return v;
-}
-static inline u32 w11_warp_max_u32_(u32 v, u32 lane) {
-    u32 o;
-    o = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^ 16u) * 4u), (int)v); if (o > v) v = o;
-    o = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^  8u) * 4u), (int)v); if (o > v) v = o;
-    o = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^  4u) * 4u), (int)v); if (o > v) v = o;
-    o = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^  2u) * 4u), (int)v); if (o > v) v = o;
-    o = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^  1u) * 4u), (int)v); if (o > v) v = o;
-    return v;
-}
 """)
 
 
@@ -4127,7 +4135,7 @@ static inline u32 w12_moe_warp_scan_inc_u32_(u32 v, u32 lane) {
     # 1. Multi-Wave (8 rows/WG, bx=256) 100%-Coalesced MoE Router Top-K F32
     # -------------------------------------------------------------------------
     out.append(emit_kernel("k_moe_router_topk_batch_f32",
-        ["w12_moe_cptr_t logits", "w12_moe_ptr_t idx_dst", "w12_moe_ptr_t probs_dst",
+        ["w12_moe_cptr_t logits", "w12_moe_cptr_t bias", "w12_moe_ptr_t idx_dst", "w12_moe_ptr_t probs_dst",
          "u32 n_exp", "u32 k_top", "u32 n_rows", "float sm_scale", "float clamp_min", "float clamp_max",
          "u64 l_nb1", "u64 i_nb1", "u64 p_nb1"], r"""
     const u32 tid  = LID_X();
@@ -4136,57 +4144,77 @@ static inline u32 w12_moe_warp_scan_inc_u32_(u32 v, u32 lane) {
     const u32 row  = uni_u32_(WG_X() * 8u + wid);
     if (row >= n_rows) return;
     const __attribute__((address_space(1))) float * lr = (const __attribute__((address_space(1))) float *)(logits + (u64)row * l_nb1);
+    const __attribute__((address_space(1))) float * br = (const __attribute__((address_space(1))) float *)bias;
     __attribute__((address_space(1))) i32 * ir   = (__attribute__((address_space(1))) i32 *)(idx_dst + (u64)row * i_nb1);
     __attribute__((address_space(1))) float * pr = (__attribute__((address_space(1))) float *)(probs_dst + (u64)row * p_nb1);
     const u32 b_lo = lane * 4u;
     const u32 b_hi = 128u + lane * 4u;
+    const bool pre_sm = (clamp_min >= 0.0f);
     float v0, v1, v2, v3, v4, v5, v6, v7;
     if ((n_exp & 3u) == 0u && (((u64)lr) & 15u) == 0u) {
         if (b_lo < n_exp) {
             f32x4 a = *(const __attribute__((address_space(1))) f32x4 *)(lr + b_lo);
-            v0 = a[0] * sm_scale; v1 = a[1] * sm_scale; v2 = a[2] * sm_scale; v3 = a[3] * sm_scale;
+            if (br) {
+                if ((((u64)br) & 15u) == 0u) a += *(const __attribute__((address_space(1))) f32x4 *)(br + b_lo);
+                else { a[0]+=br[b_lo+0u]; a[1]+=br[b_lo+1u]; a[2]+=br[b_lo+2u]; a[3]+=br[b_lo+3u]; }
+            }
+            v0 = a[0]; v1 = a[1]; v2 = a[2]; v3 = a[3];
         } else {
             v0 = neg_inf_f(); v1 = neg_inf_f(); v2 = neg_inf_f(); v3 = neg_inf_f();
         }
         if (b_hi < n_exp) {
             f32x4 b = *(const __attribute__((address_space(1))) f32x4 *)(lr + b_hi);
-            v4 = b[0] * sm_scale; v5 = b[1] * sm_scale; v6 = b[2] * sm_scale; v7 = b[3] * sm_scale;
+            if (br) {
+                if ((((u64)br) & 15u) == 0u) b += *(const __attribute__((address_space(1))) f32x4 *)(br + b_hi);
+                else { b[0]+=br[b_hi+0u]; b[1]+=br[b_hi+1u]; b[2]+=br[b_hi+2u]; b[3]+=br[b_hi+3u]; }
+            }
+            v4 = b[0]; v5 = b[1]; v6 = b[2]; v7 = b[3];
         } else {
             v4 = neg_inf_f(); v5 = neg_inf_f(); v6 = neg_inf_f(); v7 = neg_inf_f();
         }
     } else {
-        v0 = (b_lo + 0u < n_exp) ? (lr[b_lo + 0u] * sm_scale) : neg_inf_f();
-        v1 = (b_lo + 1u < n_exp) ? (lr[b_lo + 1u] * sm_scale) : neg_inf_f();
-        v2 = (b_lo + 2u < n_exp) ? (lr[b_lo + 2u] * sm_scale) : neg_inf_f();
-        v3 = (b_lo + 3u < n_exp) ? (lr[b_lo + 3u] * sm_scale) : neg_inf_f();
-        v4 = (b_hi + 0u < n_exp) ? (lr[b_hi + 0u] * sm_scale) : neg_inf_f();
-        v5 = (b_hi + 1u < n_exp) ? (lr[b_hi + 1u] * sm_scale) : neg_inf_f();
-        v6 = (b_hi + 2u < n_exp) ? (lr[b_hi + 2u] * sm_scale) : neg_inf_f();
-        v7 = (b_hi + 3u < n_exp) ? (lr[b_hi + 3u] * sm_scale) : neg_inf_f();
+        v0 = (b_lo + 0u < n_exp) ? (lr[b_lo + 0u] + (br ? br[b_lo + 0u] : 0.0f)) : neg_inf_f();
+        v1 = (b_lo + 1u < n_exp) ? (lr[b_lo + 1u] + (br ? br[b_lo + 1u] : 0.0f)) : neg_inf_f();
+        v2 = (b_lo + 2u < n_exp) ? (lr[b_lo + 2u] + (br ? br[b_lo + 2u] : 0.0f)) : neg_inf_f();
+        v3 = (b_lo + 3u < n_exp) ? (lr[b_lo + 3u] + (br ? br[b_lo + 3u] : 0.0f)) : neg_inf_f();
+        v4 = (b_hi + 0u < n_exp) ? (lr[b_hi + 0u] + (br ? br[b_hi + 0u] : 0.0f)) : neg_inf_f();
+        v5 = (b_hi + 1u < n_exp) ? (lr[b_hi + 1u] + (br ? br[b_hi + 1u] : 0.0f)) : neg_inf_f();
+        v6 = (b_hi + 2u < n_exp) ? (lr[b_hi + 2u] + (br ? br[b_hi + 2u] : 0.0f)) : neg_inf_f();
+        v7 = (b_hi + 3u < n_exp) ? (lr[b_hi + 3u] + (br ? br[b_hi + 3u] : 0.0f)) : neg_inf_f();
     }
-    float m01 = v0 > v1 ? v0 : v1, m23 = v2 > v3 ? v2 : v3;
-    float m45 = v4 > v5 ? v4 : v5, m67 = v6 > v7 ? v6 : v7;
-    float lmax = m01 > m23 ? m01 : m23;
-    float rmax = m45 > m67 ? m45 : m67;
-    float gmax = warp_max_dpp_(lmax > rmax ? lmax : rmax);
-    float e0 = (b_lo + 0u < n_exp) ? fast_expf_(v0 - gmax) : 0.0f;
-    float e1 = (b_lo + 1u < n_exp) ? fast_expf_(v1 - gmax) : 0.0f;
-    float e2 = (b_lo + 2u < n_exp) ? fast_expf_(v2 - gmax) : 0.0f;
-    float e3 = (b_lo + 3u < n_exp) ? fast_expf_(v3 - gmax) : 0.0f;
-    float e4 = (b_hi + 0u < n_exp) ? fast_expf_(v4 - gmax) : 0.0f;
-    float e5 = (b_hi + 1u < n_exp) ? fast_expf_(v5 - gmax) : 0.0f;
-    float e6 = (b_hi + 2u < n_exp) ? fast_expf_(v6 - gmax) : 0.0f;
-    float e7 = (b_hi + 3u < n_exp) ? fast_expf_(v7 - gmax) : 0.0f;
-    float gsum = warp_sum_dpp_(((e0 + e1) + (e2 + e3)) + ((e4 + e5) + (e6 + e7)));
-    float inv_g = (gsum > 0.0f) ? (1.0f / gsum) : 0.0f;
-    v0 = (b_lo + 0u < n_exp && gsum > 0.0f) ? (e0 * inv_g) : neg_inf_f();
-    v1 = (b_lo + 1u < n_exp && gsum > 0.0f) ? (e1 * inv_g) : neg_inf_f();
-    v2 = (b_lo + 2u < n_exp && gsum > 0.0f) ? (e2 * inv_g) : neg_inf_f();
-    v3 = (b_lo + 3u < n_exp && gsum > 0.0f) ? (e3 * inv_g) : neg_inf_f();
-    v4 = (b_hi + 0u < n_exp && gsum > 0.0f) ? (e4 * inv_g) : neg_inf_f();
-    v5 = (b_hi + 1u < n_exp && gsum > 0.0f) ? (e5 * inv_g) : neg_inf_f();
-    v6 = (b_hi + 2u < n_exp && gsum > 0.0f) ? (e6 * inv_g) : neg_inf_f();
-    v7 = (b_hi + 3u < n_exp && gsum > 0.0f) ? (e7 * inv_g) : neg_inf_f();
+    if (pre_sm) {
+        if (b_lo + 0u < n_exp) v0 *= sm_scale;
+        if (b_lo + 1u < n_exp) v1 *= sm_scale;
+        if (b_lo + 2u < n_exp) v2 *= sm_scale;
+        if (b_lo + 3u < n_exp) v3 *= sm_scale;
+        if (b_hi + 0u < n_exp) v4 *= sm_scale;
+        if (b_hi + 1u < n_exp) v5 *= sm_scale;
+        if (b_hi + 2u < n_exp) v6 *= sm_scale;
+        if (b_hi + 3u < n_exp) v7 *= sm_scale;
+        float m01 = v0 > v1 ? v0 : v1, m23 = v2 > v3 ? v2 : v3;
+        float m45 = v4 > v5 ? v4 : v5, m67 = v6 > v7 ? v6 : v7;
+        float lmax = m01 > m23 ? m01 : m23;
+        float rmax = m45 > m67 ? m45 : m67;
+        float gmax = warp_max_dpp_(lmax > rmax ? lmax : rmax);
+        float e0 = (b_lo + 0u < n_exp) ? fast_expf_(v0 - gmax) : 0.0f;
+        float e1 = (b_lo + 1u < n_exp) ? fast_expf_(v1 - gmax) : 0.0f;
+        float e2 = (b_lo + 2u < n_exp) ? fast_expf_(v2 - gmax) : 0.0f;
+        float e3 = (b_lo + 3u < n_exp) ? fast_expf_(v3 - gmax) : 0.0f;
+        float e4 = (b_hi + 0u < n_exp) ? fast_expf_(v4 - gmax) : 0.0f;
+        float e5 = (b_hi + 1u < n_exp) ? fast_expf_(v5 - gmax) : 0.0f;
+        float e6 = (b_hi + 2u < n_exp) ? fast_expf_(v6 - gmax) : 0.0f;
+        float e7 = (b_hi + 3u < n_exp) ? fast_expf_(v7 - gmax) : 0.0f;
+        float gsum = warp_sum_dpp_(((e0 + e1) + (e2 + e3)) + ((e4 + e5) + (e6 + e7)));
+        float inv_g = (gsum > 0.0f) ? (1.0f / gsum) : 0.0f;
+        v0 = (b_lo + 0u < n_exp && gsum > 0.0f) ? (e0 * inv_g) : neg_inf_f();
+        v1 = (b_lo + 1u < n_exp && gsum > 0.0f) ? (e1 * inv_g) : neg_inf_f();
+        v2 = (b_lo + 2u < n_exp && gsum > 0.0f) ? (e2 * inv_g) : neg_inf_f();
+        v3 = (b_lo + 3u < n_exp && gsum > 0.0f) ? (e3 * inv_g) : neg_inf_f();
+        v4 = (b_hi + 0u < n_exp && gsum > 0.0f) ? (e4 * inv_g) : neg_inf_f();
+        v5 = (b_hi + 1u < n_exp && gsum > 0.0f) ? (e5 * inv_g) : neg_inf_f();
+        v6 = (b_hi + 2u < n_exp && gsum > 0.0f) ? (e6 * inv_g) : neg_inf_f();
+        v7 = (b_hi + 3u < n_exp && gsum > 0.0f) ? (e7 * inv_g) : neg_inf_f();
+    }
 
     float lm = v0; u32 li = b_lo;
     if (v1 > lm) { lm = v1; li = b_lo + 1u; }
@@ -4231,14 +4259,26 @@ static inline u32 w12_moe_warp_scan_inc_u32_(u32 v, u32 lane) {
             if (v7 > lm) { lm = v7; li = b_hi + 3u; }
         }
     }
-    float psum = warp_sum_dpp_(lane < k_top ? out_v : 0.0f);
-    float denom = psum;
-    if (denom < clamp_min) denom = clamp_min;
-    if (denom > clamp_max) denom = clamp_max;
-    float inv = 1.0f / denom;
-    if (lane < k_top) {
-        ir[lane] = (i32)out_i;
-        pr[lane] = out_v * inv;
+    if (pre_sm) {
+        float psum = warp_sum_dpp_(lane < k_top ? out_v : 0.0f);
+        float denom = psum;
+        if (denom < clamp_min) denom = clamp_min;
+        if (denom > clamp_max) denom = clamp_max;
+        float inv = 1.0f / denom;
+        if (lane < k_top) {
+            ir[lane] = (i32)out_i;
+            pr[lane] = out_v * inv;
+        }
+    } else {
+        float sv = (lane < k_top) ? (out_v * sm_scale) : neg_inf_f();
+        float km = warp_max_dpp_(sv);
+        float ke = (lane < k_top) ? fast_expf_(sv - km) : 0.0f;
+        float ks = warp_sum_dpp_(ke);
+        float kinv = (ks > 0.0f) ? (1.0f / ks) : 0.0f;
+        if (lane < k_top) {
+            ir[lane] = (i32)out_i;
+            pr[lane] = ke * kinv;
+        }
     }
 """, attrs="amdgpu_flat_work_group_size(256, 256)"))
 
