@@ -189,8 +189,8 @@ bool launch_gdn_unified(KfdRuntime& rt, uint32_t gx, uint32_t bx,
                                float q_eps, float q_sc, float k_eps, float k_sc,
                                uint32_t kfd_slc, uint32_t fast_mode) {
     if (fast_mode != 0u) {
-        // k_gated_delta_net_fast (37 args): 0=s128, 1=s64, 2=s64_kda, 3=s128_kda
-        const uint32_t fm = (fast_mode == 4u) ? 0u : fast_mode;
+        // k_gated_delta_net_fast (37 args): 0=s128, 1=s64, 2=s64_kda, 3=s128_kda (bits 8..23 = s128 pad/4D flags)
+        const uint32_t fm = ((fast_mode & 7u) == 4u) ? (fast_mode & ~7u) : fast_mode;
         ArgBuf a;
         a.ptr(q->data); a.ptr(k->data); a.ptr(v->data);
         a.ptr(g->data); a.ptr(beta->data); a.ptr(state->data);

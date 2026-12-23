@@ -1582,7 +1582,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
         }
     };
 
-    // Phase 0: Pre-check GDN Q & K L2-Norm (RMS_NORM / L2_NORM [+ SCALE(bias==0)]) absorption into k_gated_delta_net_fast!
+    // Phase 0: Pre-check GDN Q & K L2-Norm (RMS_NORM / L2_NORM [+ SCALE(bias==0)]) + PAD/4D-view absorption into k_gated_delta_net_fast!
     struct GdnL2Info {
         const ggml_tensor* q_raw = nullptr;
         float q_eps = 0.0f, q_sc = 0.0f;
@@ -1592,8 +1592,26 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
         float k_eps = 0.0f, k_sc = 0.0f;
         size_t k_nb[4] = {0, 0, 0, 0};
         bool k_use_nb = false;
+        const ggml_tensor* v_raw = nullptr;
+        size_t v_nb[4] = {0, 0, 0, 0};
+        bool v_use_nb = false;
+        uint32_t v_valid = 0u;   // 0 => 128; else unpadded V dim (multiple of 16, < 128)
+        uint32_t q_pad_r = 0u;   // 0/1 => normal; 2..15 => Q left-padded by r-1 zeros on dim 2
+        bool out_v_only = false;
+        bool out_q_only = false;
+        bool k_strided_4d = false;
+        bool v_strided_4d = false;
+        uint32_t extra_fast_mode() const {
+            return ((v_valid & 0xffu) << 8) |
+                   ((q_pad_r & 0xfu) << 16) |
+                   (out_v_only ? (1u << 20) : 0u) |
+                   (out_q_only ? (1u << 21) : 0u) |
+                   (k_strided_4d ? (1u << 22) : 0u) |
+                   (v_strided_4d ? (1u << 23) : 0u);
+        }
     };
     static const bool no_prefill_gdn_l2 = (std::getenv("GGML_KFD_NO_PREFILL_GDN_L2") != nullptr);
+    static const bool no_gdn_pad_fuse   = (std::getenv("GGML_KFD_NO_GDN_PAD_FUSE") != nullptr);
     static thread_local std::vector<uint8_t> node_absorbed;
     static thread_local std::vector<int> gdn_l2_map;
     static thread_local std::vector<GdnL2Info> gdn_l2_infos;
@@ -1629,15 +1647,29 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             if (!g->src[0] || !g->src[1] || !g->src[2] || !g->src[3] || !g->src[4] || !g->src[5] || g->src[6] != nullptr) continue;
             if (op_i32(g, 0) != 1) continue;
             const int64_t gdn_nt = g->src[2]->ne[2];
-            if (g->src[2]->ne[0] != 128 || (gdn_nt > 4 && (no_prefill_gdn_l2 || gdn_nt < 32)) ||
-                g->src[3]->ne[0] == g->src[2]->ne[0]) continue; // S==128, decode nt<=4 or prefill nt>=32, non-KDA
+            const int64_t gdn_ns = g->src[2]->ne[3];
+            if (g->src[2]->ne[0] != 128 || g->src[3]->ne[0] == g->src[2]->ne[0]) continue; // S==128, non-KDA
+            const bool allow_pure_l2 = (gdn_nt <= 4) || (!no_prefill_gdn_l2 && gdn_nt >= 32);
+            if (!allow_pure_l2 && no_gdn_pad_fuse) continue;
             if (g->src[0]->type != GGML_TYPE_F32 || g->src[1]->type != GGML_TYPE_F32 || g->src[2]->type != GGML_TYPE_F32) continue;
             if (g->src[0]->nb[0] != 4u || g->src[1]->nb[0] != 4u || g->src[2]->nb[0] != 4u) continue;
             if (!aligned16(g->src[2]->data) || !aligned16(g->src[5]->data) ||
                 ((g->src[2]->nb[1] | g->src[2]->nb[2] | g->src[2]->nb[3]) & 15u) != 0u) continue;
+            auto range_unclobbered = [&](int from_idx, int skip_a, int skip_b, const MemRange& r) -> bool {
+                for (int k_ = next_real_arr[from_idx]; k_ >= 0 && k_ < idx_g; k_ = next_real_arr[k_]) {
+                    if (k_ == skip_a || k_ == skip_b || node_absorbed[k_]) continue;
+                    const ggml_tensor* kn = cgraph->nodes[k_];
+                    if (ranges_overlap(tensor_range(kn), r)) return false;
+                    if (kn->op == GGML_OP_SET_ROWS && kn->src[2] && ranges_overlap(tensor_range(kn->src[2]), r)) return false;
+                    if (kn->op == GGML_OP_OPT_STEP_ADAMW || kn->op == GGML_OP_OPT_STEP_SGD) return false;
+                }
+                return true;
+            };
             auto try_l2 = [&](const ggml_tensor* inp, const ggml_tensor*& raw_out, float& eps_out, float& sc_out,
-                              size_t (&nb_out)[4], bool& use_nb_out, int& m_a, int& m_b) -> bool {
+                              size_t (&nb_out)[4], bool& use_nb_out, int& m_a, int& m_b,
+                              uint32_t expected_r4d, bool& strided_4d_out) -> bool {
                 use_nb_out = false;
+                strided_4d_out = false;
                 const ggml_tensor* prod = inp;
                 while (prod && prod->view_src &&
                        prod->op != GGML_OP_RMS_NORM && prod->op != GGML_OP_L2_NORM && prod->op != GGML_OP_SCALE) {
@@ -1669,25 +1701,38 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 const ggml_tensor* raw = rms->src[0];
                 if (!raw || raw->type != GGML_TYPE_F32 || raw->ne[0] != 128 || raw->nb[0] != 4u) return false;
                 if (!aligned16(raw->data) || !ggml_are_same_shape(raw, prod)) return false;
+                bool cand_use_nb = false;
+                bool cand_strided_4d = false;
+                size_t cand_nb[4] = {0, 0, 0, 0};
                 const bool same_lay = ggml_are_same_shape(inp, prod) &&
                                       inp->nb[0] == prod->nb[0] && inp->nb[1] == prod->nb[1] &&
                                       inp->nb[2] == prod->nb[2] && inp->nb[3] == prod->nb[3];
                 if (same_lay) {
                     if (((raw->nb[1] | raw->nb[2] | raw->nb[3]) & 15u) != 0u) return false;
-                    nb_out[0] = raw->nb[0]; nb_out[1] = raw->nb[1];
-                    nb_out[2] = raw->nb[2]; nb_out[3] = raw->nb[3];
-                    use_nb_out = false;
+                    cand_nb[0] = raw->nb[0]; cand_nb[1] = raw->nb[1];
+                    cand_nb[2] = raw->nb[2]; cand_nb[3] = raw->nb[3];
+                    cand_use_nb = false;
                 } else {
                     if (!ggml_is_contiguous(prod)) return false;
                     if (ggml_is_contiguous(raw)) {
                         if (((inp->nb[1] | inp->nb[2] | inp->nb[3]) & 15u) != 0u) return false;
-                        nb_out[0] = inp->nb[0]; nb_out[1] = inp->nb[1];
-                        nb_out[2] = inp->nb[2]; nb_out[3] = inp->nb[3];
-                        use_nb_out = true;
+                        cand_nb[0] = inp->nb[0]; cand_nb[1] = inp->nb[1];
+                        cand_nb[2] = inp->nb[2]; cand_nb[3] = inp->nb[3];
+                        cand_use_nb = true;
+                    } else if (expected_r4d >= 2u && gdn_ns == 1 && ggml_is_contiguous(inp) &&
+                               inp->ne[0] == 128 && inp->ne[1] == prod->ne[1] && inp->ne[3] == 1 &&
+                               prod->ne[2] == static_cast<int64_t>(expected_r4d) &&
+                               prod->ne[2] * prod->ne[3] == inp->ne[2] &&
+                               ((raw->nb[1] | raw->nb[2] | raw->nb[3]) & 15u) == 0u) {
+                        // 4D r-stepped view [128, H_k, r, nt_tok] flattened via RESHAPE to [128, H_k, r*nt_tok, 1]
+                        cand_nb[0] = 4u; cand_nb[1] = raw->nb[1];
+                        cand_nb[2] = raw->nb[2]; cand_nb[3] = raw->nb[3];
+                        cand_use_nb = true;
+                        cand_strided_4d = (raw->nb[3] != static_cast<size_t>(expected_r4d) * raw->nb[2]);
                     } else {
                         // Map pure dim-1/2/3 axis permutation of contiguous prod onto strided raw
                         bool used_p[4] = {true, false, false, false};
-                        nb_out[0] = 4u;
+                        cand_nb[0] = 4u;
                         for (int d_ = 1; d_ < 4; ++d_) {
                             int match_p = -1;
                             for (int p_ = 1; p_ < 4; ++p_) {
@@ -1699,21 +1744,17 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                             }
                             if (match_p < 0) return false;
                             used_p[match_p] = true;
-                            nb_out[d_] = raw->nb[match_p];
+                            cand_nb[d_] = raw->nb[match_p];
                         }
-                        if (((nb_out[1] | nb_out[2] | nb_out[3]) & 15u) != 0u) return false;
-                        use_nb_out = true;
+                        if (((cand_nb[1] | cand_nb[2] | cand_nb[3]) & 15u) != 0u) return false;
+                        cand_use_nb = true;
                     }
                 }
-                // Ensure no non-absorbed real node between idx_rms and idx_g overwrites raw's memory range!
-                const MemRange raw_r = tensor_range(raw);
-                for (int k_ = next_real_arr[idx_rms]; k_ >= 0 && k_ < idx_g; k_ = next_real_arr[k_]) {
-                    if (k_ == m_b || node_absorbed[k_]) continue;
-                    const ggml_tensor* kn = cgraph->nodes[k_];
-                    if (ranges_overlap(tensor_range(kn), raw_r)) return false;
-                    if (kn->op == GGML_OP_SET_ROWS && kn->src[2] && ranges_overlap(tensor_range(kn->src[2]), raw_r)) return false;
-                    if (kn->op == GGML_OP_OPT_STEP_ADAMW || kn->op == GGML_OP_OPT_STEP_SGD) return false;
-                }
+                if (!range_unclobbered(idx_rms, m_b, -1, tensor_range(raw))) return false;
+                nb_out[0] = cand_nb[0]; nb_out[1] = cand_nb[1];
+                nb_out[2] = cand_nb[2]; nb_out[3] = cand_nb[3];
+                use_nb_out = cand_use_nb;
+                strided_4d_out = cand_strided_4d;
                 raw_out = raw;
                 if (rms->op == GGML_OP_L2_NORM) {
                     eps_out = op_f32(rms, 0) * (1.0f / 128.0f);
@@ -1725,23 +1766,231 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 return true;
             };
             GdnL2Info info;
-            int qa = -1, qb = -1, ka = -1, kb = -1;
-            bool ok_q = try_l2(g->src[0], info.q_raw, info.q_eps, info.q_sc, info.q_nb, info.q_use_nb, qa, qb);
-            bool ok_k = try_l2(g->src[1], info.k_raw, info.k_eps, info.k_sc, info.k_nb, info.k_use_nb, ka, kb);
-            if (ok_q && ok_k && (qa == ka || (qb >= 0 && qb == kb))) {
-                ok_k = false; info.k_raw = nullptr; info.k_eps = 0.0f; info.k_sc = 0.0f; info.k_use_nb = false;
+            int qa = -1, qb = -1, q_pad_idx = -1;
+            int ka = -1, kb = -1;
+            int v_pad_idx = -1;
+            bool ok_q = false, ok_k = false, ok_v = false;
+
+            // Wave 6: Match Q = PAD_EXT(dim2 left: r-1) [+ optional RMS_NORM/L2_NORM [+ SCALE]] -> RESHAPE -> GDN
+            if (!no_gdn_pad_fuse && gdn_ns == 1 && ggml_is_contiguous(g->src[0])) {
+                const ggml_tensor* qp = g->src[0];
+                while (qp && qp->view_src && qp->op != GGML_OP_PAD) {
+                    if (qp->data != qp->view_src->data || qp->nb[0] != 4u || qp->ne[0] != 128 ||
+                        ggml_nelements(qp) != ggml_nelements(qp->view_src)) { qp = nullptr; break; }
+                    qp = qp->view_src;
+                }
+                int idx_qp = find_real_idx(qp);
+                if (qp && idx_qp >= 0 && idx_qp < idx_g && !node_absorbed[idx_qp] &&
+                    qp->op == GGML_OP_PAD && qp->src[0] &&
+                    op_i32(qp, 0) == 0 && op_i32(qp, 1) == 0 &&
+                    op_i32(qp, 2) == 0 && op_i32(qp, 3) == 0 &&
+                    op_i32(qp, 4) >= 1 && op_i32(qp, 4) <= 14 && op_i32(qp, 5) == 0 &&
+                    op_i32(qp, 6) == 0 && op_i32(qp, 7) == 0 && op_i32(qp, 8) == 0 &&
+                    qp->src[0]->type == GGML_TYPE_F32 && qp->src[0]->nb[0] == 4u &&
+                    qp->src[0]->ne[0] == 128 && qp->src[0]->ne[1] == g->src[0]->ne[1] &&
+                    qp->src[0]->ne[2] == 1 &&
+                    qp->ne[2] * qp->ne[3] == g->src[0]->ne[2] &&
+                    is_dead_outside(qp, idx_qp + 1, idx_g)) {
+                    const uint32_t r_q = static_cast<uint32_t>(op_i32(qp, 4) + 1);
+                    const ggml_tensor* q_pre = qp->src[0];
+                    // Try absorbing RMS_NORM/L2_NORM [+ SCALE] before Q PAD as well!
+                    int idx_qpre = find_real_idx(q_pre);
+                    bool matched_q_l2 = false;
+                    if (idx_qpre >= 0 && idx_qpre < idx_qp && !node_absorbed[idx_qpre]) {
+                        const ggml_tensor* q_rms = nullptr;
+                        int idx_qrms = -1;
+                        float q_sc_v = 1.0f;
+                        int cand_qa = -1, cand_qb = -1;
+                        if (q_pre->op == GGML_OP_SCALE && q_pre->src[0] && op_f32(q_pre, 1) == 0.0f && op_f32(q_pre, 0) != 0.0f) {
+                            q_rms = q_pre->src[0];
+                            idx_qrms = find_real_idx(q_rms);
+                            if (idx_qrms >= 0 && idx_qrms < idx_qpre && !node_absorbed[idx_qrms] &&
+                                (q_rms->op == GGML_OP_RMS_NORM || q_rms->op == GGML_OP_L2_NORM) &&
+                                can_skip_producer(q_rms) && is_dead_outside(q_pre, idx_qpre + 1, idx_g)) {
+                                q_sc_v = op_f32(q_pre, 0);
+                                cand_qa = idx_qrms; cand_qb = idx_qpre;
+                            } else {
+                                q_rms = nullptr;
+                            }
+                        } else if ((q_pre->op == GGML_OP_RMS_NORM || q_pre->op == GGML_OP_L2_NORM) &&
+                                   is_dead_outside(q_pre, idx_qpre + 1, idx_g)) {
+                            q_rms = q_pre; idx_qrms = idx_qpre;
+                            cand_qa = idx_qrms; cand_qb = -1;
+                        }
+                        if (q_rms && q_rms->src[0] && q_rms->src[0]->type == GGML_TYPE_F32 &&
+                            q_rms->src[0]->nb[0] == 4u && ggml_are_same_shape(q_rms->src[0], q_pre) &&
+                            aligned16(q_rms->src[0]->data) &&
+                            ((q_rms->src[0]->nb[1] | q_rms->src[0]->nb[3]) & 15u) == 0u &&
+                            range_unclobbered(idx_qrms, cand_qb, idx_qp, tensor_range(q_rms->src[0]))) {
+                            const ggml_tensor* q_r = q_rms->src[0];
+                            info.q_raw = q_r;
+                            if (q_rms->op == GGML_OP_L2_NORM) {
+                                info.q_eps = op_f32(q_rms, 0) * (1.0f / 128.0f);
+                                info.q_sc  = q_sc_v * 0.08838834764831845f;
+                            } else {
+                                info.q_eps = op_f32(q_rms, 0);
+                                info.q_sc  = q_sc_v;
+                            }
+                            info.q_nb[0] = 4u; info.q_nb[1] = q_r->nb[1];
+                            info.q_nb[2] = q_r->nb[3]; info.q_nb[3] = 0u; // token stride in q_nb2!
+                            info.q_use_nb = true;
+                            info.q_pad_r = r_q;
+                            qa = cand_qa; qb = cand_qb; q_pad_idx = idx_qp;
+                            ok_q = true; matched_q_l2 = true;
+                        }
+                    }
+                    if (!matched_q_l2 && aligned16(q_pre->data) &&
+                        ((q_pre->nb[1] | q_pre->nb[3]) & 15u) == 0u &&
+                        range_unclobbered(idx_qp, -1, -1, tensor_range(q_pre))) {
+                        info.q_raw = q_pre;
+                        info.q_eps = 0.0f; info.q_sc = 0.0f;
+                        info.q_nb[0] = 4u; info.q_nb[1] = q_pre->nb[1];
+                        info.q_nb[2] = q_pre->nb[3]; info.q_nb[3] = 0u;
+                        info.q_use_nb = true;
+                        info.q_pad_r = r_q;
+                        q_pad_idx = idx_qp;
+                        ok_q = true;
+                    }
+                }
             }
-            if (ok_q || ok_k) {
-                // Verify the non-absorbed side (if any) is also aligned16 for k_gated_delta_net_fast
+            if (!ok_q && allow_pure_l2) {
+                bool dummy_k4d = false;
+                ok_q = try_l2(g->src[0], info.q_raw, info.q_eps, info.q_sc, info.q_nb, info.q_use_nb, qa, qb, 0u, dummy_k4d);
+            }
+
+            // Match K (supports both normal L2-norm and 4D r-stepped view when q_pad_r >= 2!)
+            if (allow_pure_l2 || info.q_pad_r >= 2u) {
+                ok_k = try_l2(g->src[1], info.k_raw, info.k_eps, info.k_sc, info.k_nb, info.k_use_nb,
+                              ka, kb, info.q_pad_r, info.k_strided_4d);
+            }
+            if (ok_q && ok_k && ((qa >= 0 && qa == ka) || (qb >= 0 && qb == kb))) {
+                ok_k = false; info.k_raw = nullptr; info.k_eps = 0.0f; info.k_sc = 0.0f;
+                info.k_use_nb = false; info.k_strided_4d = false; ka = -1; kb = -1;
+            }
+
+            // Wave 6: Match V = PAD(dim0 right: v_valid -> 128) -> RESHAPE -> GDN
+            if (!no_gdn_pad_fuse && ggml_is_contiguous(g->src[2])) {
+                const ggml_tensor* vp = g->src[2];
+                while (vp && vp->view_src && vp->op != GGML_OP_PAD) {
+                    if (vp->data != vp->view_src->data || vp->nb[0] != 4u || vp->ne[0] != 128 ||
+                        ggml_nelements(vp) != ggml_nelements(vp->view_src)) { vp = nullptr; break; }
+                    vp = vp->view_src;
+                }
+                int idx_vp = find_real_idx(vp);
+                if (vp && idx_vp >= 0 && idx_vp < idx_g && !node_absorbed[idx_vp] &&
+                    vp->op == GGML_OP_PAD && vp->src[0] &&
+                    op_i32(vp, 0) == 0 && op_i32(vp, 1) > 0 &&
+                    op_i32(vp, 2) == 0 && op_i32(vp, 3) == 0 &&
+                    op_i32(vp, 4) == 0 && op_i32(vp, 5) == 0 &&
+                    op_i32(vp, 6) == 0 && op_i32(vp, 7) == 0 && op_i32(vp, 8) == 0 &&
+                    vp->src[0]->type == GGML_TYPE_F32 && vp->src[0]->nb[0] == 4u &&
+                    vp->src[0]->ne[0] > 0 && vp->src[0]->ne[0] < 128 &&
+                    (static_cast<uint32_t>(vp->src[0]->ne[0]) & 15u) == 0u &&
+                    vp->src[0]->ne[1] == g->src[2]->ne[1] &&
+                    aligned16(vp->src[0]->data) &&
+                    ((vp->src[0]->nb[1] | vp->src[0]->nb[2] | vp->src[0]->nb[3]) & 15u) == 0u &&
+                    is_dead_outside(vp, idx_vp + 1, idx_g) &&
+                    range_unclobbered(idx_vp, -1, -1, tensor_range(vp->src[0]))) {
+                    const ggml_tensor* vr = vp->src[0];
+                    const bool v_same_3d = (vr->ne[2] == g->src[2]->ne[2] && vr->ne[3] == g->src[2]->ne[3]);
+                    const bool v_4d_r    = (!v_same_3d && gdn_ns == 1 && info.q_pad_r >= 2u &&
+                                            vr->ne[2] == static_cast<int64_t>(info.q_pad_r) &&
+                                            vr->ne[2] * vr->ne[3] == g->src[2]->ne[2]);
+                    if (v_same_3d || v_4d_r) {
+                        info.v_raw = vr;
+                        info.v_nb[0] = 4u; info.v_nb[1] = vr->nb[1];
+                        info.v_nb[2] = vr->nb[2]; info.v_nb[3] = vr->nb[3];
+                        info.v_use_nb = true;
+                        info.v_valid = static_cast<uint32_t>(vr->ne[0]);
+                        info.v_strided_4d = v_4d_r && (vr->nb[3] != static_cast<size_t>(info.q_pad_r) * vr->nb[2]);
+                        v_pad_idx = idx_vp;
+                        ok_v = true;
+                    }
+                }
+            }
+
+            if ((ok_q || ok_k || ok_v) && (allow_pure_l2 || info.v_valid > 0u || info.q_pad_r >= 2u)) {
+                // Verify all 3 inputs are aligned16 for k_gated_delta_net_fast
                 const ggml_tensor* qe = ok_q ? info.q_raw : g->src[0];
                 const ggml_tensor* ke = ok_k ? info.k_raw : g->src[1];
+                const ggml_tensor* ve = ok_v ? info.v_raw : g->src[2];
                 const size_t qnb_or = ok_q ? (info.q_nb[1] | info.q_nb[2] | info.q_nb[3])
                                            : (qe->nb[1] | qe->nb[2] | qe->nb[3]);
                 const size_t knb_or = ok_k ? (info.k_nb[1] | info.k_nb[2] | info.k_nb[3])
                                            : (ke->nb[1] | ke->nb[2] | ke->nb[3]);
-                if (aligned16(qe->data) && aligned16(ke->data) && ((qnb_or | knb_or) & 15u) == 0u) {
-                    if (ok_q) { node_absorbed[qa] = 1u; if (qb >= 0) node_absorbed[qb] = 1u; }
-                    if (ok_k) { node_absorbed[ka] = 1u; if (kb >= 0) node_absorbed[kb] = 1u; }
+                const size_t vnb_or = ok_v ? (info.v_nb[1] | info.v_nb[2] | info.v_nb[3])
+                                           : (ve->nb[1] | ve->nb[2] | ve->nb[3]);
+                if (aligned16(qe->data) && aligned16(ke->data) && aligned16(ve->data) &&
+                    ((qnb_or | knb_or | vnb_or) & 15u) == 0u) {
+                    // Check if out_part [0, 128*H*nt*ns*4) is only read in [0..v_valid) and/or (t % r == r-1)
+                    if ((info.v_valid > 0u || info.q_pad_r >= 2u) && !(g->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+                        const uint64_t H_g = static_cast<uint64_t>(g->src[2]->ne[1]);
+                        const uintptr_t g_base = reinterpret_cast<uintptr_t>(g->data);
+                        const uintptr_t out_end = g_base + 128ULL * H_g * static_cast<uint64_t>(gdn_nt) * static_cast<uint64_t>(gdn_ns) * 4ULL;
+                        bool ov_ok = (info.v_valid > 0u);
+                        bool oq_ok = (info.q_pad_r >= 2u && gdn_ns == 1);
+                        const uint64_t step_b = 128ULL * H_g * 4ULL;
+                        const uint64_t tok_b  = static_cast<uint64_t>(info.q_pad_r) * step_b;
+                        const uint64_t want_qoff = static_cast<uint64_t>(info.q_pad_r > 0u ? (info.q_pad_r - 1u) : 0u) * step_b;
+                        // Reject if any view of g overlapping out_part is flagged OUTPUT
+                        for (int ni_ = idx_g + 1; ni_ < n_nodes_g && (ov_ok || oq_ok); ++ni_) {
+                            const ggml_tensor* ct = cgraph->nodes[ni_];
+                            if (!ct) continue;
+                            if ((ct->flags & GGML_TENSOR_FLAG_OUTPUT) && ct->view_src) {
+                                const ggml_tensor* anc = ct->view_src;
+                                int hops = 0;
+                                while (anc && anc != g && anc->view_src && hops < 8) { anc = anc->view_src; ++hops; }
+                                if (anc == g) {
+                                    const MemRange rc = tensor_range(ct);
+                                    if (rc.lo < out_end && g_base < rc.hi) { ov_ok = false; oq_ok = false; }
+                                }
+                            }
+                        }
+                        for (size_t ri_c = ri0 + 1u; ri_c < real_nodes.size() && (ov_ok || oq_ok); ++ri_c) {
+                            const int ck = real_nodes[ri_c];
+                            if (node_absorbed[ck]) continue;
+                            const ggml_tensor* cn = cgraph->nodes[ck];
+                            if (!cn) continue;
+                            for (int s_ = 0; s_ < GGML_MAX_SRC && (ov_ok || oq_ok); ++s_) {
+                                const ggml_tensor* st = cn->src[s_];
+                                if (!st) continue;
+                                const ggml_tensor* anc = st;
+                                int hops = 0;
+                                while (anc && anc != g && anc->view_src && hops < 8) { anc = anc->view_src; ++hops; }
+                                if (anc != g) continue;
+                                const MemRange rs = tensor_range(st);
+                                if (!(rs.lo < out_end && g_base < rs.hi)) continue; // e.g. new_state view
+                                const uint64_t off_b = rs.lo - g_base;
+                                if (ov_ok) {
+                                    if (st->nb[0] != 4u || st->ne[0] > static_cast<int64_t>(info.v_valid) ||
+                                        (off_b % 512ULL) != 0ULL ||
+                                        (st->nb[1] % 512ULL) != 0ULL || (st->nb[2] % 512ULL) != 0ULL || (st->nb[3] % 512ULL) != 0ULL) {
+                                        ov_ok = false;
+                                    }
+                                }
+                                if (oq_ok) {
+                                    if (st->nb[0] != 4u || st->ne[3] != 1 ||
+                                        st->ne[0] > 128 || st->ne[1] > static_cast<int64_t>(H_g) ||
+                                        st->ne[2] > gdn_nt / static_cast<int64_t>(info.q_pad_r) ||
+                                        off_b != want_qoff || st->nb[1] != 512ULL || st->nb[2] != tok_b) {
+                                        oq_ok = false;
+                                    }
+                                }
+                            }
+                        }
+                        info.out_v_only = ov_ok;
+                        info.out_q_only = oq_ok;
+                    }
+                    if (ok_q) {
+                        if (qa >= 0) node_absorbed[qa] = 1u;
+                        if (qb >= 0) node_absorbed[qb] = 1u;
+                        if (q_pad_idx >= 0) node_absorbed[q_pad_idx] = 1u;
+                    }
+                    if (ok_k) {
+                        if (ka >= 0) node_absorbed[ka] = 1u;
+                        if (kb >= 0) node_absorbed[kb] = 1u;
+                    }
+                    if (ok_v && v_pad_idx >= 0) node_absorbed[v_pad_idx] = 1u;
                     gdn_l2_map[idx_g] = static_cast<int>(gdn_l2_infos.size());
                     gdn_l2_infos.push_back(info);
                 }
@@ -2285,6 +2534,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 const GdnL2Info& gi = gdn_l2_infos[u.gdn_l2_idx];
                 if (s == 0 && gi.q_raw) st = gi.q_raw;
                 if (s == 1 && gi.k_raw) st = gi.k_raw;
+                if (s == 2 && gi.v_raw) st = gi.v_raw;
             }
             add_r(st);
             if (u.mutates_opt_srcs && (s == 0 || (un->op == GGML_OP_OPT_STEP_ADAMW && (s == 2 || s == 3)))) add_w(st);
@@ -5521,6 +5771,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                         const GdnL2Info& gi = gdn_l2_infos[u.gdn_l2_idx];
                         if (s == 0 && gi.q_raw) st = gi.q_raw;
                         if (s == 1 && gi.k_raw) st = gi.k_raw;
+                        if (s == 2 && gi.v_raw) st = gi.v_raw;
                     }
                     push_r(st);
                     if (mutates_opt_srcs && (s == 0 || (node->op == GGML_OP_OPT_STEP_ADAMW && (s == 2 || s == 3)))) {
@@ -5559,6 +5810,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                             const GdnL2Info& gi = gdn_l2_infos[u.gdn_l2_idx];
                             if (s == 0 && gi.q_raw) st = gi.q_raw;
                             if (s == 1 && gi.k_raw) st = gi.k_raw;
+                            if (s == 2 && gi.v_raw) st = gi.v_raw;
                         }
                         push_r(st);
                     }
@@ -5668,6 +5920,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             OpUnit& ug = op_units[gi_idx];
             const ggml_tensor* gn = cgraph->nodes[ug.node_idx];
             const GdnL2Info* l2 = (ug.gdn_l2_idx >= 0) ? &gdn_l2_infos[ug.gdn_l2_idx] : nullptr;
+            if (l2 && (l2->v_raw || l2->q_pad_r >= 2u || l2->q_use_nb || l2->k_use_nb)) continue;
             const ggml_tensor* q = (l2 && l2->q_raw) ? l2->q_raw : gn->src[0];
             const ggml_tensor* k = (l2 && l2->k_raw) ? l2->k_raw : gn->src[1];
             const ggml_tensor* v = gn->src[2];
@@ -7806,7 +8059,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             }
         } else if (fuse_kind == 11) {
             const GdnL2Info* l2 = (gdn_l2_idx >= 0) ? &gdn_l2_infos[gdn_l2_idx] : nullptr;
-            ggml_tensor q_tmp_{}, k_tmp_{};
+            ggml_tensor q_tmp_{}, k_tmp_{}, v_tmp_{};
             const ggml_tensor* q = node->src[0];
             if (l2 && l2->q_raw) {
                 if (l2->q_use_nb) {
@@ -7830,6 +8083,16 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 }
             }
             const ggml_tensor* v = node->src[2];
+            if (l2 && l2->v_raw) {
+                if (l2->v_use_nb) {
+                    v_tmp_ = *node->src[2]; v_tmp_.data = l2->v_raw->data;
+                    v_tmp_.nb[0] = l2->v_nb[0]; v_tmp_.nb[1] = l2->v_nb[1];
+                    v_tmp_.nb[2] = l2->v_nb[2]; v_tmp_.nb[3] = l2->v_nb[3];
+                    v = &v_tmp_;
+                } else {
+                    v = l2->v_raw;
+                }
+            }
             const ggml_tensor* state = node->src[5];
             const uint32_t S = static_cast<uint32_t>(v->ne[0]);
             const uint32_t H = static_cast<uint32_t>(v->ne[1]);
@@ -7843,7 +8106,9 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             const uint32_t wgs_per_head = (S == 128u) ? 8u : 4u;
             {
                 const bool use_gdn_nt = (S == 128u) && !kda && kfd_gdn_use_nt(state->data);
-                const uint32_t fmode = (S == 128u) ? (kda ? 3u : 4u) : (kda ? 2u : 1u);
+                const uint32_t fmode = (S == 128u)
+                    ? (kda ? 3u : (4u | (l2 ? l2->extra_fast_mode() : 0u)))
+                    : (kda ? 2u : 1u);
                 fused_ok = launch_gdn_unified(runtime, ns * H * wgs_per_head, 128,
                     q, k, v, node->src[3], node->src[4], state, nullptr, nullptr, nullptr, nullptr,
                     node->data, fuse_out->data, 0u, S, H, nt, ns, 1u, kda, neq1, nek1, rq3, rk3,
@@ -10414,7 +10679,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
 
         if (fuse_kind == 0 && gdn_l2_idx >= 0) {
             const GdnL2Info& l2 = gdn_l2_infos[gdn_l2_idx];
-            ggml_tensor q_tmp_{}, k_tmp_{};
+            ggml_tensor q_tmp_{}, k_tmp_{}, v_tmp_{};
             const ggml_tensor* q = node->src[0];
             if (l2.q_raw) {
                 if (l2.q_use_nb) {
@@ -10438,6 +10703,16 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 }
             }
             const ggml_tensor* v = node->src[2];
+            if (l2.v_raw) {
+                if (l2.v_use_nb) {
+                    v_tmp_ = *node->src[2]; v_tmp_.data = l2.v_raw->data;
+                    v_tmp_.nb[0] = l2.v_nb[0]; v_tmp_.nb[1] = l2.v_nb[1];
+                    v_tmp_.nb[2] = l2.v_nb[2]; v_tmp_.nb[3] = l2.v_nb[3];
+                    v = &v_tmp_;
+                } else {
+                    v = l2.v_raw;
+                }
+            }
             const ggml_tensor* state = node->src[5];
             const uint32_t H = static_cast<uint32_t>(v->ne[1]);
             const uint32_t nt = static_cast<uint32_t>(v->ne[2]);
@@ -10451,7 +10726,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                     q, k, v, node->src[3], node->src[4], state, nullptr, nullptr, nullptr, nullptr,
                     node->data, nullptr, 0u, 128u, H, nt, ns, 1u, 0u, neq1, nek1, rq3, rk3,
                     0, 0u, 0u, l2.q_eps, l2.q_sc, l2.k_eps, l2.k_sc,
-                    kfd_gdn_use_nt(state->data) ? 1u : 0u, 4u);
+                    kfd_gdn_use_nt(state->data) ? 1u : 0u, 4u | l2.extra_fast_mode());
             }
             if (!fused_ok) {
                 if (do_capture) runtime.abort_capture();

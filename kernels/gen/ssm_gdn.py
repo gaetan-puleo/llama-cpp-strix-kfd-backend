@@ -944,6 +944,73 @@ def _gdn_fast_s128_branch():
         const u32 c4 = lane * 4u;
         const bool has_q_l2 = (q_sc != 0.0f);
         const bool has_k_l2 = (k_sc != 0.0f);
+        // Generic packed fast_mode flags (when (fast_mode & 3u) == 0u, zero ABI change):
+        //   bits  8..15: v_valid (0 => 128; else unpadded V dim, e.g. 64 => skip jbase >= v_valid)
+        //   bits 16..19: q_pad_r (0/1 => normal; r >= 2 => Q left-padded by r-1 zeros per token)
+        //   bit  20:     out_v_only (skip dst zero-writes for jbase >= v_valid)
+        //   bit  21:     out_q_only (skip dst zero-writes on zero-Q steps (t % r) != r - 1)
+        //   bit  22:     k_strided_4d (r >= 2 && ns == 1: K offset = (t/r)*k_nb3 + (t%r)*k_nb2)
+        //   bit  23:     v_strided_4d (r >= 2 && ns == 1: V offset = (t/r)*v_nb3 + (t%r)*v_nb2)
+        const u32 v_valid_raw = (fast_mode >> 8) & 0xffu;
+        const u32 v_valid = (v_valid_raw && ((v_valid_raw & 15u) == 0u)) ? v_valid_raw : 128u;
+        if ((wg % wgs_per_head) * 16u >= v_valid) {
+            const f32x4 z4 = {0.0f, 0.0f, 0.0f, 0.0f};
+            if ((((fast_mode >> 20) & 1u) == 0u) && lane == 0u) {
+                for (u32 t = 0u; t < nt; ++t) {
+                    float * y_t = out_p + (((u64) seq * nt + t) * H + h) * 128u + jbase;
+                    *(f32x4 *) y_t = z4;
+                }
+            }
+            if (kfd_slc) {
+                float * s_out_wg = s_out + (u64)((wg & 7u) * 16u) * 128u;
+                __amdgpu_buffer_rsrc_t rs_o = __builtin_amdgcn_make_buffer_rsrc(
+                    (__attribute__((address_space(1))) void *)(u64)s_out_wg, (short)0, 8192, 0x31004000u);
+                const u32 vbase = wid * 2048u + c4 * 4u;
+                ssm_gdn_st_dlc_f32x4_(rs_o, vbase +    0u, z4);
+                ssm_gdn_st_dlc_f32x4_(rs_o, vbase +  512u, z4);
+                ssm_gdn_st_dlc_f32x4_(rs_o, vbase + 1024u, z4);
+                ssm_gdn_st_dlc_f32x4_(rs_o, vbase + 1536u, z4);
+            } else {
+                *(f32x4 *)(s_out + (u64)(jbase + 0u) * 128u + c4) = z4;
+                *(f32x4 *)(s_out + (u64)(jbase + 1u) * 128u + c4) = z4;
+                *(f32x4 *)(s_out + (u64)(jbase + 2u) * 128u + c4) = z4;
+                *(f32x4 *)(s_out + (u64)(jbase + 3u) * 128u + c4) = z4;
+            }
+            return;
+        }
+        // Pack all loop-live Wave 6 flags into 1 SGPR (fm_flags) and stash k_nb3/v_nb3/s_out in LDS
+        // so SGPR count stays well below 106 (0 SGPR spills):
+        //   bits 0..3: r_eff (0 => normal, else r in 2..15)
+        //   bit  4:    out_q_only
+        //   bit  5:    k_strided_4d
+        //   bit  6:    v_strided_4d
+        const u32 r_eff = (((fast_mode >> 16) & 0xfu) >= 2u) ? ((fast_mode >> 16) & 0xfu) : 0u;
+        const u32 fm_flags = r_eff
+            | (((fast_mode >> 21) & 1u) << 4)
+            | ((r_eff && (ns == 1u) && ((fast_mode >> 22) & 1u)) ? 32u : 0u)
+            | ((r_eff && (ns == 1u) && ((fast_mode >> 23) & 1u)) ? 64u : 0u);
+        __attribute__((address_space(3), aligned(16))) static f32x4 lds_q[4 * 32];
+        __attribute__((address_space(3), aligned(16))) static f32x4 lds_k[4 * 32];
+        __attribute__((address_space(3), aligned(16))) static float lds_g[4];
+        __attribute__((address_space(3), aligned(16))) static float lds_b[4];
+        __attribute__((address_space(3), aligned(16))) static u32   lds_qlive[4];
+        __attribute__((address_space(3), aligned(8)))  static u64   lds_meta[14];
+        if (tid == 0u) {
+            lds_meta[0]  = (u64) q_seq;
+            lds_meta[1]  = q_nb2;
+            lds_meta[2]  = (u64) k_seq;
+            lds_meta[3]  = k_nb2;
+            lds_meta[4]  = k_nb3;
+            lds_meta[5]  = (u64) v_seq;
+            lds_meta[6]  = v_nb2;
+            lds_meta[7]  = v_nb3;
+            lds_meta[8]  = (u64) g_seq;
+            lds_meta[9]  = g_nb2;
+            lds_meta[10] = (u64) b_seq;
+            lds_meta[11] = b_nb2;
+            lds_meta[12] = (u64) (out_p + ((u64) seq * nt * H + h) * 128u);
+            lds_meta[13] = (u64) s_out;
+        }
         f32x4 s0, s1, s2, s3;
         if (kfd_slc) {
             const float * s_in_wg = s_in_f + (u64)((wg & 7u) * 16u) * 128u;
@@ -960,24 +1027,46 @@ def _gdn_fast_s128_branch():
             s2 = *(const f32x4 *)(s_in_f + (u64)(jbase + 2u) * 128u + c4);
             s3 = *(const f32x4 *)(s_in_f + (u64)(jbase + 3u) * 128u + c4);
         }
-        __attribute__((address_space(3), aligned(16))) static f32x4 lds_q[4 * 32];
-        __attribute__((address_space(3), aligned(16))) static f32x4 lds_k[4 * 32];
-        __attribute__((address_space(3), aligned(16))) static float lds_g[4];
-        __attribute__((address_space(3), aligned(16))) static float lds_b[4];
+        #define GDN_BARRIER_() do { __asm__ volatile("s_waitcnt lgkmcnt(0)" ::: "memory"); __builtin_amdgcn_s_barrier(); } while (0)
+        GDN_BARRIER_();
         u32 t_start = 0u;
+        u32 qt_qr = 0u; // packed (qt_cur << 4) | qr_cur in 1 SGPR
         if (nt >= 16u) {
             for (; t_start + 4u <= nt; t_start += 4u) {
                 const u32 tw = t_start + wid;
-                f32x4 q_ld = *(const f32x4 *)(q_seq + (u64) tw * q_nb2 + c4 * 4u);
-                f32x4 k_ld = *(const f32x4 *)(k_seq + (u64) tw * k_nb2 + c4 * 4u);
-                const float gv_ld = *(const float *)(g_seq + (u64) tw * g_nb2);
-                const float bv_ld = ssm_uni_f32_(*(const float *)(b_seq + (u64) tw * b_nb2));
-                const f32x4 vv0 = *(const f32x4 *)(v_seq + (u64) (t_start + 0u) * v_nb2 + jbase * 4u);
-                const f32x4 vv1 = *(const f32x4 *)(v_seq + (u64) (t_start + 1u) * v_nb2 + jbase * 4u);
-                const f32x4 vv2 = *(const f32x4 *)(v_seq + (u64) (t_start + 2u) * v_nb2 + jbase * 4u);
-                const f32x4 vv3 = *(const f32x4 *)(v_seq + (u64) (t_start + 3u) * v_nb2 + jbase * 4u);
+                const u32 r_val = fm_flags & 0xfu;
+                const u8 * v_base = (const u8 *) lds_meta[5] + jbase * 4u;
+                const u64 v_s2 = lds_meta[6];
+                const u64 v_s3 = (fm_flags & 64u) ? lds_meta[7] : 0u;
+                u32 qt = qt_qr >> 4, qr = qt_qr & 0xfu;
+                const f32x4 vv0 = *(const f32x4 *)((fm_flags & 64u) ? (v_base + (u64) qt * v_s3 + (u64) qr * v_s2) : (v_base + (u64)(t_start + 0u) * v_s2));
+                u32 qt_w = qt, qr_w = qr;
+                if (r_val) { if (++qr == r_val) { qr = 0u; ++qt; } }
+                const f32x4 vv1 = *(const f32x4 *)((fm_flags & 64u) ? (v_base + (u64) qt * v_s3 + (u64) qr * v_s2) : (v_base + (u64)(t_start + 1u) * v_s2));
+                if (wid == 1u) { qt_w = qt; qr_w = qr; }
+                if (r_val) { if (++qr == r_val) { qr = 0u; ++qt; } }
+                const f32x4 vv2 = *(const f32x4 *)((fm_flags & 64u) ? (v_base + (u64) qt * v_s3 + (u64) qr * v_s2) : (v_base + (u64)(t_start + 2u) * v_s2));
+                if (wid == 2u) { qt_w = qt; qr_w = qr; }
+                if (r_val) { if (++qr == r_val) { qr = 0u; ++qt; } }
+                const f32x4 vv3 = *(const f32x4 *)((fm_flags & 64u) ? (v_base + (u64) qt * v_s3 + (u64) qr * v_s2) : (v_base + (u64)(t_start + 3u) * v_s2));
+                if (wid == 3u) { qt_w = qt; qr_w = qr; }
+                if (r_val) { if (++qr == r_val) { qr = 0u; ++qt; } }
+                qt_qr = (qt << 4) | qr;
+                const bool q_live_w = (!r_val) || (qr_w == (r_val - 1u));
+                f32x4 q_ld = {0.0f, 0.0f, 0.0f, 0.0f};
+                if (q_live_w) {
+                    const u32 q_idx_w = r_val ? qt_w : tw;
+                    q_ld = *(const f32x4 *)((const u8 *) lds_meta[0] + (u64) q_idx_w * lds_meta[1] + c4 * 4u);
+                }
+                const u8 * k_base = (const u8 *) lds_meta[2] + c4 * 4u;
+                const u8 * k_ptr_w = (fm_flags & 32u)
+                    ? (k_base + (u64) qt_w * lds_meta[4] + (u64) qr_w * lds_meta[3])
+                    : (k_base + (u64) tw * lds_meta[3]);
+                f32x4 k_ld = *(const f32x4 *) k_ptr_w;
+                const float gv_ld = *(const float *)((const u8 *) lds_meta[8] + (u64) tw * lds_meta[9]);
+                const float bv_ld = ssm_uni_f32_(*(const float *)((const u8 *) lds_meta[10] + (u64) tw * lds_meta[11]));
                 const float gsc_ld = ssm_uni_f32_(fast_expf_(gv_ld));
-                if (has_q_l2) {
+                if (has_q_l2 && q_live_w) {
                     float qsq = q_ld[0]*q_ld[0] + q_ld[1]*q_ld[1] + q_ld[2]*q_ld[2] + q_ld[3]*q_ld[3];
                     const float qm = ssm_uni_f32_(q_sc * fast_rsqrtf_(ssm_warp_sum_dpp_(qsq) * (1.0f / 128.0f) + q_eps));
                     q_ld *= qm;
@@ -987,12 +1076,11 @@ def _gdn_fast_s128_branch():
                     const float km = ssm_uni_f32_(k_sc * fast_rsqrtf_(ssm_warp_sum_dpp_(ksq) * (1.0f / 128.0f) + k_eps));
                     k_ld *= km;
                 }
-                lds_q[wid * 32u + lane] = q_ld;
+                if (q_live_w) lds_q[wid * 32u + lane] = q_ld;
                 lds_k[wid * 32u + lane] = k_ld;
-                if (lane == 0u) { lds_g[wid] = gsc_ld; lds_b[wid] = bv_ld; }
-                BARRIER();
+                if (lane == 0u) { lds_g[wid] = gsc_ld; lds_b[wid] = bv_ld; lds_qlive[wid] = q_live_w ? 1u : 0u; }
+                GDN_BARRIER_();
                 #define GDN_STEP_LDS_(D_, VV_) do { \
-                    const f32x4 qv = lds_q[(D_) * 32u + lane]; \
                     const f32x4 kv = lds_k[(D_) * 32u + lane]; \
                     const float gsc = ssm_uni_f32_(lds_g[(D_)]); \
                     const float bv  = ssm_uni_f32_(lds_b[(D_)]); \
@@ -1008,15 +1096,21 @@ def _gdn_fast_s128_branch():
                     const float d2 = ssm_uni_f32_(((VV_)[2] - sk2) * bv); \
                     const float d3 = ssm_uni_f32_(((VV_)[3] - sk3) * bv); \
                     s0 += kv * d0; s1 += kv * d1; s2 += kv * d2; s3 += kv * d3; \
-                    float pq0 = s0[0]*qv[0] + s0[1]*qv[1] + s0[2]*qv[2] + s0[3]*qv[3]; \
-                    float pq1 = s1[0]*qv[0] + s1[1]*qv[1] + s1[2]*qv[2] + s1[3]*qv[3]; \
-                    float pq2 = s2[0]*qv[0] + s2[1]*qv[1] + s2[2]*qv[2] + s2[3]*qv[3]; \
-                    float pq3 = s3[0]*qv[0] + s3[1]*qv[1] + s3[2]*qv[2] + s3[3]*qv[3]; \
-                    float sq0, sq1, sq2, sq3; \
-                    ssm_warp_sum4_dpp_(&sq0, &sq1, &sq2, &sq3, pq0, pq1, pq2, pq3); \
-                    if (lane == 0u) { \
-                        float * y_t = out_p + (((u64) seq * nt + (t_start + (D_))) * H + h) * 128u + jbase; \
-                        *(f32x4 *) y_t = (f32x4){sq0 * scale, sq1 * scale, sq2 * scale, sq3 * scale}; \
+                    if (lds_qlive[(D_)]) { \
+                        const f32x4 qv = lds_q[(D_) * 32u + lane]; \
+                        float pq0 = s0[0]*qv[0] + s0[1]*qv[1] + s0[2]*qv[2] + s0[3]*qv[3]; \
+                        float pq1 = s1[0]*qv[0] + s1[1]*qv[1] + s1[2]*qv[2] + s1[3]*qv[3]; \
+                        float pq2 = s2[0]*qv[0] + s2[1]*qv[1] + s2[2]*qv[2] + s2[3]*qv[3]; \
+                        float pq3 = s3[0]*qv[0] + s3[1]*qv[1] + s3[2]*qv[2] + s3[3]*qv[3]; \
+                        float sq0, sq1, sq2, sq3; \
+                        ssm_warp_sum4_dpp_(&sq0, &sq1, &sq2, &sq3, pq0, pq1, pq2, pq3); \
+                        if (lane == 0u) { \
+                            float * y_t = (float *) lds_meta[12] + (u64)(t_start + (D_)) * H * 128u + jbase; \
+                            *(f32x4 *) y_t = (f32x4){sq0 * scale, sq1 * scale, sq2 * scale, sq3 * scale}; \
+                        } \
+                    } else if (((fm_flags & 16u) == 0u) && lane == 0u) { \
+                        float * y_t = (float *) lds_meta[12] + (u64)(t_start + (D_)) * H * 128u + jbase; \
+                        *(f32x4 *) y_t = (f32x4){0.0f, 0.0f, 0.0f, 0.0f}; \
                     } \
                 } while (0)
                 GDN_STEP_LDS_(0u, vv0);
@@ -1024,17 +1118,33 @@ def _gdn_fast_s128_branch():
                 GDN_STEP_LDS_(2u, vv2);
                 GDN_STEP_LDS_(3u, vv3);
                 #undef GDN_STEP_LDS_
-                BARRIER();
+                GDN_BARRIER_();
             }
         }
+        #undef GDN_BARRIER_
         for (u32 t = t_start; t < nt; ++t) {
-            f32x4 qv = *(const f32x4 *)(q_seq + (u64) t * q_nb2 + c4 * 4u);
-            f32x4 kv = *(const f32x4 *)(k_seq + (u64) t * k_nb2 + c4 * 4u);
-            const f32x4 vv = *(const f32x4 *)(v_seq + (u64) t * v_nb2 + jbase * 4u);
-            const float gv = *(const float *)(g_seq + (u64) t * g_nb2);
-            const float bv = ssm_uni_f32_(*(const float *)(b_seq + (u64) t * b_nb2));
+            const u32 r_val = fm_flags & 0xfu;
+            u32 qt = qt_qr >> 4, qr = qt_qr & 0xfu;
+            const bool q_live_t = (!r_val) || (qr == (r_val - 1u));
+            f32x4 qv = {0.0f, 0.0f, 0.0f, 0.0f};
+            if (q_live_t) {
+                const u32 q_idx = r_val ? qt : t;
+                qv = *(const f32x4 *)((const u8 *) lds_meta[0] + (u64) q_idx * lds_meta[1] + c4 * 4u);
+            }
+            const u8 * k_base_t = (const u8 *) lds_meta[2] + c4 * 4u;
+            const u8 * k_ptr_t = (fm_flags & 32u)
+                ? (k_base_t + (u64) qt * lds_meta[4] + (u64) qr * lds_meta[3])
+                : (k_base_t + (u64) t * lds_meta[3]);
+            const u8 * v_base_t = (const u8 *) lds_meta[5] + jbase * 4u;
+            const u8 * v_ptr_t = (fm_flags & 64u)
+                ? (v_base_t + (u64) qt * lds_meta[7] + (u64) qr * lds_meta[6])
+                : (v_base_t + (u64) t * lds_meta[6]);
+            f32x4 kv = *(const f32x4 *) k_ptr_t;
+            const f32x4 vv = *(const f32x4 *) v_ptr_t;
+            const float gv = *(const float *)((const u8 *) lds_meta[8] + (u64) t * lds_meta[9]);
+            const float bv = ssm_uni_f32_(*(const float *)((const u8 *) lds_meta[10] + (u64) t * lds_meta[11]));
             const float gsc = ssm_uni_f32_(fast_expf_(gv));
-            if (has_q_l2) {
+            if (has_q_l2 && q_live_t) {
                 float qsq = qv[0]*qv[0] + qv[1]*qv[1] + qv[2]*qv[2] + qv[3]*qv[3];
                 const float qm = ssm_uni_f32_(q_sc * fast_rsqrtf_(ssm_warp_sum_dpp_(qsq) * (1.0f / 128.0f) + q_eps));
                 qv *= qm;
@@ -1056,19 +1166,26 @@ def _gdn_fast_s128_branch():
             const float d2 = ssm_uni_f32_((vv[2] - sk2) * bv);
             const float d3 = ssm_uni_f32_((vv[3] - sk3) * bv);
             s0 += kv * d0; s1 += kv * d1; s2 += kv * d2; s3 += kv * d3;
-            float pq0 = s0[0]*qv[0] + s0[1]*qv[1] + s0[2]*qv[2] + s0[3]*qv[3];
-            float pq1 = s1[0]*qv[0] + s1[1]*qv[1] + s1[2]*qv[2] + s1[3]*qv[3];
-            float pq2 = s2[0]*qv[0] + s2[1]*qv[1] + s2[2]*qv[2] + s2[3]*qv[3];
-            float pq3 = s3[0]*qv[0] + s3[1]*qv[1] + s3[2]*qv[2] + s3[3]*qv[3];
-            float sq0, sq1, sq2, sq3;
-            ssm_warp_sum4_dpp_(&sq0, &sq1, &sq2, &sq3, pq0, pq1, pq2, pq3);
-            if (lane == 0u) {
-                float * y_t = out_p + (((u64) seq * nt + t) * H + h) * 128u + jbase;
-                *(f32x4 *) y_t = (f32x4){sq0 * scale, sq1 * scale, sq2 * scale, sq3 * scale};
+            if (q_live_t) {
+                float pq0 = s0[0]*qv[0] + s0[1]*qv[1] + s0[2]*qv[2] + s0[3]*qv[3];
+                float pq1 = s1[0]*qv[0] + s1[1]*qv[1] + s1[2]*qv[2] + s1[3]*qv[3];
+                float pq2 = s2[0]*qv[0] + s2[1]*qv[1] + s2[2]*qv[2] + s2[3]*qv[3];
+                float pq3 = s3[0]*qv[0] + s3[1]*qv[1] + s3[2]*qv[2] + s3[3]*qv[3];
+                float sq0, sq1, sq2, sq3;
+                ssm_warp_sum4_dpp_(&sq0, &sq1, &sq2, &sq3, pq0, pq1, pq2, pq3);
+                if (lane == 0u) {
+                    float * y_t = (float *) lds_meta[12] + (u64) t * H * 128u + jbase;
+                    *(f32x4 *) y_t = (f32x4){sq0 * scale, sq1 * scale, sq2 * scale, sq3 * scale};
+                }
+            } else if (((fm_flags & 16u) == 0u) && lane == 0u) {
+                float * y_t = (float *) lds_meta[12] + (u64) t * H * 128u + jbase;
+                *(f32x4 *) y_t = (f32x4){0.0f, 0.0f, 0.0f, 0.0f};
             }
+            if (r_val) { if (++qr == r_val) { qr = 0u; ++qt; } qt_qr = (qt << 4) | qr; }
         }
+        float * s_out_p = (float *) lds_meta[13];
         if (kfd_slc) {
-            float * s_out_wg = s_out + (u64)((wg & 7u) * 16u) * 128u;
+            float * s_out_wg = s_out_p + (u64)((wg & 7u) * 16u) * 128u;
             __amdgpu_buffer_rsrc_t rs_o = __builtin_amdgcn_make_buffer_rsrc(
                 (__attribute__((address_space(1))) void *)(u64)s_out_wg, (short)0, 8192, 0x31004000u);
             const u32 vbase = wid * 2048u + c4 * 4u;
@@ -1077,10 +1194,10 @@ def _gdn_fast_s128_branch():
             ssm_gdn_st_dlc_f32x4_(rs_o, vbase + 1024u, s2);
             ssm_gdn_st_dlc_f32x4_(rs_o, vbase + 1536u, s3);
         } else {
-            *(f32x4 *)(s_out + (u64)(jbase + 0u) * 128u + c4) = s0;
-            *(f32x4 *)(s_out + (u64)(jbase + 1u) * 128u + c4) = s1;
-            *(f32x4 *)(s_out + (u64)(jbase + 2u) * 128u + c4) = s2;
-            *(f32x4 *)(s_out + (u64)(jbase + 3u) * 128u + c4) = s3;
+            *(f32x4 *)(s_out_p + (u64)(jbase + 0u) * 128u + c4) = s0;
+            *(f32x4 *)(s_out_p + (u64)(jbase + 1u) * 128u + c4) = s1;
+            *(f32x4 *)(s_out_p + (u64)(jbase + 2u) * 128u + c4) = s2;
+            *(f32x4 *)(s_out_p + (u64)(jbase + 3u) * 128u + c4) = s3;
         }
         return;
 """
