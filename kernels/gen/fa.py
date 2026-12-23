@@ -478,36 +478,38 @@ def emit_attn_misc_kernels():
         const u32 i0 = WG_X() * bx + LID_X();
         const u32 it = WG_Y();
         if (i0 >= n4 || it >= n_tokens) return;
+        const bool use_nt = ((u64)n_embd * (u64)hc * (u64)n_tokens >= 6291456ull);
+        #define HC_LD4_(P_) (use_nt ? __builtin_nontemporal_load((const f32x4 *)(P_)) : *(const f32x4 *)(P_))
         f32x4 sum = {0.0f, 0.0f, 0.0f, 0.0f};
         const u8 * xt = x + (u64)it * x_nb2;
         if (gated && hc == 4u) {
             const u8 * wt = w + (u64)it * w_nb2;
-            f32x4 x0 = ((const f32x4 *)(xt + 0u * x_nb1))[i0];
-            f32x4 x1 = ((const f32x4 *)(xt + 1u * x_nb1))[i0];
-            f32x4 x2 = ((const f32x4 *)(xt + 2u * x_nb1))[i0];
-            f32x4 x3 = ((const f32x4 *)(xt + 3u * x_nb1))[i0];
-            f32x4 g0 = ((const f32x4 *)(wt + 0u * w_nb1))[i0];
-            f32x4 g1 = ((const f32x4 *)(wt + 1u * w_nb1))[i0];
-            f32x4 g2 = ((const f32x4 *)(wt + 2u * w_nb1))[i0];
-            f32x4 g3 = ((const f32x4 *)(wt + 3u * w_nb1))[i0];
+            f32x4 x0 = HC_LD4_(((const f32x4 *)(xt + 0u * x_nb1)) + i0);
+            f32x4 x1 = HC_LD4_(((const f32x4 *)(xt + 1u * x_nb1)) + i0);
+            f32x4 x2 = HC_LD4_(((const f32x4 *)(xt + 2u * x_nb1)) + i0);
+            f32x4 x3 = HC_LD4_(((const f32x4 *)(xt + 3u * x_nb1)) + i0);
+            f32x4 g0 = HC_LD4_(((const f32x4 *)(wt + 0u * w_nb1)) + i0);
+            f32x4 g1 = HC_LD4_(((const f32x4 *)(wt + 1u * w_nb1)) + i0);
+            f32x4 g2 = HC_LD4_(((const f32x4 *)(wt + 2u * w_nb1)) + i0);
+            f32x4 g3 = HC_LD4_(((const f32x4 *)(wt + 3u * w_nb1)) + i0);
             #define SIG4_(G_) ((f32x4){fast_rcpf_(1.0f+fast_expf_(-(G_)[0])), fast_rcpf_(1.0f+fast_expf_(-(G_)[1])), fast_rcpf_(1.0f+fast_expf_(-(G_)[2])), fast_rcpf_(1.0f+fast_expf_(-(G_)[3]))})
             sum = x0 * SIG4_(g0) + x1 * SIG4_(g1) + x2 * SIG4_(g2) + x3 * SIG4_(g3);
             #undef SIG4_
         } else if (gated) {
             const u8 * wt = w + (u64)it * w_nb2;
             for (u32 ih = 0u; ih < hc; ++ih) {
-                f32x4 xv = ((const f32x4 *)(xt + (u64)ih * x_nb1))[i0];
-                f32x4 gv = ((const f32x4 *)(wt + (u64)ih * w_nb1))[i0];
+                f32x4 xv = HC_LD4_(((const f32x4 *)(xt + (u64)ih * x_nb1)) + i0);
+                f32x4 gv = HC_LD4_(((const f32x4 *)(wt + (u64)ih * w_nb1)) + i0);
                 f32x4 wv = {fast_rcpf_(1.0f+fast_expf_(-gv[0])), fast_rcpf_(1.0f+fast_expf_(-gv[1])),
                             fast_rcpf_(1.0f+fast_expf_(-gv[2])), fast_rcpf_(1.0f+fast_expf_(-gv[3]))};
                 sum += xv * wv;
             }
         } else if (hc == 4u) {
             const u8 * wt = w + (u64)it * w_nb1;
-            f32x4 x0 = ((const f32x4 *)(xt + 0u * x_nb1))[i0];
-            f32x4 x1 = ((const f32x4 *)(xt + 1u * x_nb1))[i0];
-            f32x4 x2 = ((const f32x4 *)(xt + 2u * x_nb1))[i0];
-            f32x4 x3 = ((const f32x4 *)(xt + 3u * x_nb1))[i0];
+            f32x4 x0 = HC_LD4_(((const f32x4 *)(xt + 0u * x_nb1)) + i0);
+            f32x4 x1 = HC_LD4_(((const f32x4 *)(xt + 1u * x_nb1)) + i0);
+            f32x4 x2 = HC_LD4_(((const f32x4 *)(xt + 2u * x_nb1)) + i0);
+            f32x4 x3 = HC_LD4_(((const f32x4 *)(xt + 3u * x_nb1)) + i0);
             float w0 = *(const float *)(wt + 0u * w_nb0);
             float w1 = *(const float *)(wt + 1u * w_nb0);
             float w2 = *(const float *)(wt + 2u * w_nb0);
@@ -516,12 +518,26 @@ def emit_attn_misc_kernels():
         } else {
             const u8 * wt = w + (u64)it * w_nb1;
             for (u32 ih = 0u; ih < hc; ++ih) {
-                f32x4 xv = ((const f32x4 *)(xt + (u64)ih * x_nb1))[i0];
+                f32x4 xv = HC_LD4_(((const f32x4 *)(xt + (u64)ih * x_nb1)) + i0);
                 float wv = *(const float *)(wt + (u64)ih * w_nb0);
                 sum += xv * wv;
             }
         }
-        ((f32x4 *)(dst + (u64)it * d_nb1))[i0] = sum * scale;
+        #undef HC_LD4_
+        const f32x4 res = sum * scale;
+        if (dst) {
+            f32x4 * dp = ((f32x4 *)(dst + (u64)it * d_nb1)) + i0;
+            if (use_nt) __builtin_nontemporal_store(res, dp);
+            else *dp = res;
+        }
+        if (p2) {
+            *(u32x2 *)((u8 *)p2 + (u64)it * nb6 + (u64)i0 * 8u) =
+                (u32x2){pack_bf16x2_(res[0], res[1]), pack_bf16x2_(res[2], res[3])};
+        }
+        if (p3) {
+            *(u32x2 *)((u8 *)p3 + (u64)it * nb7 + (u64)i0 * 8u) =
+                (u32x2){pack_f16x2_(res[0], res[1]), pack_f16x2_(res[2], res[3])};
+        }
         return;
     }
     if (op == 2u) {
@@ -533,7 +549,10 @@ def emit_attn_misc_kernels():
         const u32 i0 = WG_X() * bx + LID_X();
         const u32 it = WG_Y();
         if (i0 >= n4 || it >= n_tokens) return;
-        const f32x4 xv = ((const f32x4 *)(x + (u64)it * x_nb1))[i0];
+        const bool use_nt = ((u64)n_embd * (u64)hc * (u64)n_tokens >= 6291456ull);
+        #define HC_LD4_(P_) (use_nt ? __builtin_nontemporal_load((const f32x4 *)(P_)) : *(const f32x4 *)(P_))
+        #define HC_ST4_(P_, V_) do { if (use_nt) __builtin_nontemporal_store((V_), (f32x4 *)(P_)); else *(f32x4 *)(P_) = (V_); } while (0)
+        const f32x4 xv = HC_LD4_(((const f32x4 *)(x + (u64)it * x_nb1)) + i0);
         const u8 * rt = residual + (u64)it * r_nb2;
         u8 * dt = dst + (u64)it * d_nb2;
         const u8 * pt = post + (u64)it * p_nb1;
@@ -542,26 +561,26 @@ def emit_attn_misc_kernels():
             float p1_ = *(const float *)(pt + 1u * p_nb0);
             float p2_ = *(const float *)(pt + 2u * p_nb0);
             float p3_ = *(const float *)(pt + 3u * p_nb0);
-            f32x4 r0 = ((const f32x4 *)(rt + 0u * r_nb1))[i0];
-            f32x4 r1 = ((const f32x4 *)(rt + 1u * r_nb1))[i0];
-            f32x4 r2 = ((const f32x4 *)(rt + 2u * r_nb1))[i0];
-            f32x4 r3 = ((const f32x4 *)(rt + 3u * r_nb1))[i0];
-            ((f32x4 *)(dt + 0u * d_nb1))[i0] = xv * p0_ + r0;
-            ((f32x4 *)(dt + 1u * d_nb1))[i0] = xv * p1_ + r1;
-            ((f32x4 *)(dt + 2u * d_nb1))[i0] = xv * p2_ + r2;
-            ((f32x4 *)(dt + 3u * d_nb1))[i0] = xv * p3_ + r3;
+            f32x4 r0 = HC_LD4_(((const f32x4 *)(rt + 0u * r_nb1)) + i0);
+            f32x4 r1 = HC_LD4_(((const f32x4 *)(rt + 1u * r_nb1)) + i0);
+            f32x4 r2 = HC_LD4_(((const f32x4 *)(rt + 2u * r_nb1)) + i0);
+            f32x4 r3 = HC_LD4_(((const f32x4 *)(rt + 3u * r_nb1)) + i0);
+            HC_ST4_(((f32x4 *)(dt + 0u * d_nb1)) + i0, xv * p0_ + r0);
+            HC_ST4_(((f32x4 *)(dt + 1u * d_nb1)) + i0, xv * p1_ + r1);
+            HC_ST4_(((f32x4 *)(dt + 2u * d_nb1)) + i0, xv * p2_ + r2);
+            HC_ST4_(((f32x4 *)(dt + 3u * d_nb1)) + i0, xv * p3_ + r3);
         } else if (!has_comb) {
             for (u32 idst = 0u; idst < hc; ++idst) {
                 float pv = *(const float *)(pt + (u64)idst * p_nb0);
-                f32x4 rv = ((const f32x4 *)(rt + (u64)idst * r_nb1))[i0];
-                ((f32x4 *)(dt + (u64)idst * d_nb1))[i0] = xv * pv + rv;
+                f32x4 rv = HC_LD4_(((const f32x4 *)(rt + (u64)idst * r_nb1)) + i0);
+                HC_ST4_(((f32x4 *)(dt + (u64)idst * d_nb1)) + i0, xv * pv + rv);
             }
         } else if (hc == 4u) {
             const u8 * ct = comb + (u64)it * c_nb2;
-            f32x4 r0 = ((const f32x4 *)(rt + 0u * r_nb1))[i0];
-            f32x4 r1 = ((const f32x4 *)(rt + 1u * r_nb1))[i0];
-            f32x4 r2 = ((const f32x4 *)(rt + 2u * r_nb1))[i0];
-            f32x4 r3 = ((const f32x4 *)(rt + 3u * r_nb1))[i0];
+            f32x4 r0 = HC_LD4_(((const f32x4 *)(rt + 0u * r_nb1)) + i0);
+            f32x4 r1 = HC_LD4_(((const f32x4 *)(rt + 1u * r_nb1)) + i0);
+            f32x4 r2 = HC_LD4_(((const f32x4 *)(rt + 2u * r_nb1)) + i0);
+            f32x4 r3 = HC_LD4_(((const f32x4 *)(rt + 3u * r_nb1)) + i0);
             #pragma unroll
             for (u32 idst = 0u; idst < 4u; ++idst) {
                 float pv = *(const float *)(pt + (u64)idst * p_nb0);
@@ -571,7 +590,7 @@ def emit_attn_misc_kernels():
                         + r1 * (*(const float *)(cr + 1u * c_nb1))
                         + r2 * (*(const float *)(cr + 2u * c_nb1))
                         + r3 * (*(const float *)(cr + 3u * c_nb1));
-                ((f32x4 *)(dt + (u64)idst * d_nb1))[i0] = s;
+                HC_ST4_(((f32x4 *)(dt + (u64)idst * d_nb1)) + i0, s);
             }
         } else {
             const u8 * ct = comb + (u64)it * c_nb2;
@@ -580,12 +599,14 @@ def emit_attn_misc_kernels():
                 f32x4 s = xv * pv;
                 const u8 * cr = ct + (u64)idst * c_nb0;
                 for (u32 isrc = 0u; isrc < hc; ++isrc) {
-                    f32x4 rv = ((const f32x4 *)(rt + (u64)isrc * r_nb1))[i0];
+                    f32x4 rv = HC_LD4_(((const f32x4 *)(rt + (u64)isrc * r_nb1)) + i0);
                     s += rv * (*(const float *)(cr + (u64)isrc * c_nb1));
                 }
-                ((f32x4 *)(dt + (u64)idst * d_nb1))[i0] = s;
+                HC_ST4_(((f32x4 *)(dt + (u64)idst * d_nb1)) + i0, s);
             }
         }
+        #undef HC_LD4_
+        #undef HC_ST4_
         return;
     }
     if (op == 3u) {
@@ -653,15 +674,21 @@ def emit_attn_misc_kernels():
         const u32 i0 = WG_X() * 256u + LID_X();
         const u32 it = WG_Y();
         if (i0 >= n4 || it >= n_tokens) return;
-        const f32x4 xv = ((const f32x4 *)(x + (u64)it * x_nb1))[i0];
+        const bool use_nt = ((u64)n_embd * (u64)hc * (u64)n_tokens >= 6291456ull);
+        const f32x4 xv = use_nt ? __builtin_nontemporal_load(((const f32x4 *)(x + (u64)it * x_nb1)) + i0)
+                                : ((const f32x4 *)(x + (u64)it * x_nb1))[i0];
         const u8 * rt = residual + (u64)it * r_nb2;
         u8 * dt = dst + (u64)it * d_nb2;
         const u8 * pt = post_in + (u64)it * p_nb1;
         for (u32 idst = 0u; idst < hc; ++idst) {
             float raw = *(const float *)(pt + (u64)idst * p_nb0);
             float pv = fast_rcpf_(1.0f + fast_expf_(-raw)) * p_sc + p_bias;
-            f32x4 rv = ((const f32x4 *)(rt + (u64)idst * r_nb1))[i0];
-            ((f32x4 *)(dt + (u64)idst * d_nb1))[i0] = xv * pv + rv;
+            const f32x4 * rp = ((const f32x4 *)(rt + (u64)idst * r_nb1)) + i0;
+            f32x4 * dp = ((f32x4 *)(dt + (u64)idst * d_nb1)) + i0;
+            f32x4 rv = use_nt ? __builtin_nontemporal_load(rp) : *rp;
+            f32x4 outv = xv * pv + rv;
+            if (use_nt) __builtin_nontemporal_store(outv, dp);
+            else *dp = outv;
         }
         return;
     }
@@ -2955,15 +2982,38 @@ static inline void w12_fa_v_perm_store_bk32_s_(
                     sm_live = true;
                 }} else {{
                     float m_loc = neg_inf_f();
-                    if (row_active) {{
+                    u32 rmask_ = rows ? __builtin_amdgcn_ballot_w32(lds_rows[lane] >= 0) : 0xffffffffu;
+                    __asm__ volatile("" : "+v"(rmask_));
+                    if (((tf_st & 0x80000000u) != 0u) && (nt == 32u)) {{
+                        if (row_active) {{
+                            const float sc_l2 = scale * 1.4426950408889634f;
+                            const u32x4 * mp4_ = (const u32x4 *)(mrow + (u64)ktile * 2u);
+                            const u32x4 mv0_ = mp4_[0], mv1_ = mp4_[1], mv2_ = mp4_[2], mv3_ = mp4_[3];
+                            #define W12_SC256F_(SV, KOFF, MVA, MVB) do {{ \
+                                u32 kk_ = (KOFF) + half + ii * 2u; float vv_ = neg_inf_f(); \
+                                if ((rmask_ >> kk_) & 1u) {{ \
+                                    u32 mw_ = (ii < 4u) ? (MVA)[ii] : (MVB)[ii - 4u]; \
+                                    u32 mh_ = half ? (mw_ >> 16) : (mw_ & 0xffffu); \
+                                    if (mh_ != 0xfc00u) vv_ = (SV) * sc_l2 + fp16_to_f32((u16)mh_) * 1.4426950408889634f; \
+                                }} \
+                                (SV) = vv_; m_loc = fmax_hw_(m_loc, vv_); \
+                            }} while (0)
+                            #pragma unroll
+                            for (u32 ii = 0u; ii < 8u; ++ii) {{
+                                W12_SC256F_(s0[ii],  0u, mv0_, mv1_);
+                                W12_SC256F_(s1[ii], 16u, mv2_, mv3_);
+                            }}
+                            #undef W12_SC256F_
+                        }}
+                    }} else if (row_active) {{
                         #define W12_SC256Q_(SV, KOFF) do {{ \
                             u32 kk_ = (KOFF) + half + ii * 2u; float vv_ = neg_inf_f(); \
-                            if (kk_ < nt) {{ \
+                            if (kk_ < nt && ((rmask_ >> kk_) & 1u)) {{ \
                                 u32 ic_ = ktile + kk_; float mv_ = 0.0f; \
                                 if (mrow) mv_ = (mask_type == 1u) ? fp16_to_f32(*(const u16 *)(mrow + (u64)ic_ * 2u)) : *(const float *)(mrow + (u64)ic_ * 4u); \
                                 if (bias) {{ const float * br_ = (const float *)((const u8 *)bias + ((u64)b*n_q+my_t)*bias_nb2 + (u64)my_h*bias_nb1); const i32 * bn_ = (const i32 *)((const u8 *)bias_idxs + ((u64)b*n_q+my_t)*bins_nb1); mv_ += br_[bn_[ic_]]; }} \
                                 mv_ *= slope; \
-                                if (mv_ != neg_inf_f()) {{ i32 ik1_ = rows ? lds_rows[kk_] : (i32)ic_; if (ik1_ >= 0) {{ vv_ = (SV) * sc; if (logit_softcap != 0.0f) vv_ = logit_softcap * tanhf_(vv_); vv_ = (vv_ + mv_) * 1.4426950408889634f; }} }} \
+                                if (mv_ != neg_inf_f()) {{ vv_ = (SV) * sc; if (logit_softcap != 0.0f) vv_ = logit_softcap * tanhf_(vv_); vv_ = (vv_ + mv_) * 1.4426950408889634f; }} \
                             }} \
                             (SV) = vv_; m_loc = fmax_hw_(m_loc, vv_); \
                         }} while (0)
@@ -3374,15 +3424,16 @@ static inline u32 w12_li_sink_u32_(u32 v, u32 dep) {
     tk_bodies = {}
     for _once in (0,):
         chunk_sz = "chunk_sz_rt"
-        zero_cnt = "(is_p16 ? ((clen + 1u) >> 1) : clen)"
+        zero_cnt = "(is_p8 ? ((clen + 3u) >> 2) : (is_p16 ? ((clen + 1u) >> 1) : clen))"
         or_macro = (
             "do { u32 _r = (u32)(P_) - chunk0; "
-            "if (is_p16) __atomic_fetch_or(&lds_rows[_r >> 1], bit_j << ((_r & 1u) << 4), __ATOMIC_RELAXED); "
+            "if (is_p8) __atomic_fetch_or(&lds_rows[_r >> 2], bit_j << ((_r & 3u) << 3), __ATOMIC_RELAXED); "
+            "else if (is_p16) __atomic_fetch_or(&lds_rows[_r >> 1], bit_j << ((_r & 1u) << 4), __ATOMIC_RELAXED); "
             "else __atomic_fetch_or(&lds_rows[_r], bit_j, __ATOMIC_RELAXED); } while (0)"
         )
-        read_raw = "(is_p16 ? ((u32)lds_u16[I_]) : lds_rows[I_])"
-        write_cmp = "do { if (is_p16) lds_u16[O_] = (u16)(V_); else lds_rows[O_] = (V_); } while (0)"
-        wc_base_expr = "(is_p16 ? (p0 >> 1) : p0)"
+        read_raw = "(is_p8 ? ((u32)lds_u8[I_]) : (is_p16 ? ((u32)lds_u16[I_]) : lds_rows[I_]))"
+        write_cmp = "do { if (is_p8) lds_u8[O_] = (u8)(V_); else if (is_p16) lds_u16[O_] = (u16)(V_); else lds_rows[O_] = (V_); } while (0)"
+        wc_base_expr = "(is_p8 ? (p0 >> 2) : (is_p16 ? (p0 >> 1) : p0))"
         flush_list_v4 = (
             "u32 p0_, p1_, p2_, p3_; "
             "if (is_p16) { "
@@ -3399,7 +3450,17 @@ static inline u32 w12_li_sink_u32_(u32 v, u32 dep) {
         flush_f16_load8 = ""
         flush_f16_pack8 = (
             "u32x4 ov_; "
-            "if (is_p16) { "
+            "if (is_p8) { "
+            "u32x2 mv_ = ((k0_ & 7u) == 0u) ? *(const __attribute__((address_space(3))) u32x2 *)(lds_u8 + k0_) "
+            ": (u32x2){(u32)lds_u8[k0_+0u] | ((u32)lds_u8[k0_+1u] << 8) | ((u32)lds_u8[k0_+2u] << 16) | ((u32)lds_u8[k0_+3u] << 24), "
+            "(u32)lds_u8[k0_+4u] | ((u32)lds_u8[k0_+5u] << 8) | ((u32)lds_u8[k0_+6u] << 16) | ((u32)lds_u8[k0_+7u] << 24)}; "
+            "u32 b0_ = 1u << (jj0 + r_); u32 b1_ = b0_ << 8; u32 b2_ = b0_ << 16; u32 b3_ = b0_ << 24; "
+            "ov_ = (u32x4){"
+            "((mv_[0] & b0_) ? (u32)h_zero : (u32)h_ninf) | (((mv_[0] & b1_) ? (u32)h_zero : (u32)h_ninf) << 16), "
+            "((mv_[0] & b2_) ? (u32)h_zero : (u32)h_ninf) | (((mv_[0] & b3_) ? (u32)h_zero : (u32)h_ninf) << 16), "
+            "((mv_[1] & b0_) ? (u32)h_zero : (u32)h_ninf) | (((mv_[1] & b1_) ? (u32)h_zero : (u32)h_ninf) << 16), "
+            "((mv_[1] & b2_) ? (u32)h_zero : (u32)h_ninf) | (((mv_[1] & b3_) ? (u32)h_zero : (u32)h_ninf) << 16)}; "
+            "} else if (is_p16) { "
             "u32x4 mv_ = ((k0_ & 7u) == 0u) ? *(const __attribute__((address_space(3))) u32x4 *)(lds_u16 + k0_) "
             ": (u32x4){(u32)lds_u16[k0_+0u] | ((u32)lds_u16[k0_+1u] << 16), "
             "(u32)lds_u16[k0_+2u] | ((u32)lds_u16[k0_+3u] << 16), "
@@ -3425,7 +3486,11 @@ static inline u32 w12_li_sink_u32_(u32 v, u32 dep) {
         )
         flush_f32_load4 = (
             "u32 m0_, m1_, m2_, m3_; "
-            "if (is_p16) { "
+            "if (is_p8) { "
+            "u32 pk_ = ((k0_ & 3u) == 0u) ? *(const __attribute__((address_space(3))) u32 *)(lds_u8 + k0_) "
+            ": ((u32)lds_u8[k0_] | ((u32)lds_u8[k0_+1u] << 8) | ((u32)lds_u8[k0_+2u] << 16) | ((u32)lds_u8[k0_+3u] << 24)); "
+            "m0_ = pk_ & 0xffu; m1_ = (pk_ >> 8) & 0xffu; m2_ = (pk_ >> 16) & 0xffu; m3_ = pk_ >> 24; "
+            "} else if (is_p16) { "
             "u32x2 pk_ = ((k0_ & 3u) == 0u) ? *(const __attribute__((address_space(3))) u32x2 *)(lds_u16 + k0_) "
             ": (u32x2){(u32)lds_u16[k0_] | ((u32)lds_u16[k0_+1u] << 16), "
             "(u32)lds_u16[k0_+2u] | ((u32)lds_u16[k0_+3u] << 16)}; "
@@ -3439,12 +3504,14 @@ static inline u32 w12_li_sink_u32_(u32 v, u32 dep) {
         body = f"""
     __attribute__((address_space(3), aligned(16))) static u32 lds_rows[8192];
     __attribute__((address_space(3))) u16 * const lds_u16 = (__attribute__((address_space(3))) u16 *)lds_rows;
-    const bool is_p16 = (variant < 2u);
-    const u32 chunk_sz_rt = (variant == 0u || variant == 3u) ? 8192u : ((variant == 1u) ? 16384u : 4096u);
+    __attribute__((address_space(3))) u8  * const lds_u8  = (__attribute__((address_space(3))) u8 *)lds_rows;
+    const u32 n_group_0 = (flags >> 8) & 63u;
+    const bool is_p8  = (((flags >> 7) & 1u) == 0u && variant == 1u && n_group_0 <= 8u);
+    const bool is_p16 = (!is_p8 && variant < 2u);
+    const u32 chunk_sz_rt = is_p8 ? 32768u : ((variant == 0u || variant == 3u) ? 8192u : ((variant == 1u) ? 16384u : 4096u));
     const u32 tid = LID_X();
     const u32 lane = tid & 31u;
     const u32 wid = tid >> 5;
-    const u32 n_group_0 = (flags >> 8) & 63u;
     const u32 n_grp1 = (tk_ne1 + n_group_0 - 1u) / n_group_0;
     const u64 ig = (u64)WG_X();
     if (ig >= (u64)n_grp1 * ne2 * ne3) return;
@@ -3458,6 +3525,7 @@ static inline u32 w12_li_sink_u32_(u32 v, u32 dep) {
     const u8 * tk_grp = top_k + (u64)i2 * sk2 + (u64)i3 * sk3 + (u64)g_off * sk1;
     const u8 * sc_grp = ((flags >> 4) & 1u) ? (score + (u64)i2 * ss2 + (u64)i3 * ss3 + (u64)g_off * ss1) : 0;
     const u8 * ex_grp = ((flags >> 6) & 1u) ? (extra + (u64)i2 * se2 + (u64)i3 * se3 + (u64)g_off * se1) : 0;
+    __asm__("" : "+v"(sc_grp), "+v"(ex_grp));
     u8 * d_base       = dst   + (u64)i2 * sd2 + (u64)i3 * sd3 + (u64)(((flags >> 7) & 1u) ? g : g_off) * sd1;
     #define TKR_DTYPE_      (flags & 15u)
     #define TKR_HAS_SCORE_  ((flags >> 4) & 1u)
@@ -3587,39 +3655,41 @@ static inline u32 w12_li_sink_u32_(u32 v, u32 dep) {
                 tot_w += cw;
             }}
             BARRIER();
-            if (!TKR_HAS_BLOCKS_) {{
-                const u32 base_o = n_listed_chunk + before;
-                if (TKR_IS_LIST_) {{
-                    if (r0 != 0u) W12_WR_CMP_(base_o + __builtin_amdgcn_mbcnt_lo(b0, 0u), i0);
-                    if (r1 != 0u) W12_WR_CMP_(base_o + c0 + __builtin_amdgcn_mbcnt_lo(b1, 0u), i1);
-                    if (r2 != 0u) W12_WR_CMP_(base_o + c0 + c1 + __builtin_amdgcn_mbcnt_lo(b2, 0u), i2_);
-                    if (r3 != 0u) W12_WR_CMP_(base_o + c0 + c1 + c2 + __builtin_amdgcn_mbcnt_lo(b3, 0u), i3_);
+            if (tot_w != 0u) {{
+                if (!TKR_HAS_BLOCKS_) {{
+                    const u32 base_o = n_listed_chunk + before;
+                    if (TKR_IS_LIST_) {{
+                        if (r0 != 0u) W12_WR_CMP_(base_o + __builtin_amdgcn_mbcnt_lo(b0, 0u), i0);
+                        if (r1 != 0u) W12_WR_CMP_(base_o + c0 + __builtin_amdgcn_mbcnt_lo(b1, 0u), i1);
+                        if (r2 != 0u) W12_WR_CMP_(base_o + c0 + c1 + __builtin_amdgcn_mbcnt_lo(b2, 0u), i2_);
+                        if (r3 != 0u) W12_WR_CMP_(base_o + c0 + c1 + c2 + __builtin_amdgcn_mbcnt_lo(b3, 0u), i3_);
+                    }} else {{
+                        if (r0 != 0u) W12_WR_CMP_(base_o + __builtin_amdgcn_mbcnt_lo(b0, 0u), ((chunk0 + i0) < n_kv) ? r0 : 0u);
+                        if (r1 != 0u) W12_WR_CMP_(base_o + c0 + __builtin_amdgcn_mbcnt_lo(b1, 0u), ((chunk0 + i1) < n_kv) ? r1 : 0u);
+                        if (r2 != 0u) W12_WR_CMP_(base_o + c0 + c1 + __builtin_amdgcn_mbcnt_lo(b2, 0u), ((chunk0 + i2_) < n_kv) ? r2 : 0u);
+                        if (r3 != 0u) W12_WR_CMP_(base_o + c0 + c1 + c2 + __builtin_amdgcn_mbcnt_lo(b3, 0u), ((chunk0 + i3_) < n_kv) ? r3 : 0u);
+                    }}
                 }} else {{
-                    if (r0 != 0u) W12_WR_CMP_(base_o + __builtin_amdgcn_mbcnt_lo(b0, 0u), ((chunk0 + i0) < n_kv) ? r0 : 0u);
-                    if (r1 != 0u) W12_WR_CMP_(base_o + c0 + __builtin_amdgcn_mbcnt_lo(b1, 0u), ((chunk0 + i1) < n_kv) ? r1 : 0u);
-                    if (r2 != 0u) W12_WR_CMP_(base_o + c0 + c1 + __builtin_amdgcn_mbcnt_lo(b2, 0u), ((chunk0 + i2_) < n_kv) ? r2 : 0u);
-                    if (r3 != 0u) W12_WR_CMP_(base_o + c0 + c1 + c2 + __builtin_amdgcn_mbcnt_lo(b3, 0u), ((chunk0 + i3_) < n_kv) ? r3 : 0u);
-                }}
-            }} else {{
-                const u32 base_g = n_listed + n_listed_chunk + before;
-                #define W12_BLK_EMIT_(R_, IDX_, OFF_) do {{ \\
-                    if ((R_) != 0u) {{ \\
-                        u32 e0_ = (base_g + (OFF_)) * n_blk; \\
-                        u32 pg_ = chunk0 + (IDX_); \\
-                        for (u32 bi_ = 0u; bi_ < n_blk; ++bi_) {{ \\
-                            i32 c_ = *(const i32 *)(blocks + (u64)bi_ * sb0 + (u64)pg_ * sb1); \\
-                            if (e0_ + bi_ < n_res) W12_EMIT_GR_(e0_ + bi_, c_, (R_)); \\
+                    const u32 base_g = n_listed + n_listed_chunk + before;
+                    #define W12_BLK_EMIT_(R_, IDX_, OFF_) do {{ \\
+                        if ((R_) != 0u) {{ \\
+                            u32 e0_ = (base_g + (OFF_)) * n_blk; \\
+                            u32 pg_ = chunk0 + (IDX_); \\
+                            for (u32 bi_ = 0u; bi_ < n_blk; ++bi_) {{ \\
+                                i32 c_ = *(const i32 *)(blocks + (u64)bi_ * sb0 + (u64)pg_ * sb1); \\
+                                if (e0_ + bi_ < n_res) W12_EMIT_GR_(e0_ + bi_, c_, (R_)); \\
+                            }} \\
                         }} \\
-                    }} \\
-                }} while (0)
-                W12_BLK_EMIT_(r0, i0,  __builtin_amdgcn_mbcnt_lo(b0, 0u));
-                W12_BLK_EMIT_(r1, i1,  c0 + __builtin_amdgcn_mbcnt_lo(b1, 0u));
-                W12_BLK_EMIT_(r2, i2_, c0 + c1 + __builtin_amdgcn_mbcnt_lo(b2, 0u));
-                W12_BLK_EMIT_(r3, i3_, c0 + c1 + c2 + __builtin_amdgcn_mbcnt_lo(b3, 0u));
-                #undef W12_BLK_EMIT_
+                    }} while (0)
+                    W12_BLK_EMIT_(r0, i0,  __builtin_amdgcn_mbcnt_lo(b0, 0u));
+                    W12_BLK_EMIT_(r1, i1,  c0 + __builtin_amdgcn_mbcnt_lo(b1, 0u));
+                    W12_BLK_EMIT_(r2, i2_, c0 + c1 + __builtin_amdgcn_mbcnt_lo(b2, 0u));
+                    W12_BLK_EMIT_(r3, i3_, c0 + c1 + c2 + __builtin_amdgcn_mbcnt_lo(b3, 0u));
+                    #undef W12_BLK_EMIT_
+                }}
+                n_listed_chunk += tot_w;
+                BARRIER();
             }}
-            n_listed_chunk += tot_w;
-            BARRIER();
         }}
 
         // Phase 3: 100% coalesced 128-bit bulk flush for !has_blocks (1 row/iter -> 0 SGPR spills!)
@@ -3673,7 +3743,7 @@ static inline u32 w12_li_sink_u32_(u32 v, u32 dep) {
                             u32 k0_ = h_lim + (b << 3);
                             u32 eo_ = e_base + k0_;
                             {flush_f16_load8}
-                            {{ u32 r_ = 0u; {flush_f16_pack8} *(u32x4 *)(dr0 + eo_) = ov_; }}
+                            {{ u32 r_ = 0u; {flush_f16_pack8} if (n_res >= 4096u) __builtin_nontemporal_store(ov_, (u32x4 *)(dr0 + eo_)); else *(u32x4 *)(dr0 + eo_) = ov_; }}
                         }}
                         for (u32 k = h_lim + (n8 << 3) + tid; k < write_cnt; k += 256u) {{
                             u32 m = W12_RD_RAW_(k);
@@ -3762,7 +3832,11 @@ static inline u32 w12_li_sink_u32_(u32 v, u32 dep) {
                     const u32 h_lim = (head < pad_cnt) ? head : pad_cnt;
                     for (u32 k = tid; k < h_lim; k += 256u) drow[e_pad + k] = h_ninf;
                     const u32 n8 = (pad_cnt - h_lim) >> 3;
-                    for (u32 b = tid; b < n8; b += 256u) *(u32x4 *)(drow + e_pad + h_lim + (b << 3)) = ninfv;
+                    if (n_res >= 4096u) {{
+                        for (u32 b = tid; b < n8; b += 256u) __builtin_nontemporal_store(ninfv, (u32x4 *)(drow + e_pad + h_lim + (b << 3)));
+                    }} else {{
+                        for (u32 b = tid; b < n8; b += 256u) *(u32x4 *)(drow + e_pad + h_lim + (b << 3)) = ninfv;
+                    }}
                     for (u32 k = h_lim + (n8 << 3) + tid; k < pad_cnt; k += 256u) drow[e_pad + k] = h_ninf;
                 }} else {{
                     for (u32 e = e_pad + tid; e < n_res; e += 256u) drow[e] = h_ninf;
@@ -4037,11 +4111,12 @@ static inline u32 w12_li_sink_u32_(u32 v, u32 dep) {
     BARRIER();
 
     // Pass 0: Vectorized f32x4 11-bit histogram with warp-ballot -inf/constant collapse
+    const bool use_nt_src = ((u64)n * (u64)ne1 * (u64)ne2 >= 6291456ull);
     if (sp_al16) {
         const f32x4 * sp4 = (const f32x4 *)sp;
         for (u32 i4 = tid; i4 < n4_pad; i4 += 256u) {
             bool v = (i4 < n4);
-            f32x4 fv = v ? sp4[i4] : (f32x4){0, 0, 0, 0};
+            f32x4 fv = v ? (use_nt_src ? __builtin_nontemporal_load(sp4 + i4) : sp4[i4]) : (f32x4){0, 0, 0, 0};
             w12_tk_hist_add_(lds_u.hist, v, v ? (w12_tk_f32_ord_(fv[0]) >> 21) : 0u, lane);
             w12_tk_hist_add_(lds_u.hist, v, v ? (w12_tk_f32_ord_(fv[1]) >> 21) : 0u, lane);
             w12_tk_hist_add_(lds_u.hist, v, v ? (w12_tk_f32_ord_(fv[2]) >> 21) : 0u, lane);
@@ -4101,15 +4176,21 @@ static inline u32 w12_li_sink_u32_(u32 v, u32 dep) {
             const f32x4 * sp4 = (const f32x4 *)sp;
             for (u32 i4 = tid; i4 < n4_pad; i4 += 256u) {
                 bool v = (i4 < n4);
-                f32x4 fv = v ? sp4[i4] : (f32x4){0, 0, 0, 0};
-                u32 base_i = i4 << 2;
-                #pragma unroll
-                for (u32 q = 0u; q < 4u; ++q) {
-                    u32 kv = v ? w12_tk_f32_ord_(fv[q]) : 0u;
-                    u32 b = kv >> 21;
-                    w12_tk_emit_gt_(&lds_meta[3], dp, out_count, v && b > chosen0, base_i + q, lane);
-                    w12_tk_collect_u32_(&lds_meta[5], lds_u.c.cand_k, lds_u.c.cand_i,
-                                        v && b == chosen0, kv, base_i + q, lane);
+                f32x4 fv = v ? (use_nt_src ? __builtin_nontemporal_load(sp4 + i4) : sp4[i4]) : (f32x4){0, 0, 0, 0};
+                u32 k0 = v ? w12_tk_f32_ord_(fv[0]) : 0u, b0 = k0 >> 21;
+                u32 k1 = v ? w12_tk_f32_ord_(fv[1]) : 0u, b1 = k1 >> 21;
+                u32 k2 = v ? w12_tk_f32_ord_(fv[2]) : 0u, b2 = k2 >> 21;
+                u32 k3 = v ? w12_tk_f32_ord_(fv[3]) : 0u, b3 = k3 >> 21;
+                if (__builtin_amdgcn_ballot_w32(v && (b0 >= chosen0 || b1 >= chosen0 || b2 >= chosen0 || b3 >= chosen0)) != 0u) {
+                    u32 base_i = i4 << 2;
+                    w12_tk_emit_gt_(&lds_meta[3], dp, out_count, v && b0 > chosen0, base_i + 0u, lane);
+                    w12_tk_collect_u32_(&lds_meta[5], lds_u.c.cand_k, lds_u.c.cand_i, v && b0 == chosen0, k0, base_i + 0u, lane);
+                    w12_tk_emit_gt_(&lds_meta[3], dp, out_count, v && b1 > chosen0, base_i + 1u, lane);
+                    w12_tk_collect_u32_(&lds_meta[5], lds_u.c.cand_k, lds_u.c.cand_i, v && b1 == chosen0, k1, base_i + 1u, lane);
+                    w12_tk_emit_gt_(&lds_meta[3], dp, out_count, v && b2 > chosen0, base_i + 2u, lane);
+                    w12_tk_collect_u32_(&lds_meta[5], lds_u.c.cand_k, lds_u.c.cand_i, v && b2 == chosen0, k2, base_i + 2u, lane);
+                    w12_tk_emit_gt_(&lds_meta[3], dp, out_count, v && b3 > chosen0, base_i + 3u, lane);
+                    w12_tk_collect_u32_(&lds_meta[5], lds_u.c.cand_k, lds_u.c.cand_i, v && b3 == chosen0, k3, base_i + 3u, lane);
                 }
             }
             if (tail != 0u) {
@@ -4651,16 +4732,17 @@ static inline u32 w12_li_sink_u32_(u32 v, u32 dep) {
         const u8 * mp1 = mp0 + 16u * m_nb1;
         u8 *       dp0 = dst + (u64)(tok_w + lh_e) * dst_nb1 + (u64)st   * dst_nb3 + (u64)ik0 * dst_nb0;
         u8 *       dp1 = dp0 + 16u * dst_nb1;
+        const bool use_nt_out = ((u64)n_kv * (u64)nb_tokens >= 4194304ull);
         #pragma unroll
         for (u32 ii = 0u; ii < 8u; ++ii) {
             const u32 r0 = lh_e + ii * 2u;
             const u32 r1 = r0 + 16u;
             const bool vt0 = (tok_w + r0 < nb_tokens);
             const bool vt1 = (tok_w + r1 < nb_tokens);
-            u16 mv00 = (vt0 && ok0) ? *(const u16 *)(mp0)        : (u16)0;
-            u16 mv01 = (vt0 && ok1) ? *(const u16 *)(mp0 + mo_d) : (u16)0;
-            u16 mv10 = (vt1 && ok0) ? *(const u16 *)(mp1)        : (u16)0;
-            u16 mv11 = (vt1 && ok1) ? *(const u16 *)(mp1 + mo_d) : (u16)0;
+            u16 mv00 = (vt0 && ok0) ? (use_nt_out ? __builtin_nontemporal_load((const u16 *)(mp0))        : *(const u16 *)(mp0))        : (u16)0;
+            u16 mv01 = (vt0 && ok1) ? (use_nt_out ? __builtin_nontemporal_load((const u16 *)(mp0 + mo_d)) : *(const u16 *)(mp0 + mo_d)) : (u16)0;
+            u16 mv10 = (vt1 && ok0) ? (use_nt_out ? __builtin_nontemporal_load((const u16 *)(mp1))        : *(const u16 *)(mp1))        : (u16)0;
+            u16 mv11 = (vt1 && ok1) ? (use_nt_out ? __builtin_nontemporal_load((const u16 *)(mp1 + mo_d)) : *(const u16 *)(mp1 + mo_d)) : (u16)0;
 
             float w0_a = w12_li_shfl_f32_(wh0_e, r0);
             float w0_b = w12_li_shfl_f32_(wh0_e, r1);
@@ -4677,12 +4759,12 @@ static inline u32 w12_li_sink_u32_(u32 v, u32 dep) {
                 s11 += fmax_hw_(d1_11[ii], 0.0f) * w1_b;
             }
             if (vt0) {
-                if (ok0) *(float *)(dp0)        = s00 + fp16_to_f32(mv00);
-                if (ok1) *(float *)(dp0 + do_d) = s01 + fp16_to_f32(mv01);
+                if (ok0) { float v_ = s00 + fp16_to_f32(mv00); if (use_nt_out) __builtin_nontemporal_store(v_, (float *)(dp0));        else *(float *)(dp0)        = v_; }
+                if (ok1) { float v_ = s01 + fp16_to_f32(mv01); if (use_nt_out) __builtin_nontemporal_store(v_, (float *)(dp0 + do_d)); else *(float *)(dp0 + do_d) = v_; }
             }
             if (vt1) {
-                if (ok0) *(float *)(dp1)        = s10 + fp16_to_f32(mv10);
-                if (ok1) *(float *)(dp1 + do_d) = s11 + fp16_to_f32(mv11);
+                if (ok0) { float v_ = s10 + fp16_to_f32(mv10); if (use_nt_out) __builtin_nontemporal_store(v_, (float *)(dp1));        else *(float *)(dp1)        = v_; }
+                if (ok1) { float v_ = s11 + fp16_to_f32(mv11); if (use_nt_out) __builtin_nontemporal_store(v_, (float *)(dp1 + do_d)); else *(float *)(dp1 + do_d) = v_; }
             }
             mp0 += m_step; mp1 += m_step;
             dp0 += d_step; dp1 += d_step;
@@ -4767,21 +4849,30 @@ static inline u32 w12_li_sink_u32_(u32 v, u32 dep) {
         f32x8 d3_00 = {0,0,0,0,0,0,0,0}, d3_01 = {0,0,0,0,0,0,0,0};
         f32x8 d3_10 = {0,0,0,0,0,0,0,0}, d3_11 = {0,0,0,0,0,0,0,0};
 
+        f32x4 ka0 = {0,0,0,0}, ka1 = {0,0,0,0}, kb0 = {0,0,0,0}, kb1 = {0,0,0,0};
+        u32x4 pka = {0,0,0,0}, pkb = {0,0,0,0};
+        if (is_k_f16) {
+            if (ok0) pka = *(const u32x4 *)kp0_b;
+            if (ok1) pkb = *(const u32x4 *)kp1_b;
+        } else {
+            if (ok0) { ka0 = *(const f32x4 *)(kp0); ka1 = *(const f32x4 *)(kp0 + 4u); }
+            if (ok1) { kb0 = *(const f32x4 *)(kp1); kb1 = *(const f32x4 *)(kp1 + 4u); }
+        }
+
         #pragma clang loop unroll(disable)
         for (u32 step = 0u; step < 8u; ++step) {
             const u32 ks = step * 16u;
-            f16x16 fk0, fk1;
-            if (is_k_f16) {
-                u32x4 pka = ok0 ? *(const u32x4 *)(kp0_b + (u64)ks * 2u) : (u32x4){0,0,0,0};
-                u32x4 pkb = ok1 ? *(const u32x4 *)(kp1_b + (u64)ks * 2u) : (u32x4){0,0,0,0};
-                fk0 = w12_li_pack_k16_u32x4_(pka, lane);
-                fk1 = w12_li_pack_k16_u32x4_(pkb, lane);
-            } else {
-                f32x4 ka0 = {0,0,0,0}, ka1 = {0,0,0,0}, kb0 = {0,0,0,0}, kb1 = {0,0,0,0};
-                if (ok0) { ka0 = *(const f32x4 *)(kp0 + ks); ka1 = *(const f32x4 *)(kp0 + ks + 4u); }
-                if (ok1) { kb0 = *(const f32x4 *)(kp1 + ks); kb1 = *(const f32x4 *)(kp1 + ks + 4u); }
-                fk0 = w12_li_pack_k16_(ka0, ka1, lane);
-                fk1 = w12_li_pack_k16_(kb0, kb1, lane);
+            f16x16 fk0 = is_k_f16 ? w12_li_pack_k16_u32x4_(pka, lane) : w12_li_pack_k16_(ka0, ka1, lane);
+            f16x16 fk1 = is_k_f16 ? w12_li_pack_k16_u32x4_(pkb, lane) : w12_li_pack_k16_(kb0, kb1, lane);
+            if (step < 7u) {
+                const u32 ks_nxt = ks + 16u;
+                if (is_k_f16) {
+                    if (ok0) pka = *(const u32x4 *)(kp0_b + (u64)ks_nxt * 2u);
+                    if (ok1) pkb = *(const u32x4 *)(kp1_b + (u64)ks_nxt * 2u);
+                } else {
+                    if (ok0) { ka0 = *(const f32x4 *)(kp0 + ks_nxt); ka1 = *(const f32x4 *)(kp0 + ks_nxt + 4u); }
+                    if (ok1) { kb0 = *(const f32x4 *)(kp1 + ks_nxt); kb1 = *(const f32x4 *)(kp1 + ks_nxt + 4u); }
+                }
             }
             __builtin_amdgcn_sched_barrier(0);
             __builtin_amdgcn_s_setprio(1);
@@ -4835,16 +4926,17 @@ static inline u32 w12_li_sink_u32_(u32 v, u32 dep) {
         const u8 * mp1 = mp0 + 16u * m_nb1;
         u8 *       dp0 = dst + (u64)(tok_w + lh_e) * dst_nb1 + (u64)st   * dst_nb3 + (u64)ik0 * dst_nb0;
         u8 *       dp1 = dp0 + 16u * dst_nb1;
+        const bool use_nt_out = ((u64)n_kv * (u64)nb_tokens >= 4194304ull);
         #pragma unroll
         for (u32 ii = 0u; ii < 8u; ++ii) {
             const u32 r0 = lh_e + ii * 2u;
             const u32 r1 = r0 + 16u;
             const bool vt0 = (tok_w + r0 < nb_tokens);
             const bool vt1 = (tok_w + r1 < nb_tokens);
-            u16 mv00 = (vt0 && ok0) ? *(const u16 *)(mp0)        : (u16)0;
-            u16 mv01 = (vt0 && ok1) ? *(const u16 *)(mp0 + mo_d) : (u16)0;
-            u16 mv10 = (vt1 && ok0) ? *(const u16 *)(mp1)        : (u16)0;
-            u16 mv11 = (vt1 && ok1) ? *(const u16 *)(mp1 + mo_d) : (u16)0;
+            u16 mv00 = (vt0 && ok0) ? (use_nt_out ? __builtin_nontemporal_load((const u16 *)(mp0))        : *(const u16 *)(mp0))        : (u16)0;
+            u16 mv01 = (vt0 && ok1) ? (use_nt_out ? __builtin_nontemporal_load((const u16 *)(mp0 + mo_d)) : *(const u16 *)(mp0 + mo_d)) : (u16)0;
+            u16 mv10 = (vt1 && ok0) ? (use_nt_out ? __builtin_nontemporal_load((const u16 *)(mp1))        : *(const u16 *)(mp1))        : (u16)0;
+            u16 mv11 = (vt1 && ok1) ? (use_nt_out ? __builtin_nontemporal_load((const u16 *)(mp1 + mo_d)) : *(const u16 *)(mp1 + mo_d)) : (u16)0;
 
             float w0_a = w12_li_shfl_f32_(wh0_e, r0), w0_b = w12_li_shfl_f32_(wh0_e, r1);
             float w1_a = w12_li_shfl_f32_(wh1_e, r0), w1_b = w12_li_shfl_f32_(wh1_e, r1);
@@ -4861,12 +4953,12 @@ static inline u32 w12_li_sink_u32_(u32 v, u32 dep) {
                 s11 += fmax_hw_(d3_11[ii], 0.0f) * w3_b;
             }
             if (vt0) {
-                if (ok0) *(float *)(dp0)        = s00 + fp16_to_f32(mv00);
-                if (ok1) *(float *)(dp0 + do_d) = s01 + fp16_to_f32(mv01);
+                if (ok0) { float v_ = s00 + fp16_to_f32(mv00); if (use_nt_out) __builtin_nontemporal_store(v_, (float *)(dp0));        else *(float *)(dp0)        = v_; }
+                if (ok1) { float v_ = s01 + fp16_to_f32(mv01); if (use_nt_out) __builtin_nontemporal_store(v_, (float *)(dp0 + do_d)); else *(float *)(dp0 + do_d) = v_; }
             }
             if (vt1) {
-                if (ok0) *(float *)(dp1)        = s10 + fp16_to_f32(mv10);
-                if (ok1) *(float *)(dp1 + do_d) = s11 + fp16_to_f32(mv11);
+                if (ok0) { float v_ = s10 + fp16_to_f32(mv10); if (use_nt_out) __builtin_nontemporal_store(v_, (float *)(dp1));        else *(float *)(dp1)        = v_; }
+                if (ok1) { float v_ = s11 + fp16_to_f32(mv11); if (use_nt_out) __builtin_nontemporal_store(v_, (float *)(dp1 + do_d)); else *(float *)(dp1 + do_d) = v_; }
             }
             mp0 += m_step; mp1 += m_step;
             dp0 += d_step; dp1 += d_step;

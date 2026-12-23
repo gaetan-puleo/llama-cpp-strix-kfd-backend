@@ -1838,10 +1838,10 @@ bool dispatch_ssm_gdn_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_
                         const uint32_t min_wgs = (nh <= 2u) ? 80u : 40u;
                         uint32_t gx = (min_wgs + gy * n_streams - 1u) / (gy * n_streams);
                         if (gx < 1u) gx = 1u;
-                        if (gy * n_streams > min_wgs && n_kv_tiles >= 4u) {
-                            uint32_t best_gx = 1u;
-                            uint32_t best_waste = 40u;
-                            for (uint32_t c = 2u; c <= 5u && c <= n_kv_tiles; ++c) {
+                        if (n_kv_tiles >= 5u && ((gx * gy * n_streams) % 40u) != 0u) {
+                            uint32_t best_gx = gx;
+                            uint32_t best_waste = 40u - ((gx * gy * n_streams) % 40u);
+                            for (uint32_t c = gx; c <= 5u && c <= n_kv_tiles; ++c) {
                                 uint32_t w_rem = (c * gy * n_streams) % 40u;
                                 uint32_t waste = (w_rem == 0u) ? 0u : (40u - w_rem);
                                 if (waste < best_waste) { best_waste = waste; best_gx = c; }

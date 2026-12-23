@@ -1662,6 +1662,9 @@ static inline f32x4 w12p_hc_ld_slc_f32x4_(__amdgpu_buffer_rsrc_t r, u32 off) {
 static inline u16 w12p_hc_ld_slc_b16_(__amdgpu_buffer_rsrc_t r, u32 off) {
     return (u16)__builtin_amdgcn_raw_buffer_load_b16(r, (int)off, 0, 4);
 }
+static inline f32x4 w12p_hc_ld_nt_f32x4_(const __attribute__((address_space(1))) f32x4 * p) {
+    return __builtin_nontemporal_load(p);
+}
 static inline void w12p_hc_st_nt_f32x4_(f32x4 v, __attribute__((address_space(1))) f32x4 * p) {
     __builtin_nontemporal_store(v, p);
 }
@@ -2623,6 +2626,7 @@ static inline float w12r_dot16_i8_reg_(u32x4 q, f32x4 b0, f32x4 b1, f32x4 b2, f3
         const u32 n4   = n_embd >> 2;
         const u32 tid2 = tid + 256u;
         const float inv_n = fast_rcpf_((float)n_embd);
+        const bool use_nt = ((u64)n_embd * (u64)nt >= 1572864ull);
         const __attribute__((address_space(1))) f32x4 * x4 = (const __attribute__((address_space(1))) f32x4 *)(x + (u64)it * x_nb1);
         const __attribute__((address_space(1))) f32x4 * r4 = (const __attribute__((address_space(1))) f32x4 *)(residual + (u64)it * r_nb2 + (u64)idst * r_nb1);
         const __attribute__((address_space(1))) f32x4 * w4 = (const __attribute__((address_space(1))) f32x4 *)(rms_w + (u64)idst * w_nb1);
@@ -2630,13 +2634,15 @@ static inline float w12r_dot16_i8_reg_(u32x4 q, f32x4 b0, f32x4 b1, f32x4 b2, f3
         __attribute__((address_space(1))) f32x4 * nd4 = (__attribute__((address_space(1))) f32x4 *)(norm_dst + (u64)it * n_nb2 + (u64)idst * n_nb1);
         float raw = *(const __attribute__((address_space(1))) float *)(post_in + (u64)it * p_nb1 + (u64)idst * p_nb0);
         float pv  = fast_rcpf_(1.0f + fast_expf_(-raw)) * p_sc + p_bias;
+        #define HC0_LD_(P_) (use_nt ? w12p_hc_ld_nt_f32x4_((P_)) : *(P_))
+        #define HC0_ST_(V_, P_) do {{ if (use_nt) w12p_hc_st_nt_f32x4_((V_), (P_)); else *(P_) = (V_); }} while (0)
         if (n4 == 512u) {{
             f32x4 xa = x4[tid], xb = x4[tid2];
-            f32x4 ra = r4[tid], rb = r4[tid2];
+            f32x4 ra = HC0_LD_(r4 + tid), rb = HC0_LD_(r4 + tid2);
             f32x4 wa = w4[tid], wb = w4[tid2];
             f32x4 ca = xa * pv + ra;
             f32x4 cb = xb * pv + rb;
-            h4[tid] = ca; h4[tid2] = cb;
+            HC0_ST_(ca, h4 + tid); HC0_ST_(cb, h4 + tid2);
             float sq = (ca[0]*ca[0] + ca[1]*ca[1]) + (ca[2]*ca[2] + ca[3]*ca[3])
                      + (cb[0]*cb[0] + cb[1]*cb[1]) + (cb[2]*cb[2] + cb[3]*cb[3]);
             float ws = w12_23_warp_sum_dpp_(sq);
@@ -2644,29 +2650,31 @@ static inline float w12r_dot16_i8_reg_(u32x4 q, f32x4 b0, f32x4 b1, f32x4 b2, f3
             BARRIER();
             float tot = w12_23_lds8_sum_(lds_sq);
             float inv = fast_rsqrtf_(tot * inv_n + eps);
-            nd4[tid]  = ca * (wa * inv);
-            nd4[tid2] = cb * (wb * inv);
+            HC0_ST_(ca * (wa * inv), nd4 + tid);
+            HC0_ST_(cb * (wb * inv), nd4 + tid2);
         }} else {{
             const bool ok1 = tid < n4, ok2 = tid2 < n4;
             f32x4 xa = ok1 ? x4[tid]  : (f32x4){{0,0,0,0}};
             f32x4 xb = ok2 ? x4[tid2] : (f32x4){{0,0,0,0}};
-            f32x4 ra = ok1 ? r4[tid]  : (f32x4){{0,0,0,0}};
-            f32x4 rb = ok2 ? r4[tid2] : (f32x4){{0,0,0,0}};
+            f32x4 ra = ok1 ? HC0_LD_(r4 + tid)  : (f32x4){{0,0,0,0}};
+            f32x4 rb = ok2 ? HC0_LD_(r4 + tid2) : (f32x4){{0,0,0,0}};
             f32x4 wa = ok1 ? w4[tid]  : (f32x4){{0,0,0,0}};
             f32x4 wb = ok2 ? w4[tid2] : (f32x4){{0,0,0,0}};
             f32x4 ca = xa * pv + ra;
             f32x4 cb = xb * pv + rb;
             float sq = 0.0f;
-            if (ok1) {{ h4[tid]  = ca; sq += (ca[0]*ca[0]+ca[1]*ca[1]) + (ca[2]*ca[2]+ca[3]*ca[3]); }}
-            if (ok2) {{ h4[tid2] = cb; sq += (cb[0]*cb[0]+cb[1]*cb[1]) + (cb[2]*cb[2]+cb[3]*cb[3]); }}
+            if (ok1) {{ HC0_ST_(ca, h4 + tid);  sq += (ca[0]*ca[0]+ca[1]*ca[1]) + (ca[2]*ca[2]+ca[3]*ca[3]); }}
+            if (ok2) {{ HC0_ST_(cb, h4 + tid2); sq += (cb[0]*cb[0]+cb[1]*cb[1]) + (cb[2]*cb[2]+cb[3]*cb[3]); }}
             float ws = w12_23_warp_sum_dpp_(sq);
             if (lane == 0u) lds_sq[wid] = ws;
             BARRIER();
             float tot = w12_23_lds8_sum_(lds_sq);
             float inv = fast_rsqrtf_(tot * inv_n + eps);
-            if (ok1) nd4[tid]  = ca * (wa * inv);
-            if (ok2) nd4[tid2] = cb * (wb * inv);
+            if (ok1) HC0_ST_(ca * (wa * inv), nd4 + tid);
+            if (ok2) HC0_ST_(cb * (wb * inv), nd4 + tid2);
         }}
+        #undef HC0_LD_
+        #undef HC0_ST_
         return;
     }}
 
@@ -2718,20 +2726,22 @@ static inline float w12r_dot16_i8_reg_(u32x4 q, f32x4 b0, f32x4 b1, f32x4 b2, f3
         __attribute__((address_space(1))) f32x4 * d1p = (__attribute__((address_space(1))) f32x4 *)(dt + 1u * d_nb1);
         __attribute__((address_space(1))) f32x4 * d2p = (__attribute__((address_space(1))) f32x4 *)(dt + 2u * d_nb1);
         __attribute__((address_space(1))) f32x4 * d3p = (__attribute__((address_space(1))) f32x4 *)(dt + 3u * d_nb1);
+        #define HC_LD4_(P_) (kfd_slc ? w12p_hc_ld_nt_f32x4_((P_)) : *(P_))
         #define HC_ST4_(V_, P_) do {{ if (kfd_slc) w12p_hc_st_nt_f32x4_((V_), (P_)); else *(P_) = (V_); }} while (0)
         if (i0b < n4) {{
-            f32x4 xa = xp[i0a], xb = xp[i0b];
-            f32x4 r0a = r0p[i0a], r1a = r1p[i0a], r2a = r2p[i0a], r3a = r3p[i0a];
-            f32x4 r0b = r0p[i0b], r1b = r1p[i0b], r2b = r2p[i0b], r3b = r3p[i0b];
+            f32x4 xa = HC_LD4_(xp + i0a), xb = HC_LD4_(xp + i0b);
+            f32x4 r0a = HC_LD4_(r0p + i0a), r1a = HC_LD4_(r1p + i0a), r2a = HC_LD4_(r2p + i0a), r3a = HC_LD4_(r3p + i0a);
+            f32x4 r0b = HC_LD4_(r0p + i0b), r1b = HC_LD4_(r1p + i0b), r2b = HC_LD4_(r2p + i0b), r3b = HC_LD4_(r3p + i0b);
             HC_ST4_(xa * p0 + r0a, d0p + i0a); HC_ST4_(xa * p1 + r1a, d1p + i0a);
             HC_ST4_(xa * p2 + r2a, d2p + i0a); HC_ST4_(xa * p3 + r3a, d3p + i0a);
             HC_ST4_(xb * p0 + r0b, d0p + i0b); HC_ST4_(xb * p1 + r1b, d1p + i0b);
             HC_ST4_(xb * p2 + r2b, d2p + i0b); HC_ST4_(xb * p3 + r3b, d3p + i0b);
         }} else {{
-            f32x4 xa = xp[i0a];
-            HC_ST4_(xa * p0 + r0p[i0a], d0p + i0a); HC_ST4_(xa * p1 + r1p[i0a], d1p + i0a);
-            HC_ST4_(xa * p2 + r2p[i0a], d2p + i0a); HC_ST4_(xa * p3 + r3p[i0a], d3p + i0a);
+            f32x4 xa = HC_LD4_(xp + i0a);
+            HC_ST4_(xa * p0 + HC_LD4_(r0p + i0a), d0p + i0a); HC_ST4_(xa * p1 + HC_LD4_(r1p + i0a), d1p + i0a);
+            HC_ST4_(xa * p2 + HC_LD4_(r2p + i0a), d2p + i0a); HC_ST4_(xa * p3 + HC_LD4_(r3p + i0a), d3p + i0a);
         }}
+        #undef HC_LD4_
         #undef HC_ST4_
         return;
     }}
@@ -2744,9 +2754,13 @@ static inline float w12r_dot16_i8_reg_(u32x4 q, f32x4 b0, f32x4 b1, f32x4 b2, f3
         const u32 n4   = n_embd >> 2;
         const u32 tid2 = tid + 256u;
         const bool ok1 = tid < n4, ok2 = tid2 < n4;
+        const bool use_nt = ((u64)n_embd * (u64)nt >= 1572864ull);
+        const float inv_n = fast_rcpf_((float)n_embd);
+        #define HC3_LD_(P_) (use_nt ? w12p_hc_ld_nt_f32x4_((P_)) : *(P_))
+        #define HC3_ST_(V_, P_) do {{ if (use_nt) w12p_hc_st_nt_f32x4_((V_), (P_)); else *(P_) = (V_); }} while (0)
         const __attribute__((address_space(1))) f32x4 * x4 = (const __attribute__((address_space(1))) f32x4 *)(x + (u64)it * x_nb1);
-        const f32x4 xa = ok1 ? x4[tid]  : (f32x4){{0,0,0,0}};
-        const f32x4 xb = ok2 ? x4[tid2] : (f32x4){{0,0,0,0}};
+        const f32x4 xa = ok1 ? HC3_LD_(x4 + tid)  : (f32x4){{0,0,0,0}};
+        const f32x4 xb = ok2 ? HC3_LD_(x4 + tid2) : (f32x4){{0,0,0,0}};
         w12p_cptr_t p_row = post_in + (u64)it * p_nb1;
         w12p_ptr_t  pad_row = aux_dst ? (aux_dst + (u64)it * aux_nb1) : (w12p_ptr_t)0;
 
@@ -2754,8 +2768,8 @@ static inline float w12r_dot16_i8_reg_(u32x4 q, f32x4 b0, f32x4 b1, f32x4 b2, f3
         for (u32 s = 0u; s < 4u; ++s) {{
             const __attribute__((address_space(1))) f32x4 * r4 = (const __attribute__((address_space(1))) f32x4 *)(residual + (u64)it * r_nb2 + (u64)s * r_nb1);
             const __attribute__((address_space(1))) f32x4 * w4 = (const __attribute__((address_space(1))) f32x4 *)(rms_w + (u64)s * w_nb1);
-            f32x4 ra = ok1 ? r4[tid]  : (f32x4){{0,0,0,0}};
-            f32x4 rb = ok2 ? r4[tid2] : (f32x4){{0,0,0,0}};
+            f32x4 ra = ok1 ? HC3_LD_(r4 + tid)  : (f32x4){{0,0,0,0}};
+            f32x4 rb = ok2 ? HC3_LD_(r4 + tid2) : (f32x4){{0,0,0,0}};
             f32x4 wa = ok1 ? w4[tid]  : (f32x4){{0,0,0,0}};
             f32x4 wb = ok2 ? w4[tid2] : (f32x4){{0,0,0,0}};
             float raw = *(const __attribute__((address_space(1))) float *)(p_row + (u64)s * p_nb0);
@@ -2764,19 +2778,19 @@ static inline float w12r_dot16_i8_reg_(u32x4 q, f32x4 b0, f32x4 b1, f32x4 b2, f3
             f32x4 ca = xa * pv + ra;
             f32x4 cb = xb * pv + rb;
             float sq = 0.0f;
-            if (ok1) {{ h4[tid]  = ca; sq += ca[0]*ca[0] + ca[1]*ca[1] + ca[2]*ca[2] + ca[3]*ca[3]; }}
-            if (ok2) {{ h4[tid2] = cb; sq += cb[0]*cb[0] + cb[1]*cb[1] + cb[2]*cb[2] + cb[3]*cb[3]; }}
+            if (ok1) {{ HC3_ST_(ca, h4 + tid);  sq += ca[0]*ca[0] + ca[1]*ca[1] + ca[2]*ca[2] + ca[3]*ca[3]; }}
+            if (ok2) {{ HC3_ST_(cb, h4 + tid2); sq += cb[0]*cb[0] + cb[1]*cb[1] + cb[2]*cb[2] + cb[3]*cb[3]; }}
             float ws = w12_23_warp_sum_dpp_(sq);
             if (lane == 0u) lds_sq[s * 8u + wid] = ws;
             BARRIER();
             float tot = w12_23_lds8_sum_(lds_sq + s * 8u);
-            float inv = fast_rsqrtf_(tot * fast_rcpf_((float)n_embd) + eps);
+            float inv = fast_rsqrtf_(tot * inv_n + eps);
             f32x4 na = ca * (wa * inv);
             f32x4 nb = cb * (wb * inv);
             if (norm_dst) {{
                 __attribute__((address_space(1))) f32x4 * nd4 = (__attribute__((address_space(1))) f32x4 *)(norm_dst + (u64)it * n_nb2 + (u64)s * n_nb1);
-                if (ok1) nd4[tid]  = na;
-                if (ok2) nd4[tid2] = nb;
+                if (ok1) HC3_ST_(na, nd4 + tid);
+                if (ok2) HC3_ST_(nb, nd4 + tid2);
             }}
             if (pad_row) {{
                 __attribute__((address_space(1))) u32x2 * bp = (__attribute__((address_space(1))) u32x2 *)(pad_row + (u64)(s * n_embd) * 2u);
@@ -2788,6 +2802,8 @@ static inline float w12r_dot16_i8_reg_(u32x4 q, f32x4 b0, f32x4 b1, f32x4 b2, f3
             const u32 k0 = 4u * n_embd + tid * 4u;
             if (k0 < n_out) *(__attribute__((address_space(1))) u32x2 *)(pad_row + (u64)k0 * 2u) = (u32x2){{0u, 0u}};
         }}
+        #undef HC3_LD_
+        #undef HC3_ST_
         return;
     }}
 
@@ -2797,6 +2813,7 @@ static inline float w12r_dot16_i8_reg_(u32x4 q, f32x4 b0, f32x4 b1, f32x4 b2, f3
         const u32 it = WG_X();
         if (it >= nt) return;
         const u32 n4 = n_embd >> 2;
+        const bool use_nt = ((u64)n_embd * (u64)nt >= 6291456ull);
         const __attribute__((address_space(1))) f32x4 * gw4 = (const __attribute__((address_space(1))) f32x4 *)x;
         const __attribute__((address_space(1))) f32x4 * gx4 = (const __attribute__((address_space(1))) f32x4 *)(gx + (u64)it * x_nb1);
         const __attribute__((address_space(1))) f32x4 * sh4 = (const __attribute__((address_space(1))) f32x4 *)(shexp + (u64)it * sh_nb1);
@@ -2804,7 +2821,8 @@ static inline float w12r_dot16_i8_reg_(u32x4 q, f32x4 b0, f32x4 b1, f32x4 b2, f3
         __attribute__((address_space(1))) f32x4 * d4 = (__attribute__((address_space(1))) f32x4 *)(h_dst + (u64)it * d_nb1);
         float dacc = 0.0f;
         for (u32 i4 = tid; i4 < n4; i4 += 256u) {{
-            f32x4 a = gw4[i4], b = gx4[i4];
+            f32x4 a = gw4[i4];
+            f32x4 b = use_nt ? w12p_hc_ld_nt_f32x4_(gx4 + i4) : gx4[i4];
             dacc += a[0]*b[0] + a[1]*b[1] + a[2]*b[2] + a[3]*b[3];
         }}
         float ws = w12_23_warp_sum_dpp_(dacc);
@@ -2812,7 +2830,13 @@ static inline float w12r_dot16_i8_reg_(u32x4 q, f32x4 b0, f32x4 b1, f32x4 b2, f3
         BARRIER();
         float dot = w12_23_lds8_sum_(lds_dot);
         float g = fast_rcpf_(1.0f + fast_expf_(-dot));
-        for (u32 i4 = tid; i4 < n4; i4 += 256u) d4[i4] = mo4[i4] + sh4[i4] * g;
+        for (u32 i4 = tid; i4 < n4; i4 += 256u) {{
+            f32x4 mo = use_nt ? w12p_hc_ld_nt_f32x4_(mo4 + i4) : mo4[i4];
+            f32x4 sh = use_nt ? w12p_hc_ld_nt_f32x4_(sh4 + i4) : sh4[i4];
+            f32x4 ov = mo + sh * g;
+            if (use_nt) w12p_hc_st_nt_f32x4_(ov, d4 + i4);
+            else d4[i4] = ov;
+        }}
         return;
     }}
 
@@ -2878,22 +2902,25 @@ static inline float w12r_dot16_i8_reg_(u32x4 q, f32x4 b0, f32x4 b1, f32x4 b2, f3
         const u32 n4   = n_embd >> 2;
         const u32 tid2 = tid + 256u;
         const bool ok1 = tid < n4, ok2 = tid2 < n4;
+        const bool use_nt = ((u64)n_embd * (u64)nt >= 1572864ull);
+        #define HC6_LD_(P_) (use_nt ? w12p_hc_ld_nt_f32x4_((P_)) : *(P_))
+        #define HC6_ST_(V_, P_) do {{ if (use_nt) w12p_hc_st_nt_f32x4_((V_), (P_)); else *(P_) = (V_); }} while (0)
         const __attribute__((address_space(1))) f32x4 * gw4 = (const __attribute__((address_space(1))) f32x4 *)x;
         const __attribute__((address_space(1))) f32x4 * gx4 = (const __attribute__((address_space(1))) f32x4 *)(gx + (u64)it * x_nb1);
         const __attribute__((address_space(1))) f32x4 * sh4 = (const __attribute__((address_space(1))) f32x4 *)(shexp + (u64)it * sh_nb1);
         const __attribute__((address_space(1))) f32x4 * mo4 = (const __attribute__((address_space(1))) f32x4 *)(moe + (u64)it * mo_nb1);
         f32x4 gwa = ok1 ? gw4[tid]  : (f32x4){{0,0,0,0}};
-        f32x4 gxa = ok1 ? gx4[tid]  : (f32x4){{0,0,0,0}};
+        f32x4 gxa = ok1 ? HC6_LD_(gx4 + tid)  : (f32x4){{0,0,0,0}};
         f32x4 gwb = ok2 ? gw4[tid2] : (f32x4){{0,0,0,0}};
-        f32x4 gxb = ok2 ? gx4[tid2] : (f32x4){{0,0,0,0}};
+        f32x4 gxb = ok2 ? HC6_LD_(gx4 + tid2) : (f32x4){{0,0,0,0}};
         float dacc = gwa[0]*gxa[0] + gwa[1]*gxa[1] + gwa[2]*gxa[2] + gwa[3]*gxa[3]
                    + gwb[0]*gxb[0] + gwb[1]*gxb[1] + gwb[2]*gxb[2] + gwb[3]*gxb[3];
         float dws = w12_23_warp_sum_dpp_(dacc);
         if (lane == 0u) lds_dot[wid] = dws;
-        f32x4 sha = ok1 ? sh4[tid]  : (f32x4){{0,0,0,0}};
-        f32x4 moa = ok1 ? mo4[tid]  : (f32x4){{0,0,0,0}};
-        f32x4 shb = ok2 ? sh4[tid2] : (f32x4){{0,0,0,0}};
-        f32x4 mob = ok2 ? mo4[tid2] : (f32x4){{0,0,0,0}};
+        f32x4 sha = ok1 ? HC6_LD_(sh4 + tid)  : (f32x4){{0,0,0,0}};
+        f32x4 moa = ok1 ? HC6_LD_(mo4 + tid)  : (f32x4){{0,0,0,0}};
+        f32x4 shb = ok2 ? HC6_LD_(sh4 + tid2) : (f32x4){{0,0,0,0}};
+        f32x4 mob = ok2 ? HC6_LD_(mo4 + tid2) : (f32x4){{0,0,0,0}};
         BARRIER();
         const float inv_n = fast_rcpf_((float)n_embd);
         float dot = w12_23_lds8_sum_(lds_dot);
@@ -2907,8 +2934,8 @@ static inline float w12r_dot16_i8_reg_(u32x4 q, f32x4 b0, f32x4 b1, f32x4 b2, f3
         for (u32 s = 0u; s < 4u; ++s) {{
             const __attribute__((address_space(1))) f32x4 * r4 = (const __attribute__((address_space(1))) f32x4 *)(residual + (u64)it * r_nb2 + (u64)s * r_nb1);
             const __attribute__((address_space(1))) f32x4 * w4 = (const __attribute__((address_space(1))) f32x4 *)(rms_w + (u64)s * w_nb1);
-            f32x4 ra = ok1 ? r4[tid]  : (f32x4){{0,0,0,0}};
-            f32x4 rb = ok2 ? r4[tid2] : (f32x4){{0,0,0,0}};
+            f32x4 ra = ok1 ? HC6_LD_(r4 + tid)  : (f32x4){{0,0,0,0}};
+            f32x4 rb = ok2 ? HC6_LD_(r4 + tid2) : (f32x4){{0,0,0,0}};
             f32x4 wa = ok1 ? w4[tid]  : (f32x4){{0,0,0,0}};
             f32x4 wb = ok2 ? w4[tid2] : (f32x4){{0,0,0,0}};
             float raw = *(const __attribute__((address_space(1))) float *)(p_row + (u64)s * p_nb0);
@@ -2917,19 +2944,19 @@ static inline float w12r_dot16_i8_reg_(u32x4 q, f32x4 b0, f32x4 b1, f32x4 b2, f3
             f32x4 ca = xa * pv + ra;
             f32x4 cb = xb * pv + rb;
             float sq = 0.0f;
-            if (ok1) {{ h4[tid]  = ca; sq += ca[0]*ca[0] + ca[1]*ca[1] + ca[2]*ca[2] + ca[3]*ca[3]; }}
-            if (ok2) {{ h4[tid2] = cb; sq += cb[0]*cb[0] + cb[1]*cb[1] + cb[2]*cb[2] + cb[3]*cb[3]; }}
+            if (ok1) {{ HC6_ST_(ca, h4 + tid);  sq += ca[0]*ca[0] + ca[1]*ca[1] + ca[2]*ca[2] + ca[3]*ca[3]; }}
+            if (ok2) {{ HC6_ST_(cb, h4 + tid2); sq += cb[0]*cb[0] + cb[1]*cb[1] + cb[2]*cb[2] + cb[3]*cb[3]; }}
             float sws = w12_23_warp_sum_dpp_(sq);
             if (lane == 0u) lds_sq[s * 8u + wid] = sws;
             BARRIER();
             float tot = w12_23_lds8_sum_(lds_sq + s * 8u);
-            float inv = fast_rsqrtf_(tot * fast_rcpf_((float)n_embd) + eps);
+            float inv = fast_rsqrtf_(tot * inv_n + eps);
             f32x4 na = ca * (wa * inv);
             f32x4 nb = cb * (wb * inv);
             if (norm_dst) {{
                 __attribute__((address_space(1))) f32x4 * nd4 = (__attribute__((address_space(1))) f32x4 *)(norm_dst + (u64)it * n_nb2 + (u64)s * n_nb1);
-                if (ok1) nd4[tid]  = na;
-                if (ok2) nd4[tid2] = nb;
+                if (ok1) HC6_ST_(na, nd4 + tid);
+                if (ok2) HC6_ST_(nb, nd4 + tid2);
             }}
             if (pad_row) {{
                 __attribute__((address_space(1))) u32x2 * bp = (__attribute__((address_space(1))) u32x2 *)(pad_row + (u64)(s * n_embd) * 2u);
@@ -2941,6 +2968,8 @@ static inline float w12r_dot16_i8_reg_(u32x4 q, f32x4 b0, f32x4 b1, f32x4 b2, f3
             const u32 k0 = 4u * n_embd + tid * 4u;
             if (k0 < n_out) *(__attribute__((address_space(1))) u32x2 *)(pad_row + (u64)k0 * 2u) = (u32x2){{0u, 0u}};
         }}
+        #undef HC6_LD_
+        #undef HC6_ST_
         return;
     }}
 
@@ -3685,7 +3714,10 @@ static inline u32x2 w14a_pack_f32x4_(f32x4 v, u32 pack_fmt) {
         const u32 k_row = i2 + i3 * u2;
         w14a_u32x2_p bp = (w14a_u32x2_p)(d1 + (u64)k_row * s12 + (u64)(i1 * u0) * 2u);
         const u32 n4 = u0 >> 2;
+        const bool is_f16 = (u5 & 2u) != 0u;
+        const u32 gop = u5 & 1u;
         #define W12_GATE_(Z_, U_) ((U_) == 0u ? fast_rcpf_(1.0f + fast_expf_(-(Z_))) : ((Z_) * fast_rcpf_(1.0f + fast_expf_(-(Z_)))))
+        #define W12_PACK4_(V_) (is_f16 ? (u32x2){{pack_f16x2_((V_)[0], (V_)[1]), pack_f16x2_((V_)[2], (V_)[3])}} : (u32x2){{pack_bf16x2_((V_)[0], (V_)[1]), pack_bf16x2_((V_)[2], (V_)[3])}})
         if (n4 <= 32u) {{
             f32x4 v  = (lane < n4) ? sp[lane] : (f32x4){{0,0,0,0}};
             f32x4 wv = (lane < n4) ? wp[lane] : (f32x4){{0,0,0,0}};
@@ -3694,10 +3726,10 @@ static inline u32x2 w14a_pack_f32x4_(f32x4 v, u32 pack_fmt) {
             float scale = fast_rsqrtf_(w12_23_warp_sum_dpp_(sum) / (float)u0 + f0);
             if (lane < n4) {{
                 f32x4 ov = {{
-                    v[0]*scale*wv[0]*W12_GATE_(zv[0], u5), v[1]*scale*wv[1]*W12_GATE_(zv[1], u5),
-                    v[2]*scale*wv[2]*W12_GATE_(zv[2], u5), v[3]*scale*wv[3]*W12_GATE_(zv[3], u5)}};
+                    v[0]*scale*wv[0]*W12_GATE_(zv[0], gop), v[1]*scale*wv[1]*W12_GATE_(zv[1], gop),
+                    v[2]*scale*wv[2]*W12_GATE_(zv[2], gop), v[3]*scale*wv[3]*W12_GATE_(zv[3], gop)}};
                 if (dp) dp[lane] = ov;
-                bp[lane] = (u32x2){{pack_bf16x2_(ov[0], ov[1]), pack_bf16x2_(ov[2], ov[3])}};
+                bp[lane] = W12_PACK4_(ov);
             }}
         }} else if (n4 <= 64u) {{
             f32x4 v0 = sp[lane], w0 = wp[lane], z0 = zp[lane];
@@ -3708,16 +3740,16 @@ static inline u32x2 w14a_pack_f32x4_(f32x4 v, u32 pack_fmt) {
                       + v1[0]*v1[0]+v1[1]*v1[1]+v1[2]*v1[2]+v1[3]*v1[3];
             float scale = fast_rsqrtf_(w12_23_warp_sum_dpp_(sum) / (float)u0 + f0);
             f32x4 o0 = {{
-                v0[0]*scale*w0[0]*W12_GATE_(z0[0], u5), v0[1]*scale*w0[1]*W12_GATE_(z0[1], u5),
-                v0[2]*scale*w0[2]*W12_GATE_(z0[2], u5), v0[3]*scale*w0[3]*W12_GATE_(z0[3], u5)}};
+                v0[0]*scale*w0[0]*W12_GATE_(z0[0], gop), v0[1]*scale*w0[1]*W12_GATE_(z0[1], gop),
+                v0[2]*scale*w0[2]*W12_GATE_(z0[2], gop), v0[3]*scale*w0[3]*W12_GATE_(z0[3], gop)}};
             if (dp) dp[lane] = o0;
-            bp[lane] = (u32x2){{pack_bf16x2_(o0[0], o0[1]), pack_bf16x2_(o0[2], o0[3])}};
+            bp[lane] = W12_PACK4_(o0);
             if (lane + 32u < n4) {{
                 f32x4 o1 = {{
-                    v1[0]*scale*w1[0]*W12_GATE_(z1[0], u5), v1[1]*scale*w1[1]*W12_GATE_(z1[1], u5),
-                    v1[2]*scale*w1[2]*W12_GATE_(z1[2], u5), v1[3]*scale*w1[3]*W12_GATE_(z1[3], u5)}};
+                    v1[0]*scale*w1[0]*W12_GATE_(z1[0], gop), v1[1]*scale*w1[1]*W12_GATE_(z1[1], gop),
+                    v1[2]*scale*w1[2]*W12_GATE_(z1[2], gop), v1[3]*scale*w1[3]*W12_GATE_(z1[3], gop)}};
                 if (dp) dp[lane + 32u] = o1;
-                bp[lane + 32u] = (u32x2){{pack_bf16x2_(o1[0], o1[1]), pack_bf16x2_(o1[2], o1[3])}};
+                bp[lane + 32u] = W12_PACK4_(o1);
             }}
         }} else {{
             float sum = 0.0f;
@@ -3726,10 +3758,10 @@ static inline u32x2 w14a_pack_f32x4_(f32x4 v, u32 pack_fmt) {
             for (u32 i4 = lane; i4 < n4; i4 += 32u) {{
                 f32x4 v = sp[i4], wv = wp[i4], zv = zp[i4];
                 f32x4 ov = {{
-                    v[0]*scale*wv[0]*W12_GATE_(zv[0], u5), v[1]*scale*wv[1]*W12_GATE_(zv[1], u5),
-                    v[2]*scale*wv[2]*W12_GATE_(zv[2], u5), v[3]*scale*wv[3]*W12_GATE_(zv[3], u5)}};
+                    v[0]*scale*wv[0]*W12_GATE_(zv[0], gop), v[1]*scale*wv[1]*W12_GATE_(zv[1], gop),
+                    v[2]*scale*wv[2]*W12_GATE_(zv[2], gop), v[3]*scale*wv[3]*W12_GATE_(zv[3], gop)}};
                 if (dp) dp[i4] = ov;
-                bp[i4] = (u32x2){{pack_bf16x2_(ov[0], ov[1]), pack_bf16x2_(ov[2], ov[3])}};
+                bp[i4] = W12_PACK4_(ov);
             }}
         }}
         if (i1 + 1u == u1 && u4 > u0 * u1) {{
@@ -3738,6 +3770,7 @@ static inline u32x2 w14a_pack_f32x4_(f32x4 v, u32 pack_fmt) {
                 *(w14a_u32x2_p)(d1 + (u64)k_row * s12 + (u64)kk * 2u) = (u32x2){{0u, 0u}};
             }}
         }}
+        #undef W12_PACK4_
         #undef W12_GATE_
         return;
     }}

@@ -391,7 +391,7 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
         return runtime.address(scratch);
     }
 
-    static constexpr int kPackSlots = 8;
+    static constexpr int kPackSlots = 16;
     struct PackedBCache {
         bool valid = false;
         bool is_bf16 = false;

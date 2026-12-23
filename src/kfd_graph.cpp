@@ -6366,9 +6366,33 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 prod_t = u.fuse_out; allow_f16 = true;
                 exp_ne0 = prod_t->ne[0] * 4; exp_ne1 = prod_t->ne[2];
             } else if (u.fuse_kind == 28 && u.fuse_out && u.fuse_out->ne[2] >= 24 &&
-                       u.fuse_out->ne[3] == 1 && ggml_is_contiguous(u.fuse_out)) {
-                prod_t = u.fuse_out; allow_bf16 = true;
+                       u.fuse_out->ne[3] == 1 && ggml_is_contiguous(u.fuse_out) &&
+                       ((u.fuse_out->ne[0] * u.fuse_out->ne[1]) & 63) == 0) {
+                prod_t = u.fuse_out; allow_bf16 = true; allow_f16 = true;
                 exp_ne0 = prod_t->ne[0] * prod_t->ne[1]; exp_ne1 = prod_t->ne[2];
+            } else if (u.fuse_kind == 2 && u.fuse_out && u.extra_srcs[0] &&
+                       un->src[0] && un->src[0]->type == GGML_TYPE_F32 &&
+                       u.extra_srcs[0]->type == GGML_TYPE_F32 &&
+                       u.fuse_out->ne[1] >= 24 && u.fuse_out->ne[2] == 1 && u.fuse_out->ne[3] == 1 &&
+                       (u.fuse_out->ne[0] & 3) == 0 &&
+                       ggml_is_contiguous(un->src[0]) && ggml_is_contiguous(u.extra_srcs[0]) &&
+                       ggml_is_contiguous(u.fuse_out) &&
+                       aligned16(un->src[0]->data) && aligned16(u.extra_srcs[0]->data) &&
+                       aligned16(u.fuse_out->data)) {
+                prod_t = u.fuse_out; allow_bf16 = true; allow_f16 = true;
+                exp_ne0 = prod_t->ne[0]; exp_ne1 = prod_t->ne[1]; req_exact_nb1 = true;
+            } else if (u.fuse_kind == 0 && un->op == GGML_OP_DSV4_HC_PRE &&
+                       un->src[0] && un->src[1] && un->src[0]->type == GGML_TYPE_F32 &&
+                       un->ne[1] >= 24 && un->ne[2] == 1 && un->ne[3] == 1 &&
+                       (un->ne[0] & 63) == 0 &&
+                       un->src[0]->nb[0] == 4u && un->nb[0] == 4u &&
+                       aligned16(un->src[0]->data) && aligned16(un->data) &&
+                       ((un->src[0]->nb[1] | un->src[0]->nb[2] | un->nb[1]) & 15u) == 0 &&
+                       (op_i32(un, 1) == 0 || (un->src[1]->nb[0] == 4u && aligned16(un->src[1]->data) &&
+                                               ((un->src[1]->nb[1] | un->src[1]->nb[2]) & 15u) == 0)) &&
+                       ggml_is_contiguous(un)) {
+                prod_t = un; allow_bf16 = true; allow_f16 = true;
+                exp_ne0 = prod_t->ne[0]; exp_ne1 = prod_t->ne[1]; req_exact_nb1 = true;
             } else if (u.fuse_kind == 0 && un->op == GGML_OP_GLU &&
                        op_i32(un, 0) >= 0 && op_i32(un, 0) < GGML_GLU_OP_COUNT &&
                        un->src[0] && un->src[1] && un->src[0]->type == GGML_TYPE_F32 &&
@@ -7078,6 +7102,34 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             const ggml_tensor* w = (extra_cnt > 0) ? extra_srcs[0] : nullptr;
             fused_ok = dispatch_f24_unit(node, w, f24_rope, f24_set_rows, fuse_out);
         } else if (fuse_kind == 2 || fuse_kind == 4) {
+            if (fuse_kind == 2 && fuse_out->ne[2] == 1 && fuse_out->ne[3] == 1 &&
+                ((unit.pack_bf16_b != nullptr) != (unit.pack_f16_b != nullptr))) {
+                const bool is_bf = (unit.pack_bf16_b != nullptr);
+                const ggml_tensor* b_cons = is_bf ? unit.pack_bf16_b : unit.pack_f16_b;
+                const uint32_t p_uses = is_bf ? unit.pack_bf16_uses : unit.pack_f16_uses;
+                PackBLayout lay_g{};
+                void* p_pad = nullptr;
+                const int sp = kfd_alloc_prepack_slot(runtime, ctx->registry, b_cons, is_bf, -1,
+                                                      unit.pack_elide_f32 ? p_uses : 0u, &lay_g, &p_pad);
+                if (sp >= 0) {
+                    const bool elide_2 = unit.pack_elide_f32;
+                    prepacked_slots[0] = sp;
+                    const ggml_tensor* ga = node->src[0];
+                    const ggml_tensor* gb = extra_srcs[0];
+                    const uint32_t nc_g = static_cast<uint32_t>(fuse_out->ne[0]);
+                    const uint32_t m_g  = static_cast<uint32_t>(fuse_out->ne[1]);
+                    ArgBuf fa;
+                    fa.ptr(ga->data); fa.ptr(gb->data); fa.ptr(elide_2 ? nullptr : fuse_out->data); fa.ptr(p_pad);
+                    fa.u32(nc_g); fa.u32(lay_g.k_pad); fa.u32(m_g);
+                    fa.u32(static_cast<uint32_t>(GGML_GLU_OP_SWIGLU));
+                    fa.f32(0.0f); fa.f32(0.0f);
+                    fa.u64(ga->nb[1]); fa.u64(gb->nb[1]); fa.u64(fuse_out->nb[1]); fa.u64(lay_g.d_nb1);
+                    fa.u32(is_bf ? 1u : 0u);
+                    fused_ok = launch_args_static(runtime, "k_glu_swiglu_pack",
+                                                  grid_for(lay_g.k_pad >> 2, 256u), m_g, 1, 256, 1, 1, fa);
+                }
+            }
+            if (!fused_ok) {
             const ggml_tensor* ux = node->src[0];
             const uint32_t n = static_cast<uint32_t>(ggml_nelements(fuse_out));
             if (ggml_is_contiguous(ux)) {
@@ -7103,6 +7155,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 args.u32(fd_ne1.mul); args.u32(fd_ne1.sh); args.u32(fd_ne2.mul); args.u32(fd_ne2.sh);
                 args.u32(total4); args.u32(fuse_kind == 2 ? 1u : 0u); args.u32(use_nt ? 1u : 0u);
                 fused_ok = launch_args_static(runtime, "k_act_strided_mul_f32_v4", grid_for(total4, 1024u), 1, 1, 256, 1, 1, args);
+            }
             }
         } else if (fuse_kind == 3) {
             bool f3_handled = false;
@@ -8103,20 +8156,23 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             const uint32_t ne3_ = static_cast<uint32_t>(fuse_out->ne[3]);
             const uint64_t rows = static_cast<uint64_t>(ne1_) * ne2_ * ne3_;
             if (rows > 0 && rows <= 0xffffffffULL) {
-                if (unit.pack_bf16_b && ne3_ == 1u) {
+                if (((unit.pack_bf16_b != nullptr) != (unit.pack_f16_b != nullptr)) && ne3_ == 1u) {
+                    const bool is_bf = (unit.pack_bf16_b != nullptr);
+                    const ggml_tensor* b_cons = is_bf ? unit.pack_bf16_b : unit.pack_f16_b;
+                    const uint32_t p_uses = is_bf ? unit.pack_bf16_uses : unit.pack_f16_uses;
                     PackBLayout lb_lay{};
-                    void* p_bf16 = nullptr;
-                    const int s_bf16 = kfd_alloc_prepack_slot(runtime, ctx->registry, unit.pack_bf16_b, true, -1,
-                                                              unit.pack_elide_f32 ? unit.pack_bf16_uses : 0u, &lb_lay, &p_bf16);
-                    if (s_bf16 >= 0) {
+                    void* p_pad = nullptr;
+                    const int s_pad = kfd_alloc_prepack_slot(runtime, ctx->registry, b_cons, is_bf, -1,
+                                                             unit.pack_elide_f32 ? p_uses : 0u, &lb_lay, &p_pad);
+                    if (s_pad >= 0) {
                         const bool elide_28 = unit.pack_elide_f32;
-                        prepacked_slots[0] = s_bf16;
+                        prepacked_slots[0] = s_pad;
                         DecodeFusedOpArgs o;
                         o.p[0] = x->data; o.p[1] = w->data; o.p[2] = z->data;
-                        o.d[0] = elide_28 ? nullptr : fuse_out->data; o.d[1] = p_bf16;
+                        o.d[0] = elide_28 ? nullptr : fuse_out->data; o.d[1] = p_pad;
                         o.op = 4u;
                         o.u[0] = ne0_; o.u[1] = ne1_; o.u[2] = ne2_; o.u[3] = ne3_;
-                        o.u[4] = lb_lay.k_pad; o.u[5] = static_cast<uint32_t>(fuse_umode);
+                        o.u[4] = lb_lay.k_pad; o.u[5] = static_cast<uint32_t>(fuse_umode) | (is_bf ? 0u : 2u);
                         o.f[0] = op_f32(node, 0);
                         o.s[0] = x->nb[1]; o.s[1] = x->nb[2]; o.s[2] = x->nb[3];
                         o.s[3] = (w->ne[1] > 1 ? w->nb[1] : 0u);
@@ -8149,6 +8205,47 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                     r.kfd_slc = use_nt ? 1u : 0u;
                     fused_ok = launch_rms_norm_mul_v4(runtime, grid_for(rows, use_r4 ? 32u : 8u), r);
                 }
+            }
+        } else if (fuse_kind == 0 && node->op == GGML_OP_DSV4_HC_PRE &&
+                   (unit.pack_bf16_b || unit.pack_f16_b)) {
+            PackBLayout lb_lay{}, lf_lay{};
+            void* p_bf16 = nullptr; void* p_f16 = nullptr;
+            int s_bf16 = -1, s_f16 = -1;
+            if (unit.pack_bf16_b) {
+                s_bf16 = kfd_alloc_prepack_slot(runtime, ctx->registry, unit.pack_bf16_b, true, -1,
+                                                unit.pack_elide_f32 ? unit.pack_bf16_uses : 0u, &lb_lay, &p_bf16);
+                if (s_bf16 >= 0) ctx->registry->pack_slots[s_bf16].in_use = true;
+            }
+            if (unit.pack_f16_b) {
+                s_f16 = kfd_alloc_prepack_slot(runtime, ctx->registry, unit.pack_f16_b, false, s_bf16,
+                                               unit.pack_elide_f32 ? unit.pack_f16_uses : 0u, &lf_lay, &p_f16);
+            }
+            const bool elide_hc = unit.pack_elide_f32 && (!unit.pack_bf16_b || s_bf16 >= 0) && (!unit.pack_f16_b || s_f16 >= 0);
+            if (s_bf16 >= 0 || s_f16 >= 0) {
+                if (!elide_hc) {
+                    if (s_bf16 >= 0) ctx->registry->pack_slots[s_bf16].pin_uses = 0;
+                    if (s_f16  >= 0) ctx->registry->pack_slots[s_f16 ].pin_uses = 0;
+                }
+                prepacked_slots[0] = s_bf16; prepacked_slots[1] = s_f16;
+                const ggml_tensor* s0 = node->src[0];
+                const ggml_tensor* s1 = node->src[1];
+                const uint32_t n_embd = static_cast<uint32_t>(s0->ne[0]);
+                const uint32_t hc     = static_cast<uint32_t>(s0->ne[1]);
+                const uint32_t nt     = static_cast<uint32_t>(s0->ne[2]);
+                const uint32_t gated  = op_i32(node, 1) != 0 ? 1u : 0u;
+                Dsv4HcOpArgs h;
+                h.p0 = s0->data; h.p1 = s1->data; h.p2 = p_bf16; h.p3 = p_f16;
+                h.dst = elide_hc ? nullptr : node->data;
+                h.n_embd = n_embd; h.hc = hc; h.n_tokens = nt; h.bx = 256u; h.flag = gated; h.f0 = op_f32(node, 0);
+                h.nb[0] = s0->nb[1]; h.nb[1] = s0->nb[2];
+                h.nb[2] = s1->nb[0]; h.nb[3] = s1->nb[1]; h.nb[4] = s1->nb[2]; h.nb[5] = node->nb[1];
+                h.nb[6] = p_bf16 ? lb_lay.d_nb1 : 0u;
+                h.nb[7] = p_f16  ? lf_lay.d_nb1 : 0u;
+                h.op = 1u;
+                fused_ok = launch_dsv4_hc_op(runtime, grid_for(n_embd >> 2, 256u), nt, 1, 256u, h);
+            }
+            if (!fused_ok) {
+                fused_ok = dispatch_op(runtime, ctx->registry, node, false, nullptr, false, false, nullptr, nullptr);
             }
         } else if (fuse_kind == 0 && node->op == GGML_OP_GLU &&
                    op_i32(node, 0) >= 0 && op_i32(node, 0) < GGML_GLU_OP_COUNT &&
