@@ -2476,6 +2476,8 @@ static inline void w12_fa_v_perm_store_bk32_s_(
         def make_w12_k256_qkv(use_rows, kvn=kvname):
             ik_k = "i32 ik1 = rows ? rows[ktile + key] : (i32)(ktile + key);" if use_rows else "i32 ik1 = (i32)(ktile + key);"
             if kvn == "f16":
+                lds_r_st = (lambda k_var, ik_var: f"if (rows && l_k == 0u) lds_rows[{k_var}] = {ik_var};" if use_rows else "")
+                ik_expr = (lambda k_var: f"(({k_var} < nt) ? (rows ? rows[ktile + {k_var}] : (i32)(ktile + {k_var})) : -1)" if use_rows else f"(({k_var} < nt) ? (i32)(ktile + {k_var}) : -1)")
                 return f"""
             {{
                 u32 t_k = tid;
@@ -2484,14 +2486,20 @@ static inline void w12_fa_v_perm_store_bk32_s_(
                 const u32 w_k = t_k >> 5;
                 const u32 d8  = l_k * 8u;
                 #pragma clang loop unroll(disable)
-                for (u32 st = 0u; st < 4u; ++st) {{
-                    u32 key = w_k + st * 8u;
-                    u32x4 vk = {{0u,0u,0u,0u}};
-                    if (key < nt && d8 < dk_) {{
-                        {ik_k}
-                        if (ik1 >= 0) vk = w8a_ld_f16_8_safe_(kbase + (u64)(u32)ik1 * k_nb1, d8, dk_);
+                for (u32 st = 0u; st < 2u; ++st) {{
+                    const u32 k0_ = w_k + st * 16u, k1_ = k0_ + 8u;
+                    const i32 ik0_ = {ik_expr("k0_")}, ik1_ = {ik_expr("k1_")};
+                    {lds_r_st("k0_", "ik0_")} {lds_r_st("k1_", "ik1_")}
+                    u32x4 vk0 = {{0u,0u,0u,0u}}, vk1 = {{0u,0u,0u,0u}};
+                    if (d8 + 8u <= dk_) {{
+                        if (ik0_ >= 0) vk0 = *(const u32x4 *)(kbase + (u64)(u32)ik0_ * k_nb1 + (u64)d8 * 2u);
+                        if (ik1_ >= 0) vk1 = *(const u32x4 *)(kbase + (u64)(u32)ik1_ * k_nb1 + (u64)d8 * 2u);
+                    }} else if (d8 < dk_) {{
+                        if (ik0_ >= 0) vk0 = w8a_ld_f16_8_safe_(kbase + (u64)(u32)ik0_ * k_nb1, d8, dk_);
+                        if (ik1_ >= 0) vk1 = w8a_ld_f16_8_safe_(kbase + (u64)(u32)ik1_ * k_nb1, d8, dk_);
                     }}
-                    *(__attribute__((address_space(3))) u32x4 *)(lds_kv + key * 256u + ((l_k ^ (key & 7u)) * 8u)) = vk;
+                    *(__attribute__((address_space(3))) u32x4 *)(lds_kv + k0_ * 256u + ((l_k ^ (k0_ & 7u)) * 8u)) = vk0;
+                    *(__attribute__((address_space(3))) u32x4 *)(lds_kv + k1_ * 256u + ((l_k ^ (k1_ & 7u)) * 8u)) = vk1;
                 }}
             }}"""
             if kvn == "q8_0":
@@ -2508,6 +2516,7 @@ static inline void w12_fa_v_perm_store_bk32_s_(
                 for (u32 st = 0u; st < 2u; ++st) {{
                     u32 key = st * 16u + (t_k >> 4);
                     u32x4 v0 = {{0u,0u,0u,0u}}, v1 = {{0u,0u,0u,0u}};
+                    {"if (st == 0u && rows && tid < 32u) lds_rows[tid] = (tid < nt) ? rows[ktile + tid] : -1;" if use_rows else ""}
                     if (key < nt && blk * 32u < dk_) {{
                         {ik_k}
                         if (ik1 >= 0) {{
@@ -2534,6 +2543,7 @@ static inline void w12_fa_v_perm_store_bk32_s_(
                 const u32 blk = t_k & 7u;
                 const u32 p_  = (blk >> 1) & 3u;
                 u32x4 v0 = {{0u,0u,0u,0u}}, v1 = {{0u,0u,0u,0u}}, v2 = {{0u,0u,0u,0u}}, v3 = {{0u,0u,0u,0u}};
+                {"if (rows && tid < 32u) lds_rows[tid] = (tid < nt) ? rows[ktile + tid] : -1;" if use_rows else ""}
                 if (key < nt && blk * 32u < dk_) {{
                     {ik_k}
                     if (ik1 >= 0) {{
@@ -2562,16 +2572,38 @@ static inline void w12_fa_v_perm_store_bk32_s_(
         def make_w12_v256_qkv(use_rows, kvn=kvname):
             if kvn == "f16":
                 v_hdr = ""
-                v_ld = (lambda r_off, dst: f"""
-                        if (k0_v + {r_off}u < nt && d8_v < dv_) {{
-                            i32 ik_ = {"rows ? rows[ktile + k0_v + " + str(r_off) + "u] : (i32)(ktile + k0_v + " + str(r_off) + "u)" if use_rows else "(i32)(ktile + k0_v + " + str(r_off) + "u)"};
-                            if (ik_ >= 0) {dst} = w8a_ld_f16_8_safe_(vbase + (u64)(u32)ik_ * v_nb1, d8_v, dv_);
-                        }}""")
+                v_ld_fast = (lambda r_off, dst: f"""
+                            if (k0_v + {r_off}u < nt) {{
+                                i32 ik_ = {"rows ? lds_rows[k0_v + " + str(r_off) + "u] : (i32)(ktile + k0_v + " + str(r_off) + "u)" if use_rows else "(i32)(ktile + k0_v + " + str(r_off) + "u)"};
+                                if (ik_ >= 0) {dst} = *(const u32x4 *)(vbase + (u64)(u32)ik_ * v_nb1 + (u64)d8_v * 2u);
+                            }}""")
+                v_ld_tail = (lambda r_off, dst: f"""
+                            if (k0_v + {r_off}u < nt) {{
+                                i32 ik_ = {"rows ? lds_rows[k0_v + " + str(r_off) + "u] : (i32)(ktile + k0_v + " + str(r_off) + "u)" if use_rows else "(i32)(ktile + k0_v + " + str(r_off) + "u)"};
+                                if (ik_ >= 0) {dst} = w8a_ld_f16_8_safe_(vbase + (u64)(u32)ik_ * v_nb1, d8_v, dv_);
+                            }}""")
+                return f"""
+                {{
+                    u32 l_v = lane;
+                    __asm__ volatile("" : "+v"(l_v));
+                    u32 dg_v = l_v & 7u;
+                    u32 kg_sub = l_v >> 3;
+                    u32 d8_v = (q_grp * 8u + dg_v) * 8u;
+                    #pragma clang loop unroll(disable)
+                    for (u32 st = 0u; st < 2u; ++st) {{
+                        u32 k0_v = (st * 4u + kg_sub) * 4u;
+                        u32x4 vr0 = {{0u,0u,0u,0u}}, vr1 = {{0u,0u,0u,0u}}, vr2 = {{0u,0u,0u,0u}}, vr3 = {{0u,0u,0u,0u}};
+                        if (d8_v + 8u <= dv_) {{{v_ld_fast(0, "vr0")}{v_ld_fast(1, "vr1")}{v_ld_fast(2, "vr2")}{v_ld_fast(3, "vr3")}
+                        }} else if (d8_v < dv_) {{{v_ld_tail(0, "vr0")}{v_ld_tail(1, "vr1")}{v_ld_tail(2, "vr2")}{v_ld_tail(3, "vr3")}
+                        }}
+                        w12_fa_v_perm_store_bk32_s_(lds_kv, d8_v, dg_v, k0_v >> 3, k0_v & 4u, vr0, vr1, vr2, vr3);
+                    }}
+                }}"""
             elif kvn == "q8_0":
                 v_hdr = "u32 blk = (q_grp * 8u + dg_v) >> 2; u32 g = dg_v & 3u;"
                 v_ld = (lambda r_off, dst: f"""
                         if (k0_v + {r_off}u < nt && blk * 32u < dv_) {{
-                            i32 ik_ = {"rows ? rows[ktile + k0_v + " + str(r_off) + "u] : (i32)(ktile + k0_v + " + str(r_off) + "u)" if use_rows else "(i32)(ktile + k0_v + " + str(r_off) + "u)"};
+                            i32 ik_ = {"rows ? lds_rows[k0_v + " + str(r_off) + "u] : (i32)(ktile + k0_v + " + str(r_off) + "u)" if use_rows else "(i32)(ktile + k0_v + " + str(r_off) + "u)"};
                             if (ik_ >= 0) {{
                                 const u8 * bp = vbase + (u64)(u32)ik_ * v_nb1 + (u64)blk * 34u;
                                 union {{ u16 u; f16 f; }} cu; cu.u = *(const u16_u *)bp; f16x2 d2 = {{cu.f, cu.f}};
@@ -2585,7 +2617,7 @@ static inline void w12_fa_v_perm_store_bk32_s_(
                 v_hdr = "u32 blk = (q_grp * 8u + dg_v) >> 2; u32 c = dg_v & 3u; u32 is_hi = c >> 1; u32 pair = c & 1u;"
                 v_ld = (lambda r_off, dst: f"""
                         if (k0_v + {r_off}u < nt && blk * 32u < dv_) {{
-                            i32 ik_ = {"rows ? rows[ktile + k0_v + " + str(r_off) + "u] : (i32)(ktile + k0_v + " + str(r_off) + "u)" if use_rows else "(i32)(ktile + k0_v + " + str(r_off) + "u)"};
+                            i32 ik_ = {"rows ? lds_rows[k0_v + " + str(r_off) + "u] : (i32)(ktile + k0_v + " + str(r_off) + "u)" if use_rows else "(i32)(ktile + k0_v + " + str(r_off) + "u)"};
                             if (ik_ >= 0) {{
                                 const u8 * bp = vbase + (u64)(u32)ik_ * v_nb1 + (u64)blk * 18u;
                                 union {{ u16 u; f16 f; }} cu; cu.u = *(const u16_u *)bp; f16x2 d2 = {{cu.f, cu.f}};
@@ -2620,10 +2652,11 @@ static inline void w12_fa_v_perm_store_bk32_s_(
     __attribute__((address_space(3), aligned(16))) static f16   lds_kv[32 * 256];
     __attribute__((address_space(3), aligned(16))) static float lds_sh[64 * 32];
     __attribute__((address_space(3), aligned(16))) static float lds_ms[64];
-    __attribute__((address_space(3), aligned(16))) static u32   lds_meta[276];
+    __attribute__((address_space(3), aligned(16))) static u32   lds_meta[308];
     __attribute__((address_space(3))) u32 * const lds_any    = lds_meta;
     __attribute__((address_space(3))) u32 * const lds_scan   = lds_meta + 4u;
     __attribute__((address_space(3))) u32 * const lds_tflags = lds_meta + 20u;
+    __attribute__((address_space(3))) i32 * const lds_rows   = (__attribute__((address_space(3))) i32 *)(lds_meta + 276u);
     const u32 tid    = LID_X();
     const u32 wid    = uni_u32_(tid >> 5);
     const u32 lane   = tid & 31u;
@@ -2731,7 +2764,7 @@ static inline void w12_fa_v_perm_store_bk32_s_(
         u32 col_hi = col_end;
         bool use_tflags = false;
         if (mask && !bias && max_bias == 0.0f && col_end > col_start && (col_end - col_start) > 64u) {{
-            use_tflags = (!kv_rows && logit_softcap == 0.0f && mask_type == 1u &&
+            use_tflags = (logit_softcap == 0.0f && mask_type == 1u &&
                           (((col_end - col_start + 31u) >> 5) <= 4096u) &&
                           ((((u64)(mask + (u64)col_start * 2u)) & 15u) == 0u) &&
                           ((m_nb1 | m_nb2 | m_nb3) & 15u) == 0u);
@@ -2820,6 +2853,23 @@ static inline void w12_fa_v_perm_store_bk32_s_(
             }}
             col_lo = __builtin_amdgcn_readfirstlane(col_lo);
             col_hi = __builtin_amdgcn_readfirstlane(col_hi);
+            if (use_tflags && rows && col_lo < col_hi) {{
+                const u32 t_lo = (col_lo - col_start) >> 5;
+                const u32 t_hi = (col_hi - col_start + 31u) >> 5;
+                for (u32 tidx = t_lo + wid; tidx < t_hi; tidx += 8u) {{
+                    const u32 ic = col_start + (tidx << 5) + lane;
+                    const i32 rv = (ic < col_hi) ? rows[ic] : -1;
+                    const u32 m_pos = __builtin_amdgcn_ballot_w32(rv >= 0);
+                    if (lane == 0u) {{
+                        if (m_pos == 0u) {{
+                            __atomic_fetch_and(&lds_tflags[tidx >> 4], ~(1u << ((tidx & 15u) * 2u)), __ATOMIC_RELAXED);
+                        }} else if (m_pos != 0xffffffffu) {{
+                            __atomic_fetch_or(&lds_tflags[tidx >> 4], 2u << ((tidx & 15u) * 2u), __ATOMIC_RELAXED);
+                        }}
+                    }}
+                }}
+                BARRIER();
+            }}
         }} else if (mask && !bias) {{
             if (tid < 4u) lds_any[tid] = 0u;
             BARRIER();
@@ -2913,7 +2963,7 @@ static inline void w12_fa_v_perm_store_bk32_s_(
                                 if (mrow) mv_ = (mask_type == 1u) ? fp16_to_f32(*(const u16 *)(mrow + (u64)ic_ * 2u)) : *(const float *)(mrow + (u64)ic_ * 4u); \
                                 if (bias) {{ const float * br_ = (const float *)((const u8 *)bias + ((u64)b*n_q+my_t)*bias_nb2 + (u64)my_h*bias_nb1); const i32 * bn_ = (const i32 *)((const u8 *)bias_idxs + ((u64)b*n_q+my_t)*bins_nb1); mv_ += br_[bn_[ic_]]; }} \
                                 mv_ *= slope; \
-                                if (mv_ != neg_inf_f()) {{ i32 ik1_ = rows ? rows[ic_] : (i32)ic_; if (ik1_ >= 0) {{ vv_ = (SV) * sc; if (logit_softcap != 0.0f) vv_ = logit_softcap * tanhf_(vv_); vv_ = (vv_ + mv_) * 1.4426950408889634f; }} }} \
+                                if (mv_ != neg_inf_f()) {{ i32 ik1_ = rows ? lds_rows[kk_] : (i32)ic_; if (ik1_ >= 0) {{ vv_ = (SV) * sc; if (logit_softcap != 0.0f) vv_ = logit_softcap * tanhf_(vv_); vv_ = (vv_ + mv_) * 1.4426950408889634f; }} }} \
                             }} \
                             (SV) = vv_; m_loc = fmax_hw_(m_loc, vv_); \
                         }} while (0)
@@ -5316,6 +5366,7 @@ static inline u32x4 w13b_ld_f16_8_tail_buf_rt_fn_(__amdgpu_buffer_rsrc_t r, u32 
                 const u32 blk = t_k & 15u;
                 const u32 p_  = (blk >> 1) & 3u;
                 u32x4 v0 = {{0u,0u,0u,0u}}, v1 = {{0u,0u,0u,0u}}, v2 = {{0u,0u,0u,0u}}, v3 = {{0u,0u,0u,0u}};
+                {"if (rows && tid < 32u) lds_rows[tid] = (tid < nt) ? rows[ktile + tid] : -1;" if use_rows else ""}
                 if (key < nt && blk * 32u < dk_) {{
                     {ik_k}
                     if (ik1 >= 0) {{
@@ -5351,6 +5402,7 @@ static inline u32x4 w13b_ld_f16_8_tail_buf_rt_fn_(__amdgpu_buffer_rsrc_t r, u32 
                 const u32 blk = t_k & 15u;
                 const u32 p_  = (blk >> 1) & 3u;
                 u32x4 v0 = {{0u,0u,0u,0u}}, v1 = {{0u,0u,0u,0u}}, v2 = {{0u,0u,0u,0u}}, v3 = {{0u,0u,0u,0u}};
+                {"if (rows && tid < 32u) lds_rows[tid] = (tid < nt) ? rows[ktile + tid] : -1;" if use_rows else ""}
                 if (key < nt && blk * 32u < dk_) {{
                     {ik_k}
                     if (ik1 >= 0) {{
