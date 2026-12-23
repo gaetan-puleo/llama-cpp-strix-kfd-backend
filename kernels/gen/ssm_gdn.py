@@ -174,7 +174,7 @@ def emit_recurrent_kernels():
                     const f32x4 bv = *(const f32x4 *)(B + (u64)i2 * b_nb2 + (u64)seq * b_nb3 + b_g);
                     const f32x4 cv = *(const f32x4 *)(C + (u64)i2 * c_nb2 + (u64)seq * c_nb3 + b_g);
                     st = st * dA + bv * x_dt;
-                    const float wsum = warp_sum_dpp_(st[0]*cv[0] + st[1]*cv[1] + st[2]*cv[2] + st[3]*cv[3]);
+                    const float wsum = ssm_warp_sum_dpp_(st[0]*cv[0] + st[1]*cv[1] + st[2]*cv[2] + st[3]*cv[3]);
                     if (lane == 0u) lds_red[wid] = wsum;
                     BARRIER();
                     if (tid == 0u) {
@@ -186,7 +186,12 @@ def emit_recurrent_kernels():
                     }
                     BARRIER();
                 }
-                *(f32x4 *)(sp_out_b + (u64)c4 * 4u) = st;
+                if (kfd_slc) {
+                    __amdgpu_buffer_rsrc_t rs_o = __builtin_amdgcn_make_buffer_rsrc((__attribute__((address_space(1))) void *)(u64)(sp_out_b + (u64)c_blk * 4u), (short)0, 2048, 0x31004000u);
+                    ssm_gdn_st_dlc_f32x4_(rs_o, tid * 16u, st);
+                } else {
+                    *(f32x4 *)(sp_out_b + (u64)c4 * 4u) = st;
+                }
             } else {
                 const u32 c0 = c_blk + tid;
                 float st0 = (c0 +   0u < nc) ? sp_in[c0 +   0u] : 0.0f;
@@ -221,7 +226,7 @@ def emit_recurrent_kernels():
                         if (c0 + 256u < nc) { st2 = st2 * fast_expf_(dt_sp * a2) + Bp[c0 + 256u] * x_dt; psum += st2 * Cp[c0 + 256u]; }
                         if (c0 + 384u < nc) { st3 = st3 * fast_expf_(dt_sp * a3) + Bp[c0 + 384u] * x_dt; psum += st3 * Cp[c0 + 384u]; }
                     }
-                    const float wsum = warp_sum_dpp_(psum);
+                    const float wsum = ssm_warp_sum_dpp_(psum);
                     if (lane == 0u) lds_red[wid] = wsum;
                     BARRIER();
                     if (tid == 0u) {
@@ -365,7 +370,7 @@ def emit_recurrent_kernels():
                 p3 += (kv3 * tfi + s3[c]) * ri; s3[c] = s3[c] * tdi + kv3;
             }}
             float y0, y1, y2, y3;
-            warp_sum4_dpp_(&y0, &y1, &y2, &y3, p0, p1, p2, p3);
+            ssm_warp_sum4_dpp_(&y0, &y1, &y2, &y3, p0, p1, p2, p3);
             if (lane == 0u) {{
                 dst[off + jbase + 0u] = y0; dst[off + jbase + 1u] = y1;
                 dst[off + jbase + 2u] = y2; dst[off + jbase + 3u] = y3;
@@ -447,8 +452,8 @@ def emit_recurrent_kernels():
                     sa0 = sa0 * da + kva0; sa1 = sa1 * da + kva1;
                     sb0 = sb0 * db + kvb0; sb1 = sb1 * db + kvb1;
                     float y0, y1, y2, y3, y4, y5, y6, y7;
-                    warp_sum4_dpp_(&y0, &y1, &y2, &y3, p0[0], p0[1], p0[2], p0[3]);
-                    warp_sum4_dpp_(&y4, &y5, &y6, &y7, p1[0], p1[1], p1[2], p1[3]);
+                    ssm_warp_sum4_dpp_(&y0, &y1, &y2, &y3, p0[0], p0[1], p0[2], p0[3]);
+                    ssm_warp_sum4_dpp_(&y4, &y5, &y6, &y7, p1[0], p1[1], p1[2], p1[3]);
                     if (lane == 0u) {
                         *(__attribute__((address_space(3))) f32x4 *)(lds_y + bt * 32u + wid * 8u)      = (f32x4){y0, y1, y2, y3};
                         *(__attribute__((address_space(3))) f32x4 *)(lds_y + bt * 32u + wid * 8u + 4u) = (f32x4){y4, y5, y6, y7};
@@ -610,7 +615,7 @@ def emit_recurrent_kernels():
                 float p2_ = s2[0]*qv[0] + s2[1]*qv[1] + s2[2]*qv[2] + s2[3]*qv[3];
                 float p3_ = s3[0]*qv[0] + s3[1]*qv[1] + s3[2]*qv[2] + s3[3]*qv[3];
                 float y0, y1, y2, y3;
-                warp_sum4_dpp_(&y0, &y1, &y2, &y3, p0_, p1_, p2_, p3_);
+                ssm_warp_sum4_dpp_(&y0, &y1, &y2, &y3, p0_, p1_, p2_, p3_);
                 if (lane == 0u) {
                     *(f32x4 *)(dst + base + jbase) = (f32x4){y0 * scale, y1 * scale, y2 * scale, y3 * scale};
                 }
@@ -696,7 +701,7 @@ def emit_recurrent_kernels():
                 pa0 += aj * s0[c]; pa1 += aj * s1[c]; pa2 += aj * s2[c]; pa3 += aj * s3[c];
             }}
             float sa0, sa1, sa2, sa3;
-            warp_sum4_dpp_(&sa0, &sa1, &sa2, &sa3, pa0, pa1, pa2, pa3);
+            ssm_warp_sum4_dpp_(&sa0, &sa1, &sa2, &sa3, pa0, pa1, pa2, pa3);
             float pr0 = 0.0f, pr1 = 0.0f, pr2 = 0.0f, pr3 = 0.0f;
             #pragma unroll
             for (u32 c = 0u; c < {C_val}u; ++c) {{
@@ -708,7 +713,7 @@ def emit_recurrent_kernels():
                 s3[c] = s3[c] * wj + v3 * kj + sa3 * bj; pr3 += s3[c] * rj;
             }}
             float y0, y1, y2, y3;
-            warp_sum4_dpp_(&y0, &y1, &y2, &y3, pr0, pr1, pr2, pr3);
+            ssm_warp_sum4_dpp_(&y0, &y1, &y2, &y3, pr0, pr1, pr2, pr3);
             if (lane == 0u) {{
                 dst[base + ibase + 0u] = y0; dst[base + ibase + 1u] = y1;
                 dst[base + ibase + 2u] = y2; dst[base + ibase + 3u] = y3;
@@ -787,8 +792,8 @@ def emit_recurrent_kernels():
                     const u32 lidx = bt * 64u + j2;
                     const float aa = lds_a[lidx], ab = lds_a[lidx + 1u];
                     float sa0, sa1, sa2, sa3, sa4, sa5, sa6, sa7;
-                    warp_sum4_dpp_(&sa0, &sa1, &sa2, &sa3, aa*s0a + ab*s0b, aa*s1a + ab*s1b, aa*s2a + ab*s2b, aa*s3a + ab*s3b);
-                    warp_sum4_dpp_(&sa4, &sa5, &sa6, &sa7, aa*s4a + ab*s4b, aa*s5a + ab*s5b, aa*s6a + ab*s6b, aa*s7a + ab*s7b);
+                    ssm_warp_sum4_dpp_(&sa0, &sa1, &sa2, &sa3, aa*s0a + ab*s0b, aa*s1a + ab*s1b, aa*s2a + ab*s2b, aa*s3a + ab*s3b);
+                    ssm_warp_sum4_dpp_(&sa4, &sa5, &sa6, &sa7, aa*s4a + ab*s4b, aa*s5a + ab*s5b, aa*s6a + ab*s6b, aa*s7a + ab*s7b);
                     const float wa = lds_w[lidx], wb = lds_w[lidx + 1u];
                     const float ka = lds_k[lidx], kb = lds_k[lidx + 1u];
                     const float ba = lds_b[lidx], bb = lds_b[lidx + 1u];
@@ -802,8 +807,8 @@ def emit_recurrent_kernels():
                     s6a = s6a*wa + v1[2]*ka + sa6*ba; s6b = s6b*wb + v1[2]*kb + sa6*bb;
                     s7a = s7a*wa + v1[3]*ka + sa7*ba; s7b = s7b*wb + v1[3]*kb + sa7*bb;
                     float y0, y1, y2, y3, y4, y5, y6, y7;
-                    warp_sum4_dpp_(&y0, &y1, &y2, &y3, s0a*ra + s0b*rb, s1a*ra + s1b*rb, s2a*ra + s2b*rb, s3a*ra + s3b*rb);
-                    warp_sum4_dpp_(&y4, &y5, &y6, &y7, s4a*ra + s4b*rb, s5a*ra + s5b*rb, s6a*ra + s6b*rb, s7a*ra + s7b*rb);
+                    ssm_warp_sum4_dpp_(&y0, &y1, &y2, &y3, s0a*ra + s0b*rb, s1a*ra + s1b*rb, s2a*ra + s2b*rb, s3a*ra + s3b*rb);
+                    ssm_warp_sum4_dpp_(&y4, &y5, &y6, &y7, s4a*ra + s4b*rb, s5a*ra + s5b*rb, s6a*ra + s6b*rb, s7a*ra + s7b*rb);
                     if (lane == 0u) {
                         *(__attribute__((address_space(3))) f32x4 *)(lds_y + bt * 32u + wid * 8u)      = (f32x4){y0, y1, y2, y3};
                         *(__attribute__((address_space(3))) f32x4 *)(lds_y + bt * 32u + wid * 8u + 4u) = (f32x4){y4, y5, y6, y7};
@@ -1073,7 +1078,7 @@ def _gdn_fast_branch(S_val, kda_val):
         terms = " + ".join(f"s{r}{c} * k{c}" for c in range(C))
         lines.append(f"            float pk{r} = {terms};")
     lines.append("            float sk0, sk1, sk2, sk3;")
-    lines.append("            warp_sum4_dpp_(&sk0, &sk1, &sk2, &sk3, pk0, pk1, pk2, pk3);")
+    lines.append("            ssm_warp_sum4_dpp_(&sk0, &sk1, &sk2, &sk3, pk0, pk1, pk2, pk3);")
     lines.append("            const f32x4 vv = *(const f32x4 *) (v_t + jbase);")
     for r in range(R):
         lines.append(f"            const float d{r} = (vv[{r}] - sk{r}) * bv;")
@@ -1084,7 +1089,7 @@ def _gdn_fast_branch(S_val, kda_val):
         terms = " + ".join(f"s{r}{c} * q{c}" for c in range(C))
         lines.append(f"            float pq{r} = {terms};")
     lines.append("            float sq0, sq1, sq2, sq3;")
-    lines.append("            warp_sum4_dpp_(&sq0, &sq1, &sq2, &sq3, pq0, pq1, pq2, pq3);")
+    lines.append("            ssm_warp_sum4_dpp_(&sq0, &sq1, &sq2, &sq3, pq0, pq1, pq2, pq3);")
     lines.append("            if (lane == 0u) {")
     lines.append(f"                float * y_t = out_p + (((u64) seq * nt + t) * H + h) * {S_val}u + jbase;")
     lines.append("                *(f32x4 *) y_t = (f32x4){sq0 * scale, sq1 * scale, sq2 * scale, sq3 * scale};")
@@ -1262,6 +1267,13 @@ static inline void ssm_gdn_st_dlc_f32x4_(__amdgpu_buffer_rsrc_t rs, u32 voff, f3
     u.fv = val;
     __builtin_amdgcn_raw_buffer_store_b128(u.iv, rs, (int)voff, 0, 4);
 }
+typedef int ssm_gdn_i32x2 __attribute__((ext_vector_type(2)));
+typedef float ssm_gdn_f32x2 __attribute__((ext_vector_type(2)));
+static inline void ssm_gdn_st_dlc_f32x2_(__amdgpu_buffer_rsrc_t rs, u32 voff, ssm_gdn_f32x2 val) {
+    union { ssm_gdn_i32x2 iv; ssm_gdn_f32x2 fv; } u;
+    u.fv = val;
+    __builtin_amdgcn_raw_buffer_store_b64(u.iv, rs, (int)voff, 0, 4);
+}
 static inline __attribute__((always_inline)) float ssm_uni_f32_(float x) {
     union { float f; u32 u; } a;
     a.f = x;
@@ -1361,7 +1373,7 @@ static inline void wait_vscnt0_(void) {
                 f32x4 wv = *(const __attribute__((address_space(1))) f32x4 *)(norm_w + (u64)h * w_nb1 + c4 * 4u);
                 f32x4 zv = *(const __attribute__((address_space(1))) f32x4 *)(gate_z + (u64)h * z_nb1 + c4 * 4u);
                 float nsum = ov[0]*ov[0] + ov[1]*ov[1] + ov[2]*ov[2] + ov[3]*ov[3];
-                float ntot = warp_sum_dpp_(nsum);
+                float ntot = ssm_warp_sum_dpp_(nsum);
                 float nsc = fast_rsqrtf_(ntot * (1.0f / 128.0f) + norm_eps);
                 f32x4 gv_f = (umode == 0u)
                     ? (f32x4){fast_rcpf_(1.0f + fast_expf_(-zv[0])), fast_rcpf_(1.0f + fast_expf_(-zv[1])),
@@ -1451,7 +1463,7 @@ static inline void wait_vscnt0_(void) {
         float ep_ = is_k ? k_eps : q_eps;
         if (sc_ != 0.0f) {{
             float sq_ = vec[0]*vec[0] + vec[1]*vec[1] + vec[2]*vec[2] + vec[3]*vec[3];
-            vec *= sc_ * fast_rsqrtf_(warp_sum_dpp_(sq_) * (1.0f / 128.0f) + ep_);
+            vec *= sc_ * fast_rsqrtf_(ssm_warp_sum_dpp_(sq_) * (1.0f / 128.0f) + ep_);
         }}
         if (is_k) lds_k[lane] = vec;
         else      lds_q[lane] = vec;
@@ -1496,18 +1508,18 @@ static inline void wait_vscnt0_(void) {
     float pk2 = s2[0]*kv[0] + s2[1]*kv[1] + s2[2]*kv[2] + s2[3]*kv[3];
     float pk3 = s3[0]*kv[0] + s3[1]*kv[1] + s3[2]*kv[2] + s3[3]*kv[3];
     float sk0, sk1, sk2, sk3;
-    warp_sum4_dpp_(&sk0, &sk1, &sk2, &sk3, pk0, pk1, pk2, pk3);
-    const float d0 = (vv[0] - sk0) * bv_s;
-    const float d1 = (vv[1] - sk1) * bv_s;
-    const float d2 = (vv[2] - sk2) * bv_s;
-    const float d3 = (vv[3] - sk3) * bv_s;
+    ssm_warp_sum4_dpp_(&sk0, &sk1, &sk2, &sk3, pk0, pk1, pk2, pk3);
+    const float d0 = ssm_uni_f32_((vv[0] - sk0) * bv_s);
+    const float d1 = ssm_uni_f32_((vv[1] - sk1) * bv_s);
+    const float d2 = ssm_uni_f32_((vv[2] - sk2) * bv_s);
+    const float d3 = ssm_uni_f32_((vv[3] - sk3) * bv_s);
     s0 += kv * d0; s1 += kv * d1; s2 += kv * d2; s3 += kv * d3;
     float pq0 = s0[0]*qv[0] + s0[1]*qv[1] + s0[2]*qv[2] + s0[3]*qv[3];
     float pq1 = s1[0]*qv[0] + s1[1]*qv[1] + s1[2]*qv[2] + s1[3]*qv[3];
     float pq2 = s2[0]*qv[0] + s2[1]*qv[1] + s2[2]*qv[2] + s2[3]*qv[3];
     float pq3 = s3[0]*qv[0] + s3[1]*qv[1] + s3[2]*qv[2] + s3[3]*qv[3];
     float sq0, sq1, sq2, sq3;
-    warp_sum4_dpp_(&sq0, &sq1, &sq2, &sq3, pq0, pq1, pq2, pq3);
+    ssm_warp_sum4_dpp_(&sq0, &sq1, &sq2, &sq3, pq0, pq1, pq2, pq3);
     if (lane == 0u) {{
         *(__attribute__((address_space(1))) f32x4 *)(out_p + (u64)h * 128u + jbase) = (f32x4){{
             sq0 * scale, sq1 * scale, sq2 * scale, sq3 * scale
@@ -1603,7 +1615,7 @@ static inline void wait_vscnt0_(void) {
         float ep_ = is_k ? k_eps : q_eps;
         const float q_mul = is_k ? 1.0f : 0.08838834764831845f;
         if (sc_ != 0.0f) {{
-            float mult = (sc_ * q_mul) * fast_rsqrtf_(warp_sum_dpp_(sq_) * (1.0f / 128.0f) + ep_);
+            float mult = (sc_ * q_mul) * fast_rsqrtf_(ssm_warp_sum_dpp_(sq_) * (1.0f / 128.0f) + ep_);
             __attribute__((address_space(3))) f32x4 * lp = (__attribute__((address_space(3))) f32x4 *)(lds_qk + lbase + c4);
             *lp = (*lp) * mult;
         }} else if (!is_k) {{
@@ -1776,14 +1788,23 @@ static inline float w14b_softplusf_(float x) {
             st1 = st1 * dA + bv1 * x_dt;
             const float psum = st0[0]*cv0[0] + st0[1]*cv0[1] + st0[2]*cv0[2] + st0[3]*cv0[3]
                              + st1[0]*cv1[0] + st1[1]*cv1[1] + st1[2]*cv1[2] + st1[3]*cv1[3];
-            const float yv = warp_sum_dpp_(psum);
+            const float yv = ssm_warp_sum_dpp_(psum);
             if (lane == 0u) {
                 const u64 yoff = (((u64)seq * nt + i2) * (u64)nh * nr + (u64)h * nr + i1) * 4u;
                 *(__attribute__((address_space(1))) float *)(dst + yoff) = yv;
             }
         }
-        *(__attribute__((address_space(1))) f32x4 *)(sp_out_b + (u64)c4 * 4u) = st0;
-        *(__attribute__((address_space(1))) f32x4 *)(sp_out_b + (u64)(c4 + 128u) * 4u) = st1;
+        if (kfd_slc) {
+            const u32 wg_rows = (nr - WG_X() * 4u < 4u) ? (nr - WG_X() * 4u) : 4u;
+            __attribute__((address_space(1))) u8 * sp_owg = st_base + (u64)seq * s_nb3 + (u64)h * s_nb2 + (u64)(WG_X() * 4u) * 1024u;
+            const u32 vbase = uni_u32_(wid) * 1024u + c4 * 4u;
+            __amdgpu_buffer_rsrc_t rs_o = __builtin_amdgcn_make_buffer_rsrc((__attribute__((address_space(1))) void *)(u64)sp_owg, (short)0, (int)(wg_rows * 1024u), 0x31004000u);
+            ssm_gdn_st_dlc_f32x4_(rs_o, vbase, st0);
+            ssm_gdn_st_dlc_f32x4_(rs_o, vbase + 512u, st1);
+        } else {
+            *(__attribute__((address_space(1))) f32x4 *)(sp_out_b + (u64)c4 * 4u) = st0;
+            *(__attribute__((address_space(1))) f32x4 *)(sp_out_b + (u64)(c4 + 128u) * 4u) = st1;
+        }
         return;
     }
 
@@ -1817,13 +1838,21 @@ static inline float w14b_softplusf_(float x) {
             const f32x4 cv = *(const __attribute__((address_space(1))) f32x4 *)(c_g0 + (u64)i2 * c_nb2 + (u64)c4 * 4u);
             st = st * dA + bv * x_dt;
             const float psum = st[0]*cv[0] + st[1]*cv[1] + st[2]*cv[2] + st[3]*cv[3];
-            const float yv = warp_sum_dpp_(psum);
+            const float yv = ssm_warp_sum_dpp_(psum);
             if (lane == 0u) {
                 const u64 yoff = (((u64)seq * nt + i2) * (u64)nh * nr + (u64)h * nr + i1) * 4u;
                 *(__attribute__((address_space(1))) float *)(dst + yoff) = yv;
             }
         }
-        *(__attribute__((address_space(1))) f32x4 *)(sp_out_b + (u64)c4 * 4u) = st;
+        if (kfd_slc) {
+            const u32 wg_rows = (nr - WG_X() * 4u < 4u) ? (nr - WG_X() * 4u) : 4u;
+            __attribute__((address_space(1))) u8 * sp_owg = st_base + (u64)seq * s_nb3 + (u64)h * s_nb2 + (u64)(WG_X() * 4u) * 512u;
+            const u32 vbase = uni_u32_(wid) * 512u + c4 * 4u;
+            __amdgpu_buffer_rsrc_t rs_o = __builtin_amdgcn_make_buffer_rsrc((__attribute__((address_space(1))) void *)(u64)sp_owg, (short)0, (int)(wg_rows * 512u), 0x31004000u);
+            ssm_gdn_st_dlc_f32x4_(rs_o, vbase, st);
+        } else {
+            *(__attribute__((address_space(1))) f32x4 *)(sp_out_b + (u64)c4 * 4u) = st;
+        }
         return;
     }
 
@@ -1858,13 +1887,21 @@ static inline float w14b_softplusf_(float x) {
             const f32x2 cv = *(const __attribute__((address_space(1))) f32x2 *)(c_g0 + (u64)i2 * c_nb2 + (u64)c2 * 4u);
             st = st * dA + bv * x_dt;
             const float psum = st[0]*cv[0] + st[1]*cv[1];
-            const float yv = warp_sum_dpp_(psum);
+            const float yv = ssm_warp_sum_dpp_(psum);
             if (lane == 0u) {
                 const u64 yoff = (((u64)seq * nt + i2) * (u64)nh * nr + (u64)h * nr + i1) * 4u;
                 *(__attribute__((address_space(1))) float *)(dst + yoff) = yv;
             }
         }
-        *(__attribute__((address_space(1))) f32x2 *)(sp_out_b + (u64)c2 * 4u) = st;
+        if (kfd_slc) {
+            const u32 wg_rows = (nr - WG_X() * 4u < 4u) ? (nr - WG_X() * 4u) : 4u;
+            __attribute__((address_space(1))) u8 * sp_owg = st_base + (u64)seq * s_nb3 + (u64)h * s_nb2 + (u64)(WG_X() * 4u) * 256u;
+            const u32 vbase = uni_u32_(wid) * 256u + c2 * 4u;
+            __amdgpu_buffer_rsrc_t rs_o = __builtin_amdgcn_make_buffer_rsrc((__attribute__((address_space(1))) void *)(u64)sp_owg, (short)0, (int)(wg_rows * 256u), 0x31004000u);
+            ssm_gdn_st_dlc_f32x2_(rs_o, vbase, st);
+        } else {
+            *(__attribute__((address_space(1))) f32x2 *)(sp_out_b + (u64)c2 * 4u) = st;
+        }
         return;
     }
 
@@ -1920,7 +1957,7 @@ static inline float w14b_softplusf_(float x) {
             if (lane + 192u < nc) { st6 = st6 * fast_expf_(dt_sp * a6) + Bp[lane + 192u] * x_dt; psum += st6 * Cp[lane + 192u]; }
             if (lane + 224u < nc) { st7 = st7 * fast_expf_(dt_sp * a7) + Bp[lane + 224u] * x_dt; psum += st7 * Cp[lane + 224u]; }
         }
-        const float yv = warp_sum_dpp_(psum);
+        const float yv = ssm_warp_sum_dpp_(psum);
         if (lane == 0u) {
             const u64 yoff = (((u64)seq * nt + i2) * (u64)nh * nr + (u64)h * nr + i1) * 4u;
             *(__attribute__((address_space(1))) float *)(dst + yoff) = yv;

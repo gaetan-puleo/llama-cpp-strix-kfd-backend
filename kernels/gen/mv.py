@@ -69,7 +69,7 @@ $inner
     }
 
     float s0, s1, s2, s3;
-    warp_sum4_(&s0, &s1, &s2, &s3, acc0, acc1, acc2, acc3, lane);
+    mv_warp_sum4_dpp_(&s0, &s1, &s2, &s3, acc0, acc1, acc2, acc3);
     if (row_active && lane < mt_n) {
         float val = (lane == 0u) ? s0 : (lane == 1u) ? s1 : (lane == 2u) ? s2 : s3;
         if (scale_a) {
@@ -264,6 +264,13 @@ static inline __attribute__((always_inline)) float mv_warp_sum_dpp_(float v) {
     __asm__("v_add_f32_dpp %0, %1, %1 row_mirror row_mask:0xf bank_mask:0xf" : "=v"(v) : "v"(t));
     __asm__("v_permlanex16_b32 %0, %1, 0, 0" : "=v"(t) : "v"(v));
     return v + t;
+}
+static inline __attribute__((always_inline)) void mv_warp_sum4_dpp_(float * o0, float * o1, float * o2, float * o3,
+                                                                    float v0, float v1, float v2, float v3) {
+    *o0 = mv_warp_sum_dpp_(v0);
+    *o1 = mv_warp_sum_dpp_(v1);
+    *o2 = mv_warp_sum_dpp_(v2);
+    *o3 = mv_warp_sum_dpp_(v3);
 }
 """)
 
@@ -970,7 +977,7 @@ __attribute__(({attr_s})) void {name}({sig}) {{
         HCD_Q8_COMP_(d_t, q_t, t0_, t1_, t2_, t3_);
     }
     #undef HCD_Q8_COMP_
-    float ws = warp_sum_dpp_(acc);
+    float ws = mv_warp_sum_dpp_(acc);
     if (lane == 0u) lds_r[wid] = ws;
     BARRIER();
     if (LID_X() == 0u) {
@@ -1010,7 +1017,7 @@ __attribute__(({attr_s})) void {name}({sig}) {{
         f32x4 v0 = {ld_v('i0')}, bb0 = bv[i0];
         acc += v0[0]*bb0[0]+v0[1]*bb0[1]+v0[2]*bb0[2]+v0[3]*bb0[3];
     }}
-    float ws = warp_sum_dpp_(acc);
+    float ws = mv_warp_sum_dpp_(acc);
     if (lane == 0u) lds_r[wid] = ws;
     BARRIER();
     if (LID_X() == 0u) {{
@@ -1045,7 +1052,7 @@ __attribute__(({attr_s})) void {name}({sig}) {{
                   + bf16_to_f32((u16)w0[1])*ba[2] + bf16_to_f32((u16)(w0[1]>>16))*ba[3]
                   + bf16_to_f32((u16)w0[2])*bb[0] + bf16_to_f32((u16)(w0[2]>>16))*bb[1]
                   + bf16_to_f32((u16)w0[3])*bb[2] + bf16_to_f32((u16)(w0[3]>>16))*bb[3];
-        float ws = warp_sum_dpp_(acc);
+        float ws = mv_warp_sum_dpp_(acc);
         if (lane == 0u) lds_r[wid] = ws;
     }}
     BARRIER();
@@ -1164,7 +1171,7 @@ __attribute__(({attr_s})) void {name}({sig}) {{
         Q8_SKSW_COMP_(dg_c, du_c, qg_c, qu_c, t0_, t1_, t2_, t3_);
     }}
     #undef Q8_SKSW_COMP_
-    float sg = warp_sum_dpp_(g0), su = warp_sum_dpp_(u0);
+    float sg = mv_warp_sum_dpp_(g0), su = mv_warp_sum_dpp_(u0);
     if (lane == 0u) {{ lds_g[wid] = sg; lds_u[wid] = su; }}
     BARRIER();
     if (LID_X() == 0u) {{
@@ -1225,7 +1232,7 @@ __attribute__(({attr_s})) void {name}({sig}) {{
         a3 += fp16_to_f32(d3) * mv_dot8_i8_f32x4_(q3[0], q3[1], va, vb, vs);
     }}
     float s0, s1, s2, s3;
-    warp_sum4_dpp_(&s0, &s1, &s2, &s3, a0, a1, a2, a3);
+    mv_warp_sum4_dpp_(&s0, &s1, &s2, &s3, a0, a1, a2, a3);
     if (lane == 0u) {{
         float c0 = *(const float *)(x + 0u * x_nb1 + (u64)i0 * 4u) * fast_rcpf_(1.0f + fast_expf_(-s0));
         float c1 = *(const float *)(x + 1u * x_nb1 + (u64)i0 * 4u) * fast_rcpf_(1.0f + fast_expf_(-s1));
@@ -2265,7 +2272,7 @@ static inline void w12_mvq_dot16_i8_pair_(u32x4 qg, u32x4 qu, const float * bp,
     }} else {{
 {_mvq_pipe_loop(s_decl, ld, s_asgn, s_comp, is_soa, "c", False)}
     }}
-    float res = warp_sum_dpp_(acc);
+    float res = mv_warp_sum_dpp_(acc);
     if (lane == 0u) *(float *)(c + (u64)row * c_nb0) = add_p ? (res + add_p[row]) : res;"""
 
         # 1) Single-matrix MV1 (4 rows/WG, 1 row/wave, 0 LDS, 0 barriers, B-before-A_next SW pipeline)
@@ -2335,8 +2342,8 @@ static inline void w12_mvq_dot16_i8_pair_(u32x4 qg, u32x4 qu, const float * bp,
     }} else {{
 {_mvq_pipe_loop(sw_decl, ld, sw_asgn, sw_comp, is_soa, "c", False, inline_next=use_in)}
     }}
-    float sg = warp_sum_dpp_(g0);
-    float su = warp_sum_dpp_(u0);
+    float sg = mv_warp_sum_dpp_(g0);
+    float su = mv_warp_sum_dpp_(u0);
     if (lane == 0u) *(float *)(c + (u64)row * c_nb0) = (sg * fast_rcpf_(1.0f + fast_expf_(-sg))) * su;"""
 
         def _mk_sw_q45(csfx, is_sk):
@@ -2520,8 +2527,8 @@ static inline void w12_mvq_dot16_i8_pair_(u32x4 qg, u32x4 qu, const float * bp,
     const float * bf = (const float *) b;
     float g0 = 0.0f, u0 = 0.0f;
 {loop_code}
-    float sg = warp_sum_dpp_(g0);
-    float su = warp_sum_dpp_(u0);
+    float sg = mv_warp_sum_dpp_(g0);
+    float su = mv_warp_sum_dpp_(u0);
 {epi}"""
 
         def emit_mvq_dlc_split(name, kparams, body_slc, body_c):
@@ -2565,8 +2572,8 @@ static inline void w12_mvq_dot16_i8_pair_(u32x4 qg, u32x4 qu, const float * bp,
     }} else {{
 {_mvq_pipe_loop(sw_decl, ld, sw_asgn, sw_comp, is_soa, "c", True, inline_next=False)}
     }}
-    float sg = warp_sum_dpp_(g0);
-    float su = warp_sum_dpp_(u0);
+    float sg = mv_warp_sum_dpp_(g0);
+    float su = mv_warp_sum_dpp_(u0);
     if (lane == 0u) {{ lds_g[wid] = sg; lds_u[wid] = su; }}
     BARRIER();
     if (LID_X() == 0u) {{
@@ -2857,7 +2864,7 @@ static inline void w12sp_zip4_unpack8_(
     def epi_r4_guarded(mmax):
         lines = ["    if (row_ok) {"]
         for t in range(mmax):
-            lines.append(f"        acc{t} = warp_sum_dpp_(acc{t});")
+            lines.append(f"        acc{t} = mv_warp_sum_dpp_(acc{t});")
         lines.append("        if (lane == 0u) {")
         lines.append("            const u32 m_off = uni_u32_(WG_Y() * 4u);")
         lines.append("            u8 * crow = c_b + (u64)row * c_nb0;")
@@ -2873,7 +2880,7 @@ static inline void w12sp_zip4_unpack8_(
     def epi_sk2r2(mmax):
         lines = ["    if (row_ok) {"]
         for t in range(mmax):
-            lines.append(f"        acc{t} = warp_sum_dpp_(acc{t});")
+            lines.append(f"        acc{t} = mv_warp_sum_dpp_(acc{t});")
         lines.append("    }")
         lines.append("    BARRIER();")
         lines.append("    if (row_ok && lane == 0u) {")
@@ -2891,7 +2898,7 @@ static inline void w12sp_zip4_unpack8_(
         return "\n".join(lines)
 
     def epi_sk4(mmax, lds_nm="lds_r"):
-        lines = [f"    acc{t} = warp_sum_dpp_(acc{t});" for t in range(mmax)]
+        lines = [f"    acc{t} = mv_warp_sum_dpp_(acc{t});" for t in range(mmax)]
         lines.append("    if (lane == 0u) {")
         for t in range(mmax):
             lines.append(f"        {lds_nm}[wid * {mmax}u + {t}u] = acc{t};")
@@ -3377,7 +3384,7 @@ static inline void w12sp_zip4_unpack8_(
             }}
         }}
     }}
-    {" ".join(f"acc{t} = warp_sum_dpp_(acc{t});" for t in range(mmax))}
+    {" ".join(f"acc{t} = mv_warp_sum_dpp_(acc{t});" for t in range(mmax))}
     if (lane == 0u) {{
 """ + "\n".join(f"        lds_r[wid * {mmax}u + {t}u] = acc{t};" for t in range(mmax)) + f"""
     }}
@@ -3434,7 +3441,7 @@ static inline void w12sp_zip4_unpack8_(
 {tail_fma1}
         }}
     }}
-    {" ".join(f"acc{t} = warp_sum_dpp_(acc{t});" for t in range(mmax))}
+    {" ".join(f"acc{t} = mv_warp_sum_dpp_(acc{t});" for t in range(mmax))}
     if (lane == 0u) {{
 """ + "\n".join(f"        lds_r[wid * {mmax}u + {t}u] = acc{t};" for t in range(mmax)) + f"""
     }}
@@ -3501,7 +3508,7 @@ static inline void w12sp_zip4_unpack8_(
             for t in range(mmax)
         )
         sw_sk_epi = "\n".join(
-            f"    g{t} = warp_sum_dpp_(g{t}); u{t} = warp_sum_dpp_(u{t});" for t in range(mmax)
+            f"    g{t} = mv_warp_sum_dpp_(g{t}); u{t} = mv_warp_sum_dpp_(u{t});" for t in range(mmax)
         ) + "\n    if (lane == 0u) {\n" + "\n".join(
             f"        lds_g[wid * {mmax}u + {t}u] = g{t}; lds_u[wid * {mmax}u + {t}u] = u{t};" for t in range(mmax)
         ) + f"""
@@ -3730,7 +3737,7 @@ static inline void w12sp_zip4_unpack8_(
         for t in range(mmax):
             tok_finish.append(f"""    if ({t}u < m) {{
         float s0, s1, s2, s3;
-        warp_sum4_dpp_(&s0, &s1, &s2, &s3, a0_{t}, a1_{t}, a2_{t}, a3_{t});
+        mv_warp_sum4_dpp_(&s0, &s1, &s2, &s3, a0_{t}, a1_{t}, a2_{t}, a3_{t});
         if (has_esc) {{
             u32 fxu = w12sp_f32_as_u32_(fx{t});
             s0 += u32_as_f32_(shfl_u32_(fxu, 0u));
@@ -3886,7 +3893,7 @@ static inline void w12sp_zip4_unpack8_(
             }}
         }}
     }}
-    {" ".join(f"acc{t} = warp_sum_dpp_(acc{t});" for t in range(mmax))}
+    {" ".join(f"acc{t} = mv_warp_sum_dpp_(acc{t});" for t in range(mmax))}
     if (lane == 0u) {{
 """ + "\n".join(f"        lds_r[wid * {mmax}u + {t}u] = acc{t};" for t in range(mmax)) + f"""
     }}
@@ -3970,7 +3977,7 @@ static inline void w12sp_zip4_unpack8_(
         float e5 = (base + 5u < n_exp) ? fast_expf_(v5 - gmax) : 0.0f;
         float e6 = (base + 6u < n_exp) ? fast_expf_(v6 - gmax) : 0.0f;
         float e7 = (base + 7u < n_exp) ? fast_expf_(v7 - gmax) : 0.0f;
-        float gsum = warp_sum_dpp_(((e0 + e1) + (e2 + e3)) + ((e4 + e5) + (e6 + e7)));
+        float gsum = mv_warp_sum_dpp_(((e0 + e1) + (e2 + e3)) + ((e4 + e5) + (e6 + e7)));
         float inv_g = (gsum > 0.0f) ? (1.0f / gsum) : 0.0f;
         v0 = (base + 0u < n_exp && gsum > 0.0f) ? (e0 * inv_g) : neg_inf_f();
         v1 = (base + 1u < n_exp && gsum > 0.0f) ? (e1 * inv_g) : neg_inf_f();
@@ -4122,7 +4129,7 @@ static inline void w12sp_zip4_unpack8_(
             for t in range(mmax)
         )
         # Single-barrier Warp-0 logits store + release fence + sync atomic!
-        rt_red_sync = "\n".join(f"    acc{t} = warp_sum_dpp_(acc{t});" for t in range(mmax)) + "\n    if (lane == 0u) {\n" + "\n".join(
+        rt_red_sync = "\n".join(f"    acc{t} = mv_warp_sum_dpp_(acc{t});" for t in range(mmax)) + "\n    if (lane == 0u) {\n" + "\n".join(
             f"        lds_r[wid * {mmax}u + {t}u] = acc{t};" for t in range(mmax)
         ) + f"""
     }}
@@ -6249,7 +6256,7 @@ static inline void w14d_warp_sum4_dpp_(float * o0, float * o1, float * o2, float
                     acc_decls = "    " + " ".join(f"float acc{r}_0 = 0.0f;" for r in range(m1_rows))
                     if m1_rows == 4:
                         red_epi = """    float s0, s1, s2, s3;
-    w14d_warp_sum4_dpp_(&s0, &s1, &s2, &s3, acc0_0, acc1_0, acc2_0, acc3_0);
+    w14d_mv_warp_sum4_dpp_(&s0, &s1, &s2, &s3, acc0_0, acc1_0, acc2_0, acc3_0);
     if (lane == 0u) {
         *(float *)(c + (u64)(r0 + 0u) * c_nb0) = add_p ? (s0 + add_p[r0 + 0u]) : s0;
         if (has1) *(float *)(c + (u64)(r0 + 1u) * c_nb0) = add_p ? (s1 + add_p[r0 + 1u]) : s1;
@@ -6294,7 +6301,7 @@ static inline void w14d_warp_sum4_dpp_(float * o0, float * o1, float * o2, float
     const float * bf = (const float *)b;
     float acc0_0 = 0.0f;
 {emit_loop_body(sp, 1, 1, ld, True, False)}
-    float res = warp_sum_dpp_(acc0_0);
+    float res = mv_warp_sum_dpp_(acc0_0);
     if (lane == 0u) *(float *)(c + (u64)row * c_nb0) = add_p ? (res + add_p[row]) : res;"""
                 if m1_rows == 1:
                     out.append(emit_kernel(f"k_mv1_r1_{tname}", mv_params + ["u32 kfd_slc"], body_r1, occ_m1))
@@ -6314,7 +6321,7 @@ static inline void w14d_warp_sum4_dpp_(float * o0, float * o1, float * o2, float
     const float * bf = (const float *)b;
     float acc0_0 = 0.0f;
 {emit_loop_body(sp, 1, 1, ld, True, True)}
-    float wsum = warp_sum_dpp_(acc0_0);
+    float wsum = mv_warp_sum_dpp_(acc0_0);
 {sk_pre_bar}    if (lane == 0u) ({sk_red_ptr})[wid] = wsum;
     BARRIER();
     if (LID_X() == 0u) {{
@@ -7002,7 +7009,7 @@ static inline void w14d_warp_sum4_dpp_(float * o0, float * o1, float * o2, float
             }
         }
     }
-    float res = warp_sum_dpp_(acc);
+    float res = mv_warp_sum_dpp_(acc);
     if (lane == 0u) *(float *)(c + (u64)row * c_nb0) = add_p ? (res + add_p[row]) : res;"""
     out.append(emit_kernel("k_mv1_allquant", mv_params + ["u32 kfd_slc", "u32 atype"], body_mv1_allquant, occ_128))
 
