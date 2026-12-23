@@ -14,18 +14,17 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
     static const bool kfd_timing = std::getenv("GGML_KFD_TIMING") != nullptr;
     static const char* kfd_ts_env = std::getenv("GGML_KFD_TS");
     static const int kfd_ts_target = kfd_ts_env ? (std::atoi(kfd_ts_env) > 1 ? std::atoi(kfd_ts_env) : 4) : -1;
-    static int ts_graph_num = 0;
-    static KfdAllocation ts_alloc{};
-    static std::vector<TsRec> ts_recs;
+    static thread_local int ts_graph_num = 0;
+    static thread_local std::vector<TsRec> ts_recs;
     const bool do_ts = (kfd_ts_target >= 0) && (ts_graph_num == kfd_ts_target);
     ++ts_graph_num;
     if (do_ts) {
-        if (!ts_alloc.va) ts_alloc = runtime.alloc(8192u * 8u, true);
+        if (!ctx->registry->hw_ts_buf.va) ctx->registry->hw_ts_buf = runtime.alloc(8192u * 8u, true);
         ts_recs.clear(); ts_recs.reserve(4096);
-        g_ts_recs = &ts_recs; g_ts_va = ts_alloc.va; g_ts_idx = 0u;
+        g_ts_recs = &ts_recs; g_ts_va = ctx->registry->hw_ts_buf.va; g_ts_idx = 0u;
     }
     const auto t_enter = (kfd_timing || do_ts) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    static auto t_last_exit = std::chrono::steady_clock::now();
+    static thread_local auto t_last_exit = std::chrono::steady_clock::now();
     uint32_t stat_barriers = 0u;
     uint32_t stat_flush_barriers = 0u;
     uint32_t stat_fuse[64] = {};
@@ -11304,6 +11303,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                     sc.is_static_weight = (sc.src_node_idx < 0 &&
                                            st->op == GGML_OP_NONE && st->view_src == nullptr &&
                                            st->buffer != nullptr &&
+                                           ggml_backend_buffer_get_usage(st->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
                                            (st->flags & (GGML_TENSOR_FLAG_INPUT | GGML_TENSOR_FLAG_OUTPUT |
                                                          GGML_TENSOR_FLAG_PARAM | GGML_TENSOR_FLAG_COMPUTE)) == 0) ? 1u : 0u;
                     sc._pad = 0u;
@@ -11329,7 +11329,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
         g_ts_recs = nullptr; g_ts_va = 0;
         const auto t_ts_end = std::chrono::steady_clock::now();
         const double cpu_ms = std::chrono::duration<double, std::milli>(t_ts_end - t_enter).count();
-        const uint64_t* ts_p = static_cast<const uint64_t*>(runtime.address(ts_alloc));
+        const uint64_t* ts_p = static_cast<const uint64_t*>(runtime.address(ctx->registry->hw_ts_buf));
         std::unordered_map<std::string, double> by_k;
         std::unordered_map<std::string, int> cnt_k;
         double sum_ms = 0.0, wall_ms = 0.0, freq_mhz = 100.0;

@@ -120,21 +120,6 @@ bool w12_launch_moe_pack_b(
                        grid_for(k_pad / 8u, 32), grid_for(P_tot, 8), 1, 256, 1, 1, bargs);
 }
 
-// WAVE-13C: Universal MXFP4 MUL_MAT_ID dispatcher (Decode M=1 r4, M=2..8 dedup, Prefill Direct-Reg DB WMMA)
-// Supports optional ADD_ID bias tensor (bias == nullptr -> plain MUL_MAT_ID).
-bool kfd_w13c_dispatch_mxfp4_mul_mat_id(
-    KfdRuntime& runtime, KfdRegistry* registry,
-    const ggml_tensor* as, const ggml_tensor* b, const ggml_tensor* ids,
-    const ggml_tensor* sa, const ggml_tensor* bias, const ggml_tensor* out,
-    uint32_t sa_mode, bool moe_allow_wmma, bool skip_moe_zero_neg,
-    bool* handled) {
-    *handled = false;
-    // WAVE-13C standalone MXFP4 MUL_MAT_ID consolidated into universal moe_dispatch_mul_mat_id
-    (void)runtime; (void)registry; (void)as; (void)b; (void)ids;
-    (void)sa; (void)bias; (void)out; (void)sa_mode; (void)moe_allow_wmma; (void)skip_moe_zero_neg;
-    return true;
-}
-
 // Universal All-Quants Standalone MUL_MAT_ID dispatcher
 //   - Decode M=1: 4 rows/wave (k_moe_mv1_*)
 //   - Small-Batch M=2..8: expert-dedup 4 rows/wave (k_moe_m4_dedup_*)
@@ -404,7 +389,7 @@ bool moe_dispatch_mul_mat_id(
 // Unified Fast Dense MV (M=1) & Small-Batch MM (M=2..8) Dispatcher
 // Handles both standalone GGML_OP_MUL_MAT (add_other == nullptr) and fused FK_MM_ADD (add_other != nullptr).
 
-bool dispatch_mul_mat_id_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* node, bool skip_moe_zero_neg) {
+bool dispatch_mul_mat_id_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* node, bool /*skip_moe_zero_neg*/) {
     const ggml_tensor* src0 = node->src[0];
     const ggml_tensor* src1 = node->src[1];
     switch (node->op) {
@@ -433,14 +418,6 @@ bool dispatch_mul_mat_id_op(KfdRuntime& runtime, KfdRegistry* registry, const gg
             const bool moe_allow_wmma = !no_wmma_moe &&
                                         (mp0 == GGML_PREC_UNDEFINED || mp0 >= GGML_PREC_F16) &&
                                         (mp1 == GGML_PREC_UNDEFINED || mp1 >= GGML_PREC_F16);
-            // WAVE-13C: Universal MXFP4 MUL_MAT_ID (Decode M=1 r4, M=2..8 dedup, Prefill Direct-Reg DB WMMA)
-            if (as->type == GGML_TYPE_MXFP4 && !node->src[4]) {
-                bool w13c_handled = false;
-                const bool w13c_ok = kfd_w13c_dispatch_mxfp4_mul_mat_id(
-                    runtime, registry, as, b, ids, sa, nullptr, node,
-                    sa_mode, moe_allow_wmma, skip_moe_zero_neg, &w13c_handled);
-                if (w13c_handled) return w13c_ok;
-            }
             // Unified Universal All-Quants MUL_MAT_ID (M=1 r4, M=2..8 dedup, M>=8 BK=32 WMMA)
             if (!node->src[4]) {
                 bool moe_u_handled = false;

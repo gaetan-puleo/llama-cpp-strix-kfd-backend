@@ -895,7 +895,7 @@ static inline f32x4 conv_im2col_ld_v4_(
         u32 i2 = t % n3;
         u32 i3 = t / n3;
         const u8 * sp = src + (u64) i1 * s_nb1 + (u64) i2 * s_nb2 + (u64) i3 * s_nb3;
-        float res = (pool_op == 0u) ? -3.402823466e+38f : 0.0f;
+        float res = (pool_op == 0u) ? neg_inf_f() : 0.0f;
         int count = 0;
         int base = (int) ow * s0 - p0;
         for (int ki = 0; ki < k0; ++ki) {
@@ -925,7 +925,7 @@ static inline f32x4 conv_im2col_ld_v4_(
         u32 i2 = (u32) (t % n2);
         u32 i3 = (u32) (t / n2);
         const u8 * base_ptr = src + (u64) i2 * s_nb2 + (u64) i3 * s_nb3;
-        float res = (pool_op == 0u) ? -3.402823466e+38f : 0.0f;
+        float res = (pool_op == 0u) ? neg_inf_f() : 0.0f;
         int ix0 = -p0 + (int) ox * s0;
         int iy0 = -p1 + (int) oy * s1;
         for (int ky = 0; ky < k1; ++ky) {
@@ -965,7 +965,7 @@ static inline f32x4 conv_im2col_ld_v4_(
             i2 = (u32)(t % n2); i3 = (u32)(t / n2);
         }
         const u8 * base_ptr = src + (u64) i2 * s_nb2 + (u64) i3 * s_nb3;
-        float res = (pool_op == 0u) ? -3.402823466e+38f : 0.0f;
+        float res = (pool_op == 0u) ? neg_inf_f() : 0.0f;
         const i32 ix0 = -p0 + (i32) ox * s0;
         const i32 iy0 = -p1 + (i32) oy * s1;
         for (i32 ky = 0; ky < k1; ++ky) {
@@ -1036,7 +1036,7 @@ static inline f32x4 conv_im2col_ld_v4_(
         float * outp = outf + (u64) p * IW * IH;
         const i32 ix = -p0 + (i32) ox * s0;
         const i32 iy = -p1 + (i32) oy * s1;
-        float maxval = -3.402823466e+38f;
+        float maxval = neg_inf_f();
         i32 kxmax = -1, kymax = -1;
         for (i32 ky = 0; ky < k1; ++ky) {
             i32 yy = iy + ky;
@@ -1073,7 +1073,7 @@ static inline f32x4 conv_im2col_ld_v4_(
                 int ix = -p0 + (int) ox * s0;
                 int iy = -p1 + (int) oy * s1;
                 if (pool_op == 0u) {
-                    float maxval = -3.402823466e+38f;
+                    float maxval = neg_inf_f();
                     int kxmax = -1, kymax = -1;
                     for (int ky = 0; ky < k1; ++ky) {
                         int yy = iy + ky;

@@ -1164,11 +1164,17 @@ def emit_layout_kernels():
         u32 i2 = (u32)(t % a2); t /= a2;
         u32 i3 = (u32)t;
         u32 sv0;
-        if (i0 < a5) sv0 = a5 - i0;
-        else if (i0 >= a5 + a4) {
+        if (a4 <= 1u) {
+            sv0 = 0u;
+        } else if (i0 < a5) {
+            u32 d = a5 - i0;
+            sv0 = (d < a4) ? d : (a4 - 1u);
+        } else if (i0 >= a5 + a4) {
             u32 tt = i0 - (a5 + a4 - 1u);
-            sv0 = a4 - 1u - tt;
-        } else sv0 = i0 - a5;
+            sv0 = (tt < a4) ? (a4 - 1u - tt) : 0u;
+        } else {
+            sv0 = i0 - a5;
+        }
         u64 off = (u64)sv0 * s0 + (u64)i1 * s1 + (u64)i2 * s2 + (u64)i3 * s3;
         *(float *)(dst + idx * 4u) = *(const float *)(p0 + off);
         return;

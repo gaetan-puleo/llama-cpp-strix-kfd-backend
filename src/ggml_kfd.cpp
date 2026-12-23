@@ -2,9 +2,9 @@
 
 namespace kfd_backend {
 
-std::vector<TsRec>* g_ts_recs = nullptr;
-uint64_t g_ts_va = 0;
-uint32_t g_ts_idx = 0;
+thread_local std::vector<TsRec>* g_ts_recs = nullptr;
+thread_local uint64_t g_ts_va = 0;
+thread_local uint32_t g_ts_idx = 0;
 KfdProfileData& kfd_profile_data() { static KfdProfileData d; return d; }
 bool kfd_profile_enabled() { static bool on = std::getenv("GGML_KFD_PROFILE") != nullptr; return on; }
 
@@ -997,7 +997,9 @@ bool supports_op(const ggml_tensor* op) {
             if (!src0 || src0->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) return false;
             if (!ggml_is_contiguous(op)) return false;
             const int32_t flags = op_i32(op, 0);
-            if ((flags & 0xFF) >= 3) return false;
+            const int32_t mode = flags & 0xFF;
+            if (mode >= 3) return false;
+            if (mode == 2 && (flags & 512) != 0) return false; // bicubic antialias not implemented
             return dims_fit_u32(src0) && dims_fit_u32(op);
         }
         case GGML_OP_SLEEP: {

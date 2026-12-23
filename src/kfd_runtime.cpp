@@ -604,7 +604,7 @@ struct KfdRuntime::Impl {
                 while ((((put - cached_rptr) & mask) + count) > capacity - 64) {
                     cached_rptr = *rptr;
                     if ((((put - cached_rptr) & mask) + count) <= capacity - 64) break;
-                    if (std::chrono::steady_clock::now() - start > std::chrono::seconds(5)) {
+                    if (std::chrono::steady_clock::now() - start > std::chrono::seconds(30)) {
                         error = "GPU ring buffer stuck";
                         return false;
                     }

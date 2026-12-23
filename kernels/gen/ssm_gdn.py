@@ -138,6 +138,7 @@ def emit_recurrent_kernels():
         const u32 lane = tid & 31u;
         const u32 wid  = tid >> 5;
         const i32 slot_in = ((const i32 *)ids)[seq];
+        if (slot_in < 0) return;
         const u64 row_off = (u64)i1 * nc * 4u;
         const u8 * sp_in_b  = s_in + (u64)(u32)slot_in * s_nb3 + (u64)h * s_nb2 + row_off;
         u8       * st_base  = state_dst ? state_dst : (dst + s_off);

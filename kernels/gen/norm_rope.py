@@ -590,7 +590,7 @@ def emit_rope_kernels():
     const float pos_t = (float) pos[i2];
     const float pos_h = mrope_used ? (float) pos[i2 + ne2] : 0.0f;
     const float pos_w = mrope_used ? (float) pos[i2 + 2u * ne2] : 0.0f;
-    const float pos_e = mrope_used ? (float) pos[i2 + 3u * ne2] : 0.0f;
+    const float pos_e = (mrope_used && s3 > 0u) ? (float) pos[i2 + 3u * ne2] : 0.0f;
     const u32 sect_dims = s0 + s1 + s2 + s3;
     const u32 sec_w = s0 + s1;
     const float inv_corr = (ext_factor != 0.0f) ? fast_rcpf_(fmaxf_(0.001f, corr1 - corr0)) : 0.0f;
@@ -599,7 +599,7 @@ def emit_rope_kernels():
         float pow_p = exp2f_hw_((float) p * log2_ts);
         float base_pos = pos_t;
         if (mrope_used) {
-            u32 sector = (p < sect_dims) ? p : (p % sect_dims);
+            u32 sector = (sect_dims == 0u || p < sect_dims) ? p : (p % sect_dims);
             if (is_imrope) {
                 u32 q3 = (u32)(((u64)sector * 0xaaaaaaabull) >> 33);
                 u32 r3 = sector - q3 * 3u;
@@ -673,7 +673,7 @@ def emit_rope_kernels():
     const float pos_t = (float) pos[i2];
     const float pos_h = (float) pos[i2 + ne2];
     const float pos_w = (float) pos[i2 + 2u * ne2];
-    const float pos_e = (float) pos[i2 + 3u * ne2];
+    const float pos_e = (s3 > 0u) ? (float) pos[i2 + 3u * ne2] : 0.0f;
     const u32 sect_dims = s0 + s1 + s2 + s3;
     const u32 sec_w = s0 + s1;
     const u32 sec_e = sec_w + s2;
@@ -681,7 +681,7 @@ def emit_rope_kernels():
     const u32 es = (dtype == 0u) ? 4u : 2u;
     for (u32 p = lane; p < npairs; p += 32u) {
         const float ff = freq ? freq[p] : 1.0f;
-        const u32 sector = p % sect_dims;
+        const u32 sector = (sect_dims > 0u) ? (p % sect_dims) : p;
         float pos_sel;
         u32 sub_sec;
         if (sector >= s0 && sector < sec_w) { pos_sel = pos_h; sub_sec = sector - s0; }
@@ -704,6 +704,12 @@ def emit_rope_kernels():
         float x1 = load_float_type(sp, (u64)(p + n_dims) * es, dtype);
         store_float_type(dp, (u64)p * es, dtype, x0 * c - x1 * sn);
         store_float_type(dp, (u64)(p + n_dims) * es, dtype, x0 * sn + x1 * c);
+    }
+    if (sp != dp && 2u * n_dims < ne0) {
+        for (u32 idx = 2u * n_dims + lane; idx < ne0; idx += 32u) {
+            float v = load_float_type(sp, (u64)idx * es, dtype);
+            store_float_type(dp, (u64)idx * es, dtype, v);
+        }
     }
 """
     f32_macros = r"""

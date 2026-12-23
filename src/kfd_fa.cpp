@@ -596,13 +596,12 @@ bool dispatch_fa_ext_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_t
                     (!kv_rows || kv_rows->nb[1] <= 0xffffffffULL) &&
                     (!fa_gate || (fa_gate->g_nb1 <= 0xffffffffULL && fa_gate->g_nb2 <= 0xffffffffULL && fa_gate->g_nb3 <= 0xffffffffULL &&
                                   fa_gate->d_nb1 <= 0xffffffffULL && fa_gate->d_nb2 <= 0xffffffffULL && fa_gate->d_nb3 <= 0xffffffffULL));
-                // Wave 14E: Native D<=64 & Upgraded D<=128 Prefill WMMA (F16/Q8_0/Q4_0, zero Q-pack, 0-BC!)
+                // Wave 14E: Native D<=128 Prefill WMMA (F16/Q8_0/Q4_0, zero Q-pack, 0-BC!)
                 if (use_wmma && !kv_is_f32 && dk_fa <= 128u && dv_fa <= 128u) {
                     if (!w14e_nb_u32 || q->type != GGML_TYPE_F32) goto fa_tile_fallback;
-                    const bool is64 = false;
                     const uint32_t br_14e = 64u;
-                    const uint32_t bx_14e = is64 ? 128u : 256u;
-                    const uint32_t bc_14e = is64 ? 64u : 32u;
+                    const uint32_t bx_14e = 256u;
+                    const uint32_t bc_14e = 32u;
                     const uint32_t row_tiles_14e = (rows_group + br_14e - 1u) / br_14e;
                     const uint64_t base_wgs_14e = static_cast<uint64_t>(n_batch) * k_h * row_tiles_14e;
                     uint32_t split_14e = 1u;
@@ -669,7 +668,7 @@ bool dispatch_fa_ext_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_t
                     const uint64_t grid = base_wgs_14e * split_14e;
                     if (grid == 0 || grid > 0xffffffffULL) return grid == 0;
                     char prename[64];
-                    std::snprintf(prename, sizeof(prename), "k_fa_wmma%u_%s", is64 ? 64u : 128u, kvsfx);
+                    std::snprintf(prename, sizeof(prename), "k_fa_wmma128_%s", kvsfx);
                     if (!launch_args(runtime, prename, static_cast<uint32_t>(grid), 1, 1, bx_14e, 1, 1, fargs)) return false;
                     if (inline_gate) fa_gate->applied = true;
                     if (split_14e > 1u) {
@@ -770,15 +769,13 @@ bool dispatch_fa_ext_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_t
                 const uint64_t w9b_k_span = static_cast<uint64_t>(k->ne[1]) * k->nb[1];
                 const uint64_t w9b_v_span = static_cast<uint64_t>(v->ne[1]) * v->nb[1];
                 if (!kv_is_f32 && (w9b_k_span > 0x70000000ULL || w9b_v_span > 0x70000000ULL)) goto fa_tile_fallback;
-                const bool use_w9b_dec_wmma = false;
                 const bool use_w11_f16_dec_wmma = !no_fa_wmma && !use_wmma &&
                                                   k->type == GGML_TYPE_F16 &&
                                                   (rows_group >= 4u) &&
                                                   !bias && op_f32(node, 1) == 0.0f && op_f32(node, 2) == 0.0f &&
                                                   (!mask || mask->ne[2] == 1);
-                const bool any_dec_wmma = use_w11_f16_dec_wmma;
                 // Wave 14E: Universal Fast Split-KV Decode FA (GQA=1..3, ALiBi, softcap, bias, mask_ne2>1, D<=256, F16/Q8_0/Q4_0)
-                if (!kv_is_f32 && !use_wmma && !any_dec_wmma) {
+                if (!kv_is_f32 && !use_wmma && !use_w11_f16_dec_wmma) {
                     if (!w14e_nb_u32 || q->type != GGML_TYPE_F32) goto fa_tile_fallback;
                     const bool is_dec128 = (dk_fa <= 128u && dv_fa <= 128u);
                     const bool is_g1 = (rows_group == 1u);
@@ -857,52 +854,27 @@ bool dispatch_fa_ext_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_t
                 }
                 // Remaining path here: W11 F16 decode WMMA (GQA >= 4); F32 KV falls back to k_flash_attn_generic
                 if (!use_w11_f16_dec_wmma) goto fa_tile_fallback;
-                const bool dec128 = (!use_wmma && dk_fa <= 128u && dv_fa <= 128u);
-                const uint32_t br = use_wmma ? ((dk_fa <= 128u && dv_fa <= 128u) ? 128u : 64u)
-                                             : (any_dec_wmma ? (dec128 ? 16u : 8u) : 8u);
-                const uint32_t bx = use_wmma ? 256u : 128u;
+                const bool dec128 = (dk_fa <= 128u && dv_fa <= 128u);
+                const uint32_t br = dec128 ? 16u : 8u;
+                const uint32_t bx = 128u;
                 const uint32_t row_tiles = (rows_group + br - 1u) / br;
                 const uint64_t base_wgs = static_cast<uint64_t>(n_batch) * k_h * row_tiles;
                 uint32_t split = 1u;
                 uint32_t chunk_cols = n_cols;
-                const uint32_t min_chunk = use_wmma ? 128u : (n_cols <= 256u ? 64u : 32u);
-                const uint32_t target_wgs = use_wmma ? 320u : (any_dec_wmma ? 120u : 160u);
-                if (use_wmma) {
-                    if (base_wgs > 0 && base_wgs < target_wgs && n_cols > min_chunk &&
-                        !(base_wgs >= 40u && n_cols <= 2048u)) {
-                        const uint32_t bc = (dk_fa <= 128u && dv_fa <= 128u) ? 64u : 32u;
-                        kfd_choose_split_kv(base_wgs, n_cols, min_chunk, target_wgs, bc, false, split, chunk_cols);
-                    }
-                } else {
-                    kfd_choose_split_kv(base_wgs, n_cols, min_chunk, target_wgs,
-                                        any_dec_wmma ? 8u : 1u, any_dec_wmma, split, chunk_cols);
-                }
+                const uint32_t min_chunk = (n_cols <= 256u) ? 64u : 32u;
+                const uint32_t target_wgs = 120u;
+                kfd_choose_split_kv(base_wgs, n_cols, min_chunk, target_wgs, 8u, true, split, chunk_cols);
                 const uint64_t rows_total = static_cast<uint64_t>(n_batch) * n_h * n_q;
-                const uint32_t q_dpad = (dk_fa <= 128u && dv_fa <= 128u) ? 128u : 256u;
-                const uint64_t q_f16_bytes = use_wmma ? ((static_cast<uint64_t>(n_batch) * k_h * rows_group * q_dpad * 2u + 255u) & ~255ULL) : 0u;
                 const uint64_t part_bytes = (split > 1u) ? (rows_total * split * (2u + dv_fa) * 4u) : 0u;
-                void * scratch_all = nullptr;
-                if (q_f16_bytes + part_bytes > 0u) {
-                    scratch_all = registry->ensure_scratch(static_cast<size_t>(q_f16_bytes + part_bytes));
-                    if (!scratch_all) return false;
-                }
-                void * q_ptr = use_wmma ? scratch_all : q->data;
-                void * scratch = (split > 1u) ? static_cast<void *>(static_cast<uint8_t *>(scratch_all) + q_f16_bytes) : nullptr;
-                if (use_wmma) {
-                    const uint64_t total_g8 = static_cast<uint64_t>(n_batch) * k_h * rows_group * (q_dpad >> 3);
-                    if (total_g8 > 0u) {
-                        if (!launch_fa_pack_q_f16_d256(runtime, q->data, q_ptr, dk_fa, q_dpad, n_q, n_h, k_h, n_batch,
-                                                       q->nb[1], q->nb[2], q->nb[3], total_g8)) return false;
-                        if (!runtime.barrier()) return false;
-                    }
+                void * scratch = nullptr;
+                if (part_bytes > 0u) {
+                    scratch = registry->ensure_scratch(static_cast<size_t>(part_bytes));
+                    if (!scratch) return false;
                 }
                 char faname[64];
                 std::snprintf(faname, sizeof(faname), "k_fa_dec_wmma%u_f16", dec128 ? 128u : 256u);
-                const uint64_t q_nb1_eff = use_wmma ? static_cast<uint64_t>(q_dpad) * 2u : static_cast<uint64_t>(q->nb[1]);
-                const uint64_t q_nb2_eff = use_wmma ? static_cast<uint64_t>(rows_group) * q_nb1_eff : static_cast<uint64_t>(q->nb[2]);
-                const uint64_t q_nb3_eff = use_wmma ? static_cast<uint64_t>(k_h) * q_nb2_eff : static_cast<uint64_t>(q->nb[3]);
                 ArgBuf fargs;
-                fargs.ptr(q_ptr); fargs.ptr(k->data); fargs.ptr(v->data);
+                fargs.ptr(q->data); fargs.ptr(k->data); fargs.ptr(v->data);
                 fargs.ptr(mask ? mask->data : nullptr);
                 fargs.ptr(sinks ? sinks->data : nullptr);
                 fargs.ptr(kv_rows ? kv_rows->data : nullptr);
@@ -918,7 +890,7 @@ bool dispatch_fa_ext_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_t
                 fargs.u32(split); fargs.u32(split > 1u ? 1u : 0u);
                 fargs.u32(row_tiles); fargs.u32(chunk_cols);
                 fargs.f32(op_f32(node, 0)); fargs.f32(op_f32(node, 1)); fargs.f32(op_f32(node, 2));
-                fargs.u64(q_nb1_eff); fargs.u64(q_nb2_eff); fargs.u64(q_nb3_eff);
+                fargs.u64(q->nb[1]); fargs.u64(q->nb[2]); fargs.u64(q->nb[3]);
                 fargs.u64(k->nb[1]); fargs.u64(k->nb[2]); fargs.u64(k->nb[3]);
                 fargs.u64(v->nb[1]); fargs.u64(v->nb[2]); fargs.u64(v->nb[3]);
                 fargs.u64(node->nb[1]); fargs.u64(node->nb[2]); fargs.u64(node->nb[3]);
@@ -926,7 +898,7 @@ bool dispatch_fa_ext_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_t
                 fargs.u64(bias ? bias->nb[1] : 0u); fargs.u64(bias ? bias->nb[2] : 0u);
                 fargs.u64(bias_idxs ? bias_idxs->nb[1] : 0u);
                 fargs.u64(kv_rows ? kv_rows->nb[1] : 0u);
-                if (use_w9b_dec_wmma || use_w11_f16_dec_wmma) {
+                {
                     const uint64_t layer_kv_b = static_cast<uint64_t>(n_cols) *
                         (ggml_row_size(k->type, k->ne[0]) * k->ne[2] * k->ne[3] +
                          ggml_row_size(v->type, v->ne[0]) * v->ne[2] * v->ne[3]);
