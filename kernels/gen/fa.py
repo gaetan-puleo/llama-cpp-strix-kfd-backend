@@ -4048,7 +4048,7 @@ static inline float w9b_tq1_dot4_(u32 q4, u32 p3, f32x4 b) {
                 }}
             }}
         }}
-        u32 wmin = w11_warp_min_u32_(my_first, lane), wmax = w11_warp_max_u32_(my_last, lane);
+        u32 wmin = fa_warp_min_u32_(my_first), wmax = fa_warp_max_u32_(my_last);
         __attribute__((address_space(3))) u32 * lds_sc = (__attribute__((address_space(3))) u32 *)lds_kv;
         if (lane == 0u) {{ lds_sc[wid] = wmin; lds_sc[4u + wid] = wmax; }}
         BARRIER();
@@ -4296,7 +4296,7 @@ static inline float w9b_tq1_dot4_(u32 q4, u32 p3, f32x4 b) {
                 }}
             }}
         }}
-        u32 wmin = w11_warp_min_u32_(my_first, lane), wmax = w11_warp_max_u32_(my_last, lane);
+        u32 wmin = fa_warp_min_u32_(my_first), wmax = fa_warp_max_u32_(my_last);
         __attribute__((address_space(3))) u32 * lds_sc = (__attribute__((address_space(3))) u32 *)lds_kv;
         if (lane == 0u) {{ lds_sc[wid] = wmin; lds_sc[4u + wid] = wmax; }}
         BARRIER();
@@ -4584,6 +4584,69 @@ static inline float w9b_tq1_dot4_(u32 q4, u32 p3, f32x4 b) {
 def emit_wave11b_f16_kv_kernels():
     out = []
 
+    out.append(r"""
+/* Zero-ds_bpermute RDNA 3.5 (gfx1151) Wave32 FA helpers: DPP + v_permlanex16_b32 */
+static inline __attribute__((always_inline)) float fa_xor16_f32_(float v) {
+    float r;
+    u32 lo, hi;
+    __asm__("s_mov_b32 %1, 0x76543210\n\t"
+            "s_mov_b32 %2, 0xfedcba98\n\t"
+            "v_permlanex16_b32 %0, %3, %1, %2"
+            : "=v"(r), "=&s"(lo), "=&s"(hi) : "v"(v));
+    return r;
+}
+
+static inline __attribute__((always_inline)) float fa_warp_sum_dpp_(float v) {
+    float t;
+    __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf" : "=v"(t) : "v"(v));
+    __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf" : "=v"(v) : "v"(t));
+    __asm__("v_add_f32_dpp %0, %1, %1 row_half_mirror row_mask:0xf bank_mask:0xf" : "=v"(t) : "v"(v));
+    __asm__("v_add_f32_dpp %0, %1, %1 row_mirror row_mask:0xf bank_mask:0xf" : "=v"(v) : "v"(t));
+    __asm__("v_permlanex16_b32 %0, %1, 0, 0" : "=v"(t) : "v"(v));
+    return v + t;
+}
+
+static inline __attribute__((always_inline)) float fa_warp_max_dpp_(float v) {
+    float t;
+    __asm__("v_max_f32_dpp %0, %1, %1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf" : "=v"(t) : "v"(v));
+    __asm__("v_max_f32_dpp %0, %1, %1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf" : "=v"(v) : "v"(t));
+    __asm__("v_max_f32_dpp %0, %1, %1 row_half_mirror row_mask:0xf bank_mask:0xf" : "=v"(t) : "v"(v));
+    __asm__("v_max_f32_dpp %0, %1, %1 row_mirror row_mask:0xf bank_mask:0xf" : "=v"(v) : "v"(t));
+    __asm__("v_permlanex16_b32 %0, %1, 0, 0" : "=v"(t) : "v"(v));
+    return fmax_hw_(v, t);
+}
+
+static inline __attribute__((always_inline)) u32 fa_warp_min_u32_(u32 v) {
+    u32 t;
+    __asm__("v_min_u32_dpp %0, %1, %1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf" : "=v"(t) : "v"(v));
+    __asm__("v_min_u32_dpp %0, %1, %1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf" : "=v"(v) : "v"(t));
+    __asm__("v_min_u32_dpp %0, %1, %1 row_half_mirror row_mask:0xf bank_mask:0xf" : "=v"(t) : "v"(v));
+    __asm__("v_min_u32_dpp %0, %1, %1 row_mirror row_mask:0xf bank_mask:0xf" : "=v"(v) : "v"(t));
+    __asm__("v_permlanex16_b32 %0, %1, 0, 0" : "=v"(t) : "v"(v));
+    return (t < v) ? t : v;
+}
+
+static inline __attribute__((always_inline)) u32 fa_warp_max_u32_(u32 v) {
+    u32 t;
+    __asm__("v_max_u32_dpp %0, %1, %1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf" : "=v"(t) : "v"(v));
+    __asm__("v_max_u32_dpp %0, %1, %1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf" : "=v"(v) : "v"(t));
+    __asm__("v_max_u32_dpp %0, %1, %1 row_half_mirror row_mask:0xf bank_mask:0xf" : "=v"(t) : "v"(v));
+    __asm__("v_max_u32_dpp %0, %1, %1 row_mirror row_mask:0xf bank_mask:0xf" : "=v"(v) : "v"(t));
+    __asm__("v_permlanex16_b32 %0, %1, 0, 0" : "=v"(t) : "v"(v));
+    return (t > v) ? t : v;
+}
+
+static inline __attribute__((always_inline)) u32 fa_warp_sum_u32_(u32 v) {
+    u32 t;
+    __asm__("v_add_nc_u32_dpp %0, %1, %1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf" : "=v"(t) : "v"(v));
+    __asm__("v_add_nc_u32_dpp %0, %1, %1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf" : "=v"(v) : "v"(t));
+    __asm__("v_add_nc_u32_dpp %0, %1, %1 row_half_mirror row_mask:0xf bank_mask:0xf" : "=v"(t) : "v"(v));
+    __asm__("v_add_nc_u32_dpp %0, %1, %1 row_mirror row_mask:0xf bank_mask:0xf" : "=v"(v) : "v"(t));
+    __asm__("v_permlanex16_b32 %0, %1, 0, 0" : "=v"(t) : "v"(v));
+    return v + t;
+}
+""")
+
     fa_dec_params = [
         "const u8 * q", "const u8 * k", "const u8 * v",
         "const u8 * mask", "const float * sinks", "const i32 * kv_rows",
@@ -4764,7 +4827,7 @@ def emit_wave11b_f16_kv_kernels():
         }}"""
 
     w11_acc_decl = "\n".join(f"    f32x8 acc{i} = {{0,0,0,0,0,0,0,0}};" for i in range(8))
-    w11_acc_scale = "\n".join(f"            acc{i} *= ms_old;" for i in range(8))
+    w11_acc_scale = "            if (__builtin_amdgcn_ballot_w32(ms_old != 1.0f) != 0u) {\n" + "\n".join(f"                acc{i} *= ms_old;" for i in range(8)) + "\n            }"
     w11_pv_128 = "\n".join([
         "        f16x16 fv_a = lds_load_f16x16_bk16_(lds_w, q_l);",
         "        f16x16 fv_b = lds_load_f16x16_bk16_(lds_w, 16u + q_l);",
@@ -4892,7 +4955,7 @@ def emit_wave11b_f16_kv_kernels():
                 }}
             }}
         }}
-        u32 wmin = w11_warp_min_u32_(my_first, lane), wmax = w11_warp_max_u32_(my_last, lane);
+        u32 wmin = fa_warp_min_u32_(my_first), wmax = fa_warp_max_u32_(my_last);
         __attribute__((address_space(3))) u32 * lds_sc = (__attribute__((address_space(3))) u32 *)lds_kv;
         if (lane == 0u) {{ lds_sc[wid] = wmin; lds_sc[4u + wid] = wmax; }}
         BARRIER();
@@ -4983,18 +5046,14 @@ def emit_wave11b_f16_kv_kernels():
                 s0[ii] = v0; m_loc = fmax_hw_(m_loc, v0);
             }}
         }}
-        union {{ float f; u32 u; }} mu_, mo_; mu_.f = m_loc;
-        mo_.u = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^ 16u) * 4u), (int)mu_.u);
-        float tile_max = fmax_hw_(m_loc, mo_.f);
+        float tile_max = fmax_hw_(m_loc, fa_xor16_f32_(m_loc));
         if (row_active && tile_max != neg_inf_f()) {{
             float Mnew = fmax_hw_(M, tile_max);
             float ms_old = (M == neg_inf_f()) ? 0.0f : exp2f_hw_(M - Mnew);
             float sum_loc = 0.0f;
             #pragma unroll
             for (u32 ii = 0u; ii < 8u; ++ii) {{ s0[ii] = exp2f_hw_(s0[ii] - Mnew); sum_loc += s0[ii]; }}
-            union {{ float f; u32 u; }} su_, so_; su_.f = sum_loc;
-            so_.u = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^ 16u) * 4u), (int)su_.u);
-            S = S * ms_old + sum_loc + so_.f;
+            S = S * ms_old + sum_loc + fa_xor16_f32_(sum_loc);
             M = Mnew;
 {w11_acc_scale}
         }} else {{
@@ -5139,7 +5198,7 @@ def emit_wave11b_f16_kv_kernels():
                 }}
             }}
         }}
-        u32 wmin = w11_warp_min_u32_(my_first, lane), wmax = w11_warp_max_u32_(my_last, lane);
+        u32 wmin = fa_warp_min_u32_(my_first), wmax = fa_warp_max_u32_(my_last);
         __attribute__((address_space(3))) u32 * lds_sc = (__attribute__((address_space(3))) u32 *)lds_kv;
         if (lane == 0u) {{ lds_sc[wid] = wmin; lds_sc[4u + wid] = wmax; }}
         BARRIER();
@@ -5295,18 +5354,14 @@ def emit_wave11b_f16_kv_kernels():
                         s0[ii] = v0; m_loc = fmax_hw_(m_loc, v0);
                     }}
                 }}
-                union {{ float f; u32 u; }} mu_, mo_; mu_.f = m_loc;
-                mo_.u = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^ 16u) * 4u), (int)mu_.u);
-                float tile_max = fmax_hw_(m_loc, mo_.f);
+                float tile_max = fmax_hw_(m_loc, fa_xor16_f32_(m_loc));
                 if (row_active && tile_max != neg_inf_f()) {{
                     float Mnew = fmax_hw_(M, tile_max);
                     ms_old = (M == neg_inf_f()) ? 0.0f : exp2f_hw_(M - Mnew);
                     float sum_loc = 0.0f;
                     #pragma unroll
                     for (u32 ii = 0u; ii < 8u; ++ii) {{ s0[ii] = exp2f_hw_(s0[ii] - Mnew); sum_loc += s0[ii]; }}
-                    union {{ float f; u32 u; }} su_, so_; su_.f = sum_loc;
-                    so_.u = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^ 16u) * 4u), (int)su_.u);
-                    S = S * ms_old + sum_loc + so_.f;
+                    S = S * ms_old + sum_loc + fa_xor16_f32_(sum_loc);
                     M = Mnew;
 {w11_acc_scale}
                 }} else {{
@@ -5774,9 +5829,7 @@ static inline void w12_fa_v_perm_store_bk32_s_(
                     }}
                 }}
                 float m_loc = fmax_hw_(max_f32x8_(s0), max_f32x8_(s1));
-                union {{ float f; u32 u; }} mu_, mo_; mu_.f = m_loc;
-                mo_.u = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^ 16u) * 4u), (int)mu_.u);
-                float tile_max = fmax_hw_(m_loc, mo_.f);
+                float tile_max = fmax_hw_(m_loc, fa_xor16_f32_(m_loc));
                 float Mnew = fmax_hw_(M, tile_max);
                 float ms_old = (M == neg_inf_f()) ? 0.0f : exp2f_hw_(M - Mnew);
                 float sum_loc = 0.0f;
@@ -5785,9 +5838,7 @@ static inline void w12_fa_v_perm_store_bk32_s_(
                     s0[ii] = exp2f_hw_(s0[ii] - Mnew); sum_loc += s0[ii];
                     s1[ii] = exp2f_hw_(s1[ii] - Mnew); sum_loc += s1[ii];
                 }}
-                union {{ float f; u32 u; }} su_, so_; su_.f = sum_loc;
-                so_.u = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^ 16u) * 4u), (int)su_.u);
-                S = S * ms_old + sum_loc + so_.f;
+                S = S * ms_old + sum_loc + fa_xor16_f32_(sum_loc);
                 M = Mnew;
                 WAVE_LDS_SYNC();
                 __attribute__((address_space(3))) f16 * lds_p_grp = ((__attribute__((address_space(3))) f16 *)lds_sh) + q_grp * 1024u;
@@ -5886,8 +5937,8 @@ static inline void w12_fa_v_perm_store_bk32_s_(
                     }}
                 }}
             }}
-            u32 wmin = w11_warp_min_u32_(my_first, lane);
-            u32 wmax = w11_warp_max_u32_(my_last, lane);
+            u32 wmin = fa_warp_min_u32_(my_first);
+            u32 wmax = fa_warp_max_u32_(my_last);
             if (lane == 0u) {{ lds_scan[wid] = wmin; lds_scan[8u + wid] = wmax; }}
             if (tid < 4u) lds_any[tid] = 0u;
             BARRIER();
@@ -5980,9 +6031,7 @@ static inline void w12_fa_v_perm_store_bk32_s_(
                     const float sc_l2 = scale * 1.4426950408889634f;
                     s0 *= sc_l2; s1 *= sc_l2;
                     float m_loc = fmax_hw_(max_f32x8_(s0), max_f32x8_(s1));
-                    union {{ float f; u32 u; }} mu_, mo_; mu_.f = m_loc;
-                    mo_.u = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^ 16u) * 4u), (int)mu_.u);
-                    float tile_max = fmax_hw_(m_loc, mo_.f);
+                    float tile_max = fmax_hw_(m_loc, fa_xor16_f32_(m_loc));
                     float Mnew = fmax_hw_(M, tile_max);
                     ms_old = (M == neg_inf_f()) ? 0.0f : exp2f_hw_(M - Mnew);
                     float sum_loc = 0.0f;
@@ -5991,9 +6040,7 @@ static inline void w12_fa_v_perm_store_bk32_s_(
                         s0[ii] = exp2f_hw_(s0[ii] - Mnew); sum_loc += s0[ii];
                         s1[ii] = exp2f_hw_(s1[ii] - Mnew); sum_loc += s1[ii];
                     }}
-                    union {{ float f; u32 u; }} su_, so_; su_.f = sum_loc;
-                    so_.u = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^ 16u) * 4u), (int)su_.u);
-                    S = S * ms_old + sum_loc + so_.f;
+                    S = S * ms_old + sum_loc + fa_xor16_f32_(sum_loc);
                     M = Mnew;
                 }} else {{
                     float m_loc = neg_inf_f();
@@ -6016,9 +6063,7 @@ static inline void w12_fa_v_perm_store_bk32_s_(
                         }}
                         #undef W12_SC256Q_
                     }}
-                    union {{ float f; u32 u; }} mu_, mo_; mu_.f = m_loc;
-                    mo_.u = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^ 16u) * 4u), (int)mu_.u);
-                    float tile_max = fmax_hw_(m_loc, mo_.f);
+                    float tile_max = fmax_hw_(m_loc, fa_xor16_f32_(m_loc));
                     if (row_active && tile_max != neg_inf_f()) {{
                         float Mnew = fmax_hw_(M, tile_max);
                         ms_old = (M == neg_inf_f()) ? 0.0f : exp2f_hw_(M - Mnew);
@@ -6028,9 +6073,7 @@ static inline void w12_fa_v_perm_store_bk32_s_(
                             s0[ii] = (s0[ii] == neg_inf_f()) ? 0.0f : exp2f_hw_(s0[ii] - Mnew); sum_loc += s0[ii];
                             s1[ii] = (s1[ii] == neg_inf_f()) ? 0.0f : exp2f_hw_(s1[ii] - Mnew); sum_loc += s1[ii];
                         }}
-                        union {{ float f; u32 u; }} su_, so_; su_.f = sum_loc;
-                        so_.u = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^ 16u) * 4u), (int)su_.u);
-                        S = S * ms_old + sum_loc + so_.f;
+                        S = S * ms_old + sum_loc + fa_xor16_f32_(sum_loc);
                         M = Mnew;
                     }} else {{
                         s0 = (f32x8){{0,0,0,0,0,0,0,0}}; s1 = (f32x8){{0,0,0,0,0,0,0,0}};
@@ -7946,27 +7989,27 @@ static inline u32 w12_li_sink_u32_(u32 v, u32 dep) {
     f32x4 k2 = ok2 ? (is_k_f16 ? w12_li_ld_f16_4_(k_st + (u64)(ik0 + 2u) * k_nb2 + (u64)lane * 8u) : ((const f32x4 *)(k_st + (u64)(ik0 + 2u) * k_nb2))[lane]) : (f32x4){0, 0, 0, 0};
     f32x4 k3 = ok3 ? (is_k_f16 ? w12_li_ld_f16_4_(k_st + (u64)(ik0 + 3u) * k_nb2 + (u64)lane * 8u) : ((const f32x4 *)(k_st + (u64)(ik0 + 3u) * k_nb2))[lane]) : (f32x4){0, 0, 0, 0};
 
-    float s0 = fmax_hw_(warp_sum_dpp_(w12_li_dot4_(k0, q0)), 0.0f) * w0;
-    float s1 = fmax_hw_(warp_sum_dpp_(w12_li_dot4_(k1, q0)), 0.0f) * w0;
-    float s2 = fmax_hw_(warp_sum_dpp_(w12_li_dot4_(k2, q0)), 0.0f) * w0;
-    float s3 = fmax_hw_(warp_sum_dpp_(w12_li_dot4_(k3, q0)), 0.0f) * w0;
+    float s0 = fmax_hw_(fa_warp_sum_dpp_(w12_li_dot4_(k0, q0)), 0.0f) * w0;
+    float s1 = fmax_hw_(fa_warp_sum_dpp_(w12_li_dot4_(k1, q0)), 0.0f) * w0;
+    float s2 = fmax_hw_(fa_warp_sum_dpp_(w12_li_dot4_(k2, q0)), 0.0f) * w0;
+    float s3 = fmax_hw_(fa_warp_sum_dpp_(w12_li_dot4_(k3, q0)), 0.0f) * w0;
     if (nh > 1u) {
-        s0 += fmax_hw_(warp_sum_dpp_(w12_li_dot4_(k0, q1)), 0.0f) * w1;
-        s1 += fmax_hw_(warp_sum_dpp_(w12_li_dot4_(k1, q1)), 0.0f) * w1;
-        s2 += fmax_hw_(warp_sum_dpp_(w12_li_dot4_(k2, q1)), 0.0f) * w1;
-        s3 += fmax_hw_(warp_sum_dpp_(w12_li_dot4_(k3, q1)), 0.0f) * w1;
+        s0 += fmax_hw_(fa_warp_sum_dpp_(w12_li_dot4_(k0, q1)), 0.0f) * w1;
+        s1 += fmax_hw_(fa_warp_sum_dpp_(w12_li_dot4_(k1, q1)), 0.0f) * w1;
+        s2 += fmax_hw_(fa_warp_sum_dpp_(w12_li_dot4_(k2, q1)), 0.0f) * w1;
+        s3 += fmax_hw_(fa_warp_sum_dpp_(w12_li_dot4_(k3, q1)), 0.0f) * w1;
     }
     if (nh > 2u) {
-        s0 += fmax_hw_(warp_sum_dpp_(w12_li_dot4_(k0, q2)), 0.0f) * w2;
-        s1 += fmax_hw_(warp_sum_dpp_(w12_li_dot4_(k1, q2)), 0.0f) * w2;
-        s2 += fmax_hw_(warp_sum_dpp_(w12_li_dot4_(k2, q2)), 0.0f) * w2;
-        s3 += fmax_hw_(warp_sum_dpp_(w12_li_dot4_(k3, q2)), 0.0f) * w2;
+        s0 += fmax_hw_(fa_warp_sum_dpp_(w12_li_dot4_(k0, q2)), 0.0f) * w2;
+        s1 += fmax_hw_(fa_warp_sum_dpp_(w12_li_dot4_(k1, q2)), 0.0f) * w2;
+        s2 += fmax_hw_(fa_warp_sum_dpp_(w12_li_dot4_(k2, q2)), 0.0f) * w2;
+        s3 += fmax_hw_(fa_warp_sum_dpp_(w12_li_dot4_(k3, q2)), 0.0f) * w2;
     }
     if (nh > 3u) {
-        s0 += fmax_hw_(warp_sum_dpp_(w12_li_dot4_(k0, q3)), 0.0f) * w3;
-        s1 += fmax_hw_(warp_sum_dpp_(w12_li_dot4_(k1, q3)), 0.0f) * w3;
-        s2 += fmax_hw_(warp_sum_dpp_(w12_li_dot4_(k2, q3)), 0.0f) * w3;
-        s3 += fmax_hw_(warp_sum_dpp_(w12_li_dot4_(k3, q3)), 0.0f) * w3;
+        s0 += fmax_hw_(fa_warp_sum_dpp_(w12_li_dot4_(k0, q3)), 0.0f) * w3;
+        s1 += fmax_hw_(fa_warp_sum_dpp_(w12_li_dot4_(k1, q3)), 0.0f) * w3;
+        s2 += fmax_hw_(fa_warp_sum_dpp_(w12_li_dot4_(k2, q3)), 0.0f) * w3;
+        s3 += fmax_hw_(fa_warp_sum_dpp_(w12_li_dot4_(k3, q3)), 0.0f) * w3;
     }
 
     if (lane == 0u) {
@@ -8281,7 +8324,7 @@ static inline u32x4 w13b_ld_f16_8_tail_buf_rt_fn_(__amdgpu_buffer_rsrc_t r, u32 
     ]
 
     acc_decl8 = "\n".join(f"    f32x8 acc{i} = {{0,0,0,0,0,0,0,0}};" for i in range(8))
-    acc_scale8 = "\n".join(f"                acc{i} *= ms_old;" for i in range(8))
+    acc_scale8 = "                if (__builtin_amdgcn_ballot_w32(ms_old != 1.0f) != 0u) {\n" + "\n".join(f"                    acc{i} *= ms_old;" for i in range(8)) + "\n                }"
     store_part512 = "\n".join(
         f"            #pragma unroll\n            for (u32 ii = 0u; ii < 8u; ++ii) {{ u32 d = d_off + {i * 16}u + half + ii * 2u; if (d < dv_) pp[2u + d] = acc{i}[ii]; }}"
         for i in range(8))
@@ -8643,9 +8686,7 @@ static inline u32x4 w13b_ld_f16_8_tail_buf_rt_fn_(__amdgpu_buffer_rsrc_t r, u32 
                     }}
                 }}
                 float m_loc = fmax_hw_(max_f32x8_(s0), max_f32x8_(s1));
-                union {{ float f; u32 u; }} mu_, mo_; mu_.f = m_loc;
-                mo_.u = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^ 16u) * 4u), (int)mu_.u);
-                float tile_max = fmax_hw_(m_loc, mo_.f);
+                float tile_max = fmax_hw_(m_loc, fa_xor16_f32_(m_loc));
                 float Mnew = fmax_hw_(M, tile_max);
                 float ms_old = (M == neg_inf_f()) ? 0.0f : exp2f_hw_(M - Mnew);
                 float sum_loc = 0.0f;
@@ -8654,9 +8695,7 @@ static inline u32x4 w13b_ld_f16_8_tail_buf_rt_fn_(__amdgpu_buffer_rsrc_t r, u32 
                     s0[ii] = exp2f_hw_(s0[ii] - Mnew); sum_loc += s0[ii];
                     s1[ii] = exp2f_hw_(s1[ii] - Mnew); sum_loc += s1[ii];
                 }}
-                union {{ float f; u32 u; }} su_, so_; su_.f = sum_loc;
-                so_.u = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^ 16u) * 4u), (int)su_.u);
-                S = S * ms_old + sum_loc + so_.f;
+                S = S * ms_old + sum_loc + fa_xor16_f32_(sum_loc);
                 M = Mnew;
                 WAVE_LDS_SYNC();
                 u32 qg_p_ = tid >> 7;
@@ -8762,8 +8801,8 @@ static inline u32x4 w13b_ld_f16_8_tail_buf_rt_fn_(__amdgpu_buffer_rsrc_t r, u32 
                     }}
                 }}
             }}
-            u32 wmin = w11_warp_min_u32_(my_first, lane);
-            u32 wmax = w11_warp_max_u32_(my_last, lane);
+            u32 wmin = fa_warp_min_u32_(my_first);
+            u32 wmax = fa_warp_max_u32_(my_last);
             if (lane == 0u) {{ lds_scan[wid] = wmin; lds_scan[16u + wid] = wmax; }}
             if (tid < 4u) lds_any[tid] = 0u;
             BARRIER();
@@ -8868,9 +8907,7 @@ static inline u32x4 w13b_ld_f16_8_tail_buf_rt_fn_(__amdgpu_buffer_rsrc_t r, u32 
                     const float sc_l2 = scale * 1.4426950408889634f;
                     s0 *= sc_l2; s1 *= sc_l2;
                     float m_loc = fmax_hw_(max_f32x8_(s0), max_f32x8_(s1));
-                    union {{ float f; u32 u; }} mu_, mo_; mu_.f = m_loc;
-                    mo_.u = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^ 16u) * 4u), (int)mu_.u);
-                    float tile_max = fmax_hw_(m_loc, mo_.f);
+                    float tile_max = fmax_hw_(m_loc, fa_xor16_f32_(m_loc));
                     if (row_active) {{
                         float Mnew = fmax_hw_(M, tile_max);
                         ms_old = (M == neg_inf_f()) ? 0.0f : exp2f_hw_(M - Mnew);
@@ -8880,9 +8917,7 @@ static inline u32x4 w13b_ld_f16_8_tail_buf_rt_fn_(__amdgpu_buffer_rsrc_t r, u32 
                             s0[ii] = exp2f_hw_(s0[ii] - Mnew); sum_loc += s0[ii];
                             s1[ii] = exp2f_hw_(s1[ii] - Mnew); sum_loc += s1[ii];
                         }}
-                        union {{ float f; u32 u; }} su_, so_; su_.f = sum_loc;
-                        so_.u = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^ 16u) * 4u), (int)su_.u);
-                        S = S * ms_old + sum_loc + so_.f;
+                        S = S * ms_old + sum_loc + fa_xor16_f32_(sum_loc);
                         M = Mnew;
                     }} else {{
                         s0 = (f32x8){{0,0,0,0,0,0,0,0}}; s1 = (f32x8){{0,0,0,0,0,0,0,0}};
@@ -8908,9 +8943,7 @@ static inline u32x4 w13b_ld_f16_8_tail_buf_rt_fn_(__amdgpu_buffer_rsrc_t r, u32 
                         }}
                         #undef W13B_SC512_
                     }}
-                    union {{ float f; u32 u; }} mu_, mo_; mu_.f = m_loc;
-                    mo_.u = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^ 16u) * 4u), (int)mu_.u);
-                    float tile_max = fmax_hw_(m_loc, mo_.f);
+                    float tile_max = fmax_hw_(m_loc, fa_xor16_f32_(m_loc));
                     if (row_active && tile_max != neg_inf_f()) {{
                         float Mnew = fmax_hw_(M, tile_max);
                         ms_old = (M == neg_inf_f()) ? 0.0f : exp2f_hw_(M - Mnew);
@@ -8920,9 +8953,7 @@ static inline u32x4 w13b_ld_f16_8_tail_buf_rt_fn_(__amdgpu_buffer_rsrc_t r, u32 
                             s0[ii] = (s0[ii] == neg_inf_f()) ? 0.0f : exp2f_hw_(s0[ii] - Mnew); sum_loc += s0[ii];
                             s1[ii] = (s1[ii] == neg_inf_f()) ? 0.0f : exp2f_hw_(s1[ii] - Mnew); sum_loc += s1[ii];
                         }}
-                        union {{ float f; u32 u; }} su_, so_; su_.f = sum_loc;
-                        so_.u = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^ 16u) * 4u), (int)su_.u);
-                        S = S * ms_old + sum_loc + so_.f;
+                        S = S * ms_old + sum_loc + fa_xor16_f32_(sum_loc);
                         M = Mnew;
                     }} else {{
                         s0 = (f32x8){{0,0,0,0,0,0,0,0}}; s1 = (f32x8){{0,0,0,0,0,0,0,0}};
@@ -9587,9 +9618,7 @@ static inline u32x4 w13b_ld_f16_8_tail_buf_rt_fn_(__amdgpu_buffer_rsrc_t r, u32 
                     }}
                 }}
                 float m_loc = fmax_hw_(max_f32x8_(s0), max_f32x8_(s1));
-                union {{ float f; u32 u; }} mu_, mo_; mu_.f = m_loc;
-                mo_.u = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^ 16u) * 4u), (int)mu_.u);
-                float tile_max = fmax_hw_(m_loc, mo_.f);
+                float tile_max = fmax_hw_(m_loc, fa_xor16_f32_(m_loc));
                 if (row_active && tile_max != neg_inf_f()) {{
                     float Mnew = fmax_hw_(M, tile_max);
                     ms_old = (M == neg_inf_f()) ? 0.0f : exp2f_hw_(M - Mnew);
@@ -9599,9 +9628,7 @@ static inline u32x4 w13b_ld_f16_8_tail_buf_rt_fn_(__amdgpu_buffer_rsrc_t r, u32 
                         s0[ii] = (s0[ii] == neg_inf_f()) ? 0.0f : exp2f_hw_(s0[ii] - Mnew); sum_loc += s0[ii];
                         s1[ii] = (s1[ii] == neg_inf_f()) ? 0.0f : exp2f_hw_(s1[ii] - Mnew); sum_loc += s1[ii];
                     }}
-                    union {{ float f; u32 u; }} su_, so_; su_.f = sum_loc;
-                    so_.u = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^ 16u) * 4u), (int)su_.u);
-                    S = S * ms_old + sum_loc + so_.f;
+                    S = S * ms_old + sum_loc + fa_xor16_f32_(sum_loc);
                     M = Mnew;
                 }} else {{
                     s0 = (f32x8){{0,0,0,0,0,0,0,0}}; s1 = (f32x8){{0,0,0,0,0,0,0,0}};
@@ -9628,7 +9655,7 @@ static inline u32x4 w13b_ld_f16_8_tail_buf_rt_fn_(__amdgpu_buffer_rsrc_t r, u32 
                 WAVE_LDS_SYNC();
             }}
             if (d_off < dv_) {{
-                acc0 *= ms_old; acc1 *= ms_old; acc2 *= ms_old; acc3 *= ms_old;
+                if (__builtin_amdgcn_ballot_w32(ms_old != 1.0f) != 0u) {{ acc0 *= ms_old; acc1 *= ms_old; acc2 *= ms_old; acc3 *= ms_old; }}
 {dec_pv64("fp0")}
                 if (nt1 > 0u) {{
                     WAVE_LDS_SYNC();
@@ -9706,8 +9733,8 @@ static inline u32x4 w13b_ld_f16_8_tail_buf_rt_fn_(__amdgpu_buffer_rsrc_t r, u32 
                     }}
                 }}
             }}
-            u32 wmin = w11_warp_min_u32_(my_first, lane);
-            u32 wmax = w11_warp_max_u32_(my_last, lane);
+            u32 wmin = fa_warp_min_u32_(my_first);
+            u32 wmax = fa_warp_max_u32_(my_last);
             __attribute__((address_space(3))) u32 * lds_sc = (__attribute__((address_space(3))) u32 *)lds_s;
             if (lane == 0u) {{ lds_sc[wid] = wmin; lds_sc[8u + wid] = wmax; }}
             BARRIER();
@@ -9788,9 +9815,7 @@ static inline u32x4 w13b_ld_f16_8_tail_buf_rt_fn_(__amdgpu_buffer_rsrc_t r, u32 
                 if (fast_zero_tile) {{
                     s0 *= sc_l2; s1 *= sc_l2;
                     float m_loc = fmax_hw_(max_f32x8_(s0), max_f32x8_(s1));
-                    union {{ float f; u32 u; }} mu_, mo_; mu_.f = m_loc;
-                    mo_.u = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^ 16u) * 4u), (int)mu_.u);
-                    float tile_max = fmax_hw_(m_loc, mo_.f);
+                    float tile_max = fmax_hw_(m_loc, fa_xor16_f32_(m_loc));
                     if (row_active) {{
                         float Mnew = fmax_hw_(M, tile_max);
                         ms_old = (M == neg_inf_f()) ? 0.0f : exp2f_hw_(M - Mnew);
@@ -9800,9 +9825,7 @@ static inline u32x4 w13b_ld_f16_8_tail_buf_rt_fn_(__amdgpu_buffer_rsrc_t r, u32 
                             s0[ii] = exp2f_hw_(s0[ii] - Mnew); sum_loc += s0[ii];
                             s1[ii] = exp2f_hw_(s1[ii] - Mnew); sum_loc += s1[ii];
                         }}
-                        union {{ float f; u32 u; }} su_, so_; su_.f = sum_loc;
-                        so_.u = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^ 16u) * 4u), (int)su_.u);
-                        S = S * ms_old + sum_loc + so_.f;
+                        S = S * ms_old + sum_loc + fa_xor16_f32_(sum_loc);
                         M = Mnew;
                     }} else {{
                         s0 = (f32x8){{0,0,0,0,0,0,0,0}}; s1 = (f32x8){{0,0,0,0,0,0,0,0}};
@@ -9828,9 +9851,7 @@ static inline u32x4 w13b_ld_f16_8_tail_buf_rt_fn_(__amdgpu_buffer_rsrc_t r, u32 
                         }}
                         #undef W13B_DEC_SC_
                     }}
-                    union {{ float f; u32 u; }} mu_, mo_; mu_.f = m_loc;
-                    mo_.u = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^ 16u) * 4u), (int)mu_.u);
-                    float tile_max = fmax_hw_(m_loc, mo_.f);
+                    float tile_max = fmax_hw_(m_loc, fa_xor16_f32_(m_loc));
                     if (row_active && tile_max != neg_inf_f()) {{
                         float Mnew = fmax_hw_(M, tile_max);
                         ms_old = (M == neg_inf_f()) ? 0.0f : exp2f_hw_(M - Mnew);
@@ -9840,9 +9861,7 @@ static inline u32x4 w13b_ld_f16_8_tail_buf_rt_fn_(__amdgpu_buffer_rsrc_t r, u32 
                             s0[ii] = (s0[ii] == neg_inf_f()) ? 0.0f : exp2f_hw_(s0[ii] - Mnew); sum_loc += s0[ii];
                             s1[ii] = (s1[ii] == neg_inf_f()) ? 0.0f : exp2f_hw_(s1[ii] - Mnew); sum_loc += s1[ii];
                         }}
-                        union {{ float f; u32 u; }} su_, so_; su_.f = sum_loc;
-                        so_.u = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^ 16u) * 4u), (int)su_.u);
-                        S = S * ms_old + sum_loc + so_.f;
+                        S = S * ms_old + sum_loc + fa_xor16_f32_(sum_loc);
                         M = Mnew;
                     }} else {{
                         s0 = (f32x8){{0,0,0,0,0,0,0,0}}; s1 = (f32x8){{0,0,0,0,0,0,0,0}};
@@ -9870,7 +9889,7 @@ static inline u32x4 w13b_ld_f16_8_tail_buf_rt_fn_(__amdgpu_buffer_rsrc_t r, u32 
                 WAVE_LDS_SYNC();
             }}
             if (d_off < dv_) {{
-                acc0 *= ms_old; acc1 *= ms_old; acc2 *= ms_old; acc3 *= ms_old;
+                if (__builtin_amdgcn_ballot_w32(ms_old != 1.0f) != 0u) {{ acc0 *= ms_old; acc1 *= ms_old; acc2 *= ms_old; acc3 *= ms_old; }}
 {dec_pv64("fp0")}
                 if (nt1 > 0u) {{
                     WAVE_LDS_SYNC();
@@ -10003,20 +10022,13 @@ static inline float w14e_sub16_sum_dpp_(float v) {
 }
 
 static inline float w14e_warp32_sum_dpp_(float v, u32 lane) {
-    v = w14e_sub16_sum_dpp_(v);
-    union { float f; u32 u; } a, b;
-    a.f = v;
-    b.u = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^ 16u) * 4u), (int)a.u);
-    return a.f + b.f;
+    (void)lane;
+    return fa_warp_sum_dpp_(v);
 }
 
 static inline u32 w14e_warp32_sum_u32_(u32 v, u32 lane) {
-    v += (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^ 1u) * 4u), (int)v);
-    v += (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^ 2u) * 4u), (int)v);
-    v += (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^ 4u) * 4u), (int)v);
-    v += (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^ 8u) * 4u), (int)v);
-    v += (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^ 16u) * 4u), (int)v);
-    return v;
+    (void)lane;
+    return fa_warp_sum_u32_(v);
 }
 
 static inline float w14e_alibi_slope_(u32 h, u32 n_head_log2, float max_bias) {
@@ -10382,8 +10394,8 @@ static inline float w14e_alibi_slope_(u32 h, u32 n_head_log2, float max_bias) {
                     }}
                 }}
             }}
-            u32 wmin = w11_warp_min_u32_(my_first, lane);
-            u32 wmax = w11_warp_max_u32_(my_last, lane);
+            u32 wmin = fa_warp_min_u32_(my_first);
+            u32 wmax = fa_warp_max_u32_(my_last);
             if (lane == 0u) {{ lds_scan[wid] = wmin; lds_scan[{nw}u + wid] = wmax; }}
             if (tid < 4u) lds_any[tid] = 0u;
             BARRIER();
@@ -10671,7 +10683,7 @@ static inline float w14e_alibi_slope_(u32 h, u32 n_head_log2, float max_bias) {
                 so_.u = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^ 16u) * 4u), (int)su_.u);
                 S = S * ms_old + sum_loc + so_.f;
                 M = Mnew;
-                acc0 *= ms_old; acc1 *= ms_old; acc2 *= ms_old; acc3 *= ms_old;
+                if (__builtin_amdgcn_ballot_w32(ms_old != 1.0f) != 0u) {{ acc0 *= ms_old; acc1 *= ms_old; acc2 *= ms_old; acc3 *= ms_old; }}
             }} else {{
                 float m_loc = neg_inf_f();
                 if (row_active) {{
@@ -10711,7 +10723,7 @@ static inline float w14e_alibi_slope_(u32 h, u32 n_head_log2, float max_bias) {
                     so_.u = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^ 16u) * 4u), (int)su_.u);
                     S = S * ms_old + sum_loc + so_.f;
                     M = Mnew;
-                    acc0 *= ms_old; acc1 *= ms_old; acc2 *= ms_old; acc3 *= ms_old;
+                    if (__builtin_amdgcn_ballot_w32(ms_old != 1.0f) != 0u) {{ acc0 *= ms_old; acc1 *= ms_old; acc2 *= ms_old; acc3 *= ms_old; }}
                 }} else {{
                     s0 = (f32x8){{0,0,0,0,0,0,0,0}}; s1 = (f32x8){{0,0,0,0,0,0,0,0}};
                     s2 = (f32x8){{0,0,0,0,0,0,0,0}}; s3 = (f32x8){{0,0,0,0,0,0,0,0}};
@@ -11220,9 +11232,7 @@ static inline float w14e_alibi_slope_(u32 h, u32 n_head_log2, float max_bias) {
                     }}
                 }}
                 float m_loc = fmax_hw_(max_f32x8_(s0), max_f32x8_(s1));
-                union {{ float f; u32 u; }} mu_, mo_; mu_.f = m_loc;
-                mo_.u = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^ 16u) * 4u), (int)mu_.u);
-                float tile_max = fmax_hw_(m_loc, mo_.f);
+                float tile_max = fmax_hw_(m_loc, fa_xor16_f32_(m_loc));
                 float Mnew = fmax_hw_(M, tile_max);
                 float ms_old = (M == neg_inf_f()) ? 0.0f : exp2f_hw_(M - Mnew);
                 float sum_loc = 0.0f;
@@ -11231,9 +11241,7 @@ static inline float w14e_alibi_slope_(u32 h, u32 n_head_log2, float max_bias) {
                     s0[ii] = exp2f_hw_(s0[ii] - Mnew); sum_loc += s0[ii];
                     s1[ii] = exp2f_hw_(s1[ii] - Mnew); sum_loc += s1[ii];
                 }}
-                union {{ float f; u32 u; }} su_, so_; su_.f = sum_loc;
-                so_.u = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^ 16u) * 4u), (int)su_.u);
-                S = S * ms_old + sum_loc + so_.f;
+                S = S * ms_old + sum_loc + fa_xor16_f32_(sum_loc);
                 M = Mnew;
                 WAVE_LDS_SYNC();
                 __attribute__((address_space(3))) f16 * lds_p_grp = ((__attribute__((address_space(3))) f16 *)lds_sh) + q_grp * 1024u;
@@ -11308,9 +11316,7 @@ static inline float w14e_alibi_slope_(u32 h, u32 n_head_log2, float max_bias) {
                 if (zero_mask) {{
                     s0 *= sc_l2; s1 *= sc_l2;
                     float m_loc = fmax_hw_(max_f32x8_(s0), max_f32x8_(s1));
-                    union {{ float f; u32 u; }} mu_, mo_; mu_.f = m_loc;
-                    mo_.u = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^ 16u) * 4u), (int)mu_.u);
-                    float tile_max = fmax_hw_(m_loc, mo_.f);
+                    float tile_max = fmax_hw_(m_loc, fa_xor16_f32_(m_loc));
                     float Mnew = fmax_hw_(M, tile_max);
                     ms_old = (M == neg_inf_f()) ? 0.0f : exp2f_hw_(M - Mnew);
                     float sum_loc = 0.0f;
@@ -11319,9 +11325,7 @@ static inline float w14e_alibi_slope_(u32 h, u32 n_head_log2, float max_bias) {
                         s0[ii] = exp2f_hw_(s0[ii] - Mnew); sum_loc += s0[ii];
                         s1[ii] = exp2f_hw_(s1[ii] - Mnew); sum_loc += s1[ii];
                     }}
-                    union {{ float f; u32 u; }} su_, so_; su_.f = sum_loc;
-                    so_.u = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^ 16u) * 4u), (int)su_.u);
-                    S = S * ms_old + sum_loc + so_.f;
+                    S = S * ms_old + sum_loc + fa_xor16_f32_(sum_loc);
                     M = Mnew;
                 }} else {{
                     float m_loc = neg_inf_f();
@@ -11344,9 +11348,7 @@ static inline float w14e_alibi_slope_(u32 h, u32 n_head_log2, float max_bias) {
                         }}
                         #undef W14E_SC128_
                     }}
-                    union {{ float f; u32 u; }} mu_, mo_; mu_.f = m_loc;
-                    mo_.u = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^ 16u) * 4u), (int)mu_.u);
-                    float tile_max = fmax_hw_(m_loc, mo_.f);
+                    float tile_max = fmax_hw_(m_loc, fa_xor16_f32_(m_loc));
                     if (row_active && tile_max != neg_inf_f()) {{
                         float Mnew = fmax_hw_(M, tile_max);
                         ms_old = (M == neg_inf_f()) ? 0.0f : exp2f_hw_(M - Mnew);
@@ -11356,9 +11358,7 @@ static inline float w14e_alibi_slope_(u32 h, u32 n_head_log2, float max_bias) {
                             s0[ii] = (s0[ii] == neg_inf_f()) ? 0.0f : exp2f_hw_(s0[ii] - Mnew); sum_loc += s0[ii];
                             s1[ii] = (s1[ii] == neg_inf_f()) ? 0.0f : exp2f_hw_(s1[ii] - Mnew); sum_loc += s1[ii];
                         }}
-                        union {{ float f; u32 u; }} su_, so_; su_.f = sum_loc;
-                        so_.u = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^ 16u) * 4u), (int)su_.u);
-                        S = S * ms_old + sum_loc + so_.f;
+                        S = S * ms_old + sum_loc + fa_xor16_f32_(sum_loc);
                         M = Mnew;
                     }} else {{
                         s0 = (f32x8){{0,0,0,0,0,0,0,0}}; s1 = (f32x8){{0,0,0,0,0,0,0,0}};
@@ -11567,8 +11567,8 @@ static inline float w14e_alibi_slope_(u32 h, u32 n_head_log2, float max_bias) {
                 }
             }
         }
-        u32 wmin  = w11_warp_min_u32_(my_first, lane);
-        u32 wmax  = w11_warp_max_u32_(my_last, lane);
+        u32 wmin  = fa_warp_min_u32_(my_first);
+        u32 wmax  = fa_warp_max_u32_(my_last);
         u32 wlive = w14e_warp32_sum_u32_(my_live, lane);
         u32 wnz   = (__builtin_amdgcn_ballot_w32(my_nz != 0u) != 0u) ? 1u : 0u;
         __attribute__((address_space(3))) u32 * lds_sc = (__attribute__((address_space(3))) u32 *)lds_merge;
@@ -12382,7 +12382,7 @@ static inline float w14e_alibi_slope_(u32 h, u32 n_head_log2, float max_bias) {
             m1 = pm[0] * LOG2E_R; s1 = pm[1];
         }
         float lmax = fmax_hw_((s0 != 0.0f) ? m0 : neg_inf_f(), (s1 != 0.0f) ? m1 : neg_inf_f());
-        float wmax = warp_max_dpp_(lmax);
+        float wmax = fa_warp_max_dpp_(lmax);
         if (lane == 0u) lds_max[wid] = wmax;
         BARRIER();
         float M = fmax_hw_(fmax_hw_(lds_max[0], lds_max[1]), fmax_hw_(lds_max[2], lds_max[3]));
@@ -12448,7 +12448,7 @@ static inline float w14e_alibi_slope_(u32 h, u32 n_head_log2, float max_bias) {
             const float * pm = (const float *)(pbase + (u64)s * stride);
             if (pm[1] != 0.0f) lmax = fmax_hw_(lmax, pm[0] * LOG2E_R);
         }
-        float wmax = warp_max_dpp_(lmax);
+        float wmax = fa_warp_max_dpp_(lmax);
         if (lane == 0u) lds_max[wid] = wmax;
         BARRIER();
         float M = fmax_hw_(fmax_hw_(lds_max[0], lds_max[1]), fmax_hw_(lds_max[2], lds_max[3]));
