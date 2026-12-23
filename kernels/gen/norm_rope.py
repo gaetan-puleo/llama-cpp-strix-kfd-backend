@@ -39,13 +39,17 @@ def emit_norm_kernels():
         // Fast F32 RMS norm: 256-thread (8 warps) f32x4, single-pass up to ne0 <= 8192
         const u32 row = WG_X();
         if (row >= rows) return;
-        u32 t = row;
-        u32 i1 = t % ne1; t /= ne1;
-        u32 i2 = t % ne2;
-        u32 i3 = t / ne2;
+        u32 i1 = row, i2 = 0u, i3 = 0u;
+        if (ne2 > 1u || ne3 > 1u) {
+            u32 t = row;
+            i1 = t % ne1; t /= ne1;
+            i2 = t % ne2;
+            i3 = t / ne2;
+        }
         const f32x4 * xp = (const f32x4 *) (a + (u64) i1 * a_nb1 + (u64) i2 * a_nb2 + (u64) i3 * a_nb3);
         f32x4 * yp = (f32x4 *) (dst + (u64) i1 * d_nb1 + (u64) i2 * d_nb2 + (u64) i3 * d_nb3);
         const u32 n4 = ne0 >> 2;
+        const float inv_ne0 = fast_rcpf_((float) ne0);
         if (n4 <= 1024u) {
             f32x4 v0 = (tid +   0u < n4) ? xp[tid +   0u] : (f32x4){0,0,0,0};
             f32x4 v1 = (tid + 256u < n4) ? xp[tid + 256u] : (f32x4){0,0,0,0};
@@ -55,12 +59,10 @@ def emit_norm_kernels():
                       + (v1[0]*v1[0]+v1[1]*v1[1]+v1[2]*v1[2]+v1[3]*v1[3])
                       + (v2[0]*v2[0]+v2[1]*v2[1]+v2[2]*v2[2]+v2[3]*v2[3])
                       + (v3[0]*v3[0]+v3[1]*v3[1]+v3[2]*v3[2]+v3[3]*v3[3]);
-            float ws = warp_sum_dpp_(sum);
+            float ws = w12_23_warp_sum_dpp_(sum);
             if (lane == 0u) lds_s[wid] = ws;
             BARRIER();
-            float tot = lds_s[0] + lds_s[1] + lds_s[2] + lds_s[3]
-                      + lds_s[4] + lds_s[5] + lds_s[6] + lds_s[7];
-            float inv = fast_rsqrtf_(tot / (float) ne0 + eps);
+            float inv = fast_rsqrtf_(w12_23_lds8_sum_(lds_s) * inv_ne0 + eps);
             if (tid +   0u < n4) yp[tid +   0u] = v0 * inv;
             if (tid + 256u < n4) yp[tid + 256u] = v1 * inv;
             if (tid + 512u < n4) yp[tid + 512u] = v2 * inv;
@@ -82,12 +84,10 @@ def emit_norm_kernels():
                       + (v5[0]*v5[0]+v5[1]*v5[1]+v5[2]*v5[2]+v5[3]*v5[3])
                       + (v6[0]*v6[0]+v6[1]*v6[1]+v6[2]*v6[2]+v6[3]*v6[3])
                       + (v7[0]*v7[0]+v7[1]*v7[1]+v7[2]*v7[2]+v7[3]*v7[3]);
-            float ws = warp_sum_dpp_(sum);
+            float ws = w12_23_warp_sum_dpp_(sum);
             if (lane == 0u) lds_s[wid] = ws;
             BARRIER();
-            float tot = lds_s[0] + lds_s[1] + lds_s[2] + lds_s[3]
-                      + lds_s[4] + lds_s[5] + lds_s[6] + lds_s[7];
-            float inv = fast_rsqrtf_(tot / (float) ne0 + eps);
+            float inv = fast_rsqrtf_(w12_23_lds8_sum_(lds_s) * inv_ne0 + eps);
             yp[tid +   0u] = v0 * inv;
             yp[tid + 256u] = v1 * inv;
             yp[tid + 512u] = v2 * inv;
@@ -102,12 +102,10 @@ def emit_norm_kernels():
                 f32x4 v = xp[idx];
                 sum += v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3];
             }
-            float ws = warp_sum_dpp_(sum);
+            float ws = w12_23_warp_sum_dpp_(sum);
             if (lane == 0u) lds_s[wid] = ws;
             BARRIER();
-            float tot = lds_s[0] + lds_s[1] + lds_s[2] + lds_s[3]
-                      + lds_s[4] + lds_s[5] + lds_s[6] + lds_s[7];
-            float inv = fast_rsqrtf_(tot / (float) ne0 + eps);
+            float inv = fast_rsqrtf_(w12_23_lds8_sum_(lds_s) * inv_ne0 + eps);
             for (u32 idx = tid; idx < n4; idx += 256u) {
                 yp[idx] = xp[idx] * inv;
             }
@@ -119,24 +117,28 @@ def emit_norm_kernels():
         // Fast F32 RMS norm: 1-wave register-cached single-pass (8 rows/WG, bx=256)
         const u32 row = WG_X() * 8u + wid;
         if (row >= rows) return;
-        u32 t = row;
-        u32 i1 = t % ne1; t /= ne1;
-        u32 i2 = t % ne2;
-        u32 i3 = t / ne2;
+        u32 i1 = row, i2 = 0u, i3 = 0u;
+        if (ne2 > 1u || ne3 > 1u) {
+            u32 t = row;
+            i1 = t % ne1; t /= ne1;
+            i2 = t % ne2;
+            i3 = t / ne2;
+        }
         const f32x4 * xp = (const f32x4 *) (a + (u64) i1 * a_nb1 + (u64) i2 * a_nb2 + (u64) i3 * a_nb3);
         f32x4 * yp = (f32x4 *) (dst + (u64) i1 * d_nb1 + (u64) i2 * d_nb2 + (u64) i3 * d_nb3);
         const u32 n4 = ne0 >> 2;
+        const float inv_ne0 = fast_rcpf_((float) ne0);
         if (n4 <= 32u) {
             f32x4 v0 = (lane < n4) ? xp[lane] : (f32x4){0,0,0,0};
             float sum = v0[0]*v0[0] + v0[1]*v0[1] + v0[2]*v0[2] + v0[3]*v0[3];
-            float inv = fast_rsqrtf_(warp_sum_dpp_(sum) / (float) ne0 + eps);
+            float inv = fast_rsqrtf_(w12_23_warp_sum_dpp_(sum) * inv_ne0 + eps);
             if (lane < n4) yp[lane] = v0 * inv;
         } else if (n4 <= 64u) {
             f32x4 v0 = xp[lane];
             f32x4 v1 = (lane + 32u < n4) ? xp[lane + 32u] : (f32x4){0,0,0,0};
             float sum = v0[0]*v0[0] + v0[1]*v0[1] + v0[2]*v0[2] + v0[3]*v0[3]
                       + v1[0]*v1[0] + v1[1]*v1[1] + v1[2]*v1[2] + v1[3]*v1[3];
-            float inv = fast_rsqrtf_(warp_sum_dpp_(sum) / (float) ne0 + eps);
+            float inv = fast_rsqrtf_(w12_23_warp_sum_dpp_(sum) * inv_ne0 + eps);
             yp[lane] = v0 * inv;
             if (lane + 32u < n4) yp[lane + 32u] = v1 * inv;
         } else if (n4 <= 128u) {
@@ -148,7 +150,7 @@ def emit_norm_kernels():
                       + v1[0]*v1[0] + v1[1]*v1[1] + v1[2]*v1[2] + v1[3]*v1[3]
                       + v2[0]*v2[0] + v2[1]*v2[1] + v2[2]*v2[2] + v2[3]*v2[3]
                       + v3[0]*v3[0] + v3[1]*v3[1] + v3[2]*v3[2] + v3[3]*v3[3];
-            float inv = fast_rsqrtf_(warp_sum_dpp_(sum) / (float) ne0 + eps);
+            float inv = fast_rsqrtf_(w12_23_warp_sum_dpp_(sum) * inv_ne0 + eps);
             yp[lane +  0u] = v0 * inv;
             yp[lane + 32u] = v1 * inv;
             if (lane + 64u < n4) yp[lane + 64u] = v2 * inv;
@@ -167,7 +169,7 @@ def emit_norm_kernels():
                       + v5[0]*v5[0] + v5[1]*v5[1] + v5[2]*v5[2] + v5[3]*v5[3]
                       + v6[0]*v6[0] + v6[1]*v6[1] + v6[2]*v6[2] + v6[3]*v6[3]
                       + v7[0]*v7[0] + v7[1]*v7[1] + v7[2]*v7[2] + v7[3]*v7[3];
-            float inv = fast_rsqrtf_(warp_sum_dpp_(sum) / (float) ne0 + eps);
+            float inv = fast_rsqrtf_(w12_23_warp_sum_dpp_(sum) * inv_ne0 + eps);
             yp[lane +  0u] = v0 * inv; yp[lane + 32u] = v1 * inv;
             yp[lane + 64u] = v2 * inv; yp[lane + 96u] = v3 * inv;
             if (lane + 128u < n4) yp[lane + 128u] = v4 * inv;
@@ -180,7 +182,7 @@ def emit_norm_kernels():
                 f32x4 v = xp[idx];
                 sum += v[0]*v[0] + v[1]*v[1] + v[2]*v[2] + v[3]*v[3];
             }
-            float inv = fast_rsqrtf_(warp_sum_dpp_(sum) / (float) ne0 + eps);
+            float inv = fast_rsqrtf_(w12_23_warp_sum_dpp_(sum) * inv_ne0 + eps);
             for (u32 idx = lane; idx < n4; idx += 32u) yp[idx] = xp[idx] * inv;
         }
         return;
@@ -216,12 +218,10 @@ def emit_norm_kernels():
                     float f6 = u32_as_f32_(v[3] << 16), f7 = u32_as_f32_(v[3] & 0xffff0000u);
                     sum += f0*f0 + f1*f1 + f2*f2 + f3*f3 + f4*f4 + f5*f5 + f6*f6 + f7*f7;
                 }
-                float ws = warp_sum_dpp_(sum);
+                float ws = w12_23_warp_sum_dpp_(sum);
                 if (lane == 0u) lds_s[wid] = ws;
                 BARRIER();
-                float tot = lds_s[0] + lds_s[1] + lds_s[2] + lds_s[3]
-                          + lds_s[4] + lds_s[5] + lds_s[6] + lds_s[7];
-                float inv = fast_rsqrtf_(tot / (float) ne0 + eps);
+                float inv = fast_rsqrtf_(w12_23_lds8_sum_(lds_s) / (float) ne0 + eps);
                 u32 j = 0u;
                 for (u32 idx = tid; idx < n8; idx += 256u) {
                     u32x4 v = buf[j++];
@@ -243,12 +243,10 @@ def emit_norm_kernels():
                 float f6 = u32_as_f32_(v[3] << 16), f7 = u32_as_f32_(v[3] & 0xffff0000u);
                 sum += f0*f0 + f1*f1 + f2*f2 + f3*f3 + f4*f4 + f5*f5 + f6*f6 + f7*f7;
             }
-            float ws = warp_sum_dpp_(sum);
+            float ws = w12_23_warp_sum_dpp_(sum);
             if (lane == 0u) lds_s[wid] = ws;
             BARRIER();
-            float tot = lds_s[0] + lds_s[1] + lds_s[2] + lds_s[3]
-                      + lds_s[4] + lds_s[5] + lds_s[6] + lds_s[7];
-            float inv = fast_rsqrtf_(tot / (float) ne0 + eps);
+            float inv = fast_rsqrtf_(w12_23_lds8_sum_(lds_s) / (float) ne0 + eps);
             for (u32 idx = tid; idx < n8; idx += 256u) {
                 u32x4 v = xp8[idx];
                 yp8[idx] = (u32x4){
@@ -265,12 +263,10 @@ def emit_norm_kernels():
             float x = bf16_to_f32(xp[idx]);
             sum += x * x;
         }
-        float ws = warp_sum_dpp_(sum);
+        float ws = w12_23_warp_sum_dpp_(sum);
         if (lane == 0u) lds_s[wid] = ws;
         BARRIER();
-        float tot = lds_s[0] + lds_s[1] + lds_s[2] + lds_s[3]
-                  + lds_s[4] + lds_s[5] + lds_s[6] + lds_s[7];
-        float inv = fast_rsqrtf_(tot / (float) ne0 + eps);
+        float inv = fast_rsqrtf_(w12_23_lds8_sum_(lds_s) / (float) ne0 + eps);
         for (u32 idx = tid; idx < ne0; idx += 256u) {
             yp[idx] = f32_to_bf16(bf16_to_f32(xp[idx]) * inv);
         }
@@ -292,23 +288,20 @@ def emit_norm_kernels():
                     buf[cnt++] = v;
                     sum += v[0] + v[1] + v[2] + v[3];
                 }
-                float ws = warp_sum_dpp_(sum);
+                float ws = w12_23_warp_sum_dpp_(sum);
                 if (lane == 0u) lds_s[wid] = ws;
                 BARRIER();
-                float mean = (lds_s[0] + lds_s[1] + lds_s[2] + lds_s[3]
-                            + lds_s[4] + lds_s[5] + lds_s[6] + lds_s[7]) / (float) ne0;
+                float mean = w12_23_lds8_sum_(lds_s) / (float) ne0;
                 float var = 0.0f;
                 for (u32 j = 0u; j < cnt; ++j) {
                     f32x4 d = buf[j] - mean;
                     buf[j] = d;
                     var += d[0]*d[0] + d[1]*d[1] + d[2]*d[2] + d[3]*d[3];
                 }
-                float wv = warp_sum_dpp_(var);
+                float wv = w12_23_warp_sum_dpp_(var);
                 if (lane == 0u) lds_v[wid] = wv;
                 BARRIER();
-                float tot_v = lds_v[0] + lds_v[1] + lds_v[2] + lds_v[3]
-                            + lds_v[4] + lds_v[5] + lds_v[6] + lds_v[7];
-                float inv = fast_rsqrtf_(tot_v / (float) ne0 + eps);
+                float inv = fast_rsqrtf_(w12_23_lds8_sum_(lds_v) / (float) ne0 + eps);
                 u32 j = 0u;
                 for (u32 idx = tid; idx < n4; idx += 256u) yp4[idx] = buf[j++] * inv;
                 return;
@@ -318,22 +311,19 @@ def emit_norm_kernels():
                 f32x4 v = xp4[idx];
                 sum += v[0] + v[1] + v[2] + v[3];
             }
-            float ws = warp_sum_dpp_(sum);
+            float ws = w12_23_warp_sum_dpp_(sum);
             if (lane == 0u) lds_s[wid] = ws;
             BARRIER();
-            float mean = (lds_s[0] + lds_s[1] + lds_s[2] + lds_s[3]
-                        + lds_s[4] + lds_s[5] + lds_s[6] + lds_s[7]) / (float) ne0;
+            float mean = w12_23_lds8_sum_(lds_s) / (float) ne0;
             float var = 0.0f;
             for (u32 idx = tid; idx < n4; idx += 256u) {
                 f32x4 d = xp4[idx] - mean;
                 var += d[0]*d[0] + d[1]*d[1] + d[2]*d[2] + d[3]*d[3];
             }
-            float wv = warp_sum_dpp_(var);
+            float wv = w12_23_warp_sum_dpp_(var);
             if (lane == 0u) lds_v[wid] = wv;
             BARRIER();
-            float tot_v = lds_v[0] + lds_v[1] + lds_v[2] + lds_v[3]
-                        + lds_v[4] + lds_v[5] + lds_v[6] + lds_v[7];
-            float inv = fast_rsqrtf_(tot_v / (float) ne0 + eps);
+            float inv = fast_rsqrtf_(w12_23_lds8_sum_(lds_v) / (float) ne0 + eps);
             for (u32 idx = tid; idx < n4; idx += 256u) yp4[idx] = (xp4[idx] - mean) * inv;
             return;
         }
@@ -341,22 +331,19 @@ def emit_norm_kernels():
         float * yp = (float *) ypb;
         float sum = 0.0f;
         for (u32 idx = tid; idx < ne0; idx += 256u) sum += xp[idx];
-        float ws = warp_sum_dpp_(sum);
+        float ws = w12_23_warp_sum_dpp_(sum);
         if (lane == 0u) lds_s[wid] = ws;
         BARRIER();
-        float mean = (lds_s[0] + lds_s[1] + lds_s[2] + lds_s[3]
-                    + lds_s[4] + lds_s[5] + lds_s[6] + lds_s[7]) / (float) ne0;
+        float mean = w12_23_lds8_sum_(lds_s) / (float) ne0;
         float var = 0.0f;
         for (u32 idx = tid; idx < ne0; idx += 256u) {
             float x = xp[idx] - mean;
             var += x * x;
         }
-        float wv = warp_sum_dpp_(var);
+        float wv = w12_23_warp_sum_dpp_(var);
         if (lane == 0u) lds_v[wid] = wv;
         BARRIER();
-        float tot_v = lds_v[0] + lds_v[1] + lds_v[2] + lds_v[3]
-                    + lds_v[4] + lds_v[5] + lds_v[6] + lds_v[7];
-        float inv = fast_rsqrtf_(tot_v / (float) ne0 + eps);
+        float inv = fast_rsqrtf_(w12_23_lds8_sum_(lds_v) / (float) ne0 + eps);
         for (u32 idx = tid; idx < ne0; idx += 256u) {
             yp[idx] = (xp[idx] - mean) * inv;
         }
@@ -367,13 +354,13 @@ def emit_norm_kernels():
         // LayerNorm F32 32-thread strided
         float sum = 0.0f;
         for (u32 idx = lane; idx < ne0; idx += 32u) sum += *(const float *) (xpb + (u64) idx * a_nb0);
-        float mean = warp_sum_dpp_(sum) / (float) ne0;
+        float mean = w12_23_warp_sum_dpp_(sum) / (float) ne0;
         float var = 0.0f;
         for (u32 idx = lane; idx < ne0; idx += 32u) {
             float x = *(const float *) (xpb + (u64) idx * a_nb0) - mean;
             var += x * x;
         }
-        float inv = fast_rsqrtf_(warp_sum_dpp_(var) / (float) ne0 + eps);
+        float inv = fast_rsqrtf_(w12_23_warp_sum_dpp_(var) / (float) ne0 + eps);
         for (u32 idx = lane; idx < ne0; idx += 32u) {
             float x = *(const float *) (xpb + (u64) idx * a_nb0) - mean;
             *(float *) (ypb + (u64) idx * d_nb0) = x * inv;
@@ -388,7 +375,7 @@ def emit_norm_kernels():
             float x = bf16_to_f32(*(const u16 *) (xpb + (u64) idx * a_nb0));
             sum += x * x;
         }
-        float tot = warp_sum_(sum, lane);
+        float tot = w12_23_warp_sum_dpp_(sum);
         float inv = 1.0f / sqrtf(tot / (float) ne0 + eps);
         for (u32 idx = lane; idx < ne0; idx += 32u) {
             float v = bf16_to_f32(*(const u16 *) (xpb + (u64) idx * a_nb0)) * inv;
@@ -403,7 +390,7 @@ def emit_norm_kernels():
         float x = *(const float *) (xpb + (u64) idx * a_nb0);
         sum += x * x;
     }
-    float tot = warp_sum_(sum, lane);
+    float tot = w12_23_warp_sum_dpp_(sum);
     float inv = 1.0f / sqrtf(tot / (float) ne0 + eps);
     for (u32 idx = lane; idx < ne0; idx += 32u) {
         float v = *(const float *) (xpb + (u64) idx * a_nb0) * inv;
@@ -466,7 +453,7 @@ def emit_fused_decode_kernels():
         float m01 = v0 > v1 ? v0 : v1, m23 = v2 > v3 ? v2 : v3;
         float m45 = v4 > v5 ? v4 : v5, m67 = v6 > v7 ? v6 : v7;
         float lmax = (m01 > m23 ? m01 : m23), rmax = (m45 > m67 ? m45 : m67);
-        float gmax = warp_max_dpp_(lmax > rmax ? lmax : rmax);
+        float gmax = w12_23_warp_max_dpp_(lmax > rmax ? lmax : rmax);
         float e0 = (base + 0u < n_exp) ? fast_expf_(v0 - gmax) : 0.0f;
         float e1 = (base + 1u < n_exp) ? fast_expf_(v1 - gmax) : 0.0f;
         float e2 = (base + 2u < n_exp) ? fast_expf_(v2 - gmax) : 0.0f;
@@ -475,7 +462,7 @@ def emit_fused_decode_kernels():
         float e5 = (base + 5u < n_exp) ? fast_expf_(v5 - gmax) : 0.0f;
         float e6 = (base + 6u < n_exp) ? fast_expf_(v6 - gmax) : 0.0f;
         float e7 = (base + 7u < n_exp) ? fast_expf_(v7 - gmax) : 0.0f;
-        float gsum = warp_sum_dpp_(((e0 + e1) + (e2 + e3)) + ((e4 + e5) + (e6 + e7)));
+        float gsum = w12_23_warp_sum_dpp_(((e0 + e1) + (e2 + e3)) + ((e4 + e5) + (e6 + e7)));
         float inv_g = (gsum > 0.0f) ? (1.0f / gsum) : 0.0f;
         v0 = (base + 0u < n_exp && gsum > 0.0f) ? (e0 * inv_g) : neg_inf_f();
         v1 = (base + 1u < n_exp && gsum > 0.0f) ? (e1 * inv_g) : neg_inf_f();
@@ -497,7 +484,7 @@ def emit_fused_decode_kernels():
     float out_v = 0.0f;
     u32   out_i = 0u;
     for (u32 t = 0u; t < k_top; ++t) {
-        float gbv = warp_max_dpp_(lm);
+        float gbv = w12_23_warp_max_dpp_(lm);
         u32 mask = (u32)__builtin_amdgcn_ballot_w32(lm == gbv);
         u32 win_lane = mask ? (u32)__builtin_ctz(mask) : 0u;
         u32 bi = (u32)__builtin_amdgcn_readlane((int)li, (int)win_lane);
@@ -524,7 +511,7 @@ def emit_fused_decode_kernels():
         }
     }
     if (pre_sm) {
-        float psum = warp_sum_dpp_(lane < k_top ? out_v : 0.0f);
+        float psum = w12_23_warp_sum_dpp_(lane < k_top ? out_v : 0.0f);
         float denom = psum;
         if (denom < clamp_min) denom = clamp_min;
         if (denom > clamp_max) denom = clamp_max;
@@ -535,9 +522,9 @@ def emit_fused_decode_kernels():
         }
     } else {
         float sv = (lane < k_top) ? (out_v * sm_scale) : neg_inf_f();
-        float km = warp_max_dpp_(sv);
+        float km = w12_23_warp_max_dpp_(sv);
         float ke = (lane < k_top) ? fast_expf_(sv - km) : 0.0f;
-        float ks = warp_sum_dpp_(ke);
+        float ks = w12_23_warp_sum_dpp_(ke);
         float kinv = (ks > 0.0f) ? (1.0f / ks) : 0.0f;
         if (lane < k_top) {
             ir[lane] = (i32) out_i;
@@ -854,7 +841,7 @@ def emit_softmax_kernel():
                 vals[cnt++] = v;
                 lmax = fmax_hw_(lmax, v);
             }
-            float mx = warp_max_dpp_(lmax);
+            float mx = w12_23_warp_max_dpp_(lmax);
             float sink = sinks ? (sinks[i2] * 1.4426950408889634f) : neg_inf_f();
             if (sinks && sink > mx) mx = sink;
             if (mx == neg_inf_f()) {
@@ -867,7 +854,7 @@ def emit_softmax_kernel():
                 vals[j] = e;
                 lsum += e;
             }
-            float sum = warp_sum_dpp_(lsum);
+            float sum = w12_23_warp_sum_dpp_(lsum);
             if (sinks && sink != neg_inf_f()) sum += exp2f_hw_(sink - mx);
             float inv = sum == 0.0f ? 0.0f : fast_rcpf_(sum);
             u32 j = 0u;
@@ -886,7 +873,7 @@ def emit_softmax_kernel():
             }
             lmax = fmax_hw_(lmax, v);
         }
-        float mx = warp_max_dpp_(lmax);
+        float mx = w12_23_warp_max_dpp_(lmax);
         float sink = sinks ? (sinks[i2] * 1.4426950408889634f) : neg_inf_f();
         if (sinks && sink > mx) mx = sink;
         if (mx == neg_inf_f()) {
@@ -905,7 +892,7 @@ def emit_softmax_kernel():
             dp[idx] = e;
             lsum += e;
         }
-        float sum = warp_sum_dpp_(lsum);
+        float sum = w12_23_warp_sum_dpp_(lsum);
         if (sinks && sink != neg_inf_f()) sum += exp2f_hw_(sink - mx);
         float inv = sum == 0.0f ? 0.0f : fast_rcpf_(sum);
         for (u32 idx = lane; idx < ne0; idx += 32u) dp[idx] *= inv;
@@ -929,7 +916,7 @@ def emit_softmax_kernel():
                 float m23 = fmax_hw_(v[2], v[3]);
                 lmax = fmax_hw_(lmax, fmax_hw_(m01, m23));
             }
-            float wm = warp_max_dpp_(lmax);
+            float wm = w12_23_warp_max_dpp_(lmax);
             if (lane == 0u) lds_m[wid] = wm;
             BARRIER();
             float mx = fmax_hw_(fmax_hw_(fmax_hw_(lds_m[0], lds_m[1]), fmax_hw_(lds_m[2], lds_m[3])),
@@ -952,7 +939,7 @@ def emit_softmax_kernel():
                 buf[j] = e;
                 lsum += e[0] + e[1] + e[2] + e[3];
             }
-            float ws = warp_sum_dpp_(lsum);
+            float ws = w12_23_warp_sum_dpp_(lsum);
             if (lane == 0u) lds_s[wid] = ws;
             BARRIER();
             float sum = lds_s[0] + lds_s[1] + lds_s[2] + lds_s[3]
@@ -980,7 +967,7 @@ def emit_softmax_kernel():
                       + ((v[3] == neg_inf_f()) ? 0.0f : exp2f_hw_(v[3] - lmax));
             }
         }
-        float wm = warp_max_dpp_(lmax);
+        float wm = w12_23_warp_max_dpp_(lmax);
         if (lane == 0u) lds_m[wid] = wm;
         BARRIER();
         float mx = fmax_hw_(fmax_hw_(fmax_hw_(lds_m[0], lds_m[1]), fmax_hw_(lds_m[2], lds_m[3])),
@@ -992,7 +979,7 @@ def emit_softmax_kernel():
             return;
         }
         float adj = (lmax == neg_inf_f()) ? 0.0f : (lsum * exp2f_hw_(lmax - mx));
-        float ws = warp_sum_dpp_(adj);
+        float ws = w12_23_warp_sum_dpp_(adj);
         if (lane == 0u) lds_s[wid] = ws;
         BARRIER();
         float sum = lds_s[0] + lds_s[1] + lds_s[2] + lds_s[3]
@@ -1026,7 +1013,7 @@ def emit_softmax_kernel():
             vals[cnt++] = v;
             lmax = fmax_hw_(lmax, v);
         }
-        float wm = warp_max_dpp_(lmax);
+        float wm = w12_23_warp_max_dpp_(lmax);
         if (lane == 0u) lds_m[wid] = wm;
         BARRIER();
         float mx = fmax_hw_(fmax_hw_(fmax_hw_(lds_m[0], lds_m[1]), fmax_hw_(lds_m[2], lds_m[3])),
@@ -1043,7 +1030,7 @@ def emit_softmax_kernel():
             vals[j] = e;
             lsum += e;
         }
-        float ws = warp_sum_dpp_(lsum);
+        float ws = w12_23_warp_sum_dpp_(lsum);
         if (lane == 0u) lds_s[wid] = ws;
         BARRIER();
         float sum = lds_s[0] + lds_s[1] + lds_s[2] + lds_s[3]
@@ -1064,7 +1051,7 @@ def emit_softmax_kernel():
         }
         lmax = fmax_hw_(lmax, v);
     }
-    float wm = warp_max_dpp_(lmax);
+    float wm = w12_23_warp_max_dpp_(lmax);
     if (lane == 0u) lds_m[wid] = wm;
     BARRIER();
     float mx = fmax_hw_(fmax_hw_(fmax_hw_(lds_m[0], lds_m[1]), fmax_hw_(lds_m[2], lds_m[3])),
@@ -1087,7 +1074,7 @@ def emit_softmax_kernel():
         dp[idx] = e;
         lsum += e;
     }
-    float ws = warp_sum_dpp_(lsum);
+    float ws = w12_23_warp_sum_dpp_(lsum);
     if (lane == 0u) lds_s[wid] = ws;
     BARRIER();
     float sum = lds_s[0] + lds_s[1] + lds_s[2] + lds_s[3]
@@ -1519,7 +1506,7 @@ static inline float w7_z3c_dot8_(
     const u32 t_beg  = (wid == 0u) ? 0u : mid;
     const u32 t_end  = (wid == 0u) ? mid : nsteps;
 {z3c_loop}
-    float wsum = warp_sum_dpp_(acc);
+    float wsum = w12_23_warp_sum_dpp_(acc);
     if (lane == 0u) lds_r[wid] = wsum;
     BARRIER();
     if (LID_X() == 0u) {{
@@ -1605,7 +1592,7 @@ static inline float w7_z3c_dot8_(
     const u32 t_beg  = (split_k == 1u) ? 0u     : ((wid * nsteps) >> 2);
     const u32 t_end  = (split_k == 1u) ? nsteps : (((wid + 1u) * nsteps) >> 2);
 {z3c_loop_sk4}
-    float wsum = warp_sum_dpp_(acc);
+    float wsum = w12_23_warp_sum_dpp_(acc);
     if (split_k == 1u) {{
         if (lane == 0u) {{
             w7_cf32_p ap = (w7_cf32_p)(u64)add_p;
@@ -2553,10 +2540,10 @@ static inline float w12r_dot16_i8_reg_(u32x4 q, f32x4 b0, f32x4 b1, f32x4 b2, f3
             }
         }
     }
-    acc0 = warp_sum_dpp_(acc0);
-    acc1 = warp_sum_dpp_(acc1);
-    acc2 = warp_sum_dpp_(acc2);
-    acc3 = warp_sum_dpp_(acc3);
+    acc0 = w12_23_warp_sum_dpp_(acc0);
+    acc1 = w12_23_warp_sum_dpp_(acc1);
+    acc2 = w12_23_warp_sum_dpp_(acc2);
+    acc3 = w12_23_warp_sum_dpp_(acc3);
     if (lane == 0u) {
         lds_r[wid * 4u + 0u] = acc0;
         lds_r[wid * 4u + 1u] = acc1;
@@ -2639,7 +2626,7 @@ static inline float w12r_dot16_i8_reg_(u32x4 q, f32x4 b0, f32x4 b1, f32x4 b2, f3
             h4[tid] = ca; h4[tid2] = cb;
             float sq = (ca[0]*ca[0] + ca[1]*ca[1]) + (ca[2]*ca[2] + ca[3]*ca[3])
                      + (cb[0]*cb[0] + cb[1]*cb[1]) + (cb[2]*cb[2] + cb[3]*cb[3]);
-            float ws = warp_sum_dpp_(sq);
+            float ws = w12_23_warp_sum_dpp_(sq);
             if (lane == 0u) lds_sq[wid] = ws;
             BARRIER();
             float tot = (lds_sq[0]+lds_sq[1]+lds_sq[2]+lds_sq[3]) + (lds_sq[4]+lds_sq[5]+lds_sq[6]+lds_sq[7]);
@@ -2659,7 +2646,7 @@ static inline float w12r_dot16_i8_reg_(u32x4 q, f32x4 b0, f32x4 b1, f32x4 b2, f3
             float sq = 0.0f;
             if (ok1) {{ h4[tid]  = ca; sq += (ca[0]*ca[0]+ca[1]*ca[1]) + (ca[2]*ca[2]+ca[3]*ca[3]); }}
             if (ok2) {{ h4[tid2] = cb; sq += (cb[0]*cb[0]+cb[1]*cb[1]) + (cb[2]*cb[2]+cb[3]*cb[3]); }}
-            float ws = warp_sum_dpp_(sq);
+            float ws = w12_23_warp_sum_dpp_(sq);
             if (lane == 0u) lds_sq[wid] = ws;
             BARRIER();
             float tot = (lds_sq[0]+lds_sq[1]+lds_sq[2]+lds_sq[3]) + (lds_sq[4]+lds_sq[5]+lds_sq[6]+lds_sq[7]);
@@ -2766,7 +2753,7 @@ static inline float w12r_dot16_i8_reg_(u32x4 q, f32x4 b0, f32x4 b1, f32x4 b2, f3
             float sq = 0.0f;
             if (ok1) {{ h4[tid]  = ca; sq += ca[0]*ca[0] + ca[1]*ca[1] + ca[2]*ca[2] + ca[3]*ca[3]; }}
             if (ok2) {{ h4[tid2] = cb; sq += cb[0]*cb[0] + cb[1]*cb[1] + cb[2]*cb[2] + cb[3]*cb[3]; }}
-            float ws = warp_sum_dpp_(sq);
+            float ws = w12_23_warp_sum_dpp_(sq);
             if (lane == 0u) lds_sq[s * 8u + wid] = ws;
             BARRIER();
             float tot = (lds_sq[s*8u+0u] + lds_sq[s*8u+1u]) + (lds_sq[s*8u+2u] + lds_sq[s*8u+3u])
@@ -2808,7 +2795,7 @@ static inline float w12r_dot16_i8_reg_(u32x4 q, f32x4 b0, f32x4 b1, f32x4 b2, f3
             f32x4 a = gw4[i4], b = gx4[i4];
             dacc += a[0]*b[0] + a[1]*b[1] + a[2]*b[2] + a[3]*b[3];
         }}
-        float ws = warp_sum_dpp_(dacc);
+        float ws = w12_23_warp_sum_dpp_(dacc);
         if (lane == 0u) lds_dot[wid] = ws;
         BARRIER();
         float dot = (lds_dot[0] + lds_dot[1]) + (lds_dot[2] + lds_dot[3])
@@ -2838,7 +2825,7 @@ static inline float w12r_dot16_i8_reg_(u32x4 q, f32x4 b0, f32x4 b1, f32x4 b2, f3
         f32x4 gxb = ok2 ? gx4[tid2] : (f32x4){{0,0,0,0}};
         float dacc = gwa[0]*gxa[0] + gwa[1]*gxa[1] + gwa[2]*gxa[2] + gwa[3]*gxa[3]
                    + gwb[0]*gxb[0] + gwb[1]*gxb[1] + gwb[2]*gxb[2] + gwb[3]*gxb[3];
-        float dws = warp_sum_dpp_(dacc);
+        float dws = w12_23_warp_sum_dpp_(dacc);
         if (lane == 0u) lds_dot[wid] = dws;
         f32x4 sha = ok1 ? sh4[tid]  : (f32x4){{0,0,0,0}};
         f32x4 moa = ok1 ? mo4[tid]  : (f32x4){{0,0,0,0}};
@@ -2859,7 +2846,7 @@ static inline float w12r_dot16_i8_reg_(u32x4 q, f32x4 b0, f32x4 b1, f32x4 b2, f3
         float sq = 0.0f;
         if (ok1) {{ h4[tid]  = ca; sq += ca[0]*ca[0] + ca[1]*ca[1] + ca[2]*ca[2] + ca[3]*ca[3]; }}
         if (ok2) {{ h4[tid2] = cb; sq += cb[0]*cb[0] + cb[1]*cb[1] + cb[2]*cb[2] + cb[3]*cb[3]; }}
-        float sws = warp_sum_dpp_(sq);
+        float sws = w12_23_warp_sum_dpp_(sq);
         if (lane == 0u) lds_sq[wid] = sws;
         BARRIER();
         float tot = (lds_sq[0]+lds_sq[1]+lds_sq[2]+lds_sq[3]) + (lds_sq[4]+lds_sq[5]+lds_sq[6]+lds_sq[7]);
@@ -2889,7 +2876,7 @@ static inline float w12r_dot16_i8_reg_(u32x4 q, f32x4 b0, f32x4 b1, f32x4 b2, f3
         f32x4 gxb = ok2 ? gx4[tid2] : (f32x4){{0,0,0,0}};
         float dacc = gwa[0]*gxa[0] + gwa[1]*gxa[1] + gwa[2]*gxa[2] + gwa[3]*gxa[3]
                    + gwb[0]*gxb[0] + gwb[1]*gxb[1] + gwb[2]*gxb[2] + gwb[3]*gxb[3];
-        float dws = warp_sum_dpp_(dacc);
+        float dws = w12_23_warp_sum_dpp_(dacc);
         if (lane == 0u) lds_dot[wid] = dws;
         f32x4 sha = ok1 ? sh4[tid]  : (f32x4){{0,0,0,0}};
         f32x4 moa = ok1 ? mo4[tid]  : (f32x4){{0,0,0,0}};
@@ -2920,7 +2907,7 @@ static inline float w12r_dot16_i8_reg_(u32x4 q, f32x4 b0, f32x4 b1, f32x4 b2, f3
             float sq = 0.0f;
             if (ok1) {{ h4[tid]  = ca; sq += ca[0]*ca[0] + ca[1]*ca[1] + ca[2]*ca[2] + ca[3]*ca[3]; }}
             if (ok2) {{ h4[tid2] = cb; sq += cb[0]*cb[0] + cb[1]*cb[1] + cb[2]*cb[2] + cb[3]*cb[3]; }}
-            float sws = warp_sum_dpp_(sq);
+            float sws = w12_23_warp_sum_dpp_(sq);
             if (lane == 0u) lds_sq[s * 8u + wid] = sws;
             BARRIER();
             float tot = (lds_sq[s*8u+0u] + lds_sq[s*8u+1u]) + (lds_sq[s*8u+2u] + lds_sq[s*8u+3u])
@@ -2992,7 +2979,7 @@ static inline float w12r_dot16_i8_reg_(u32x4 q, f32x4 b0, f32x4 b1, f32x4 b2, f3
                 if (ok1) h4[tid]  = ca;
                 if (ok2) h4[tid2] = cb;
             }}
-            float ws = warp_sum_dpp_(sq);
+            float ws = w12_23_warp_sum_dpp_(sq);
             if (lane == 0u) lds_sq[wid] = ws;
             BARRIER();
             float tot = (lds_sq[0]+lds_sq[1]+lds_sq[2]+lds_sq[3]) + (lds_sq[4]+lds_sq[5]+lds_sq[6]+lds_sq[7]);
@@ -3031,7 +3018,7 @@ static inline float w12r_dot16_i8_reg_(u32x4 q, f32x4 b0, f32x4 b1, f32x4 b2, f3
             }}
             if (s + 1u < 4u) BARRIER();
         }}
-        float wacc = warp_sum_dpp_(acc);
+        float wacc = w12_23_warp_sum_dpp_(acc);
         if (lane == 0u) lds_sq[wid] = wacc;
         BARRIER();
         if (lane == 0u && sk == 0u && row_ok) {{
@@ -3061,7 +3048,7 @@ static inline float w12r_dot16_i8_reg_(u32x4 q, f32x4 b0, f32x4 b1, f32x4 b2, f3
                 f32x4 a = gw4[i4], b = gx4[i4];
                 dacc += a[0]*b[0] + a[1]*b[1] + a[2]*b[2] + a[3]*b[3];
             }}
-            float dws = warp_sum_dpp_(dacc);
+            float dws = w12_23_warp_sum_dpp_(dacc);
             if (lane == 0u) lds_norm[wid_u] = dws;
             BARRIER();
             g_sh = fast_rcpf_(1.0f + fast_expf_(-(lds_norm[0] + lds_norm[1] + lds_norm[2] + lds_norm[3])));
@@ -3087,7 +3074,7 @@ static inline float w12r_dot16_i8_reg_(u32x4 q, f32x4 b0, f32x4 b1, f32x4 b2, f3
             if (wg == 0u) h4[i4] = ca;
             sq += ca[0]*ca[0] + ca[1]*ca[1] + ca[2]*ca[2] + ca[3]*ca[3];
         }}
-        const float inv = fast_rsqrtf_(warp_sum_dpp_(sq) / (float)n_embd + eps);
+        const float inv = fast_rsqrtf_(w12_23_warp_sum_dpp_(sq) / (float)n_embd + eps);
         #pragma clang loop unroll(disable)
         for (u32 i4 = lane; i4 < n4; i4 += 32u) {{
             f32x4 na = lds_s4[i4] * (w4[i4] * inv);
@@ -3124,8 +3111,8 @@ static inline float w12r_dot16_i8_reg_(u32x4 q, f32x4 b0, f32x4 b1, f32x4 b2, f3
             acc2 += fp16_to_f32(d2) * w12r_dot16_i8_reg_(q2, b0, b1, b2, b3, bsum128);
             acc3 += fp16_to_f32(d3) * w12r_dot16_i8_reg_(q3, b0, b1, b2, b3, bsum128);
         }}
-        acc0 = warp_sum_dpp_(acc0); acc1 = warp_sum_dpp_(acc1);
-        acc2 = warp_sum_dpp_(acc2); acc3 = warp_sum_dpp_(acc3);
+        acc0 = w12_23_warp_sum_dpp_(acc0); acc1 = w12_23_warp_sum_dpp_(acc1);
+        acc2 = w12_23_warp_sum_dpp_(acc2); acc3 = w12_23_warp_sum_dpp_(acc3);
         BARRIER();
         if (lane == 0u) {{
             lds_norm[wid_u * 4u + 0u] = acc0; lds_norm[wid_u * 4u + 1u] = acc1;
@@ -3350,7 +3337,7 @@ static inline u32x2 w14a_pack_f32x4_(f32x4 v, u32 pack_fmt) {
         t_end = ((wid + 1u) * nsteps) >> 2;
     }}
 {z3c_sw_core}
-    float sg = warp_sum_dpp_(g0), su = warp_sum_dpp_(u0);
+    float sg = w12_23_warp_sum_dpp_(g0), su = w12_23_warp_sum_dpp_(u0);
     if (split_k == 1u) {{
         if (lane == 0u) {{
             *(w14a_f32_p)(c + (u64)row * c_nb0) = (sg * fast_rcpf_(1.0f + fast_expf_(-sg))) * su;
@@ -3391,12 +3378,12 @@ static inline u32x2 w14a_pack_f32x4_(f32x4 v, u32 pack_fmt) {
         return f"""
             if (n4 <= 256u) {{
                 f32x4 v = (tid < n4) ? {ld_f4}(sp + tid) : (f32x4){{0,0,0,0}};
-                float ws = warp_sum_dpp_(v[0] + v[1] + v[2] + v[3]);
+                float ws = w12_23_warp_sum_dpp_(v[0] + v[1] + v[2] + v[3]);
                 if (lane == 0u) lds_w[wid] = ws;
                 BARRIER();
-                float mean = (lds_w[0]+lds_w[1]+lds_w[2]+lds_w[3]+lds_w[4]+lds_w[5]+lds_w[6]+lds_w[7]) * inv_ne0;
+                float mean = w12_23_lds8_sum_(lds_w) * inv_ne0;
                 f32x4 d = (tid < n4) ? (v - mean) : (f32x4){{0,0,0,0}};
-                float wv = warp_sum_dpp_(d[0]*d[0] + d[1]*d[1] + d[2]*d[2] + d[3]*d[3]);
+                float wv = w12_23_warp_sum_dpp_(d[0]*d[0] + d[1]*d[1] + d[2]*d[2] + d[3]*d[3]);
                 if (lane == 0u) lds_v[wid] = wv;
                 BARRIER();
                 float var = (lds_v[0]+lds_v[1]+lds_v[2]+lds_v[3]+lds_v[4]+lds_v[5]+lds_v[6]+lds_v[7]) * inv_ne0;
@@ -3411,13 +3398,13 @@ static inline u32x2 w14a_pack_f32x4_(f32x4 v, u32 pack_fmt) {
             if (n4 <= 512u) {{
                 f32x4 v0 = {ld_f4}(sp + tid);
                 f32x4 v1 = (tid + 256u < n4) ? {ld_f4}(sp + tid + 256u) : (f32x4){{0,0,0,0}};
-                float ws = warp_sum_dpp_((v0[0]+v0[1]+v0[2]+v0[3]) + (v1[0]+v1[1]+v1[2]+v1[3]));
+                float ws = w12_23_warp_sum_dpp_((v0[0]+v0[1]+v0[2]+v0[3]) + (v1[0]+v1[1]+v1[2]+v1[3]));
                 if (lane == 0u) lds_w[wid] = ws;
                 BARRIER();
-                float mean = (lds_w[0]+lds_w[1]+lds_w[2]+lds_w[3]+lds_w[4]+lds_w[5]+lds_w[6]+lds_w[7]) * inv_ne0;
+                float mean = w12_23_lds8_sum_(lds_w) * inv_ne0;
                 f32x4 d0 = v0 - mean;
                 f32x4 d1 = (tid + 256u < n4) ? (v1 - mean) : (f32x4){{0,0,0,0}};
-                float wv = warp_sum_dpp_(d0[0]*d0[0]+d0[1]*d0[1]+d0[2]*d0[2]+d0[3]*d0[3]
+                float wv = w12_23_warp_sum_dpp_(d0[0]*d0[0]+d0[1]*d0[1]+d0[2]*d0[2]+d0[3]*d0[3]
                                        + d1[0]*d1[0]+d1[1]*d1[1]+d1[2]*d1[2]+d1[3]*d1[3]);
                 if (lane == 0u) lds_v[wid] = wv;
                 BARRIER();
@@ -3438,15 +3425,15 @@ static inline u32x2 w14a_pack_f32x4_(f32x4 v, u32 pack_fmt) {
                 f32x4 v1 = {ld_f4}(sp + tid + 256u);
                 f32x4 v2 = (tid + 512u < n4) ? {ld_f4}(sp + tid + 512u) : (f32x4){{0,0,0,0}};
                 f32x4 v3 = (tid + 768u < n4) ? {ld_f4}(sp + tid + 768u) : (f32x4){{0,0,0,0}};
-                float ws = warp_sum_dpp_((v0[0]+v0[1]+v0[2]+v0[3]) + (v1[0]+v1[1]+v1[2]+v1[3])
+                float ws = w12_23_warp_sum_dpp_((v0[0]+v0[1]+v0[2]+v0[3]) + (v1[0]+v1[1]+v1[2]+v1[3])
                                        + (v2[0]+v2[1]+v2[2]+v2[3]) + (v3[0]+v3[1]+v3[2]+v3[3]));
                 if (lane == 0u) lds_w[wid] = ws;
                 BARRIER();
-                float mean = (lds_w[0]+lds_w[1]+lds_w[2]+lds_w[3]+lds_w[4]+lds_w[5]+lds_w[6]+lds_w[7]) * inv_ne0;
+                float mean = w12_23_lds8_sum_(lds_w) * inv_ne0;
                 f32x4 d0 = v0 - mean, d1 = v1 - mean;
                 f32x4 d2 = (tid + 512u < n4) ? (v2 - mean) : (f32x4){{0,0,0,0}};
                 f32x4 d3 = (tid + 768u < n4) ? (v3 - mean) : (f32x4){{0,0,0,0}};
-                float wv = warp_sum_dpp_(d0[0]*d0[0]+d0[1]*d0[1]+d0[2]*d0[2]+d0[3]*d0[3]
+                float wv = w12_23_warp_sum_dpp_(d0[0]*d0[0]+d0[1]*d0[1]+d0[2]*d0[2]+d0[3]*d0[3]
                                        + d1[0]*d1[0]+d1[1]*d1[1]+d1[2]*d1[2]+d1[3]*d1[3]
                                        + d2[0]*d2[0]+d2[1]*d2[1]+d2[2]*d2[2]+d2[3]*d2[3]
                                        + d3[0]*d3[0]+d3[1]*d3[1]+d3[2]*d3[2]+d3[3]*d3[3]);
@@ -3472,13 +3459,13 @@ static inline u32x2 w14a_pack_f32x4_(f32x4 v, u32 pack_fmt) {
             }}
             float sum = 0.0f;
             for (u32 i = tid; i < n4; i += 256u) {{ f32x4 v = sp[i]; sum += v[0]+v[1]+v[2]+v[3]; }}
-            float ws = warp_sum_dpp_(sum);
+            float ws = w12_23_warp_sum_dpp_(sum);
             if (lane == 0u) lds_w[wid] = ws;
             BARRIER();
-            float mean = (lds_w[0]+lds_w[1]+lds_w[2]+lds_w[3]+lds_w[4]+lds_w[5]+lds_w[6]+lds_w[7]) * inv_ne0;
+            float mean = w12_23_lds8_sum_(lds_w) * inv_ne0;
             float var = 0.0f;
             for (u32 i = tid; i < n4; i += 256u) {{ f32x4 d = sp[i] - mean; var += d[0]*d[0]+d[1]*d[1]+d[2]*d[2]+d[3]*d[3]; }}
-            float wv = warp_sum_dpp_(var);
+            float wv = w12_23_warp_sum_dpp_(var);
             if (lane == 0u) lds_v[wid] = wv;
             BARRIER();
             float tot_v = (lds_v[0]+lds_v[1]+lds_v[2]+lds_v[3]+lds_v[4]+lds_v[5]+lds_v[6]+lds_v[7]) * inv_ne0;
@@ -3572,7 +3559,7 @@ static inline u32x2 w14a_pack_f32x4_(f32x4 v, u32 pack_fmt) {
             float m01 = v0 > v1 ? v0 : v1, m23 = v2 > v3 ? v2 : v3;
             float m45 = v4 > v5 ? v4 : v5, m67 = v6 > v7 ? v6 : v7;
             float lmax = (m01 > m23 ? m01 : m23), rmax = (m45 > m67 ? m45 : m67);
-            float gmax = warp_max_dpp_(lmax > rmax ? lmax : rmax);
+            float gmax = w12_23_warp_max_dpp_(lmax > rmax ? lmax : rmax);
             float e0 = (base + 0u < n_exp) ? fast_expf_(v0 - gmax) : 0.0f;
             float e1 = (base + 1u < n_exp) ? fast_expf_(v1 - gmax) : 0.0f;
             float e2 = (base + 2u < n_exp) ? fast_expf_(v2 - gmax) : 0.0f;
@@ -3581,7 +3568,7 @@ static inline u32x2 w14a_pack_f32x4_(f32x4 v, u32 pack_fmt) {
             float e5 = (base + 5u < n_exp) ? fast_expf_(v5 - gmax) : 0.0f;
             float e6 = (base + 6u < n_exp) ? fast_expf_(v6 - gmax) : 0.0f;
             float e7 = (base + 7u < n_exp) ? fast_expf_(v7 - gmax) : 0.0f;
-            float gsum = warp_sum_dpp_(((e0 + e1) + (e2 + e3)) + ((e4 + e5) + (e6 + e7)));
+            float gsum = w12_23_warp_sum_dpp_(((e0 + e1) + (e2 + e3)) + ((e4 + e5) + (e6 + e7)));
             float inv_g = (gsum > 0.0f) ? (1.0f / gsum) : 0.0f;
             v0 = (base + 0u < n_exp && gsum > 0.0f) ? (e0 * inv_g) : neg_inf_f();
             v1 = (base + 1u < n_exp && gsum > 0.0f) ? (e1 * inv_g) : neg_inf_f();
@@ -3602,7 +3589,7 @@ static inline u32x2 w14a_pack_f32x4_(f32x4 v, u32 pack_fmt) {
         if (v7 > lm) {{ lm = v7; li = base + 7u; }}
         float out_v = 0.0f; u32 out_i = 0u;
         for (u32 t = 0u; t < k_top; ++t) {{
-            float gbv = warp_max_dpp_(lm);
+            float gbv = w12_23_warp_max_dpp_(lm);
             u32 mask = (u32)__builtin_amdgcn_ballot_w32(lm == gbv);
             u32 win_lane = mask ? (u32)__builtin_ctz(mask) : 0u;
             u32 bi = (u32)__builtin_amdgcn_readlane((int)li, (int)win_lane);
@@ -3629,7 +3616,7 @@ static inline u32x2 w14a_pack_f32x4_(f32x4 v, u32 pack_fmt) {
             }}
         }}
         if (pre_sm) {{
-            float psum = warp_sum_dpp_(lane < k_top ? out_v : 0.0f);
+            float psum = w12_23_warp_sum_dpp_(lane < k_top ? out_v : 0.0f);
             float denom = psum;
             if (denom < f1) denom = f1;
             if (denom > f2) denom = f2;
@@ -3637,9 +3624,9 @@ static inline u32x2 w14a_pack_f32x4_(f32x4 v, u32 pack_fmt) {
             if (lane < k_top) {{ ir[lane] = (i32)out_i; pr[lane] = out_v * inv; }}
         }} else {{
             float sv = (lane < k_top) ? (out_v * f0) : neg_inf_f();
-            float km = warp_max_dpp_(sv);
+            float km = w12_23_warp_max_dpp_(sv);
             float ke = (lane < k_top) ? fast_expf_(sv - km) : 0.0f;
-            float ks = warp_sum_dpp_(ke);
+            float ks = w12_23_warp_sum_dpp_(ke);
             float kinv = (ks > 0.0f) ? (1.0f / ks) : 0.0f;
             if (lane < k_top) {{ ir[lane] = (i32)out_i; pr[lane] = ke * kinv; }}
         }}
@@ -3692,7 +3679,7 @@ static inline u32x2 w14a_pack_f32x4_(f32x4 v, u32 pack_fmt) {
             f32x4 wv = (lane < n4) ? wp[lane] : (f32x4){{0,0,0,0}};
             f32x4 zv = (lane < n4) ? zp[lane] : (f32x4){{0,0,0,0}};
             float sum = v[0]*v[0] + v[1]*v[1] + v[2]*v[2] + v[3]*v[3];
-            float scale = fast_rsqrtf_(warp_sum_dpp_(sum) / (float)u0 + f0);
+            float scale = fast_rsqrtf_(w12_23_warp_sum_dpp_(sum) / (float)u0 + f0);
             if (lane < n4) {{
                 f32x4 ov = {{
                     v[0]*scale*wv[0]*W12_GATE_(zv[0], u5), v[1]*scale*wv[1]*W12_GATE_(zv[1], u5),
@@ -3707,7 +3694,7 @@ static inline u32x2 w14a_pack_f32x4_(f32x4 v, u32 pack_fmt) {
             f32x4 z1 = (lane + 32u < n4) ? zp[lane + 32u] : (f32x4){{0,0,0,0}};
             float sum = v0[0]*v0[0]+v0[1]*v0[1]+v0[2]*v0[2]+v0[3]*v0[3]
                       + v1[0]*v1[0]+v1[1]*v1[1]+v1[2]*v1[2]+v1[3]*v1[3];
-            float scale = fast_rsqrtf_(warp_sum_dpp_(sum) / (float)u0 + f0);
+            float scale = fast_rsqrtf_(w12_23_warp_sum_dpp_(sum) / (float)u0 + f0);
             f32x4 o0 = {{
                 v0[0]*scale*w0[0]*W12_GATE_(z0[0], u5), v0[1]*scale*w0[1]*W12_GATE_(z0[1], u5),
                 v0[2]*scale*w0[2]*W12_GATE_(z0[2], u5), v0[3]*scale*w0[3]*W12_GATE_(z0[3], u5)}};
@@ -3723,7 +3710,7 @@ static inline u32x2 w14a_pack_f32x4_(f32x4 v, u32 pack_fmt) {
         }} else {{
             float sum = 0.0f;
             for (u32 i4 = lane; i4 < n4; i4 += 32u) {{ f32x4 v = sp[i4]; sum += v[0]*v[0]+v[1]*v[1]+v[2]*v[2]+v[3]*v[3]; }}
-            float scale = fast_rsqrtf_(warp_sum_dpp_(sum) / (float)u0 + f0);
+            float scale = fast_rsqrtf_(w12_23_warp_sum_dpp_(sum) / (float)u0 + f0);
             for (u32 i4 = lane; i4 < n4; i4 += 32u) {{
                 f32x4 v = sp[i4], wv = wp[i4], zv = zp[i4];
                 f32x4 ov = {{
@@ -3823,9 +3810,9 @@ static inline u32x2 w14a_pack_f32x4_(f32x4 v, u32 pack_fmt) {
         const float eps = f0, inv_ne0 = f1;
         if (n4 <= 32u) {{
             f32x4 v = (lane < n4) ? sp[lane] : (f32x4){{0,0,0,0}};
-            float mean = warp_sum_dpp_(v[0] + v[1] + v[2] + v[3]) * inv_ne0;
+            float mean = w12_23_warp_sum_dpp_(v[0] + v[1] + v[2] + v[3]) * inv_ne0;
             f32x4 d = (lane < n4) ? (v - mean) : (f32x4){{0,0,0,0}};
-            float var = warp_sum_dpp_(d[0]*d[0] + d[1]*d[1] + d[2]*d[2] + d[3]*d[3]) * inv_ne0;
+            float var = w12_23_warp_sum_dpp_(d[0]*d[0] + d[1]*d[1] + d[2]*d[2] + d[3]*d[3]) * inv_ne0;
             float inv = fast_rsqrtf_(var + eps);
             if (lane < n4) {{ f32x4 o = d * (wp[lane] * inv); if (bp) o += bp[lane]; dp[lane] = o; }}
             return;
@@ -3833,9 +3820,9 @@ static inline u32x2 w14a_pack_f32x4_(f32x4 v, u32 pack_fmt) {
         if (n4 <= 64u) {{
             f32x4 v0 = sp[lane];
             f32x4 v1 = (lane + 32u < n4) ? sp[lane + 32u] : (f32x4){{0,0,0,0}};
-            float mean = warp_sum_dpp_((v0[0]+v0[1]+v0[2]+v0[3]) + (v1[0]+v1[1]+v1[2]+v1[3])) * inv_ne0;
+            float mean = w12_23_warp_sum_dpp_((v0[0]+v0[1]+v0[2]+v0[3]) + (v1[0]+v1[1]+v1[2]+v1[3])) * inv_ne0;
             f32x4 d0 = v0 - mean, d1 = (lane + 32u < n4) ? (v1 - mean) : (f32x4){{0,0,0,0}};
-            float var = warp_sum_dpp_(d0[0]*d0[0]+d0[1]*d0[1]+d0[2]*d0[2]+d0[3]*d0[3]
+            float var = w12_23_warp_sum_dpp_(d0[0]*d0[0]+d0[1]*d0[1]+d0[2]*d0[2]+d0[3]*d0[3]
                                     + d1[0]*d1[0]+d1[1]*d1[1]+d1[2]*d1[2]+d1[3]*d1[3]) * inv_ne0;
             float inv = fast_rsqrtf_(var + eps);
             f32x4 o0 = d0 * (wp[lane] * inv); if (bp) o0 += bp[lane]; dp[lane] = o0;
@@ -3844,10 +3831,10 @@ static inline u32x2 w14a_pack_f32x4_(f32x4 v, u32 pack_fmt) {
         }}
         float sum = 0.0f;
         for (u32 i = lane; i < n4; i += 32u) {{ f32x4 v = sp[i]; sum += v[0]+v[1]+v[2]+v[3]; }}
-        float mean = warp_sum_dpp_(sum) * inv_ne0;
+        float mean = w12_23_warp_sum_dpp_(sum) * inv_ne0;
         float var = 0.0f;
         for (u32 i = lane; i < n4; i += 32u) {{ f32x4 d = sp[i] - mean; var += d[0]*d[0]+d[1]*d[1]+d[2]*d[2]+d[3]*d[3]; }}
-        float inv = fast_rsqrtf_(warp_sum_dpp_(var) * inv_ne0 + eps);
+        float inv = fast_rsqrtf_(w12_23_warp_sum_dpp_(var) * inv_ne0 + eps);
         for (u32 i = lane; i < n4; i += 32u) {{ f32x4 o = (sp[i] - mean) * (wp[i] * inv); if (bp) o += bp[i]; dp[i] = o; }}
         return;
     }}
@@ -3872,16 +3859,16 @@ static inline u32x2 w14a_pack_f32x4_(f32x4 v, u32 pack_fmt) {
             f32x4 v1 = (tid + 256u < n4) ? sp[tid + 256u] : (f32x4){{0,0,0,0}};
             f32x4 v2 = (tid + 512u < n4) ? sp[tid + 512u] : (f32x4){{0,0,0,0}};
             f32x4 v3 = (tid + 768u < n4) ? sp[tid + 768u] : (f32x4){{0,0,0,0}};
-            float ws = warp_sum_dpp_((v0[0]+v0[1]+v0[2]+v0[3]) + (v1[0]+v1[1]+v1[2]+v1[3])
+            float ws = w12_23_warp_sum_dpp_((v0[0]+v0[1]+v0[2]+v0[3]) + (v1[0]+v1[1]+v1[2]+v1[3])
                                    + (v2[0]+v2[1]+v2[2]+v2[3]) + (v3[0]+v3[1]+v3[2]+v3[3]));
             if (lane == 0u) lds_w[wid] = ws;
             BARRIER();
-            float mean = (lds_w[0]+lds_w[1]+lds_w[2]+lds_w[3]+lds_w[4]+lds_w[5]+lds_w[6]+lds_w[7]) * f1;
+            float mean = w12_23_lds8_sum_(lds_w) * f1;
             f32x4 d0v = (tid < n4)        ? (v0 - mean) : (f32x4){{0,0,0,0}};
             f32x4 d1v = (tid + 256u < n4) ? (v1 - mean) : (f32x4){{0,0,0,0}};
             f32x4 d2v = (tid + 512u < n4) ? (v2 - mean) : (f32x4){{0,0,0,0}};
             f32x4 d3v = (tid + 768u < n4) ? (v3 - mean) : (f32x4){{0,0,0,0}};
-            float wv = warp_sum_dpp_(d0v[0]*d0v[0]+d0v[1]*d0v[1]+d0v[2]*d0v[2]+d0v[3]*d0v[3]
+            float wv = w12_23_warp_sum_dpp_(d0v[0]*d0v[0]+d0v[1]*d0v[1]+d0v[2]*d0v[2]+d0v[3]*d0v[3]
                                    + d1v[0]*d1v[0]+d1v[1]*d1v[1]+d1v[2]*d1v[2]+d1v[3]*d1v[3]
                                    + d2v[0]*d2v[0]+d2v[1]*d2v[1]+d2v[2]*d2v[2]+d2v[3]*d2v[3]
                                    + d3v[0]*d3v[0]+d3v[1]*d3v[1]+d3v[2]*d3v[2]+d3v[3]*d3v[3]);
@@ -3902,13 +3889,13 @@ static inline u32x2 w14a_pack_f32x4_(f32x4 v, u32 pack_fmt) {
         }} else {{
             float sum = 0.0f;
             for (u32 i = tid; i < n4; i += 256u) {{ f32x4 v = sp[i]; sum += v[0]+v[1]+v[2]+v[3]; }}
-            float ws = warp_sum_dpp_(sum);
+            float ws = w12_23_warp_sum_dpp_(sum);
             if (lane == 0u) lds_w[wid] = ws;
             BARRIER();
-            float mean = (lds_w[0]+lds_w[1]+lds_w[2]+lds_w[3]+lds_w[4]+lds_w[5]+lds_w[6]+lds_w[7]) * f1;
+            float mean = w12_23_lds8_sum_(lds_w) * f1;
             float var = 0.0f;
             for (u32 i = tid; i < n4; i += 256u) {{ f32x4 d = sp[i] - mean; var += d[0]*d[0]+d[1]*d[1]+d[2]*d[2]+d[3]*d[3]; }}
-            float wv = warp_sum_dpp_(var);
+            float wv = w12_23_warp_sum_dpp_(var);
             if (lane == 0u) lds_v[wid] = wv;
             BARRIER();
             float inv = fast_rsqrtf_((lds_v[0]+lds_v[1]+lds_v[2]+lds_v[3]+lds_v[4]+lds_v[5]+lds_v[6]+lds_v[7]) * f1 + f0);
@@ -3941,13 +3928,13 @@ static inline u32x2 w14a_pack_f32x4_(f32x4 v, u32 pack_fmt) {
             f32x4 v1 = (tid + 256u < n4) ? sp[tid + 256u] : (f32x4){{0,0,0,0}};
             f32x4 v2 = (tid + 512u < n4) ? sp[tid + 512u] : (f32x4){{0,0,0,0}};
             f32x4 v3 = (tid + 768u < n4) ? sp[tid + 768u] : (f32x4){{0,0,0,0}};
-            float ws = warp_sum_dpp_(v0[0]*v0[0]+v0[1]*v0[1]+v0[2]*v0[2]+v0[3]*v0[3]
+            float ws = w12_23_warp_sum_dpp_(v0[0]*v0[0]+v0[1]*v0[1]+v0[2]*v0[2]+v0[3]*v0[3]
                                    + v1[0]*v1[0]+v1[1]*v1[1]+v1[2]*v1[2]+v1[3]*v1[3]
                                    + v2[0]*v2[0]+v2[1]*v2[1]+v2[2]*v2[2]+v2[3]*v2[3]
                                    + v3[0]*v3[0]+v3[1]*v3[1]+v3[2]*v3[2]+v3[3]*v3[3]);
             if (lane == 0u) lds_w[wid] = ws;
             BARRIER();
-            float inv = fast_rsqrtf_((lds_w[0]+lds_w[1]+lds_w[2]+lds_w[3]+lds_w[4]+lds_w[5]+lds_w[6]+lds_w[7]) * f1 + f0);
+            float inv = fast_rsqrtf_(w12_23_lds8_sum_(lds_w) * f1 + f0);
             #define W14A_RN_EMIT_(IDX_, VV_) do {{ \
                 if ((IDX_) < n4) {{ \
                     f32x4 o_ = (VV_) * (wp[(IDX_)] * inv); \
@@ -3961,10 +3948,10 @@ static inline u32x2 w14a_pack_f32x4_(f32x4 v, u32 pack_fmt) {
         }} else {{
             float sum = 0.0f;
             for (u32 i = tid; i < n4; i += 256u) {{ f32x4 v = sp[i]; sum += v[0]*v[0]+v[1]*v[1]+v[2]*v[2]+v[3]*v[3]; }}
-            float ws = warp_sum_dpp_(sum);
+            float ws = w12_23_warp_sum_dpp_(sum);
             if (lane == 0u) lds_w[wid] = ws;
             BARRIER();
-            float inv = fast_rsqrtf_((lds_w[0]+lds_w[1]+lds_w[2]+lds_w[3]+lds_w[4]+lds_w[5]+lds_w[6]+lds_w[7]) * f1 + f0);
+            float inv = fast_rsqrtf_(w12_23_lds8_sum_(lds_w) * f1 + f0);
             for (u32 i = tid; i < n4; i += 256u) {{
                 f32x4 o = sp[i] * (wp[i] * inv);
                 if (dp) dp[i] = o;
@@ -4001,13 +3988,13 @@ static inline u32x2 w14a_pack_f32x4_(f32x4 v, u32 pack_fmt) {
                 if (tid + 512u < n4) hp[tid + 512u] = h2;
                 if (tid + 768u < n4) hp[tid + 768u] = h3;
             }}
-            float ws = warp_sum_dpp_(h0[0]*h0[0]+h0[1]*h0[1]+h0[2]*h0[2]+h0[3]*h0[3]
+            float ws = w12_23_warp_sum_dpp_(h0[0]*h0[0]+h0[1]*h0[1]+h0[2]*h0[2]+h0[3]*h0[3]
                                    + h1[0]*h1[0]+h1[1]*h1[1]+h1[2]*h1[2]+h1[3]*h1[3]
                                    + h2[0]*h2[0]+h2[1]*h2[1]+h2[2]*h2[2]+h2[3]*h2[3]
                                    + h3[0]*h3[0]+h3[1]*h3[1]+h3[2]*h3[2]+h3[3]*h3[3]);
             if (lane == 0u) lds_w[wid] = ws;
             BARRIER();
-            float inv = fast_rsqrtf_((lds_w[0]+lds_w[1]+lds_w[2]+lds_w[3]+lds_w[4]+lds_w[5]+lds_w[6]+lds_w[7]) * f1 + f0);
+            float inv = fast_rsqrtf_(w12_23_lds8_sum_(lds_w) * f1 + f0);
             #define W14A_ARN_EMIT_(IDX_, HV_) do {{ \
                 if ((IDX_) < n4) {{ \
                     f32x4 o_ = (HV_) * (wp[(IDX_)] * inv); \
@@ -4025,10 +4012,10 @@ static inline u32x2 w14a_pack_f32x4_(f32x4 v, u32 pack_fmt) {
                 if (hp) hp[i] = h;
                 sum += h[0]*h[0] + h[1]*h[1] + h[2]*h[2] + h[3]*h[3];
             }}
-            float ws = warp_sum_dpp_(sum);
+            float ws = w12_23_warp_sum_dpp_(sum);
             if (lane == 0u) lds_w[wid] = ws;
             BARRIER();
-            float inv = fast_rsqrtf_((lds_w[0]+lds_w[1]+lds_w[2]+lds_w[3]+lds_w[4]+lds_w[5]+lds_w[6]+lds_w[7]) * f1 + f0);
+            float inv = fast_rsqrtf_(w12_23_lds8_sum_(lds_w) * f1 + f0);
             for (u32 i = tid; i < n4; i += 256u) {{
                 f32x4 h = hp ? hp[i] : (ap[i] + bp[i]);
                 f32x4 o = h * (wp[i] * inv);

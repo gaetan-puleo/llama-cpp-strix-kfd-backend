@@ -2210,10 +2210,16 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                 const uintptr_t p1 = reinterpret_cast<uintptr_t>(src1->data);
                 const uintptr_t pd = reinterpret_cast<uintptr_t>(node->data);
                 const uint64_t rows = static_cast<uint64_t>(ne1) * ne2 * ne3;
-                if (((p0 | p1 | pd) & (es - 1u)) == 0 && rows > 0 && rows <= 0xffffffffULL &&
-                    ((src0->nb[1] | src0->nb[2] | src0->nb[3] |
-                      src1->nb[1] | src1->nb[2] | src1->nb[3] |
-                      node->nb[1] | node->nb[2] | node->nb[3]) & (es - 1u)) == 0) {
+                const uint64_t nb_or = src0->nb[1] | src0->nb[2] | src0->nb[3] |
+                                       src1->nb[1] | src1->nb[2] | src1->nb[3] |
+                                       node->nb[1] | node->nb[2] | node->nb[3];
+                if (es == 4u && rows > 0 && rows <= 0xffffffffULL &&
+                    (d_ne0_units & 3u) == 0u && (dim != 0 || (split_at & 3u) == 0u) &&
+                    ((p0 | p1 | pd) & 15u) == 0u && (nb_or & 15u) == 0u) {
+                    cmode = 5u;
+                    cgx = grid_for(d_ne0_units >> 2, 256u); cgy = static_cast<uint32_t>(rows); cgz = 1u;
+                } else if (((p0 | p1 | pd) & (es - 1u)) == 0 && rows > 0 && rows <= 0xffffffffULL &&
+                    (nb_or & (es - 1u)) == 0) {
                     cmode = (es == 4u) ? 1u : 2u;
                     cgx = grid_for(d_ne0_units, 256); cgy = static_cast<uint32_t>(rows); cgz = 1u;
                 }
