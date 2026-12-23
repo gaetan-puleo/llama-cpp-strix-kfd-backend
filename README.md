@@ -6,22 +6,6 @@ Direct `/dev/kfd` GGML backend for **AMD Strix Halo (`gfx1151`)** — zero HIP, 
 
 Compiles **219 freestanding GPU kernels** into `build/kfd_kernels.hsaco` (`0` VGPR spills, `0` UBSan traps) and exposes device **`KFD0`** to `llama.cpp` via dynamic backend loading.
 
-## Benchmarks (`gfx1151`, 128 GB LPDDR5X)
-
-Measured with `llama-bench -ngl 99 -fa 1 -r 3` using default settings:
-
-| Model | Size | `pp512` | `tg128` | `tg128` (`d=4096`) |
-| --- | ---: | ---: | ---: | ---: |
-| `GPT-OSS 20B MXFP4` | 11.6 GiB | `3,925 t/s` | **`96.4 t/s`** | `92.0 t/s` |
-| `Gemma4-26B-A4B-UD-Q4_K_XL` | 17.0 GiB | `3,328 t/s` | **`72.7 t/s`** | `66.9 t/s` |
-| `Qwen4-35B-A3B-UD-Q4_K_XL` | 22.0 GiB | `2,509 t/s` | **`70.8 t/s`** | `64.9 t/s` |
-| `Qwen4-35B-A3B-UD-Q8_K_XL` | 39.0 GiB | `2,286 t/s` | **`47.8 t/s`** | `46.1 t/s` |
-| `NemoChonk-Nano-95B-A7B-UD-Q4_K_XL` | 50.0 GiB | `1,418 t/s` | **`43.9 t/s`** | `41.3 t/s` |
-| `LFM2.5-8B-A1B-UD-IQ3_S` | 3.8 GiB | `7,294 t/s` | **`230.8 t/s`** | `222.2 t/s` |
-| `Mamba2-2.7B-Q8_0` | 2.8 GiB | `3,657 t/s` | **`70.3 t/s`** | `70.3 t/s` |
-
-Speculative decoding (`Qwen4-35B-A3B-UD-Q4_K_XL`): **`draft-mtp`** prose **`90.2 t/s`** (`70.7 t/s` @ 8k), **`DFlash2 Q8_0`** math **`118–129 t/s`**.
-
 ## Quick Start
 
 ### Requirements
