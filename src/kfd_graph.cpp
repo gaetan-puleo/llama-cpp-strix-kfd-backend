@@ -368,40 +368,6 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
     const void* cg_first_data = (cgraph->n_nodes > 0 && cgraph->nodes[0]) ? cgraph->nodes[0]->data : nullptr;
     const void* cg_last_data  = (cgraph->n_nodes > 0 && cgraph->nodes[cgraph->n_nodes - 1]) ? cgraph->nodes[cgraph->n_nodes - 1]->data : nullptr;
 
-    auto compute_struct_hash = [&]() -> uint64_t {
-        uint64_t h = 14695981039346656037ULL ^ static_cast<uint64_t>(cgraph->n_nodes);
-        for (int j = 0; j < cgraph->n_nodes; ++j) {
-            const ggml_tensor* t = cgraph->nodes[j];
-            if (!t) {
-                h ^= 0xffULL;
-                h *= 1099511628211ULL;
-                continue;
-            }
-            const uint64_t v = static_cast<uint64_t>(static_cast<uint8_t>(t->op)) |
-                               (static_cast<uint64_t>(static_cast<uint8_t>(t->type)) << 8) |
-                               (static_cast<uint64_t>(static_cast<uint16_t>(t->flags & 0xffff)) << 16);
-            h ^= v;
-            h *= 1099511628211ULL;
-            if ((t->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
-                t->op != GGML_OP_NONE && t->op != GGML_OP_RESHAPE &&
-                t->op != GGML_OP_VIEW && t->op != GGML_OP_PERMUTE &&
-                t->op != GGML_OP_TRANSPOSE) {
-                uint64_t p0 = 0, p1 = 0;
-                if (t->op == GGML_OP_GATED_DELTA_NET) {
-                    uint32_t k0 = 0;
-                    std::memcpy(&k0, t->op_params, sizeof(k0));
-                    p0 = static_cast<uint64_t>(k0);
-                } else {
-                    std::memcpy(&p0, t->op_params, sizeof(p0));
-                    std::memcpy(&p1, reinterpret_cast<const uint8_t*>(t->op_params) + 8, sizeof(p1));
-                }
-                h ^= p0; h *= 1099511628211ULL;
-                h ^= p1; h *= 1099511628211ULL;
-            }
-        }
-        return h;
-    };
-
     struct ChangedNodeRec {
         int32_t node_idx;
         uint32_t comp_idx;
@@ -419,13 +385,33 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
     static thread_local std::vector<std::pair<uint32_t, uint32_t>> param_new_r_slice;
     static thread_local std::vector<std::pair<uint32_t, uint32_t>> param_new_w_slice;
 
+    auto eq32_fast = [](const void* a, const void* b) -> bool {
+#if defined(__AVX2__)
+        const __m256i x = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a)),
+                                           _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b)));
+        return _mm256_testz_si256(x, x) != 0;
+#else
+        return std::memcmp(a, b, 32) == 0;
+#endif
+    };
+    auto eq64_fast = [](const void* a, const void* b) -> bool {
+#if defined(__AVX2__)
+        const auto* pa = reinterpret_cast<const __m256i*>(a);
+        const auto* pb = reinterpret_cast<const __m256i*>(b);
+        const __m256i x0 = _mm256_xor_si256(_mm256_loadu_si256(pa),     _mm256_loadu_si256(pb));
+        const __m256i x1 = _mm256_xor_si256(_mm256_loadu_si256(pa + 1), _mm256_loadu_si256(pb + 1));
+        const __m256i xr = _mm256_or_si256(x0, x1);
+        return _mm256_testz_si256(xr, xr) != 0;
+#else
+        return std::memcmp(a, b, 64) == 0;
+#endif
+    };
+
     const uint64_t cur_zip_epoch = ctx->registry->zip_epoch.load(std::memory_order_acquire);
-    const uint64_t cg_struct_hash = (allow_replay && cgraph->n_nodes >= 4) ? compute_struct_hash() : 0ULL;
 
     auto match_cached_graph = [&](const CachedGraph& cg, bool try_param, bool& out_exact) -> bool {
         out_exact = true;
-        if (!cg.valid || cg.reg_ptr != ctx->registry || cg.n_nodes != cgraph->n_nodes ||
-            cg.struct_hash != cg_struct_hash) return false;
+        if (!cg.valid || cg.reg_ptr != ctx->registry || cg.n_nodes != cgraph->n_nodes) return false;
         if (!try_param && (cg.first_data != cg_first_data || cg.last_data != cg_last_data)) return false;
         if (cg.scratch_va != ctx->registry->scratch.va || cg.moe_va != ctx->registry->moe_buf.va ||
             cg.lmhead_cand_va != ctx->registry->lmhead_cand_buf.va ||
@@ -439,6 +425,8 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
         const MetaSnap* ms = cg.meta.data();
         const ComputeSnap* cs = cg.comp.data();
         const SrcSnap* ss = cg.srcs.data();
+        ggml_tensor* const* nodes_p = cgraph->nodes;
+        const int n_nodes_c = cgraph->n_nodes;
         size_t ci = 0, si = 0;
         const size_t n_comp = cg.comp.size(), n_srcs = cg.srcs.size();
         param_dirty_units.clear();
@@ -450,22 +438,21 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 param_unit_gen = 1u;
             }
         }
-        for (int j = 0; j < cgraph->n_nodes; ++j) {
-            const ggml_tensor* t = cgraph->nodes[j];
+        for (int j = 0; j < n_nodes_c; ++j) {
+            const ggml_tensor* t = nodes_p[j];
             const MetaSnap& m = ms[j];
             if (!t) { if (m.op != 0xff) return false; continue; }
             if (m.op != static_cast<uint8_t>(t->op) ||
                 m.type != static_cast<uint8_t>(t->type) ||
                 m.flags != static_cast<uint16_t>(t->flags & 0xffff)) return false;
             const bool is_non_comp = ((t->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
-                t->op == GGML_OP_NONE || t->op == GGML_OP_RESHAPE ||
-                t->op == GGML_OP_VIEW || t->op == GGML_OP_PERMUTE ||
-                t->op == GGML_OP_TRANSPOSE);
+                                      t->op == GGML_OP_NONE || t->op == GGML_OP_RESHAPE ||
+                                      t->op == GGML_OP_VIEW || t->op == GGML_OP_PERMUTE ||
+                                      t->op == GGML_OP_TRANSPOSE);
             const void* cur_vs_data = t->view_src ? t->view_src->data : nullptr;
             if (is_non_comp) {
                 if (m.data != t->data || m.view_src_data != cur_vs_data) {
                     if (!try_param) return false;
-                    // Allow VIEW/RESHAPE/PERMUTE/TRANSPOSE pointer shifts within same root tensor
                     const ggml_tensor* rt = root_tensor_of(t);
                     if (!rt || rt->data != m.root_data) return false;
                 }
@@ -475,13 +462,12 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             const uint32_t comp_idx = static_cast<uint32_t>(ci);
             const ComputeSnap& c = cs[ci++];
             if (c.node_idx != j) return false;
-            const bool op_params_diff = (std::memcmp(c.op_params, t->op_params, sizeof(c.op_params)) != 0);
-            if (op_params_diff) {
+            const bool op_params_diff = !eq64_fast(c.op_params, t->op_params);
+            if (__builtin_expect(op_params_diff, 0)) {
                 if (!try_param || t->op != GGML_OP_GATED_DELTA_NET ||
-                    std::memcmp(c.op_params, t->op_params, sizeof(int32_t)) != 0) return false;
+                    c.op_params[0] != t->op_params[0]) return false;
             }
-            const bool ne_nb_diff = (std::memcmp(c.ne, t->ne, sizeof(c.ne)) != 0 ||
-                                     std::memcmp(c.nb, t->nb, sizeof(c.nb)) != 0);
+            const bool ne_nb_diff = (!eq32_fast(c.ne, t->ne) || !eq32_fast(c.nb, t->nb));
             bool node_diff = (m.data != t->data || m.view_src_data != cur_vs_data || ne_nb_diff || op_params_diff);
             const uint32_t src_begin = static_cast<uint32_t>(si);
             uint32_t mask = 0u;
@@ -495,10 +481,9 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 if (si >= n_srcs) return false;
                 const SrcSnap& sc = ss[si++];
                 if (sc.slot != static_cast<uint8_t>(s) || sc.type != static_cast<uint8_t>(st->type)) return false;
-                const bool s_shape_diff = (std::memcmp(sc.ne, st->ne, sizeof(sc.ne)) != 0 ||
-                                           std::memcmp(sc.nb, st->nb, sizeof(sc.nb)) != 0);
+                const bool s_shape_diff = (!eq32_fast(sc.ne, st->ne) || !eq32_fast(sc.nb, st->nb));
                 const bool sdiff = (sc.data != st->data || s_shape_diff);
-                if (sdiff) {
+                if (__builtin_expect(sdiff, 0)) {
                     if (!try_param) return false;
                     // Moving source pointers must remain inside the same root buffer
                     if (sc.data != st->data) {
@@ -546,16 +531,34 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
     };
 
     if (allow_replay && cgraph->n_nodes >= 4) {
-        static thread_local int last_hit_slot = 0;
-        for (int s_off_r = 0; s_off_r < n_replay_slots; ++s_off_r) {
-            const int slot = (last_hit_slot + s_off_r) % n_replay_slots;
+        int cand_slots[kReplayMaxSlots];
+        int n_cands = 0;
+        for (int s_i = 0; s_i < n_replay_slots; ++s_i) {
+            const CachedGraph& cg_c = replay_cache[s_i];
+            if (cg_c.valid && cg_c.n_nodes == cgraph->n_nodes && cg_c.reg_ptr == ctx->registry) {
+                cand_slots[n_cands++] = s_i;
+            }
+        }
+        // Sort matching n_nodes slots by MRU (descending lru) so alternating graphs (e.g. DFlash2 + verify) hit on attempt #1.
+        for (int a = 1; a < n_cands; ++a) {
+            const int key = cand_slots[a];
+            const uint64_t key_lru = replay_cache[key].lru;
+            int b = a - 1;
+            while (b >= 0 && replay_cache[cand_slots[b]].lru < key_lru) {
+                cand_slots[b + 1] = cand_slots[b];
+                --b;
+            }
+            cand_slots[b + 1] = key;
+        }
+        for (int c_i = 0; c_i < n_cands; ++c_i) {
+            const int slot = cand_slots[c_i];
             CachedGraph& cg = replay_cache[slot];
             bool is_exact = false;
             if (!match_cached_graph(cg, allow_param_replay, is_exact)) continue;
+            const auto t_after_match_r = kfd_timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             if (is_exact) {
                 uint64_t new_gen = 0;
                 if (runtime.replay(cg.pm4, cg.karg, cg.karg_gen, new_gen)) {
-                    last_hit_slot = slot;
                     cg.karg_gen = new_gen;
                     cg.lru = ++replay_lru;
                     const auto t_before_fin_r = kfd_timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -567,10 +570,12 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                         const auto t_exit_r = std::chrono::steady_clock::now();
                         double out_ms = std::chrono::duration<double, std::milli>(t_enter - t_last_exit).count();
                         double enc_ms = std::chrono::duration<double, std::milli>(t_before_fin_r - t_enter).count();
+                        double m_ms   = std::chrono::duration<double, std::milli>(t_after_match_r - t_enter).count();
+                        double s_ms   = std::chrono::duration<double, std::milli>(t_before_fin_r - t_after_match_r).count();
                         double gpu_ms = std::chrono::duration<double, std::milli>(t_exit_r - t_before_fin_r).count();
                         t_last_exit = t_exit_r;
-                        std::fprintf(stderr, "[kfd-time] nodes=%4d bars=%4u(+%u flush) out=%.3fms enc=%.3fms gpu=%.3fms tot=%.3fms [REPLAY]\n",
-                                     cgraph->n_nodes, cg.stat_bars, cg.stat_fbars, out_ms, enc_ms, gpu_ms, out_ms + enc_ms + gpu_ms);
+                        std::fprintf(stderr, "[kfd-time] nodes=%4d bars=%4u(+%u flush) out=%.3fms enc=%.3fms(m=%.3f,p=0.000,s=%.3f) gpu=%.3fms tot=%.3fms [REPLAY]\n",
+                                     cgraph->n_nodes, cg.stat_bars, cg.stat_fbars, out_ms, enc_ms, m_ms, s_ms, gpu_ms, out_ms + enc_ms + gpu_ms);
                     }
                     return GGML_STATUS_SUCCESS;
                 }
@@ -859,6 +864,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                     runtime.end_patch();
                 }
                 if (patch_ok && cg.zip_epoch == ctx->registry->zip_epoch.load(std::memory_order_acquire)) {
+                    const auto t_after_patch_r = kfd_timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                     uint64_t new_gen = 0;
                     if (runtime.replay_patched(cg.pm4, cg.karg, param_patches, param_patch_bytes, cg.karg_gen, new_gen)) {
                         // Sync cached snapshot metadata with the newly patched karg state
@@ -869,7 +875,6 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                             ComputeSnap& cs_u = cg.comp[ch.comp_idx];
                             std::memcpy(cs_u.ne, t->ne, sizeof(cs_u.ne));
                             std::memcpy(cs_u.nb, t->nb, sizeof(cs_u.nb));
-                            std::memcpy(cs_u.op_params, t->op_params, sizeof(cs_u.op_params));
                             std::memcpy(cs_u.op_params, t->op_params, sizeof(cs_u.op_params));
                             uint32_t si_u = ch.src_begin;
                             for (int s = 0; s < GGML_MAX_SRC; ++s) {
@@ -910,7 +915,6 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                         cg.first_data = cg_first_data;
                         cg.last_data = cg_last_data;
                         cg.mall_kv_active_bytes = new_kv_active;
-                        last_hit_slot = slot;
                         cg.karg_gen = new_gen;
                         cg.lru = ++replay_lru;
                         const auto t_before_fin_r = kfd_timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -922,10 +926,13 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                             const auto t_exit_r = std::chrono::steady_clock::now();
                             double out_ms = std::chrono::duration<double, std::milli>(t_enter - t_last_exit).count();
                             double enc_ms = std::chrono::duration<double, std::milli>(t_before_fin_r - t_enter).count();
+                            double m_ms   = std::chrono::duration<double, std::milli>(t_after_match_r - t_enter).count();
+                            double p_ms   = std::chrono::duration<double, std::milli>(t_after_patch_r - t_after_match_r).count();
+                            double s_ms   = std::chrono::duration<double, std::milli>(t_before_fin_r - t_after_patch_r).count();
                             double gpu_ms = std::chrono::duration<double, std::milli>(t_exit_r - t_before_fin_r).count();
                             t_last_exit = t_exit_r;
-                            std::fprintf(stderr, "[kfd-time] nodes=%4d bars=%4u(+%u flush) out=%.3fms enc=%.3fms gpu=%.3fms tot=%.3fms [PARAM-REPLAY u=%zu p=%zu]\n",
-                                         cgraph->n_nodes, cg.stat_bars, cg.stat_fbars, out_ms, enc_ms, gpu_ms, out_ms + enc_ms + gpu_ms,
+                            std::fprintf(stderr, "[kfd-time] nodes=%4d bars=%4u(+%u flush) out=%.3fms enc=%.3fms(m=%.3f,p=%.3f,s=%.3f) gpu=%.3fms tot=%.3fms [PARAM-REPLAY u=%zu p=%zu]\n",
+                                         cgraph->n_nodes, cg.stat_bars, cg.stat_fbars, out_ms, enc_ms, m_ms, p_ms, s_ms, gpu_ms, out_ms + enc_ms + gpu_ms,
                                          param_dirty_units.size(), param_patches.size());
                         }
                         return GGML_STATUS_SUCCESS;
@@ -10355,7 +10362,8 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                                 a.u64(sa ? sa->nb[0] : 0u); a.u64(sa ? sa->nb[1] : 0u);
                             }
                             a.u32(kfd_slc_val);
-                            fused_ok = launch_args(runtime, kn, grid_for(n, 4u), (nt + 3u) / 4u, 1, 64, 1, 1, a);
+                            fused_ok = launch_args(runtime, kn, grid_for(n, 4u),
+                                                   use_u32 ? ((nt + 3u) / 4u) : ((nt + 7u) / 8u), 1, 64, 1, 1, a);
                             if (fused_ok) ctx->registry->moe_buf_in_use = true;
                         }
                     }
@@ -10395,7 +10403,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                             a.u64(bd ? bd->nb[1] : 0u);
                             a.u64(sa ? sa->nb[0] : 0u); a.u64(sa ? sa->nb[1] : 0u);
                             a.u32(kfd_slc_val | 4u | (static_cast<uint32_t>(probs_nb2 >> 2) << 16u));
-                            fused_ok = launch_args(runtime, kn, grid_for(n, 8u), (nt + 3u) / 4u, 1, 64, 1, 1, a);
+                            fused_ok = launch_args(runtime, kn, grid_for(n, 8u), (nt + 7u) / 8u, 1, 64, 1, 1, a);
                             if (fused_ok) ctx->registry->moe_buf_in_use = true;
                         }
                     }
@@ -11168,7 +11176,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             cg.first_data = cg_first_data;
             cg.last_data = cg_last_data;
             cg.lru = ++replay_lru;
-            cg.struct_hash = cg_struct_hash;
+            cg.struct_hash = 0ULL;
             cg.scratch_va = ctx->registry->scratch.va;
             cg.moe_va = ctx->registry->moe_buf.va;
             cg.lmhead_cand_va = ctx->registry->lmhead_cand_buf.va;

@@ -7455,9 +7455,13 @@ static inline __attribute__((always_inline)) u32 w14d_warp_scan_incl_u32_(u32 v,
 
     body_topk_40cu_hist = r"""    __attribute__((address_space(3), aligned(16))) static u32 lhist[4096];
     const u32 tid = LID_X();
+    const u32 tok = uni_u32_(WG_Y());
+    src = (const float *)((const u8 *)src + (u64)tok * src_nb1);
+    ws  = ws + (u64)tok * 40960u;
     for (u32 b = tid; b < 4096u; b += 256u) lhist[b] = 0u;
     BARRIER();
-    const u32 chunk = (n + 79u) / 80u;
+    const u32 nwg   = uni_u32_(n_wg);
+    const u32 chunk = (n + nwg - 1u) / nwg;
     const u32 start = WG_X() * chunk;
     const u32 end   = (start + chunk < n) ? (start + chunk) : n;
     for (u32 i = start + tid; i < end; i += 256u) {
@@ -7471,7 +7475,7 @@ static inline __attribute__((always_inline)) u32 w14d_warp_scan_incl_u32_(u32 v,
     }"""
     out.append(emit_kernel(
         "k_topk_40cu_hist",
-        ["const float * src", "u32 * ws", "u32 n"],
+        ["const float * src", "u32 * ws", "u32 n", "u64 src_nb1", "u32 n_wg"],
         body_topk_40cu_hist,
         "amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(8, 16)"))
 
@@ -7480,6 +7484,10 @@ static inline __attribute__((always_inline)) u32 w14d_warp_scan_incl_u32_(u32 v,
     const u32 tid  = LID_X();
     const u32 lane = tid & 31u;
     const u32 wid  = uni_u32_(tid >> 5);
+    const u32 tok  = uni_u32_(WG_Y());
+    src      = (const float *)((const u8 *)src + (u64)tok * src_nb1);
+    cand_out = (i32 *)((u8 *)cand_out + (u64)tok * dst_nb1);
+    ws       = ws + (u64)tok * 40960u;
     const u32 bin_lo = (255u - tid) * 16u;
     u32 my_sum = 0u;
     #pragma unroll
@@ -7504,7 +7512,8 @@ static inline __attribute__((always_inline)) u32 w14d_warp_scan_incl_u32_(u32 v,
     BARRIER();
     const u32 thr_bin = s_thr;
     if (WG_X() == 0u && tid == 0u) ws[4098u] = thr_bin;
-    const u32 chunk = (n + 79u) / 80u;
+    const u32 nwg   = uni_u32_(n_wg);
+    const u32 chunk = (n + nwg - 1u) / nwg;
     const u32 start = WG_X() * chunk;
     const u32 end   = (start + chunk < n) ? (start + chunk) : n;
     for (u32 i = start + tid; i < end; i += 256u) {
@@ -7526,7 +7535,7 @@ static inline __attribute__((always_inline)) u32 w14d_warp_scan_incl_u32_(u32 v,
     }"""
     out.append(emit_kernel(
         "k_topk_40cu_emit",
-        ["const float * src", "i32 * cand_out", "u32 * ws", "u32 n", "u32 n_cand"],
+        ["const float * src", "i32 * cand_out", "u32 * ws", "u32 n", "u32 n_cand", "u64 src_nb1", "u64 dst_nb1", "u32 n_wg"],
         body_topk_40cu_emit,
         "amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(8, 16)"))
 
@@ -7538,6 +7547,10 @@ static inline __attribute__((always_inline)) u32 w14d_warp_scan_incl_u32_(u32 v,
     const u32 tid  = LID_X();
     const u32 lane = tid & 31u;
     const u32 wid  = uni_u32_(tid >> 5);
+    const u32 tok  = uni_u32_(WG_Y());
+    src      = (const float *)((const u8 *)src + (u64)tok * src_nb1);
+    cand_out = (i32 *)((u8 *)cand_out + (u64)tok * dst_nb1);
+    ws       = ws + (u64)tok * 40960u;
     const u32 cnt_gt = ws[4096u];
     const u32 cnt_eq_raw = ws[4097u];
     u32 filled = (cnt_gt < n_cand) ? cnt_gt : n_cand;
@@ -7735,7 +7748,7 @@ static inline __attribute__((always_inline)) u32 w14d_warp_scan_incl_u32_(u32 v,
     for (u32 z = tid; z < 4100u; z += 256u) ws[z] = 0u;"""
     out.append(emit_kernel(
         "k_topk_40cu_finish",
-        ["const float * src", "i32 * cand_out", "u32 * ws", "u32 n", "u32 n_cand"],
+        ["const float * src", "i32 * cand_out", "u32 * ws", "u32 n", "u32 n_cand", "u64 src_nb1", "u64 dst_nb1"],
         body_topk_40cu_finish,
         "amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(8, 16)"))
 

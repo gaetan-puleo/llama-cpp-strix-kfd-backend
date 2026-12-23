@@ -566,8 +566,24 @@ bool dispatch_fa_ext_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_t
                     }
                 }
                 const bool use_w9b_wmma = !no_fa_wmma && !kv_is_float && (rows_group >= fa_rg_min && n_q >= 8u);
-                const bool use_wmma = use_w9b_wmma || (!no_fa_wmma && kv_is_float && (rows_group >= fa_rg_min && n_q >= 8u) &&
-                                      (op_i32(node, 3) != GGML_PREC_F32 || k->type == GGML_TYPE_F16));
+                // Wave 13: Long-context F16 speculative decode (n_q=2..7, rows_group>=16, n_cols>=1024)
+                // uses br=64 prefill WMMA for 1x single-pass KV scan instead of 2x..6x decode-WMMA scans.
+                const bool f16_long_spec_wmma = (k->type == GGML_TYPE_F16 &&
+                                                 n_q >= 2u && rows_group >= 16u && n_cols >= 1024u &&
+                                                 fa_rg_min != 999999u);
+                // Wave 13: Short-context small-grid D<=128 F16 (e.g. DFlash2 n_q=8, k_h=2, n_cols<=256):
+                // br=64 yields <=4 WGs with split=1, leaving 36+ CUs idle; fall through to
+                // k_fa_dec_wmma128_f16 (br=16 -> 4x WGs + split-KV).
+                const uint64_t base_wgs_br64 = static_cast<uint64_t>(n_batch) * k_h * ((rows_group + 63u) / 64u);
+                const bool f16_short_dec128 = (k->type == GGML_TYPE_F16 && dk_fa <= 128u && dv_fa <= 128u &&
+                                               n_cols <= 256u && base_wgs_br64 <= 4u &&
+                                               rows_group >= 4u && !fa_gate && !bias &&
+                                               op_f32(node, 1) == 0.0f && op_f32(node, 2) == 0.0f &&
+                                               (!mask || mask->ne[2] == 1));
+                const bool use_wmma = use_w9b_wmma ||
+                                      (!no_fa_wmma && kv_is_float && !f16_short_dec128 &&
+                                       ((rows_group >= fa_rg_min && n_q >= 8u) || f16_long_spec_wmma) &&
+                                       (op_i32(node, 3) != GGML_PREC_F32 || k->type == GGML_TYPE_F16));
                 if (!kv_is_float && !use_w9b_wmma && rows_group >= fa_rg_min && n_q >= 8u) goto fa_tile_fallback;
                 const bool w14e_nb_u32 =
                     q->nb[1] <= 0xffffffffULL && q->nb[2] <= 0xffffffffULL && q->nb[3] <= 0xffffffffULL &&
@@ -1160,22 +1176,29 @@ bool dispatch_top_k_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_te
             const uint32_t asc = node->op == GGML_OP_TOP_K ? 0u :
                                  (op_i32(node, 0) == GGML_SORT_ORDER_ASC ? 1u : 0u);
             if (node->op == GGML_OP_TOP_K && n >= 256u && out_count > 0u && out_count < n) {
-                if (n_rows == 1u && n >= 16384u && out_count <= 2048u &&
+                if (n_rows >= 1u && n_rows <= 16u &&
+                    src0->ne[2] == 1 && src0->ne[3] == 1 &&
+                    node->ne[2] == 1 && node->ne[3] == 1 &&
+                    n >= 16384u && out_count <= 2048u &&
                     src0->type == GGML_TYPE_F32 && node->type == GGML_TYPE_I32 &&
                     src0->nb[0] == 4u && node->nb[0] == 4u &&
                     src0->data != node->data && registry) {
                     if (void* topk_ws = registry->ensure_lmhead_topk_ws()) {
+                        const uint32_t topk_nwg = std::max(10u, 80u / n_rows);
                         ArgBuf th;
                         th.ptr(src0->data); th.ptr(topk_ws); th.u32(n);
-                        if (!launch_args_static(runtime, "k_topk_40cu_hist", 80, 1, 1, 256, 1, 1, th)) return false;
+                        th.u64(src0->nb[1]); th.u32(topk_nwg);
+                        if (!launch_args_static(runtime, "k_topk_40cu_hist", topk_nwg, n_rows, 1, 256, 1, 1, th)) return false;
                         if (!runtime.barrier()) return false;
                         ArgBuf te;
                         te.ptr(src0->data); te.ptr(node->data); te.ptr(topk_ws); te.u32(n); te.u32(out_count);
-                        if (!launch_args_static(runtime, "k_topk_40cu_emit", 80, 1, 1, 256, 1, 1, te)) return false;
+                        te.u64(src0->nb[1]); te.u64(node->nb[1]); te.u32(topk_nwg);
+                        if (!launch_args_static(runtime, "k_topk_40cu_emit", topk_nwg, n_rows, 1, 256, 1, 1, te)) return false;
                         if (!runtime.barrier()) return false;
                         ArgBuf tf;
                         tf.ptr(src0->data); tf.ptr(node->data); tf.ptr(topk_ws); tf.u32(n); tf.u32(out_count);
-                        return launch_args_static(runtime, "k_topk_40cu_finish", 1, 1, 1, 256, 1, 1, tf);
+                        tf.u64(src0->nb[1]); tf.u64(node->nb[1]);
+                        return launch_args_static(runtime, "k_topk_40cu_finish", 1, n_rows, 1, 256, 1, 1, tf);
                     }
                 }
                 TopkOpArgs tk;

@@ -427,8 +427,8 @@ struct KfdRegistry {
     void* ensure_lmhead_topk_ws() {
         if (!lmhead_topk_ws.va) {
             if (patch_no_realloc) return nullptr;
-            // 36,868 u32s = 147,472 B (4096 ghist + 4 meta + 16384 tie_k + 16384 tie_i), 4K aligned
-            lmhead_topk_ws = runtime.alloc_vram(163840u);
+            // 16 token slots x 40,960 u32s = 2,621,440 B (4096 ghist + 4 meta + 16384 tie_k + 16384 tie_i per slot)
+            lmhead_topk_ws = runtime.alloc_vram(16u * 163840u);
             if (!lmhead_topk_ws.va) return nullptr;
             std::memset(runtime.address(lmhead_topk_ws), 0, lmhead_topk_ws.size);
             runtime.mark_host_written();

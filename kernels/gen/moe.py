@@ -8014,7 +8014,20 @@ static inline __attribute__((always_inline)) float moe_act_eval_(float x, u32 ac
     ]
     # k_moe_mv1_* unified into k_moe_down_wsum_m1_* (probs == nullptr -> direct per-slot store, 0 extra K-loop ops)
 
-    def _m4_q56_row_dot4(tname, rsrc_nm, ro_e, rl_e):
+    def _m4_q56_row_dot4(tname, rsrc_nm, ro_e, rl_e, max_cnt=4):
+        q5_hi = ("""                    if (cnt > 4u) {{
+                        MOE_Q5K_T_(d4, (moe_cf32p_t)lds_bp[4]);
+                        if (cnt > 5u) MOE_Q5K_T_(d5, (moe_cf32p_t)lds_bp[5]);
+                        if (cnt > 6u) MOE_Q5K_T_(d6, (moe_cf32p_t)lds_bp[6]);
+                        if (cnt > 7u) MOE_Q5K_T_(d7, (moe_cf32p_t)lds_bp[7]);
+                    }}\n""" if max_cnt > 4 else "")
+        q6_hi = ("""                    if (cnt > 4u) {{
+                        MOE_Q6K_T_(d4, (moe_cf32p_t)lds_bp[4]);
+                        if (cnt > 5u) MOE_Q6K_T_(d5, (moe_cf32p_t)lds_bp[5]);
+                        if (cnt > 6u) MOE_Q6K_T_(d6, (moe_cf32p_t)lds_bp[6]);
+                        if (cnt > 7u) MOE_Q6K_T_(d7, (moe_cf32p_t)lds_bp[7]);
+                    }}\n""" if max_cnt > 4 else "")
+        sb_line = "                        __builtin_amdgcn_sched_barrier(0); \\\n" if max_cnt > 4 else ""
         if tname == "q5_k":
             return f"""            {{
                 const u32 nblocks = k >> 8, sb = lane >> 4, g16 = lane & 15u;
@@ -8064,12 +8077,12 @@ static inline __attribute__((always_inline)) float moe_act_eval_(float x, u32 ac
                         float slo_ = dot4_u8_f32x4_(ql0_, b0_) + dot4_u8_f32x4_(ql1_, b1_); \\
                         float shi_ = dot4_u8_f32x4_(qh0_, b2_) + dot4_u8_f32x4_(qh1_, b3_); \\
                         (ACC_) += (dsc0_ * slo_ + dsc1_ * shi_) - (dm0_ * blo_ + dm1_ * bhi_); \\
-                    }} while (0)
+{sb_line}                    }} while (0)
                     MOE_Q5K_T_(d0, (moe_cf32p_t)lds_bp[0]);
                     if (cnt > 1u) MOE_Q5K_T_(d1, (moe_cf32p_t)lds_bp[1]);
                     if (cnt > 2u) MOE_Q5K_T_(d2, (moe_cf32p_t)lds_bp[2]);
                     if (cnt > 3u) MOE_Q5K_T_(d3, (moe_cf32p_t)lds_bp[3]);
-                    #undef MOE_Q5K_T_
+{q5_hi}                    #undef MOE_Q5K_T_
                     o_c += step_o;
                 }}
             }}"""
@@ -8117,12 +8130,12 @@ static inline __attribute__((always_inline)) float moe_act_eval_(float x, u32 ac
                         float slo_ = dot4_u8_f32x4_(ql0_, b0_) + dot4_u8_f32x4_(ql1_, b1_); \\
                         float shi_ = dot4_u8_f32x4_(qh0_, b2_) + dot4_u8_f32x4_(qh1_, b3_); \\
                         (ACC_) += dsl_ * (slo_ - blo32_) + dsh_ * (shi_ - bhi32_); \\
-                    }} while (0)
+{sb_line}                    }} while (0)
                     MOE_Q6K_T_(d0, (moe_cf32p_t)lds_bp[0]);
                     if (cnt > 1u) MOE_Q6K_T_(d1, (moe_cf32p_t)lds_bp[1]);
                     if (cnt > 2u) MOE_Q6K_T_(d2, (moe_cf32p_t)lds_bp[2]);
                     if (cnt > 3u) MOE_Q6K_T_(d3, (moe_cf32p_t)lds_bp[3]);
-                    #undef MOE_Q6K_T_
+{q6_hi}                    #undef MOE_Q6K_T_
                     o_c += step_o;
                 }}
             }}"""
@@ -8183,14 +8196,14 @@ static inline __attribute__((always_inline)) float moe_act_eval_(float x, u32 ac
                 const u32 gro_r = (rr == 0u) ? 0u : (u32)ag_nb1;
                 const __amdgpu_buffer_rsrc_t rg = moe_buf_rsrc_(ag + (u64)ni_base * ag_nb1 + (u64)(u32)expert * ag_nb2, is_soa ? (rbytes * 16u) : (rbytes + (has1 ? (u32)ag_nb1 : 0u)));
                 float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-{_m4_q56_row_dot4(tname, "rg", "gro_r", "rl_r")}
+{_m4_q56_row_dot4(tname, "rg", "gro_r", "rl_r", 4)}
                 moe_warp_sum4_dpp_(&g0, &g1, &g2, &g3, d0, d1, d2, d3);
             }}
             {{
                 const u32 uro_r = (rr == 0u) ? 0u : (u32)au_nb1;
                 const __amdgpu_buffer_rsrc_t ru = moe_buf_rsrc_(au + (u64)ni_base * au_nb1 + (u64)(u32)expert * au_nb2, is_soa ? (rbytes * 16u) : (rbytes + (has1 ? (u32)au_nb1 : 0u)));
                 float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-{_m4_q56_row_dot4(tname, "ru", "uro_r", "rl_r")}
+{_m4_q56_row_dot4(tname, "ru", "uro_r", "rl_r", 4)}
                 moe_warp_sum4_dpp_(&u0, &u1, &u2, &u3, d0, d1, d2, d3);
             }}
             if (lane == 0u) {{
@@ -8348,9 +8361,11 @@ static inline __attribute__((always_inline)) float moe_act_eval_(float x, u32 ac
         for csfx, ld in (("", "moe_ld_rt"),):
             if tname in ("q5_k", "q6_k"):
                 dn_m4_branch = f"""    if (uni_u32_(kfd_slc & 4u) != 0u) {{
-        __attribute__((address_space(3), aligned(8))) static u64 lds_bp[4];
-        __attribute__((address_space(3), aligned(4))) static u32 lds_lt[4];
-        __attribute__((address_space(3), aligned(4))) static float lds_pr[4];
+        __attribute__((address_space(3), aligned(8))) static u64 lds_bp[8];
+        __attribute__((address_space(3), aligned(4))) static u32 lds_lt[8];
+        __attribute__((address_space(3), aligned(4))) static float lds_pr[8];
+        __attribute__((address_space(3), aligned(4))) static float lds_tot[2][4][8];
+        lds_tot[wid][lane >> 3][lane & 7u] = 0.0f;
         const u32 rbytes = {rbytes_expr(tname)};
         const bool use_dlc = (uni_u32_(kfd_slc & 1u) != 0u);
         const bool is_soa  = (uni_u32_(kfd_slc & 2u) != 0u);
@@ -8361,33 +8376,34 @@ static inline __attribute__((always_inline)) float moe_act_eval_(float x, u32 ac
         const u32 m = n_slots;
         const u32 p_stride_f32 = uni_u32_(kfd_slc >> 16);
         const u32 n_valid = uni_u32_(tasks_buf[1]);
-        const u32 tb_ = uni_u32_(WG_Y() * 4u);
-        float tot0_0 = 0.0f, tot0_1 = 0.0f, tot0_2 = 0.0f, tot0_3 = 0.0f;
-        float tot1_0 = 0.0f, tot1_1 = 0.0f, tot1_2 = 0.0f, tot1_3 = 0.0f;
-        float tot2_0 = 0.0f, tot2_1 = 0.0f, tot2_2 = 0.0f, tot2_3 = 0.0f;
-        float tot3_0 = 0.0f, tot3_1 = 0.0f, tot3_2 = 0.0f, tot3_3 = 0.0f;
+        const u32 tb_ = uni_u32_(WG_Y() * 8u);
         #pragma clang loop unroll(disable)
         for (u32 u = 0u; u < n_valid; ++u) {{
             const u32 tbase  = 4u + u * 6u;
             const i32 expert = (i32)uni_u32_(tasks_buf[tbase + 0u]);
-            const u32 cnt    = uni_u32_(tasks_buf[tbase + 1u]);
-            if (m > 4u) {{
-                bool any_in = ((uni_u32_(tasks_buf[tbase + 2u]) >> 16) - tb_) < 4u;
-                if (!any_in && cnt > 1u) any_in = ((uni_u32_(tasks_buf[tbase + 3u]) >> 16) - tb_) < 4u;
-                if (!any_in && cnt > 2u) any_in = ((uni_u32_(tasks_buf[tbase + 4u]) >> 16) - tb_) < 4u;
-                if (!any_in && cnt > 3u) any_in = ((uni_u32_(tasks_buf[tbase + 5u]) >> 16) - tb_) < 4u;
+            const u32 cnt0   = uni_u32_(tasks_buf[tbase + 1u]);
+            const bool merge2 = (u + 1u < n_valid) && ((i32)uni_u32_(tasks_buf[tbase + 6u]) == expert);
+            const u32 cnt    = cnt0 + (merge2 ? uni_u32_(tasks_buf[tbase + 7u]) : 0u);
+            if (merge2) ++u;
+            if (m > 8u) {{
+                bool any_in = false;
+                for (u32 ti_ = 0u; ti_ < cnt; ++ti_) {{
+                    u32 pt_ = (ti_ < cnt0) ? uni_u32_(tasks_buf[tbase + 2u + ti_]) : uni_u32_(tasks_buf[tbase + 8u + (ti_ - cnt0)]);
+                    if (((pt_ >> 16) - tb_) < 8u) {{ any_in = true; break; }}
+                }}
                 if (!any_in) continue;
             }}
-            if (LID_X() < 4u) {{
-                if (LID_X() < cnt) {{
-                    u32 pt = tasks_buf[tbase + 2u + LID_X()];
+            if (LID_X() < 8u) {{
+                u32 ti_ = LID_X();
+                if (ti_ < cnt) {{
+                    u32 pt = (ti_ < cnt0) ? tasks_buf[tbase + 2u + ti_] : tasks_buf[tbase + 8u + (ti_ - cnt0)];
                     u32 sl_ = pt & 0xffffu, tk_ = pt >> 16;
-                    lds_bp[LID_X()] = (u64)(b + (u64)((b_ne1 == 1u) ? 0u : (sl_ % b_ne1)) * b_nb1 + (u64)tk_ * ids_nb0);
-                    lds_lt[LID_X()] = tk_ - tb_;
-                    lds_pr[LID_X()] = probs[(u64)tk_ * p_stride_f32 + sl_];
+                    lds_bp[ti_] = (u64)(b + (u64)((b_ne1 == 1u) ? 0u : (sl_ % b_ne1)) * b_nb1 + (u64)tk_ * ids_nb0);
+                    lds_lt[ti_] = tk_ - tb_;
+                    lds_pr[ti_] = probs[(u64)tk_ * p_stride_f32 + sl_];
                 }} else {{
-                    lds_lt[LID_X()] = 99u;
-                    lds_pr[LID_X()] = 0.0f;
+                    lds_lt[ti_] = 99u;
+                    lds_pr[ti_] = 0.0f;
                 }}
             }}
             BARRIER();
@@ -8398,60 +8414,34 @@ static inline __attribute__((always_inline)) float moe_act_eval_(float x, u32 ac
                     if (r0 + rr >= n) break;
                     const u32 rl_r = rl0 + rr;
                     const u32 ro_r = rr * (u32)a_nb1;
-                    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-{_m4_q56_row_dot4(tname, "ra", "ro_r", "rl_r")}
-                    if (scale_as && sa_mode != 0u) {{
-                        float sv_ = moe_load_sa_(scale_as, sa_mode, (u32)expert, r0 + rr, sa_nb0, sa_nb1);
-                        d0 *= sv_; d1 *= sv_; d2 *= sv_; d3 *= sv_;
+                    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f, d4 = 0.0f, d5 = 0.0f, d6 = 0.0f, d7 = 0.0f;
+{_m4_q56_row_dot4(tname, "ra", "ro_r", "rl_r", 8)}
+                    moe_warp_sum4_dpp_(&d0, &d1, &d2, &d3, d0, d1, d2, d3);
+                    if (cnt > 4u) moe_warp_sum4_dpp_(&d4, &d5, &d6, &d7, d4, d5, d6, d7);
+                    if (lane == 0u) {{
+                        float sv_ = (scale_as && sa_mode != 0u) ? moe_load_sa_(scale_as, sa_mode, (u32)expert, r0 + rr, sa_nb0, sa_nb1) : 1.0f;
+                        float bv_ = bd ? *(moe_cf32p_t)(bd + (u64)(u32)expert * bd_nb1 + (u64)(r0 + rr) * 4u) : 0.0f;
+                        #define MOE_DN_ACC_(J_, DV_) do {{ u32 lt_ = lds_lt[(J_)]; if (lt_ < 8u) lds_tot[wid][rr][lt_] += lds_pr[(J_)] * ((DV_) * sv_ + bv_); }} while (0)
+                        MOE_DN_ACC_(0u, d0);
+                        if (cnt > 1u) MOE_DN_ACC_(1u, d1);
+                        if (cnt > 2u) MOE_DN_ACC_(2u, d2);
+                        if (cnt > 3u) MOE_DN_ACC_(3u, d3);
+                        if (cnt > 4u) {{
+                            MOE_DN_ACC_(4u, d4);
+                            if (cnt > 5u) MOE_DN_ACC_(5u, d5);
+                            if (cnt > 6u) MOE_DN_ACC_(6u, d6);
+                            if (cnt > 7u) MOE_DN_ACC_(7u, d7);
+                        }}
+                        #undef MOE_DN_ACC_
                     }}
-                    if (bd && lane == 0u) {{
-                        float bv_ = *(moe_cf32p_t)(bd + (u64)(u32)expert * bd_nb1 + (u64)(r0 + rr) * 4u);
-                        d0 += bv_; d1 += bv_; d2 += bv_; d3 += bv_;
-                    }}
-                    float pr0 = lds_pr[0], pr1 = lds_pr[1], pr2 = lds_pr[2], pr3 = lds_pr[3];
-                    u32 lt0_ = lds_lt[0], lt1_ = lds_lt[1], lt2_ = lds_lt[2], lt3_ = lds_lt[3];
-                    float a0 = ((lt0_ == 0u) ? pr0 * d0 : 0.0f) + ((lt1_ == 0u) ? pr1 * d1 : 0.0f) + ((lt2_ == 0u) ? pr2 * d2 : 0.0f) + ((lt3_ == 0u) ? pr3 * d3 : 0.0f);
-                    float a1 = ((lt0_ == 1u) ? pr0 * d0 : 0.0f) + ((lt1_ == 1u) ? pr1 * d1 : 0.0f) + ((lt2_ == 1u) ? pr2 * d2 : 0.0f) + ((lt3_ == 1u) ? pr3 * d3 : 0.0f);
-                    float a2 = ((lt0_ == 2u) ? pr0 * d0 : 0.0f) + ((lt1_ == 2u) ? pr1 * d1 : 0.0f) + ((lt2_ == 2u) ? pr2 * d2 : 0.0f) + ((lt3_ == 2u) ? pr3 * d3 : 0.0f);
-                    float a3 = ((lt0_ == 3u) ? pr0 * d0 : 0.0f) + ((lt1_ == 3u) ? pr1 * d1 : 0.0f) + ((lt2_ == 3u) ? pr2 * d2 : 0.0f) + ((lt3_ == 3u) ? pr3 * d3 : 0.0f);
-                    if (rr == 0u) {{ tot0_0 += a0; tot0_1 += a1; tot0_2 += a2; tot0_3 += a3; }}
-                    else if (rr == 1u) {{ tot1_0 += a0; tot1_1 += a1; tot1_2 += a2; tot1_3 += a3; }}
-                    else if (rr == 2u) {{ tot2_0 += a0; tot2_1 += a1; tot2_2 += a2; tot2_3 += a3; }}
-                    else {{ tot3_0 += a0; tot3_1 += a1; tot3_2 += a2; tot3_3 += a3; }}
                 }}
             }}
             BARRIER();
         }}
-        if (r0 >= n) return;
-        const bool has1 = (r0 + 1u < n), has2 = (r0 + 2u < n), has3 = (r0 + 3u < n);
-        moe_warp_sum4_dpp_(&tot0_0, &tot0_1, &tot0_2, &tot0_3, tot0_0, tot0_1, tot0_2, tot0_3);
-        moe_warp_sum4_dpp_(&tot1_0, &tot1_1, &tot1_2, &tot1_3, tot1_0, tot1_1, tot1_2, tot1_3);
-        moe_warp_sum4_dpp_(&tot2_0, &tot2_1, &tot2_2, &tot2_3, tot2_0, tot2_1, tot2_2, tot2_3);
-        moe_warp_sum4_dpp_(&tot3_0, &tot3_1, &tot3_2, &tot3_3, tot3_0, tot3_1, tot3_2, tot3_3);
-        if (lane == 0u) {{
-            if (tb_ + 0u < m) {{
-                *(moe_f32p_t)(c + (u64)(tb_ + 0u) * c_nb0 + (u64)(r0 + 0u) * 4u) = tot0_0;
-                if (has1) *(moe_f32p_t)(c + (u64)(tb_ + 0u) * c_nb0 + (u64)(r0 + 1u) * 4u) = tot1_0;
-                if (has2) *(moe_f32p_t)(c + (u64)(tb_ + 0u) * c_nb0 + (u64)(r0 + 2u) * 4u) = tot2_0;
-                if (has3) *(moe_f32p_t)(c + (u64)(tb_ + 0u) * c_nb0 + (u64)(r0 + 3u) * 4u) = tot3_0;
-            }}
-            if (tb_ + 1u < m) {{
-                *(moe_f32p_t)(c + (u64)(tb_ + 1u) * c_nb0 + (u64)(r0 + 0u) * 4u) = tot0_1;
-                if (has1) *(moe_f32p_t)(c + (u64)(tb_ + 1u) * c_nb0 + (u64)(r0 + 1u) * 4u) = tot1_1;
-                if (has2) *(moe_f32p_t)(c + (u64)(tb_ + 1u) * c_nb0 + (u64)(r0 + 2u) * 4u) = tot2_1;
-                if (has3) *(moe_f32p_t)(c + (u64)(tb_ + 1u) * c_nb0 + (u64)(r0 + 3u) * 4u) = tot3_1;
-            }}
-            if (tb_ + 2u < m) {{
-                *(moe_f32p_t)(c + (u64)(tb_ + 2u) * c_nb0 + (u64)(r0 + 0u) * 4u) = tot0_2;
-                if (has1) *(moe_f32p_t)(c + (u64)(tb_ + 2u) * c_nb0 + (u64)(r0 + 1u) * 4u) = tot1_2;
-                if (has2) *(moe_f32p_t)(c + (u64)(tb_ + 2u) * c_nb0 + (u64)(r0 + 2u) * 4u) = tot2_2;
-                if (has3) *(moe_f32p_t)(c + (u64)(tb_ + 2u) * c_nb0 + (u64)(r0 + 3u) * 4u) = tot3_2;
-            }}
-            if (tb_ + 3u < m) {{
-                *(moe_f32p_t)(c + (u64)(tb_ + 3u) * c_nb0 + (u64)(r0 + 0u) * 4u) = tot0_3;
-                if (has1) *(moe_f32p_t)(c + (u64)(tb_ + 3u) * c_nb0 + (u64)(r0 + 1u) * 4u) = tot1_3;
-                if (has2) *(moe_f32p_t)(c + (u64)(tb_ + 3u) * c_nb0 + (u64)(r0 + 2u) * 4u) = tot2_3;
-                if (has3) *(moe_f32p_t)(c + (u64)(tb_ + 3u) * c_nb0 + (u64)(r0 + 3u) * 4u) = tot3_3;
+        if (r0 < n) {{
+            u32 rr_ = lane >> 3, tt_ = lane & 7u;
+            if (r0 + rr_ < n && tb_ + tt_ < m) {{
+                *(moe_f32p_t)(c + (u64)(tb_ + tt_) * c_nb0 + (u64)(r0 + rr_) * 4u) = lds_tot[wid][rr_][tt_];
             }}
         }}
         return;
@@ -10773,7 +10763,7 @@ static inline __attribute__((always_inline)) float moe_act_eval_(float x, u32 ac
     ]
 
     def dn_m4_accum(mmax, tok_var, val_expr):
-        return "{ u32 _lt = (" + tok_var + ") - uni_u32_(WG_Y() * 4u); " + " ".join(
+        return "{ u32 _lt = (" + tok_var + ") - uni_u32_(WG_Y() * 8u); " + " ".join(
             f"{'if' if t == 0 else 'else if'} (_lt == {t}u) tot{t} += ({val_expr});"
             for t in range(mmax)) + " }"
 
@@ -11199,11 +11189,20 @@ static inline __attribute__((always_inline)) float moe_act_eval_(float x, u32 ac
         }}"""
 
     for mmax in (4,):
-        tot_decls = " ".join(f"float tot{t} = 0.0f;" for t in range(mmax))
-        tot_reds = "\n".join(f"    tot{t} = w9a_warp_sum16_dpp_(tot{t});" for t in range(mmax))
-        tot_sts = "        const u32 tok_base_e = uni_u32_(WG_Y() * 4u);\n" + "\n".join(
-            f"        if (tok_base_e + {t}u < m) *(moe_f32p_t)(c + (u64)(tok_base_e + {t}u) * c_nb1 + (u64)my_row * c_nb0) = tot{t};"
-            for t in range(mmax))
+        m_acc = 8
+        tot_decls = " ".join(f"float tot{t} = 0.0f;" for t in range(m_acc))
+        tot_reds = (
+            "\n".join(f"    tot{t} = w9a_warp_sum16_dpp_(tot{t});" for t in range(4))
+            + "\n    if (m > 4u) {\n"
+            + "\n".join(f"        tot{t} = w9a_warp_sum16_dpp_(tot{t});" for t in range(4, 8))
+            + "\n    }"
+        )
+        tot_sts = (
+            "        const u32 tok_base_e = uni_u32_(WG_Y() * 8u);\n"
+            + "\n".join(
+                f"        if (tok_base_e + {t}u < m) *(moe_f32p_t)(c + (u64)(tok_base_e + {t}u) * c_nb1 + (u64)my_row * c_nb0) = tot{t};"
+                for t in range(m_acc))
+        )
         for tname in ("q5_1", "q4_k", "q8_0", "mxfp4"):
             nblk_decl = "const u32 nblocks = k >> 8;" if tname == "q4_k" else "const u32 nblocks = k >> 5;"
             std_hdr = """    const u32 u_lo = probs ? 0u : uni_u32_(WG_Y());
@@ -11241,7 +11240,7 @@ static inline __attribute__((always_inline)) float moe_act_eval_(float x, u32 ac
                 }
                 return;
             }"""
-            flt_cond = "probs && m > 4u"
+            flt_cond = "probs && m > 8u"
             for csfx, ld in (("", "moe_ld_rt"),):
                 body = f"""    const u32 lane = LID_X() & 31u;
     const u32 wid  = uni_u32_(LID_X() >> 5);
@@ -11273,11 +11272,11 @@ static inline __attribute__((always_inline)) float moe_act_eval_(float x, u32 ac
         const u32 p3     = (cnt > 3u) ? uni_u32_(tasks_buf[tbase + 5u]) : p0;
 {std_neg}
         if ({flt_cond}) {{
-            const u32 tok_base_f = uni_u32_(WG_Y() * 4u);
-            bool any_in = ((p0 >> 16) - tok_base_f) < 4u;
-            if (!any_in && cnt > 1u) any_in = ((p1 >> 16) - tok_base_f) < 4u;
-            if (!any_in && cnt > 2u) any_in = ((p2 >> 16) - tok_base_f) < 4u;
-            if (!any_in && cnt > 3u) any_in = ((p3 >> 16) - tok_base_f) < 4u;
+            const u32 tok_base_f = uni_u32_(WG_Y() * 8u);
+            bool any_in = ((p0 >> 16) - tok_base_f) < 8u;
+            if (!any_in && cnt > 1u) any_in = ((p1 >> 16) - tok_base_f) < 8u;
+            if (!any_in && cnt > 2u) any_in = ((p2 >> 16) - tok_base_f) < 8u;
+            if (!any_in && cnt > 3u) any_in = ((p3 >> 16) - tok_base_f) < 8u;
             if (!any_in) continue;
         }}
 {pair_ptrs_w13d}
@@ -11290,7 +11289,7 @@ static inline __attribute__((always_inline)) float moe_act_eval_(float x, u32 ac
 {std_c1}
             float pr0 = *(moe_cf32p_t)(probs + (u64)s0_ * p_nb1 + (u64)t0_ * p_nb2);
             float w0  = (pr0 * sa_v) * d_0 + pr0 * bd_v;
-            {dn_m4_accum(mmax, "t0_", "w0")}
+            {dn_m4_accum(m_acc, "t0_", "w0")}
         }} else {{
             float d_0 = 0.0f, d_1 = 0.0f, d_2 = 0.0f, d_3 = 0.0f;
 {dn_m4_loop(tname, ld, True)}
@@ -11299,17 +11298,17 @@ static inline __attribute__((always_inline)) float moe_act_eval_(float x, u32 ac
             float pr1 = *(moe_cf32p_t)(probs + (u64)s1_ * p_nb1 + (u64)t1_ * p_nb2);
             float w0  = (pr0 * sa_v) * d_0 + pr0 * bd_v;
             float w1  = (pr1 * sa_v) * d_1 + pr1 * bd_v;
-            {dn_m4_accum(mmax, "t0_", "w0")}
-            {dn_m4_accum(mmax, "t1_", "w1")}
+            {dn_m4_accum(m_acc, "t0_", "w0")}
+            {dn_m4_accum(m_acc, "t1_", "w1")}
             if (cnt > 2u) {{
                 float pr2 = *(moe_cf32p_t)(probs + (u64)s2_ * p_nb1 + (u64)t2_ * p_nb2);
                 float w2  = (pr2 * sa_v) * d_2 + pr2 * bd_v;
-                {dn_m4_accum(mmax, "t2_", "w2")}
+                {dn_m4_accum(m_acc, "t2_", "w2")}
             }}
             if (cnt > 3u) {{
                 float pr3 = *(moe_cf32p_t)(probs + (u64)s3_ * p_nb1 + (u64)t3_ * p_nb2);
                 float w3  = (pr3 * sa_v) * d_3 + pr3 * bd_v;
-                {dn_m4_accum(mmax, "t3_", "w3")}
+                {dn_m4_accum(m_acc, "t3_", "w3")}
             }}
         }}
     }}

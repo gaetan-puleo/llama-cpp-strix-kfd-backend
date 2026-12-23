@@ -189,22 +189,22 @@ bool dispatch_fast_mv_mm(
         s1.u32(m); s1.u64(b->nb[1]); s1.u64(dst->nb[1]);
         if (!launch_args_static(runtime, "k_lmhead_2bit_screen", grid_for(n, 16u), (m + 3u) / 4u, 1, 128, 1, 1, s1)) return -1;
         if (!runtime.barrier()) return -1;
-        for (uint32_t tok = 0u; tok < m; ++tok) {
-            void* dst_t  = static_cast<uint8_t*>(dst->data) + static_cast<size_t>(tok) * dst->nb[1];
-            void* cand_t = static_cast<int32_t*>(cand_buf)  + static_cast<size_t>(tok) * n_cand;
-            ArgBuf th;
-            th.ptr(dst_t); th.ptr(topk_ws); th.u32(n);
-            if (!launch_args_static(runtime, "k_topk_40cu_hist", 80, 1, 1, 256, 1, 1, th)) return -1;
-            if (!runtime.barrier()) return -1;
-            ArgBuf te;
-            te.ptr(dst_t); te.ptr(cand_t); te.ptr(topk_ws); te.u32(n); te.u32(n_cand);
-            if (!launch_args_static(runtime, "k_topk_40cu_emit", 80, 1, 1, 256, 1, 1, te)) return -1;
-            if (!runtime.barrier()) return -1;
-            ArgBuf tf;
-            tf.ptr(dst_t); tf.ptr(cand_t); tf.ptr(topk_ws); tf.u32(n); tf.u32(n_cand);
-            if (!launch_args_static(runtime, "k_topk_40cu_finish", 1, 1, 1, 256, 1, 1, tf)) return -1;
-            if (!runtime.barrier()) return -1;
-        }
+        const uint32_t topk_nwg = std::max(10u, 80u / m);
+        const uint64_t cand_nb1 = static_cast<uint64_t>(n_cand) * sizeof(int32_t);
+        ArgBuf th;
+        th.ptr(dst->data); th.ptr(topk_ws); th.u32(n); th.u64(dst->nb[1]); th.u32(topk_nwg);
+        if (!launch_args_static(runtime, "k_topk_40cu_hist", topk_nwg, m, 1, 256, 1, 1, th)) return -1;
+        if (!runtime.barrier()) return -1;
+        ArgBuf te;
+        te.ptr(dst->data); te.ptr(cand_buf); te.ptr(topk_ws); te.u32(n); te.u32(n_cand);
+        te.u64(dst->nb[1]); te.u64(cand_nb1); te.u32(topk_nwg);
+        if (!launch_args_static(runtime, "k_topk_40cu_emit", topk_nwg, m, 1, 256, 1, 1, te)) return -1;
+        if (!runtime.barrier()) return -1;
+        ArgBuf tf;
+        tf.ptr(dst->data); tf.ptr(cand_buf); tf.ptr(topk_ws); tf.u32(n); tf.u32(n_cand);
+        tf.u64(dst->nb[1]); tf.u64(cand_nb1);
+        if (!launch_args_static(runtime, "k_topk_40cu_finish", 1, m, 1, 256, 1, 1, tf)) return -1;
+        if (!runtime.barrier()) return -1;
         const bool use_soa = registry->find_soa_exact(a, n, k);
         if (!use_soa) kfd_ensure_aos(registry, a, false);
         const bool use_nt_rs = kfd_use_nt_for(static_cast<size_t>(n_cand) * a->nb[1], a->data);
