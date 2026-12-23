@@ -412,9 +412,11 @@ bool dispatch_fast_mv_mm(
 }
 
 
-bool dispatch_mul_mat_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* node, bool src0_readonly, bool dual_pack_b) {
+bool dispatch_mul_mat_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* node, bool src0_readonly, bool dual_pack_b, const MmDstOpt* dst_opt) {
     const ggml_tensor* src0 = node->src[0];
     const ggml_tensor* src1 = node->src[1];
+    void* const dst_ptr = (dst_opt && dst_opt->data) ? dst_opt->data : node->data;
+    const uint64_t dst_nb1 = (dst_opt && dst_opt->data) ? dst_opt->nb1 : node->nb[1];
     switch (node->op) {
         case GGML_OP_MUL_MAT: {
             const ggml_tensor* a = src0;
@@ -449,13 +451,13 @@ bool dispatch_mul_mat_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_
             const ggml_tensor* sb = node->src[3];
             const uintptr_t b_addr = reinterpret_cast<uintptr_t>(b->data);
             const uintptr_t a_addr = reinterpret_cast<uintptr_t>(a->data);
-            if (m == 1u) {
+            if (m == 1u && !dst_opt) {
                 bool fast_handled = false;
                 const bool fast_ok = dispatch_fast_mv_mm(runtime, registry, node, node, nullptr, src0_readonly, &fast_handled);
                 if (fast_handled) return fast_ok;
             }
             // WAVE-13A small F32 MUL_MAT consolidated into k_mm_generic
-            if (m >= 2u && m <= 8u) {
+            if (m >= 2u && m <= 8u && !dst_opt) {
                 bool fast_handled = false;
                 const bool fast_ok = dispatch_fast_mv_mm(runtime, registry, node, node, nullptr, src0_readonly, &fast_handled);
                 if (fast_handled) return fast_ok;
@@ -469,12 +471,12 @@ bool dispatch_mul_mat_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_
                 const uint64_t gy = static_cast<uint64_t>(batch2) * batch3;
                 if (gy > 0u && gy <= 0xffffffffULL) {
                     ArgBuf skargs;
-                    skargs.ptr(a->data); skargs.ptr(b->data); skargs.ptr(node->data);
+                    skargs.ptr(a->data); skargs.ptr(b->data); skargs.ptr(dst_ptr);
                     skargs.u32(n); skargs.u32(m); skargs.u32(k);
                     skargs.u32(batch2); skargs.u32(batch2 / a_ne2); skargs.u32(batch3 / a_ne3);
                     skargs.u64(a->nb[1]); skargs.u64(a->nb[2]); skargs.u64(a->nb[3]);
                     skargs.u64(b->nb[1]); skargs.u64(b->nb[2]); skargs.u64(b->nb[3]);
-                    skargs.u64(node->nb[1]); skargs.u64(node->nb[2]); skargs.u64(node->nb[3]);
+                    skargs.u64(dst_nb1); skargs.u64(node->nb[2]); skargs.u64(node->nb[3]);
                     skargs.ptr(nullptr); skargs.u64(0u); skargs.u64(0u); skargs.u64(0u);
                     skargs.ptr(nullptr); skargs.ptr(nullptr); skargs.u32(0u);
                     skargs.u64(0u); skargs.u64(0u); skargs.u64(0u);
@@ -804,9 +806,9 @@ bool dispatch_mul_mat_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_
                                                      static_cast<uint32_t>(gx_eff), sk, bz, 128, 1, 1, ska)) return false;
                                     if (!runtime.barrier()) return false;
                                     ArgBuf ra;
-                                    ra.ptr(scr); ra.ptr(node->data); ra.ptr(sa ? sa->data : nullptr);
+                                    ra.ptr(scr); ra.ptr(dst_ptr); ra.ptr(sa ? sa->data : nullptr);
                                     ra.u32(n); ra.u32(m); ra.u32(bz); ra.u32(sk);
-                                    ra.u64(node->nb[0]); ra.u64(node->nb[1]); ra.u64(node->nb[2]); ra.u64(node->nb[3]);
+                                    ra.u64(node->nb[0]); ra.u64(dst_nb1); ra.u64(node->nb[2]); ra.u64(node->nb[3]);
                                     ra.u32(batch2);
                                     if (!launch_args(runtime, "k_splitk_reduce_f32", grid_for(plane, 256u), 1, 1, 256, 1, 1, ra)) return false;
                                     if (used_pack_slot >= 0) registry->pack_slots[used_pack_slot].in_use = true;
@@ -843,12 +845,12 @@ bool dispatch_mul_mat_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_
                         }
                         const uint64_t a_nb1_arg = wmma256_soa_ok ? (a_nb1_eff | (1ULL << 63)) : a_nb1_eff;
                         ArgBuf wargs;
-                        wargs.ptr(a_ptr); wargs.ptr(b_ptr); wargs.ptr(node->data);
+                        wargs.ptr(a_ptr); wargs.ptr(b_ptr); wargs.ptr(dst_ptr);
                         wargs.u32(n); wargs.u32(m); wargs.u32(k);
                         wargs.u32(batch2); wargs.u32(batch2 / a_ne2); wargs.u32(batch3 / a_ne3); wargs.u32(nt);
                         wargs.u64(a_nb1_arg); wargs.u64(a_nb2_eff); wargs.u64(a_nb3_eff);
                         wargs.u64(b_nb1_eff); wargs.u64(b_nb2_eff); wargs.u64(b_nb3_eff);
-                        wargs.u64(node->nb[0]); wargs.u64(node->nb[1]); wargs.u64(node->nb[2]); wargs.u64(node->nb[3]);
+                        wargs.u64(node->nb[0]); wargs.u64(dst_nb1); wargs.u64(node->nb[2]); wargs.u64(node->nb[3]);
                         if (is_256) wargs.ptr(fold_sa ? sa->data : nullptr);
                         if (use_dbA64 || use_64_fp16) wargs.u32(is_bf16_u);
                         else if (use_64_generic) wargs.u32(static_cast<uint32_t>(kv_type_id(a->type)));
@@ -859,14 +861,14 @@ bool dispatch_mul_mat_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_
                             if (!runtime.barrier()) return false;
                             const uint64_t c_tot = static_cast<uint64_t>(n) * m * batch2 * batch3;
                             ArgBuf sargs;
-                            sargs.ptr(node->data); sargs.ptr(sa->data); sargs.ptr(node->data);
+                            sargs.ptr(dst_ptr); sargs.ptr(sa->data); sargs.ptr(dst_ptr);
                             sargs.u32(0u); sargs.u32(0u); sargs.u32(0u); sargs.u32(2u);
                             sargs.u32(n); sargs.u32(m); sargs.u32(batch2); sargs.u32(batch3);
                             sargs.u32(static_cast<uint32_t>(sa->ne[0])); sargs.u32(static_cast<uint32_t>(sa->ne[1]));
                             sargs.u32(static_cast<uint32_t>(sa->ne[2])); sargs.u32(static_cast<uint32_t>(sa->ne[3]));
-                            sargs.u64(node->nb[0]); sargs.u64(node->nb[1]); sargs.u64(node->nb[2]); sargs.u64(node->nb[3]);
+                            sargs.u64(node->nb[0]); sargs.u64(dst_nb1); sargs.u64(node->nb[2]); sargs.u64(node->nb[3]);
                             sargs.u64(sa->nb[0]); sargs.u64(sa->nb[1]); sargs.u64(sa->nb[2]); sargs.u64(sa->nb[3]);
-                            sargs.u64(node->nb[0]); sargs.u64(node->nb[1]); sargs.u64(node->nb[2]); sargs.u64(node->nb[3]);
+                            sargs.u64(node->nb[0]); sargs.u64(dst_nb1); sargs.u64(node->nb[2]); sargs.u64(node->nb[3]);
                             sargs.f32(0.0f); sargs.u32(0u);
                             return launch_args(runtime, "k_binary_generic", grid_for(c_tot, 256), 1, 1, 256, 1, 1, sargs);
                         }
@@ -884,7 +886,7 @@ bool dispatch_mul_mat_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_
             const int atype_id = kv_type_id(a->type);
             if (atype_id < 0) return false;
             ArgBuf args;
-            args.ptr(a->data); args.ptr(b->data); args.ptr(node->data);
+            args.ptr(a->data); args.ptr(b->data); args.ptr(dst_ptr);
             args.ptr(sa ? sa->data : nullptr);
             args.u32(n); args.u32(m); args.u32(k);
             args.u32(btype); args.u32(dtype);
@@ -896,7 +898,7 @@ bool dispatch_mul_mat_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_
             args.u32(sa ? static_cast<uint32_t>(sa->ne[3]) : 1u);
             args.u64(a->nb[1]); args.u64(a->nb[2]); args.u64(a->nb[3]);
             args.u64(b->nb[1]); args.u64(b->nb[2]); args.u64(b->nb[3]);
-            args.u64(node->nb[0]); args.u64(node->nb[1]); args.u64(node->nb[2]); args.u64(node->nb[3]);
+            args.u64(node->nb[0]); args.u64(dst_nb1); args.u64(node->nb[2]); args.u64(node->nb[3]);
             args.u64(sa ? sa->nb[0] : 0u); args.u64(sa ? sa->nb[1] : 0u);
             args.u64(sa ? sa->nb[2] : 0u); args.u64(sa ? sa->nb[3] : 0u);
             args.u32(static_cast<uint32_t>(atype_id));

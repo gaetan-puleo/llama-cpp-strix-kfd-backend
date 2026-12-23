@@ -294,7 +294,7 @@ bool launch_rms_norm_mul_v4(KfdRuntime& rt, uint32_t gx, const RmsNormMulArgs& r
     return launch_args(rt, "k_rms_norm_mul_f32_v4", gx, 1, 1, 256u, 1, 1, a);
 }
 
-bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* node, bool src0_readonly, FaGateOpt* fa_gate, bool dual_pack_b, bool skip_moe_zero_neg, const FaSparseOpt* fa_sparse) {
+bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* node, bool src0_readonly, FaGateOpt* fa_gate, bool dual_pack_b, bool skip_moe_zero_neg, const FaSparseOpt* fa_sparse, const MmDstOpt* mm_dst) {
     const ggml_tensor* src0 = node->src[0];
     const ggml_tensor* src1 = node->src[1];
     const uint32_t ne0 = static_cast<uint32_t>(node->ne[0]);
@@ -786,7 +786,7 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
             args.u32(0u);
             return launch_args_static(runtime, "k_set_rows_generic", nr_total, 1, 1, 32, 1, 1, args);
         }
-        case GGML_OP_MUL_MAT: return dispatch_mul_mat_op(runtime, registry, node, src0_readonly, dual_pack_b);
+        case GGML_OP_MUL_MAT: return dispatch_mul_mat_op(runtime, registry, node, src0_readonly, dual_pack_b, mm_dst);
         case GGML_OP_MUL_MAT_ID: return dispatch_mul_mat_id_op(runtime, registry, node, skip_moe_zero_neg);
         case GGML_OP_SOFT_MAX: {
             const ggml_tensor* mask = src1;

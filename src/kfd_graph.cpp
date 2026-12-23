@@ -1767,10 +1767,14 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
         ggml_tensor* mc_state_out = nullptr;
         uint64_t mc_so_nb1 = 0u, mc_so_nb2 = 0u;
         uint32_t mc_flags = 0u;
+        void* mc_bounce_ptr = nullptr;
         // Fused small-K F32 MUL_MAT + [ADD] + [dual-output sharing b] -> k_mm_smallk_f32 (fuse_kind=58)
         const ggml_tensor* sk_add = nullptr;
         const ggml_tensor* sk_a2  = nullptr;
         ggml_tensor* sk_dst2      = nullptr;
+        // Direct strided MUL_MAT -> CONCAT(dim=0) output redirection
+        void* mm_dst_ptr = nullptr;
+        uint64_t mm_dst_nb1 = 0u;
     };
     // Phase 0.5 (Wave-8B): Non-adjacent Prefill CONCAT(3+nt, dim=0) + CPY(conv_state) + SSM_CONV(nc=4) + SILU fusion!
     // Handles both 35B-Q8 (intervening disjoint FILL/GET_ROWS/CPY) and 0.8B (intervening GET_ROWS+CPY reusing s1 buffer).
@@ -6239,13 +6243,24 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 }
             }
 
-            // 2. Optional SiLU consumer match (with in-place sequential-time flags&8u support when dst==x_in!)
+            // 2. Optional SiLU consumer match (with in-place seq-time flags&8u OR c_src bounce when dst aliases x_in!)
+            static const bool no_ssm_conv_bounce = (std::getenv("GGML_KFD_NO_SSM_CONV_BOUNCE") != nullptr);
             auto inplace_x_ok = [&](const ggml_tensor* d_cand) -> bool {
                 if (!x_in || x_time_contig) return false;
                 if (((nr + 63u) / 64u) * ns < 40u) return false;
                 return d_cand->data == x_in->data &&
                        d_cand->nb[1] == x_in->nb[0] &&
                        (ns == 1u || d_cand->nb[2] == x_in->nb[2]);
+            };
+            auto bounce_csrc_ok = [&](const ggml_tensor* d_cand) -> bool {
+                if (no_ssm_conv_bounce || !x_in) return false;
+                if (!ggml_is_contiguous(c_src) || !aligned16(c_src->data) || !ggml_is_contiguous(d_cand)) return false;
+                if (ggml_nbytes(c_src) < ggml_nbytes(d_cand)) return false;
+                const MemRange r_cs = tensor_range(c_src);
+                if (ranges_overlap(r_cs, tensor_range(x_in)) || ranges_overlap(r_cs, tensor_range(coef))) return false;
+                if (ranges_overlap(r_cs, tensor_range(st_in)) && !ggml_is_contiguous(st_in)) return false;
+                if (st_out && ranges_overlap(r_cs, tensor_range(st_out))) return false;
+                return true;
             };
             bool do_silu = false;
             int silu_ui = -1;
@@ -6267,7 +6282,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                             const MemRange r_sn = tensor_range(sn);
                             bool s_ok = !ranges_overlap(r_sn, tensor_range(coef));
                             if (use_fc) {
-                                if (ranges_overlap(r_sn, tensor_range(x_in)) && !inplace_x_ok(sn)) s_ok = false;
+                                if (ranges_overlap(r_sn, tensor_range(x_in)) && !inplace_x_ok(sn) && !bounce_csrc_ok(sn)) s_ok = false;
                                 if (ranges_overlap(r_sn, tensor_range(st_in)) && !ggml_is_contiguous(st_in)) s_ok = false;
                                 if (st_out && ranges_overlap(r_sn, tensor_range(st_out))) s_ok = false;
                             } else {
@@ -6293,13 +6308,16 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             };
             try_match_silu(fused_concat, place_at_cat);
             bool use_seq_inplace = false;
-            // If fused_concat dst aliases x_in without exact in-place layout (or st_out/mid), fall back to standalone SSM_CONV -> SiLU
+            void* bounce_ptr = nullptr;
+            // If fused_concat dst aliases x_in without exact in-place layout, try c_src bounce or fall back to standalone SSM_CONV -> SiLU
             if (fused_concat) {
                 const MemRange r_dst0 = tensor_range(dst);
                 const bool ov_x = ranges_overlap(r_dst0, tensor_range(x_in));
                 const bool seq_ip = ov_x && inplace_x_ok(dst);
+                const bool use_bnc = ov_x && !seq_ip && bounce_csrc_ok(dst) &&
+                                     !ranges_overlap(r_dst0, tensor_range(c_src));
                 bool fc_dst_ok = !ranges_overlap(r_dst0, tensor_range(coef)) &&
-                                 (!ov_x || seq_ip) &&
+                                 (!ov_x || seq_ip || use_bnc) &&
                                  (!ranges_overlap(r_dst0, tensor_range(st_in)) || ggml_is_contiguous(st_in)) &&
                                  (!st_out || !ranges_overlap(r_dst0, tensor_range(st_out)));
                 if (fc_dst_ok && place_at_cat && !do_silu) {
@@ -6310,6 +6328,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 }
                 if (fc_dst_ok) {
                     use_seq_inplace = seq_ip;
+                    bounce_ptr = use_bnc ? c_src->data : nullptr;
                 } else {
                     fused_concat = false;
                     place_at_cat = false;
@@ -6326,7 +6345,8 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             const MemRange r_dst = tensor_range(dst);
             if (ranges_overlap(r_dst, tensor_range(coef))) continue;
             bool st_needs_scratch = st_inplace;
-            if (fused_concat && ranges_overlap(r_dst, tensor_range(st_in))) {
+            if (fused_concat && (ranges_overlap(r_dst, tensor_range(st_in)) ||
+                                 (bounce_ptr && ranges_overlap(tensor_range(c_src), tensor_range(st_in))))) {
                 st_needs_scratch = true;
             }
 
@@ -6341,6 +6361,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             tu.mc_so_nb1 = so_nb1;
             tu.mc_so_nb2 = so_nb2;
             tu.mc_flags = (do_silu ? 1u : 0u) | (fused_concat ? 2u : 0u) | (x_time_contig ? 4u : 0u) | (use_seq_inplace ? 8u : 0u);
+            tu.mc_bounce_ptr = bounce_ptr;
             if (st_needs_scratch) tu.uses_scratch = true;
             if (fused_concat && place_at_cat) {
                 cu.mega_dead = true; any_mc_elided = true;
@@ -6378,6 +6399,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 }
             };
             push_mc_w(dst);
+            if (bounce_ptr) push_mc_w(c_src);
             if (fused_concat && st_out) push_mc_w(st_out);
             tu.write_off = new_wo;
             tu.write_cnt = static_cast<uint32_t>(unit_writes.size()) - new_wo;
@@ -6547,6 +6569,137 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             u1.write_cnt = static_cast<uint32_t>(unit_writes.size()) - new_wo;
         }
         if (any_sk_elided) {
+            op_units.erase(std::remove_if(op_units.begin(), op_units.end(),
+                                          [](const OpUnit& u_) { return u_.mega_dead; }),
+                           op_units.end());
+        }
+    }
+
+    // Phase 1.5G: 100%-Generic MUL_MAT + MUL_MAT -> CONCAT(dim=0) Direct Strided Output Elision (prefill m >= 16)
+    static const bool no_mm_concat_fuse = (std::getenv("GGML_KFD_NO_MM_CONCAT_FUSE") != nullptr);
+    if (!no_fuse && !no_mm_concat_fuse && op_units.size() >= 3u) {
+        auto unit_ov_r3 = [&](const OpUnit& uu, const MemRange& target) -> bool {
+            if (!uu.read_cnt || uu.r_max <= target.lo || target.hi <= uu.r_min) return false;
+            for (uint32_t ri_ = 0u; ri_ < uu.read_cnt; ++ri_) {
+                const MemRange& rr = unit_reads[uu.read_off + ri_];
+                if (rr.lo < target.hi && target.lo < rr.hi) return true;
+            }
+            return false;
+        };
+        auto unit_ov_w3 = [&](const OpUnit& uu, const MemRange& target) -> bool {
+            if (!uu.write_cnt || uu.w_max <= target.lo || target.hi <= uu.w_min) return false;
+            for (uint32_t wi_ = 0u; wi_ < uu.write_cnt; ++wi_) {
+                const MemRange& wr = unit_writes[uu.write_off + wi_];
+                if (wr.lo < target.hi && target.lo < wr.hi) return true;
+            }
+            return false;
+        };
+        bool any_cat_elided = false;
+        for (size_t ui = 0; ui < op_units.size(); ++ui) {
+            OpUnit& cu = op_units[ui];
+            if (cu.mega_dead || cu.fuse_kind != 0) continue;
+            const ggml_tensor* cat = cgraph->nodes[cu.node_idx];
+            if (!cat || cat->op != GGML_OP_CONCAT || op_i32(cat, 0) != 0) continue;
+            if (cat->type != GGML_TYPE_F32 || !ggml_is_contiguous(cat)) continue;
+            if (cat->ne[1] < 16 || cat->ne[2] != 1 || cat->ne[3] != 1) continue;
+            if (!aligned16(cat->data) || (cat->nb[1] & 15u) != 0u) continue;
+            // Defer to outermost CONCAT(dim=0) if this CONCAT is solely consumed by another CONCAT(dim=0)
+            if (!(cat->flags & GGML_TENSOR_FLAG_OUTPUT) && get_use_cnt(cat) == 1u) {
+                bool fed_to_cat = false;
+                for (size_t sj = ui + 1u; sj < op_units.size() && sj <= ui + 8u; ++sj) {
+                    if (op_units[sj].mega_dead || op_units[sj].fuse_kind != 0) continue;
+                    const ggml_tensor* sn = cgraph->nodes[op_units[sj].node_idx];
+                    if (sn && sn->op == GGML_OP_CONCAT && op_i32(sn, 0) == 0 &&
+                        (sn->src[0] == cat || sn->src[1] == cat)) {
+                        fed_to_cat = true;
+                        break;
+                    }
+                }
+                if (fed_to_cat) continue;
+            }
+            // Collect leaf MUL_MATs & intermediate CONCATs recursively (up to 8 leaves)
+            struct CatLeaf { size_t ui; uint64_t col_off_b; };
+            CatLeaf leaves[8];
+            size_t mid_cats[8];
+            int n_leaves = 0, n_mid_cats = 0;
+            bool tree_ok = true;
+            auto find_unit_before = [&](const ggml_tensor* target, size_t limit) -> int {
+                for (int pj = static_cast<int>(limit) - 1; pj >= 0; --pj) {
+                    if (op_units[pj].mega_dead) continue;
+                    if (cgraph->nodes[op_units[pj].node_idx] == target && op_units[pj].fuse_kind == 0) return pj;
+                }
+                return -1;
+            };
+            auto collect_tree = [&](auto&& self, const ggml_tensor* t, size_t cur_ui, uint64_t off_b, bool is_root) -> void {
+                if (!tree_ok || !t) { tree_ok = false; return; }
+                if (t->op == GGML_OP_CONCAT && op_i32(t, 0) == 0 && t->src[0] && t->src[1] &&
+                    t->type == GGML_TYPE_F32 && t->ne[1] == cat->ne[1] && t->ne[2] == 1 && t->ne[3] == 1) {
+                    if (!is_root) {
+                        if ((t->flags & GGML_TENSOR_FLAG_OUTPUT) || t->view_src || get_use_cnt(t) != 1u) { tree_ok = false; return; }
+                        if (n_mid_cats >= 8) { tree_ok = false; return; }
+                        mid_cats[n_mid_cats++] = cur_ui;
+                    }
+                    const int u0 = find_unit_before(t->src[0], cur_ui);
+                    const int u1 = find_unit_before(t->src[1], cur_ui);
+                    if (u0 < 0 || u1 < 0) { tree_ok = false; return; }
+                    self(self, t->src[0], static_cast<size_t>(u0), off_b, false);
+                    self(self, t->src[1], static_cast<size_t>(u1), off_b + static_cast<uint64_t>(t->src[0]->ne[0]) * 4u, false);
+                    return;
+                }
+                if (t->op == GGML_OP_MUL_MAT && t->src[0] && t->src[1] &&
+                    t->type == GGML_TYPE_F32 && t->nb[0] == 4u &&
+                    t->ne[1] == cat->ne[1] && t->ne[2] == 1 && t->ne[3] == 1 &&
+                    (t->ne[0] & 3) == 0 && (off_b & 15u) == 0u &&
+                    !(t->flags & GGML_TENSOR_FLAG_OUTPUT) && !t->view_src && get_use_cnt(t) == 1u &&
+                    !op_units[cur_ui].mm_dst_ptr && n_leaves < 8) {
+                    leaves[n_leaves++] = {cur_ui, off_b};
+                    return;
+                }
+                tree_ok = false;
+            };
+            collect_tree(collect_tree, cat, ui, 0u, true);
+            if (!tree_ok || n_leaves < 2) continue;
+
+            // Verify alias & liveness safety across [min_ui .. ui]
+            const MemRange r_cat = tensor_range(cat);
+            size_t min_ui = ui;
+            bool safe_ok = true;
+            for (int li = 0; li < n_leaves && safe_ok; ++li) {
+                if (leaves[li].ui < min_ui) min_ui = leaves[li].ui;
+                const ggml_tensor* mm = cgraph->nodes[op_units[leaves[li].ui].node_idx];
+                for (int s_ = 0; s_ < GGML_MAX_SRC; ++s_) {
+                    if (mm->src[s_] && ranges_overlap(r_cat, tensor_range(mm->src[s_]))) { safe_ok = false; break; }
+                }
+            }
+            if (!safe_ok) continue;
+            auto is_in_tree = [&](size_t idx_c) -> bool {
+                for (int li = 0; li < n_leaves; ++li) if (leaves[li].ui == idx_c) return true;
+                for (int mi = 0; mi < n_mid_cats; ++mi) if (mid_cats[mi] == idx_c) return true;
+                return false;
+            };
+            for (size_t mid = min_ui; mid < ui && safe_ok; ++mid) {
+                if (op_units[mid].mega_dead || is_in_tree(mid)) continue;
+                if (unit_ov_w3(op_units[mid], r_cat) || unit_ov_r3(op_units[mid], r_cat)) safe_ok = false;
+            }
+            if (!safe_ok) continue;
+
+            // Redirect every leaf MUL_MAT directly into its strided slice of cat->data and elide all CONCATs!
+            for (int li = 0; li < n_leaves; ++li) {
+                OpUnit& lu = op_units[leaves[li].ui];
+                lu.mm_dst_ptr = static_cast<uint8_t*>(cat->data) + leaves[li].col_off_b;
+                lu.mm_dst_nb1 = cat->nb[1];
+                const uint32_t new_wo = static_cast<uint32_t>(unit_writes.size());
+                unit_writes.push_back(r_cat);
+                lu.write_off = new_wo;
+                lu.write_cnt = 1u;
+                lu.w_min = r_cat.lo;
+                lu.w_max = r_cat.hi;
+            }
+            for (int mi = 0; mi < n_mid_cats; ++mi) op_units[mid_cats[mi]].mega_dead = true;
+            cu.mega_dead = true;
+            any_cat_elided = true;
+        }
+        if (any_cat_elided) {
             op_units.erase(std::remove_if(op_units.begin(), op_units.end(),
                                           [](const OpUnit& u_) { return u_.mega_dead; }),
                            op_units.end());
@@ -8510,7 +8663,8 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             const void* st_in_ptr = st_in ? st_in->data : nullptr;
             bool ok_mc = true;
             if (st_in && ((st_out && ranges_overlap(tensor_range(st_in), tensor_range(st_out))) ||
-                          ranges_overlap(tensor_range(st_in), tensor_range(fuse_out)))) {
+                          ranges_overlap(tensor_range(st_in), tensor_range(fuse_out)) ||
+                          (unit.mc_bounce_ptr && ranges_overlap(tensor_range(st_in), tensor_range(node->src[0]))))) {
                 void* st_tmp = ctx->registry->ensure_scratch(ggml_nbytes(st_in));
                 if (!st_tmp) {
                     ok_mc = false;
@@ -8523,8 +8677,9 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             if (ok_mc) {
                 const uint64_t s_nb1 = fused_cat ? (x_tc ? src_t->nb[1] : src_t->nb[0]) : src_t->nb[1];
                 const uint64_t s_nb2 = src_t->nb[2];
+                void* conv_dst_ptr = unit.mc_bounce_ptr ? unit.mc_bounce_ptr : fuse_out->data;
                 ArgBuf fargs;
-                fargs.ptr(src_t->data); fargs.ptr(coef->data); fargs.ptr(fuse_out->data);
+                fargs.ptr(src_t->data); fargs.ptr(coef->data); fargs.ptr(conv_dst_ptr);
                 fargs.u32(4u); fargs.u32(nr); fargs.u32(nt); fargs.u32(ns);
                 fargs.u64(s_nb1); fargs.u64(s_nb2); fargs.u64(coef->nb[1]);
                 fargs.u64(fuse_out->nb[1]); fargs.u64(fuse_out->nb[2]);
@@ -8538,6 +8693,11 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 const uint32_t gy_mc = (unit.mc_flags & 8u) ? 1u : ((nt + 63u) / 64u);
                 fused_ok = launch_args(runtime, "k_mall_ssm_conv_f32_64x64",
                                        (nr + 63u) / 64u, gy_mc, ns, 256, 1, 1, fargs);
+                if (fused_ok && unit.mc_bounce_ptr) {
+                    fused_ok = runtime.barrier() &&
+                               launch_copy(runtime, unit.mc_bounce_ptr, fuse_out->data,
+                                           static_cast<uint32_t>(ggml_nelements(fuse_out)));
+                }
             }
         } else if (fuse_kind == 58) {
             const ggml_tensor* a1 = node->src[0];
@@ -10263,7 +10423,9 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             } else {
                 FaSparseOpt fa_sp{unit.fa_sparse_top_k, unit.fa_sparse_base_mask};
                 const FaSparseOpt* fa_sp_ptr = (fa_sp.top_k && fa_sp.base_mask) ? &fa_sp : nullptr;
-                op_ok = dispatch_op(runtime, ctx->registry, node, src0_ro, nullptr, dual_pack_b, unit.moe_ids_valid, fa_sp_ptr);
+                MmDstOpt mm_d{unit.mm_dst_ptr, unit.mm_dst_nb1};
+                const MmDstOpt* mm_d_ptr = unit.mm_dst_ptr ? &mm_d : nullptr;
+                op_ok = dispatch_op(runtime, ctx->registry, node, src0_ro, nullptr, dual_pack_b, unit.moe_ids_valid, fa_sp_ptr, mm_d_ptr);
             }
             if (!op_ok) {
                 if (do_capture) runtime.abort_capture();

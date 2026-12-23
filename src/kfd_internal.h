@@ -3526,6 +3526,11 @@ struct FaSparseOpt {
     const ggml_tensor* base_mask = nullptr;
 };
 
+struct MmDstOpt {
+    void* data = nullptr;
+    uint64_t nb1 = 0u;
+};
+
 struct Dsv4HcOpArgs {
     const void* p0 = nullptr; const void* p1 = nullptr; const void* p2 = nullptr; const void* p3 = nullptr;
     void* dst = nullptr;
@@ -3632,7 +3637,7 @@ bool w12_launch_moe_pack_b(KfdRuntime& runtime, KfdRegistry* registry, const ggm
 bool kfd_w13c_dispatch_mxfp4_mul_mat_id(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* as, const ggml_tensor* b, const ggml_tensor* ids, const ggml_tensor* sa, const ggml_tensor* bias, const ggml_tensor* out, uint32_t sa_mode, bool moe_allow_wmma, bool skip_moe_zero_neg, bool* handled);
 bool moe_dispatch_mul_mat_id(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* as, const ggml_tensor* b, const ggml_tensor* ids, const ggml_tensor* sa, const ggml_tensor* out, uint32_t sa_mode, bool moe_allow_wmma, bool* handled, uint32_t act_op = 0u, bool out_sorted_f16 = false);
 bool dispatch_fast_mv_mm(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* mm, const ggml_tensor* dst, const ggml_tensor* add_other, bool src0_readonly, bool* handled);
-bool dispatch_mul_mat_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* node, bool src0_readonly, bool dual_pack_b);
+bool dispatch_mul_mat_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* node, bool src0_readonly, bool dual_pack_b, const MmDstOpt* dst_opt = nullptr);
 bool dispatch_mul_mat_id_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* node, bool skip_moe_zero_neg);
 bool launch_fa_reduce(KfdRuntime& runtime, void* scratch, const ggml_tensor* sinks, const ggml_tensor* node, FaGateOpt* fa_gate, uint32_t dv_fa, uint32_t n_q, uint32_t n_h, uint32_t n_batch, uint32_t split, uint64_t rows_total, bool vbatch_d = false);
 bool launch_fa_pack_q_f16_d256(KfdRuntime& runtime, const void* q_data, void* q_f16_ptr, uint32_t dk_fa, uint32_t q_dpad, uint32_t n_q, uint32_t n_h, uint32_t k_h, uint32_t n_batch, uint64_t q_nb1, uint64_t q_nb2, uint64_t q_nb3, uint64_t total_g8);
@@ -3651,7 +3656,7 @@ bool dispatch_fa_ext_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_t
 bool dispatch_top_k_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* node);
 bool dispatch_ssm_gdn_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* node);
 bool dispatch_top_k_mask_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* node);
-bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* node, bool src0_readonly = false, FaGateOpt* fa_gate = nullptr, bool dual_pack_b = false, bool skip_moe_zero_neg = false, const FaSparseOpt* fa_sparse = nullptr);
+bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* node, bool src0_readonly = false, FaGateOpt* fa_gate = nullptr, bool dual_pack_b = false, bool skip_moe_zero_neg = false, const FaSparseOpt* fa_sparse = nullptr, const MmDstOpt* mm_dst = nullptr);
 ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph);
 
 } // namespace kfd_backend
