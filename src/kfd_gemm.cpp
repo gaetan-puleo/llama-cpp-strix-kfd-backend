@@ -304,12 +304,28 @@ bool dispatch_fast_mv_mm(
             *handled = true;
             return launch_w14d_mv1(runtime, a->type, n, k, use_nt, fargs);
         }
-        if (a->type == GGML_TYPE_Q8_0 && k >= 512u && (k & 31u) == 0u &&
+        if (a->type == GGML_TYPE_Q8_0 && (k & 31u) == 0u &&
             static_cast<uint64_t>(k >> 5) * 34ULL <= 0x7fffffffULL) {
-            *handled = true;
             const bool use_soa = registry && registry->find_soa_exact(a, n, k);
             if (!use_soa) kfd_ensure_aos(registry, a, false);
-            return launch_w13e_q8_mv1(runtime, n, k, use_nt, fargs, use_soa);
+            if (!use_soa && (k <= 256u || (k == 512u && n >= 1024u))) {
+                *handled = true;
+                ArgBuf sargs = fargs;
+                sargs.u32((use_nt ? 1u : 0u) | 4u);
+                return launch_args_static(runtime, "k_mv1_q8_0",
+                    (n + 7u) / 8u, 1, 1, 128, 1, 1, sargs);
+            }
+            if (n <= 128u && k >= 2048u) {
+                *handled = true;
+                ArgBuf sargs = fargs;
+                sargs.u32((use_nt ? 1u : 0u) | (use_soa ? 2u : 0u));
+                return launch_args_static(runtime, "k_mv_sk8_2l_q8_0",
+                    n, 1, 1, 256, 1, 1, sargs);
+            }
+            if (k >= 512u) {
+                *handled = true;
+                return launch_w13e_q8_mv1(runtime, n, k, use_nt, fargs, use_soa);
+            }
         }
         if (w12_mvq_type_ok(a->type, k, n, false)) {
             *handled = true;

@@ -2643,7 +2643,7 @@ static inline float w12r_dot16_i8_reg_(u32x4 q, f32x4 b0, f32x4 b1, f32x4 b2, f3
             float ws = w12_23_warp_sum_dpp_(sq);
             if (lane == 0u) lds_sq[wid] = ws;
             BARRIER();
-            float tot = (lds_sq[0]+lds_sq[1]+lds_sq[2]+lds_sq[3]) + (lds_sq[4]+lds_sq[5]+lds_sq[6]+lds_sq[7]);
+            float tot = w12_23_lds8_sum_(lds_sq);
             float inv = fast_rsqrtf_(tot * inv_n + eps);
             nd4[tid]  = ca * (wa * inv);
             nd4[tid2] = cb * (wb * inv);
@@ -2663,7 +2663,7 @@ static inline float w12r_dot16_i8_reg_(u32x4 q, f32x4 b0, f32x4 b1, f32x4 b2, f3
             float ws = w12_23_warp_sum_dpp_(sq);
             if (lane == 0u) lds_sq[wid] = ws;
             BARRIER();
-            float tot = (lds_sq[0]+lds_sq[1]+lds_sq[2]+lds_sq[3]) + (lds_sq[4]+lds_sq[5]+lds_sq[6]+lds_sq[7]);
+            float tot = w12_23_lds8_sum_(lds_sq);
             float inv = fast_rsqrtf_(tot * inv_n + eps);
             if (ok1) nd4[tid]  = ca * (wa * inv);
             if (ok2) nd4[tid2] = cb * (wb * inv);
@@ -2770,9 +2770,8 @@ static inline float w12r_dot16_i8_reg_(u32x4 q, f32x4 b0, f32x4 b1, f32x4 b2, f3
             float ws = w12_23_warp_sum_dpp_(sq);
             if (lane == 0u) lds_sq[s * 8u + wid] = ws;
             BARRIER();
-            float tot = (lds_sq[s*8u+0u] + lds_sq[s*8u+1u]) + (lds_sq[s*8u+2u] + lds_sq[s*8u+3u])
-                      + (lds_sq[s*8u+4u] + lds_sq[s*8u+5u]) + (lds_sq[s*8u+6u] + lds_sq[s*8u+7u]);
-            float inv = fast_rsqrtf_(tot / (float)n_embd + eps);
+            float tot = w12_23_lds8_sum_(lds_sq + s * 8u);
+            float inv = fast_rsqrtf_(tot * fast_rcpf_((float)n_embd) + eps);
             f32x4 na = ca * (wa * inv);
             f32x4 nb = cb * (wb * inv);
             if (norm_dst) {{
@@ -2812,8 +2811,7 @@ static inline float w12r_dot16_i8_reg_(u32x4 q, f32x4 b0, f32x4 b1, f32x4 b2, f3
         float ws = w12_23_warp_sum_dpp_(dacc);
         if (lane == 0u) lds_dot[wid] = ws;
         BARRIER();
-        float dot = (lds_dot[0] + lds_dot[1]) + (lds_dot[2] + lds_dot[3])
-                  + (lds_dot[4] + lds_dot[5]) + (lds_dot[6] + lds_dot[7]);
+        float dot = w12_23_lds8_sum_(lds_dot);
         float g = fast_rcpf_(1.0f + fast_expf_(-dot));
         for (u32 i4 = tid; i4 < n4; i4 += 256u) d4[i4] = mo4[i4] + sh4[i4] * g;
         return;
@@ -2850,21 +2848,22 @@ static inline float w12r_dot16_i8_reg_(u32x4 q, f32x4 b0, f32x4 b1, f32x4 b2, f3
         f32x4 rb  = ok2 ? r4[tid2]  : (f32x4){{0,0,0,0}};
         f32x4 wb  = ok2 ? w4[tid2]  : (f32x4){{0,0,0,0}};
         float praw = *(const __attribute__((address_space(1))) float *)(post_in + (u64)idst * p_nb0);
+        const float inv_n = fast_rcpf_((float)n_embd);
         BARRIER();
-        float dot = (lds_dot[0]+lds_dot[1]+lds_dot[2]+lds_dot[3]) + (lds_dot[4]+lds_dot[5]+lds_dot[6]+lds_dot[7]);
+        float dot = w12_23_lds8_sum_(lds_dot);
         float g  = fast_rcpf_(1.0f + fast_expf_(-dot));
         float pv = fast_rcpf_(1.0f + fast_expf_(-praw)) * p_sc + p_bias;
         __attribute__((address_space(1))) f32x4 * h4 = (__attribute__((address_space(1))) f32x4 *)(h_dst + (u64)idst * d_nb1);
         f32x4 ca = (moa + sha * g) * pv + ra;
         f32x4 cb = (mob + shb * g) * pv + rb;
         float sq = 0.0f;
-        if (ok1) {{ h4[tid]  = ca; sq += ca[0]*ca[0] + ca[1]*ca[1] + ca[2]*ca[2] + ca[3]*ca[3]; }}
-        if (ok2) {{ h4[tid2] = cb; sq += cb[0]*cb[0] + cb[1]*cb[1] + cb[2]*cb[2] + cb[3]*cb[3]; }}
+        if (ok1) {{ h4[tid]  = ca; sq += (ca[0]*ca[0] + ca[1]*ca[1]) + (ca[2]*ca[2] + ca[3]*ca[3]); }}
+        if (ok2) {{ h4[tid2] = cb; sq += (cb[0]*cb[0] + cb[1]*cb[1]) + (cb[2]*cb[2] + cb[3]*cb[3]); }}
         float sws = w12_23_warp_sum_dpp_(sq);
         if (lane == 0u) lds_sq[wid] = sws;
         BARRIER();
-        float tot = (lds_sq[0]+lds_sq[1]+lds_sq[2]+lds_sq[3]) + (lds_sq[4]+lds_sq[5]+lds_sq[6]+lds_sq[7]);
-        float inv = fast_rsqrtf_(tot / (float)n_embd + eps);
+        float tot = w12_23_lds8_sum_(lds_sq);
+        float inv = fast_rsqrtf_(tot * inv_n + eps);
         __attribute__((address_space(1))) f32x4 * nd4 = (__attribute__((address_space(1))) f32x4 *)(norm_dst + (u64)idst * n_nb1);
         if (ok1) nd4[tid]  = ca * (wa * inv);
         if (ok2) nd4[tid2] = cb * (wb * inv);
@@ -2897,8 +2896,8 @@ static inline float w12r_dot16_i8_reg_(u32x4 q, f32x4 b0, f32x4 b1, f32x4 b2, f3
         f32x4 shb = ok2 ? sh4[tid2] : (f32x4){{0,0,0,0}};
         f32x4 mob = ok2 ? mo4[tid2] : (f32x4){{0,0,0,0}};
         BARRIER();
-        float dot = (lds_dot[0] + lds_dot[1]) + (lds_dot[2] + lds_dot[3])
-                  + (lds_dot[4] + lds_dot[5]) + (lds_dot[6] + lds_dot[7]);
+        const float inv_n = fast_rcpf_((float)n_embd);
+        float dot = w12_23_lds8_sum_(lds_dot);
         float g = fast_rcpf_(1.0f + fast_expf_(-dot));
         const f32x4 xa = moa + sha * g;
         const f32x4 xb = mob + shb * g;
@@ -2924,9 +2923,8 @@ static inline float w12r_dot16_i8_reg_(u32x4 q, f32x4 b0, f32x4 b1, f32x4 b2, f3
             float sws = w12_23_warp_sum_dpp_(sq);
             if (lane == 0u) lds_sq[s * 8u + wid] = sws;
             BARRIER();
-            float tot = (lds_sq[s*8u+0u] + lds_sq[s*8u+1u]) + (lds_sq[s*8u+2u] + lds_sq[s*8u+3u])
-                      + (lds_sq[s*8u+4u] + lds_sq[s*8u+5u]) + (lds_sq[s*8u+6u] + lds_sq[s*8u+7u]);
-            float inv = fast_rsqrtf_(tot / (float)n_embd + eps);
+            float tot = w12_23_lds8_sum_(lds_sq + s * 8u);
+            float inv = fast_rsqrtf_(tot * fast_rcpf_((float)n_embd) + eps);
             f32x4 na = ca * (wa * inv);
             f32x4 nb = cb * (wb * inv);
             if (norm_dst) {{
@@ -2996,7 +2994,7 @@ static inline float w12r_dot16_i8_reg_(u32x4 q, f32x4 b0, f32x4 b1, f32x4 b2, f3
             float ws = w12_23_warp_sum_dpp_(sq);
             if (lane == 0u) lds_sq[wid] = ws;
             BARRIER();
-            float tot = (lds_sq[0]+lds_sq[1]+lds_sq[2]+lds_sq[3]) + (lds_sq[4]+lds_sq[5]+lds_sq[6]+lds_sq[7]);
+            float tot = w12_23_lds8_sum_(lds_sq);
             float inv = fast_rsqrtf_(tot * inv_n + eps);
             if (ok1) *(__attribute__((address_space(3))) f32x4 *)(lds_norm + blk1 * 36u + off1) = ca * (wa * inv);
             if (ok2) *(__attribute__((address_space(3))) f32x4 *)(lds_norm + blk2 * 36u + off2) = cb * (wb * inv);
@@ -3088,7 +3086,7 @@ static inline float w12r_dot16_i8_reg_(u32x4 q, f32x4 b0, f32x4 b1, f32x4 b2, f3
             if (wg == 0u) h4[i4] = ca;
             sq += ca[0]*ca[0] + ca[1]*ca[1] + ca[2]*ca[2] + ca[3]*ca[3];
         }}
-        const float inv = fast_rsqrtf_(w12_23_warp_sum_dpp_(sq) / (float)n_embd + eps);
+        const float inv = fast_rsqrtf_(w12_23_warp_sum_dpp_(sq) * fast_rcpf_((float)n_embd) + eps);
         #pragma clang loop unroll(disable)
         for (u32 i4 = lane; i4 < n4; i4 += 32u) {{
             f32x4 na = lds_s4[i4] * (w4[i4] * inv);

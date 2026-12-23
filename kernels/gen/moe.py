@@ -2253,6 +2253,22 @@ static inline __attribute__((always_inline)) u32 moe_nib_mask_(u32 x) {
     return r;
 }
 
+/* SWAR 5-bit/6-bit pack via v_lshl_or_b32: opaque output forces single-cycle v_cvt_f32_ubyte0..3 in dot4_u8_f32x4_ */
+static inline __attribute__((always_inline)) u32 moe_q5_pack4_(u32 q, u32 hm, u32 hb) {
+    u32 lo = q & 0x0f0f0f0fu;
+    u32 hi = (hm >> hb) & 0x01010101u;
+    u32 r;
+    __asm__("v_lshl_or_b32 %0, %1, 4, %2" : "=v"(r) : "v"(hi), "v"(lo));
+    return r;
+}
+static inline __attribute__((always_inline)) u32 moe_q6_pack4_(u32 ql, u32 qh, u32 qh_sh) {
+    u32 lo = ql & 0x0f0f0f0fu;
+    u32 hi = (qh >> qh_sh) & 0x03030303u;
+    u32 r;
+    __asm__("v_lshl_or_b32 %0, %1, 4, %2" : "=v"(r) : "v"(hi), "v"(lo));
+    return r;
+}
+
 /* 2-row-in-1-tree lane-0 wave32 sum via permlanex16 + 4x in-row DPP + readlane(16) (zero ds_bpermute) */
 static inline __attribute__((always_inline)) void moe_warp_sum2_lane0_(float * o0, float * o1, float a, float b) {
     const bool lo = (LID_X() & 31u) < 16u;
@@ -2936,10 +2952,10 @@ static inline __attribute__((always_inline)) float moe_act_eval_(float x, u32 ac
                    sc1_ = is_soa_v ? ((pk_ >> 12u) & 63u) : sc1_; \\
                    m1_  = is_soa_v ? ((pk_ >> 18u) & 63u) : m1_; }} \\
                 float d_ = fp16_to_f32((u16)h_[0]), dm_ = fp16_to_f32((u16)(h_[0] >> 16)); \\
-                float slo_ = dot4_u8_f32x4_((q_[0] & 0x0f0f0f0fu) | (((hm_[0] >> hb_lo) & 0x01010101u) << 4), b0_) \\
-                           + dot4_u8_f32x4_((q_[1] & 0x0f0f0f0fu) | (((hm_[1] >> hb_lo) & 0x01010101u) << 4), b1_); \\
-                float shi_ = dot4_u8_f32x4_(((q_[0] >> 4) & 0x0f0f0f0fu) | (((hm_[0] >> hb_hi) & 0x01010101u) << 4), b2_) \\
-                           + dot4_u8_f32x4_(((q_[1] >> 4) & 0x0f0f0f0fu) | (((hm_[1] >> hb_hi) & 0x01010101u) << 4), b3_); \\
+                float slo_ = dot4_u8_f32x4_(moe_q5_pack4_(q_[0], hm_[0], hb_lo), b0_) \\
+                           + dot4_u8_f32x4_(moe_q5_pack4_(q_[1], hm_[1], hb_lo), b1_); \\
+                float shi_ = dot4_u8_f32x4_(moe_q5_pack4_(q_[0] >> 4, hm_[0], hb_hi), b2_) \\
+                           + dot4_u8_f32x4_(moe_q5_pack4_(q_[1] >> 4, hm_[1], hb_hi), b3_); \\
                 (ACC_) += d_ * ((float)sc0_ * slo_ + (float)sc1_ * shi_) - dm_ * ((float)m0_ * blo_s_ + (float)m1_ * bhi_s_); \\
             }} while (0)
 {rcalls}
@@ -2995,10 +3011,10 @@ static inline __attribute__((always_inline)) float moe_act_eval_(float x, u32 ac
                     moe_unpack_q45_scales_(h_[1], h_[2], h_[3], chunk, sc_sh, &sc0_, &sc1_, &m0_, &m1_); \\
                 }} \\
                 float d_ = fp16_to_f32((u16)h_[0]), dm_ = fp16_to_f32((u16)(h_[0] >> 16)); \\
-                float slo_ = dot4_u8_f32x4_((q_[0] & 0x0f0f0f0fu) | (((hm_[0] >> hb_lo) & 0x01010101u) << 4), b0_) \\
-                           + dot4_u8_f32x4_((q_[1] & 0x0f0f0f0fu) | (((hm_[1] >> hb_lo) & 0x01010101u) << 4), b1_); \\
-                float shi_ = dot4_u8_f32x4_(((q_[0] >> 4) & 0x0f0f0f0fu) | (((hm_[0] >> hb_hi) & 0x01010101u) << 4), b2_) \\
-                           + dot4_u8_f32x4_(((q_[1] >> 4) & 0x0f0f0f0fu) | (((hm_[1] >> hb_hi) & 0x01010101u) << 4), b3_); \\
+                float slo_ = dot4_u8_f32x4_(moe_q5_pack4_(q_[0], hm_[0], hb_lo), b0_) \\
+                           + dot4_u8_f32x4_(moe_q5_pack4_(q_[1], hm_[1], hb_lo), b1_); \\
+                float shi_ = dot4_u8_f32x4_(moe_q5_pack4_(q_[0] >> 4, hm_[0], hb_hi), b2_) \\
+                           + dot4_u8_f32x4_(moe_q5_pack4_(q_[1] >> 4, hm_[1], hb_hi), b3_); \\
                 (ACC_) += d_ * ((float)sc0_ * slo_ + (float)sc1_ * shi_) - dm_ * ((float)m0_ * blo_s_ + (float)m1_ * bhi_s_); \\
             }} while (0)
 {rcalls}
@@ -3050,10 +3066,10 @@ static inline __attribute__((always_inline)) float moe_act_eval_(float x, u32 ac
                     moe_unpack_q45_scales_((H_)[1], (H_)[2], (H_)[3], chunk, sc_sh, &sc0_, &sc1_, &m0_, &m1_); \\
                 }} \\
                 float d_ = fp16_to_f32((u16)(H_)[0]), dm_ = fp16_to_f32((u16)((H_)[0] >> 16)); \\
-                float slo_ = dot4_u8_f32x4_(((Q_)[0] & 0x0f0f0f0fu) | ((((HM_)[0] >> hb_lo) & 0x01010101u) << 4), b0_) \\
-                           + dot4_u8_f32x4_(((Q_)[1] & 0x0f0f0f0fu) | ((((HM_)[1] >> hb_lo) & 0x01010101u) << 4), b1_); \\
-                float shi_ = dot4_u8_f32x4_((((Q_)[0] >> 4) & 0x0f0f0f0fu) | ((((HM_)[0] >> hb_hi) & 0x01010101u) << 4), b2_) \\
-                           + dot4_u8_f32x4_((((Q_)[1] >> 4) & 0x0f0f0f0fu) | ((((HM_)[1] >> hb_hi) & 0x01010101u) << 4), b3_); \\
+                float slo_ = dot4_u8_f32x4_(moe_q5_pack4_((Q_)[0], (HM_)[0], hb_lo), b0_) \\
+                           + dot4_u8_f32x4_(moe_q5_pack4_((Q_)[1], (HM_)[1], hb_lo), b1_); \\
+                float shi_ = dot4_u8_f32x4_(moe_q5_pack4_((Q_)[0] >> 4, (HM_)[0], hb_hi), b2_) \\
+                           + dot4_u8_f32x4_(moe_q5_pack4_((Q_)[1] >> 4, (HM_)[1], hb_hi), b3_); \\
                 (ACC_) += d_ * ((float)sc0_ * slo_ + (float)sc1_ * shi_) - dm_ * ((float)m0_ * blo_s_ + (float)m1_ * bhi_s_); \\
                 __builtin_amdgcn_sched_barrier(0); \\
             }} while (0)
@@ -3108,10 +3124,10 @@ static inline __attribute__((always_inline)) float moe_act_eval_(float x, u32 ac
             float blo32_ = 32.0f * (((b0_[0]+b0_[1])+(b0_[2]+b0_[3])) + ((b1_[0]+b1_[1])+(b1_[2]+b1_[3])));
             float bhi32_ = 32.0f * (((b2_[0]+b2_[1])+(b2_[2]+b2_[3])) + ((b3_[0]+b3_[1])+(b3_[2]+b3_[3])));
             #define MOE_Q6K_ROW_(ACC_, D_, SL_, SH_, QL_, QH_) do {{ \\
-                float slo_ = dot4_u8_f32x4_(((QL_)[0] & 0x0f0f0f0fu) | ((((QH_)[0] >> qh_sh_lo) & 0x03030303u) << 4), b0_) \\
-                           + dot4_u8_f32x4_(((QL_)[1] & 0x0f0f0f0fu) | ((((QH_)[1] >> qh_sh_lo) & 0x03030303u) << 4), b1_); \\
-                float shi_ = dot4_u8_f32x4_((((QL_)[0] >> 4) & 0x0f0f0f0fu) | ((((QH_)[0] >> qh_sh_hi) & 0x03030303u) << 4), b2_) \\
-                           + dot4_u8_f32x4_((((QL_)[1] >> 4) & 0x0f0f0f0fu) | ((((QH_)[1] >> qh_sh_hi) & 0x03030303u) << 4), b3_); \\
+                float slo_ = dot4_u8_f32x4_(moe_q6_pack4_((QL_)[0], (QH_)[0], qh_sh_lo), b0_) \\
+                           + dot4_u8_f32x4_(moe_q6_pack4_((QL_)[1], (QH_)[1], qh_sh_lo), b1_); \\
+                float shi_ = dot4_u8_f32x4_(moe_q6_pack4_((QL_)[0] >> 4, (QH_)[0], qh_sh_hi), b2_) \\
+                           + dot4_u8_f32x4_(moe_q6_pack4_((QL_)[1] >> 4, (QH_)[1], qh_sh_hi), b3_); \\
                 (ACC_) += fp16_to_f32(D_) * ((float)(SL_) * (slo_ - blo32_) + (float)(SH_) * (shi_ - bhi32_)); \\
             }} while (0)
             {rcalls}
@@ -3163,10 +3179,10 @@ static inline __attribute__((always_inline)) float moe_act_eval_(float x, u32 ac
             float blo32_ = 32.0f * (((b0_[0]+b0_[1])+(b0_[2]+b0_[3])) + ((b1_[0]+b1_[1])+(b1_[2]+b1_[3])));
             float bhi32_ = 32.0f * (((b2_[0]+b2_[1])+(b2_[2]+b2_[3])) + ((b3_[0]+b3_[1])+(b3_[2]+b3_[3])));
             #define MOE_Q6K_ROW_(ACC_, D_, SL_, SH_, QL_, QH_) do {{ \\
-                float slo_ = dot4_u8_f32x4_(((QL_)[0] & 0x0f0f0f0fu) | ((((QH_)[0] >> qh_sh_lo) & 0x03030303u) << 4), b0_) \\
-                           + dot4_u8_f32x4_(((QL_)[1] & 0x0f0f0f0fu) | ((((QH_)[1] >> qh_sh_lo) & 0x03030303u) << 4), b1_); \\
-                float shi_ = dot4_u8_f32x4_((((QL_)[0] >> 4) & 0x0f0f0f0fu) | ((((QH_)[0] >> qh_sh_hi) & 0x03030303u) << 4), b2_) \\
-                           + dot4_u8_f32x4_((((QL_)[1] >> 4) & 0x0f0f0f0fu) | ((((QH_)[1] >> qh_sh_hi) & 0x03030303u) << 4), b3_); \\
+                float slo_ = dot4_u8_f32x4_(moe_q6_pack4_((QL_)[0], (QH_)[0], qh_sh_lo), b0_) \\
+                           + dot4_u8_f32x4_(moe_q6_pack4_((QL_)[1], (QH_)[1], qh_sh_lo), b1_); \\
+                float shi_ = dot4_u8_f32x4_(moe_q6_pack4_((QL_)[0] >> 4, (QH_)[0], qh_sh_hi), b2_) \\
+                           + dot4_u8_f32x4_(moe_q6_pack4_((QL_)[1] >> 4, (QH_)[1], qh_sh_hi), b3_); \\
                 (ACC_) += fp16_to_f32(D_) * ((float)(SL_) * (slo_ - blo32_) + (float)(SH_) * (shi_ - bhi32_)); \\
             }} while (0)
             {rcalls}
@@ -3209,10 +3225,10 @@ static inline __attribute__((always_inline)) float moe_act_eval_(float x, u32 ac
             float bhi32_ = 32.0f * (((b2_[0]+b2_[1])+(b2_[2]+b2_[3])) + ((b3_[0]+b3_[1])+(b3_[2]+b3_[3])));
             #define MOE_Q6K_ROW_(ACC_, D_, SC_, QL_, QH_) do {{ \\
                 i8 sl_ = (i8)((SC_)[0] >> sc_sh), sh_ = (i8)((SC_)[1] >> sc_sh); \\
-                float slo_ = dot4_u8_f32x4_(((QL_)[0] & 0x0f0f0f0fu) | ((((QH_)[0] >> qh_sh_lo) & 0x03030303u) << 4), b0_) \\
-                           + dot4_u8_f32x4_(((QL_)[1] & 0x0f0f0f0fu) | ((((QH_)[1] >> qh_sh_lo) & 0x03030303u) << 4), b1_); \\
-                float shi_ = dot4_u8_f32x4_((((QL_)[0] >> 4) & 0x0f0f0f0fu) | ((((QH_)[0] >> qh_sh_hi) & 0x03030303u) << 4), b2_) \\
-                           + dot4_u8_f32x4_((((QL_)[1] >> 4) & 0x0f0f0f0fu) | ((((QH_)[1] >> qh_sh_hi) & 0x03030303u) << 4), b3_); \\
+                float slo_ = dot4_u8_f32x4_(moe_q6_pack4_((QL_)[0], (QH_)[0], qh_sh_lo), b0_) \\
+                           + dot4_u8_f32x4_(moe_q6_pack4_((QL_)[1], (QH_)[1], qh_sh_lo), b1_); \\
+                float shi_ = dot4_u8_f32x4_(moe_q6_pack4_((QL_)[0] >> 4, (QH_)[0], qh_sh_hi), b2_) \\
+                           + dot4_u8_f32x4_(moe_q6_pack4_((QL_)[1] >> 4, (QH_)[1], qh_sh_hi), b3_); \\
                 (ACC_) += fp16_to_f32(D_) * ((float)sl_ * (slo_ - blo32_) + (float)sh_ * (shi_ - bhi32_)); \\
             }} while (0)
             {rcalls}
@@ -3281,10 +3297,10 @@ static inline __attribute__((always_inline)) float moe_act_eval_(float x, u32 ac
                         moe_unpack_q45_scales_(h_[1], h_[2], h_[3], chunk, sc_sh, &sc0_, &sc1_, &m0_, &m1_);
                     }}
                     float d_ = fp16_to_f32((u16)h_[0]), dm_ = fp16_to_f32((u16)(h_[0] >> 16));
-                    u32 ql0_ = (q_[0] & 0x0f0f0f0fu) | (((hm_[0] >> hb_lo) & 0x01010101u) << 4);
-                    u32 ql1_ = (q_[1] & 0x0f0f0f0fu) | (((hm_[1] >> hb_lo) & 0x01010101u) << 4);
-                    u32 qh0_ = ((q_[0] >> 4) & 0x0f0f0f0fu) | (((hm_[0] >> hb_hi) & 0x01010101u) << 4);
-                    u32 qh1_ = ((q_[1] >> 4) & 0x0f0f0f0fu) | (((hm_[1] >> hb_hi) & 0x01010101u) << 4);
+                    u32 ql0_ = moe_q5_pack4_(q_[0], hm_[0], hb_lo);
+                    u32 ql1_ = moe_q5_pack4_(q_[1], hm_[1], hb_lo);
+                    u32 qh0_ = moe_q5_pack4_(q_[0] >> 4, hm_[0], hb_hi);
+                    u32 qh1_ = moe_q5_pack4_(q_[1] >> 4, hm_[1], hb_hi);
                     float dsc0_ = d_ * (float)sc0_, dsc1_ = d_ * (float)sc1_, dm0_ = dm_ * (float)m0_, dm1_ = dm_ * (float)m1_;
                     u32 kb_ = i_c * 256u + b_off;
                     #define MOE_Q5K_T_(ACC_, BP_) do {{ \\
@@ -3335,10 +3351,10 @@ static inline __attribute__((always_inline)) float moe_act_eval_(float x, u32 ac
                     }}
                     float d_ = fp16_to_f32(dd_);
                     float dsl_ = d_ * (float)(i8)(sc_[0] >> sc_sh), dsh_ = d_ * (float)(i8)(sc_[1] >> sc_sh);
-                    u32 ql0_ = (ql_[0] & 0x0f0f0f0fu) | (((qh_[0] >> qh_sh_lo) & 0x03030303u) << 4);
-                    u32 ql1_ = (ql_[1] & 0x0f0f0f0fu) | (((qh_[1] >> qh_sh_lo) & 0x03030303u) << 4);
-                    u32 qh0_ = ((ql_[0] >> 4) & 0x0f0f0f0fu) | (((qh_[0] >> qh_sh_hi) & 0x03030303u) << 4);
-                    u32 qh1_ = ((ql_[1] >> 4) & 0x0f0f0f0fu) | (((qh_[1] >> qh_sh_hi) & 0x03030303u) << 4);
+                    u32 ql0_ = moe_q6_pack4_(ql_[0], qh_[0], qh_sh_lo);
+                    u32 ql1_ = moe_q6_pack4_(ql_[1], qh_[1], qh_sh_lo);
+                    u32 qh0_ = moe_q6_pack4_(ql_[0] >> 4, qh_[0], qh_sh_hi);
+                    u32 qh1_ = moe_q6_pack4_(ql_[1] >> 4, qh_[1], qh_sh_hi);
                     u32 kb_ = i_c * 256u + b_off;
                     #define MOE_Q6K_T_(ACC_, BP_) do {{ \\
                         moe_cf32p_t p_ = (BP_) + kb_; \\
