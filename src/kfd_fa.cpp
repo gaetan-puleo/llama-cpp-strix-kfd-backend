@@ -245,29 +245,61 @@ bool launch_gdn_wmma_c64(KfdRuntime& rt, KfdRegistry* registry,
     void* A_buf = registry->ensure_scratch(A_bytes);
     if (!A_buf) return false;
     const uint32_t fm = ((fast_mode & 7u) == 4u) ? (fast_mode & ~7u) : fast_mode;
-    ArgBuf a1;
-    a1.ptr(k->data); a1.ptr(g->data); a1.ptr(beta->data); a1.ptr(A_buf);
-    a1.u32(H); a1.u32(nt); a1.u32(ns); a1.u32(nek1); a1.u32(rk3);
-    a1.u64(k->nb[1]); a1.u64(k->nb[2]); a1.u64(k->nb[3]);
-    a1.u64(g->nb[1]); a1.u64(g->nb[2]); a1.u64(g->nb[3]);
-    a1.u64(beta->nb[1]); a1.u64(beta->nb[2]); a1.u64(beta->nb[3]);
-    a1.f32(k_eps); a1.f32(k_sc); a1.u32(fm);
-    if (!launch_args_static(rt, "k_gdn_kkt_solve_c64", (nt + 63u) / 64u, nek1, ns, 128, 1, 1, a1)) return false;
-    if (!rt.barrier()) return false;
-    ArgBuf a2;
-    a2.ptr(q->data); a2.ptr(k->data); a2.ptr(v->data);
-    a2.ptr(g->data); a2.ptr(beta->data); a2.ptr(state->data);
-    a2.ptr(dst); a2.ptr(state_dst); a2.ptr(A_buf);
-    a2.u32(H); a2.u32(nt); a2.u32(ns); a2.u32(neq1); a2.u32(nek1); a2.u32(rq3); a2.u32(rk3);
-    a2.u64(static_cast<uint64_t>(state->nb[3] / sizeof(float)));
-    a2.u64(q->nb[1]); a2.u64(q->nb[2]); a2.u64(q->nb[3]);
-    a2.u64(k->nb[1]); a2.u64(k->nb[2]); a2.u64(k->nb[3]);
-    a2.u64(v->nb[1]); a2.u64(v->nb[2]); a2.u64(v->nb[3]);
-    a2.u64(g->nb[1]); a2.u64(g->nb[2]); a2.u64(g->nb[3]);
-    a2.u64(beta->nb[1]); a2.u64(beta->nb[2]); a2.u64(beta->nb[3]);
-    a2.f32(q_eps); a2.f32(q_sc); a2.f32(k_eps); a2.f32(k_sc);
-    a2.u32(kfd_slc); a2.u32(fm);
-    return launch_args_static(rt, "k_gdn_chunk_scan_c64", 2u, H, ns, 256, 1, 1, a2);
+    auto run_wmma_c64 = [&](void* cur_state_dst) -> bool {
+        ArgBuf a1;
+        a1.ptr(k->data); a1.ptr(g->data); a1.ptr(beta->data); a1.ptr(A_buf);
+        a1.u32(H); a1.u32(nt); a1.u32(ns); a1.u32(nek1); a1.u32(rk3);
+        a1.u64(k->nb[1]); a1.u64(k->nb[2]); a1.u64(k->nb[3]);
+        a1.u64(g->nb[1]); a1.u64(g->nb[2]); a1.u64(g->nb[3]);
+        a1.u64(beta->nb[1]); a1.u64(beta->nb[2]); a1.u64(beta->nb[3]);
+        a1.f32(k_eps); a1.f32(k_sc); a1.u32(fm);
+        if (!launch_args_static(rt, "k_gdn_kkt_solve_c64", (nt + 63u) / 64u, nek1, ns, 128, 1, 1, a1)) return false;
+        if (!rt.barrier()) return false;
+        ArgBuf a2;
+        a2.ptr(q->data); a2.ptr(k->data); a2.ptr(v->data);
+        a2.ptr(g->data); a2.ptr(beta->data); a2.ptr(state->data);
+        a2.ptr(dst); a2.ptr(cur_state_dst); a2.ptr(A_buf);
+        a2.u32(H); a2.u32(nt); a2.u32(ns); a2.u32(neq1); a2.u32(nek1); a2.u32(rq3); a2.u32(rk3);
+        a2.u64(static_cast<uint64_t>(state->nb[3] / sizeof(float)));
+        a2.u64(q->nb[1]); a2.u64(q->nb[2]); a2.u64(q->nb[3]);
+        a2.u64(k->nb[1]); a2.u64(k->nb[2]); a2.u64(k->nb[3]);
+        a2.u64(v->nb[1]); a2.u64(v->nb[2]); a2.u64(v->nb[3]);
+        a2.u64(g->nb[1]); a2.u64(g->nb[2]); a2.u64(g->nb[3]);
+        a2.u64(beta->nb[1]); a2.u64(beta->nb[2]); a2.u64(beta->nb[3]);
+        a2.f32(q_eps); a2.f32(q_sc); a2.f32(k_eps); a2.f32(k_sc);
+        a2.u32(kfd_slc); a2.u32(fm);
+        return launch_args_static(rt, "k_gdn_chunk_scan_c64", 2u, H, ns, 256, 1, 1, a2);
+    };
+
+    const KfdTuneKey gdn_key{TUNE_GDN_PATH, 0u, nt, H, ns};
+    int gdn_knob = 0;
+    if (KfdAutotuneCache::instance().lookup(gdn_key, gdn_knob)) {
+        if (gdn_knob == 1) return false; // caller falls back to k_gated_delta_net_fast
+        return run_wmma_c64(state_dst);
+    }
+    if (kfd_autotune_probing()) {
+        // Probe into a temporary state buffer so recurrent state is never mutated during timing!
+        const size_t st_bytes = static_cast<size_t>(ns) * static_cast<size_t>(H) * 16384u * sizeof(float);
+        KfdAllocation probe_st = rt.alloc(st_bytes);
+        if (probe_st.va) {
+            void* pst = rt.address(probe_st);
+            const int win = kfd_autotune_probe_binary(
+                rt, registry->autotune_ts_buf, gdn_key,
+                [&]() { return run_wmma_c64(pst); },
+                [&]() {
+                    return launch_gdn_unified(rt, ns * H * 8u, 128,
+                        q, k, v, g, beta, state, nullptr, nullptr, nullptr, nullptr,
+                        dst, pst, 0u, 128u, H, nt, ns, 1u, 0u, neq1, nek1, rq3, rk3,
+                        0, 0u, 0u, q_eps, q_sc, k_eps, k_sc, kfd_slc, 4u | fm);
+                },
+                /*leave_valid_output=*/false);
+            rt.release(probe_st);
+            if (win < 0) return false;
+            if (win == 1) return false; // caller runs winning k_gated_delta_net_fast into real dst/state_dst
+            return run_wmma_c64(state_dst);
+        }
+    }
+    return run_wmma_c64(state_dst);
 }
 
 
@@ -523,10 +555,20 @@ bool dispatch_fa_ext_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_t
                 const char* kvsfx = (k->type == GGML_TYPE_F16) ? "f16" :
                                     kv_is_f32 ? "f32" :
                                     (k->type == GGML_TYPE_Q8_0) ? "q8_0" : "q4_0";
-                const bool use_w9b_wmma = !no_fa_wmma && !kv_is_float && (rows_group >= 48u && n_q >= 8u);
-                const bool use_wmma = use_w9b_wmma || (!no_fa_wmma && kv_is_float && (rows_group >= 48u && n_q >= 8u) &&
+                uint32_t fa_rg_min = 48u;
+                if (!no_fa_wmma && kv_is_float && n_q >= 2u && n_q <= 16u &&
+                    rows_group >= 16u && rows_group <= 64u) {
+                    const KfdTuneKey fa_key{TUNE_FA_PATH, static_cast<uint32_t>(k->type),
+                                            n_q, dk_fa, static_cast<uint32_t>(k->ne[1] / 256u)};
+                    int fa_knob = 0;
+                    if (KfdAutotuneCache::instance().lookup(fa_key, fa_knob) && fa_knob == 1) {
+                        fa_rg_min = (rows_group >= 48u) ? 999999u : 16u;
+                    }
+                }
+                const bool use_w9b_wmma = !no_fa_wmma && !kv_is_float && (rows_group >= fa_rg_min && n_q >= 8u);
+                const bool use_wmma = use_w9b_wmma || (!no_fa_wmma && kv_is_float && (rows_group >= fa_rg_min && n_q >= 8u) &&
                                       (op_i32(node, 3) != GGML_PREC_F32 || k->type == GGML_TYPE_F16));
-                if (!kv_is_float && !use_w9b_wmma && rows_group >= 48u && n_q >= 8u) goto fa_tile_fallback;
+                if (!kv_is_float && !use_w9b_wmma && rows_group >= fa_rg_min && n_q >= 8u) goto fa_tile_fallback;
                 const bool w14e_nb_u32 =
                     q->nb[1] <= 0xffffffffULL && q->nb[2] <= 0xffffffffULL && q->nb[3] <= 0xffffffffULL &&
                     k->nb[1] <= 0xffffffffULL && k->nb[2] <= 0xffffffffULL && k->nb[3] <= 0xffffffffULL &&

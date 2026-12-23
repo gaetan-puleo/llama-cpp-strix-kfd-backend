@@ -2,6 +2,7 @@
 
 #include "kfd_runtime.h"
 #include "kfd_tuning.h"
+#include "kfd_autotune.h"
 
 #include "ggml-backend-impl.h"
 #include "ggml-impl.h"
@@ -415,6 +416,7 @@ struct KfdRegistry {
     bool moe_buf_in_use = false;
     KfdAllocation lmhead_cand_buf{};
     KfdAllocation lmhead_topk_ws{};
+    KfdAllocation autotune_ts_buf{};
     void* ensure_lmhead_cand_buf() {
         if (!lmhead_cand_buf.va) {
             if (patch_no_realloc) return nullptr;
@@ -576,6 +578,7 @@ struct KfdRegistry {
         }
         if (lmhead_cand_buf.va) runtime.release(lmhead_cand_buf);
         if (lmhead_topk_ws.va) runtime.release(lmhead_topk_ws);
+        if (autotune_ts_buf.va) { runtime.release(autotune_ts_buf); autotune_ts_buf = {}; }
         for (auto& e : zip_entries) {
             if (e.alloc.va) runtime.release(e.alloc);
         }
@@ -3636,7 +3639,7 @@ bool w12_launch_moe_group(KfdRuntime& runtime, const ggml_tensor* ids, uint8_t* 
 bool w12_launch_moe_pack_b(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* b, uint8_t* p_pairs, uint8_t* p_tokpos, uint8_t* p_meta, uint8_t* p_bpad, uint32_t n_tokens, uint32_t n_slots, uint32_t k, uint32_t k_pad, uint64_t d_nb1, uint64_t bpad_sz, bool moe_bf16);
 bool kfd_w13c_dispatch_mxfp4_mul_mat_id(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* as, const ggml_tensor* b, const ggml_tensor* ids, const ggml_tensor* sa, const ggml_tensor* bias, const ggml_tensor* out, uint32_t sa_mode, bool moe_allow_wmma, bool skip_moe_zero_neg, bool* handled);
 bool moe_dispatch_mul_mat_id(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* as, const ggml_tensor* b, const ggml_tensor* ids, const ggml_tensor* sa, const ggml_tensor* out, uint32_t sa_mode, bool moe_allow_wmma, bool* handled, uint32_t act_op = 0u, bool out_sorted_f16 = false);
-bool dispatch_fast_mv_mm(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* mm, const ggml_tensor* dst, const ggml_tensor* add_other, bool src0_readonly, bool* handled);
+bool dispatch_fast_mv_mm(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* mm, const ggml_tensor* dst, const ggml_tensor* add_other, bool src0_readonly, bool* handled, bool allow_m4_16 = false);
 bool dispatch_mul_mat_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* node, bool src0_readonly, bool dual_pack_b, const MmDstOpt* dst_opt = nullptr);
 bool dispatch_mul_mat_id_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* node, bool skip_moe_zero_neg);
 bool launch_fa_reduce(KfdRuntime& runtime, void* scratch, const ggml_tensor* sinks, const ggml_tensor* node, FaGateOpt* fa_gate, uint32_t dv_fa, uint32_t n_q, uint32_t n_h, uint32_t n_batch, uint32_t split, uint64_t rows_total, bool vbatch_d = false);

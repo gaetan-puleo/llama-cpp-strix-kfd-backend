@@ -142,7 +142,7 @@ int kfd_alloc_prepack_slot(KfdRuntime& runtime, KfdRegistry* registry,
 bool dispatch_fast_mv_mm(
     KfdRuntime& runtime, KfdRegistry* registry,
     const ggml_tensor* mm, const ggml_tensor* dst, const ggml_tensor* add_other,
-    bool src0_readonly, bool* handled) {
+    bool src0_readonly, bool* handled, bool allow_m4_16) {
     *handled = false;
     const ggml_tensor* a = mm->src[0];
     const ggml_tensor* b = mm->src[1];
@@ -338,9 +338,9 @@ bool dispatch_fast_mv_mm(
         return launch_args_static(runtime, kname, use_sk ? n : ((n + 3u) / 4u), 1, 1, 128, 1, 1, fargs);
     }
 
-    // ---- M = 2..16: Batched 2-Stage 2-Bit lm_head; M = 2..8: Small-Batch Register-Tiled MatMul ----
+    // ---- M = 2..16: Batched 2-Stage 2-Bit lm_head; M = 2..8 (or M <= 16 when autotuned): Small-Batch Register-Tiled MatMul ----
     if (const int r_lh = try_lmhead_2stage(); r_lh != 0) return r_lh > 0;
-    if (m > 8u) return true;
+    if (m > 8u && !allow_m4_16) return true;
     const bool m4_soa_cand = (w14d_prec_ok(mm) &&
                              (a->type == GGML_TYPE_Q4_K || a->type == GGML_TYPE_Q5_K ||
                               a->type == GGML_TYPE_Q6_K || a->type == GGML_TYPE_Q5_1) &&
@@ -474,9 +474,70 @@ bool dispatch_mul_mat_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_
             }
             // WAVE-13A small F32 MUL_MAT consolidated into k_mm_generic
             if (m >= 2u && m <= 16u && !dst_opt) {
-                bool fast_handled = false;
-                const bool fast_ok = dispatch_fast_mv_mm(runtime, registry, node, node, nullptr, src0_readonly, &fast_handled);
-                if (fast_handled) return fast_ok;
+                bool allow_m4_16 = false;
+                bool skip_m4_tune = false;
+                const bool tune_gemm_cand = registry && m >= 5u && m <= 16u && !sa && !sb &&
+                                            batch2 == 1u && batch3 == 1u && a_ne2 == 1u && a_ne3 == 1u &&
+                                            n < 65536u && b->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32 &&
+                                            (node->data != a->data) && (node->data != b->data);
+                if (tune_gemm_cand) {
+                    const KfdTuneKey gkey{TUNE_GEMM_PATH, static_cast<uint32_t>(a->type), m, n, k};
+                    int gknob = 0;
+                    if (KfdAutotuneCache::instance().lookup(gkey, gknob)) {
+                        if (gknob == 1) {
+                            if (m <= 8u) skip_m4_tune = true;
+                            else allow_m4_16 = true;
+                        }
+                    } else if (kfd_autotune_probing()) {
+                        // Probe default vs alternate only on non-aliasing dense M=5..16 MUL_MAT
+                        const uintptr_t d0 = reinterpret_cast<uintptr_t>(node->data);
+                        const uintptr_t d1 = d0 + ggml_nbytes(node);
+                        const uintptr_t a0 = a_addr, a1 = a0 + ggml_nbytes(a);
+                        const uintptr_t b0 = b_addr, b1 = b0 + ggml_nbytes(b);
+                        if (!(d0 < a1 && a0 < d1) && !(d0 < b1 && b0 < d1)) {
+                            auto run_m4 = [&]() -> bool {
+                                bool fh = false;
+                                const bool ok = dispatch_fast_mv_mm(runtime, registry, node, node, nullptr, src0_readonly, &fh, true);
+                                return fh && ok;
+                            };
+                            bool probe_handled = false;
+                            if (m <= 8u) {
+                                // Default (0) = m4, Alt (1) = fallthrough to wmma_64 (probed via recursive skip)
+                                // Only probe if m4 actually handles this shape
+                                bool m4_chk = false;
+                                if (dispatch_fast_mv_mm(runtime, registry, node, node, nullptr, src0_readonly, &m4_chk, true) && m4_chk) {
+                                    const int win = kfd_autotune_probe_binary(
+                                        runtime, registry->autotune_ts_buf, gkey,
+                                        run_m4,
+                                        [&]() {
+                                            // Temporarily store knob=1 so recursive call takes wmma_64 path
+                                            KfdAutotuneCache::instance().store(gkey, 1);
+                                            return dispatch_mul_mat_op(runtime, registry, node, src0_readonly, dual_pack_b, nullptr);
+                                        });
+                                    if (win < 0) return false;
+                                    probe_handled = true;
+                                }
+                            } else {
+                                // Default (0) = wmma_64, Alt (1) = m4
+                                const int win = kfd_autotune_probe_binary(
+                                    runtime, registry->autotune_ts_buf, gkey,
+                                    [&]() {
+                                        KfdAutotuneCache::instance().store(gkey, 0);
+                                        return dispatch_mul_mat_op(runtime, registry, node, src0_readonly, dual_pack_b, nullptr);
+                                    },
+                                    run_m4);
+                                if (win < 0) return false;
+                                probe_handled = true;
+                            }
+                            if (probe_handled) return true;
+                        }
+                    }
+                }
+                if (!skip_m4_tune) {
+                    bool fast_handled = false;
+                    const bool fast_ok = dispatch_fast_mv_mm(runtime, registry, node, node, nullptr, src0_readonly, &fast_handled, allow_m4_16);
+                    if (fast_handled) return fast_ok;
+                }
             }
             // Small-K, small-N F32 x F32 GEMM (e.g. Hyper-Connections k=3, n=1..3, m=3072..1.5M)
             if (!sa && !sb &&

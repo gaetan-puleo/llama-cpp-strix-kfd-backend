@@ -171,6 +171,25 @@ The KFD buffer type reports `is_host = true` because GTT buffers use standard GG
 | `GGML_KFD_TS=<graph_idx>` | *(unset)* | Record zero-stall 100 MHz GPU hardware timestamps (`EV_BOTTOM_OF_PIPE_TS`) for graph `<graph_idx>` |
 | `GGML_KFD_TIMING=1` | `0` | Print per-graph wall-clock timing & barrier/fusion statistics |
 | `GGML_KFD_STRICT_BARRIER=1` | `0` | Force a compute barrier before every kernel launch (debug) |
+| `GGML_KFD_AUTOTUNE=1\|0` | *read-only load* | `1`: live GPU hardware-timestamp probing on cache misses + save; `0`: bypass cache |
+| `GGML_KFD_AUTOTUNE_CACHE=<path>` | `~/.cache/ggml-kfd/autotune.json` | Override persistent runtime GPU autotune cache path |
+
+## Runtime GPU Autotuning
+
+`ggml-kfd` includes a zero-overhead persistent GPU hardware-timestamp autotuner (`src/kfd_autotune.h`) and an optional end-to-end model tuner CLI (`tools/kfd_autotune.py`):
+
+```bash
+# 1. Populate ~/.cache/ggml-kfd/autotune.json for a model's exact shapes (one-time warmup)
+GGML_KFD_AUTOTUNE=1 ./build/bin/llama-bench -m model.gguf -ngl 99 -fa 1 -p 16,512 -n 32 -r 1
+
+# 2. Normal inference automatically loads ~/.cache/ggml-kfd/autotune.json (<1 ms, 0% overhead)
+./build/bin/llama-bench -m model.gguf -ngl 99 -fa 1
+
+# 3. Full automated sweep (runtime autotune warmup + -ub + KFD toggles + optional speculative depth)
+python3 tools/kfd_autotune.py --model model.gguf --llama-bench ./build/bin/llama-bench
+```
+
+Set `GGML_KFD_AUTOTUNE=0` or `GGML_KFD_DETERMINISTIC=1` to bypass the cache and use built-in defaults.
 
 ## Current Limitations
 

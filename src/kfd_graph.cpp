@@ -264,7 +264,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
     static const bool no_replay = std::getenv("GGML_KFD_NO_REPLAY") != nullptr;
     static const bool no_param_replay = std::getenv("GGML_KFD_NO_PARAM_REPLAY") != nullptr;
     static const bool has_zipf_dump = std::getenv("GGML_KFD_ZIPF_DUMP") != nullptr;
-    const bool allow_replay = !no_replay && !has_zipf_dump && !do_ts && !kfd_trace && !strict_barrier && !kfd_profile_enabled();
+    const bool allow_replay = !no_replay && !has_zipf_dump && !do_ts && !kfd_trace && !strict_barrier && !kfd_profile_enabled() && !kfd_autotune_probing();
     const bool allow_param_replay = allow_replay && !no_param_replay;
     struct MetaSnap {
         uint8_t op;
@@ -4018,13 +4018,20 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                                              (xb->type == GGML_TYPE_F32 || xb->type == GGML_TYPE_F16 || xb->type == GGML_TYPE_BF16) &&
                                              xb->nb[0] == ggml_type_size(xb->type) &&
                                              bpad_est <= (1024ULL << 20);
-                        const bool prefer_wmma = (is_ext15 || is_core5) && wmma_ok && (n_tok_ > 8u || avg_t_ >= 8u);
+                        bool prefer_wmma = (is_ext15 || is_core5) && wmma_ok && (n_tok_ > 8u || avg_t_ >= 8u);
+                        if (wmma_ok && n_tok_ >= 5u && n_tok_ <= 16u && P_tot_ <= 256u) {
+                            const KfdTuneKey mkey{TUNE_MOE_PATH, static_cast<uint32_t>(ag_t->type), n_tok_, n_ff_w, k_in_};
+                            int mknob = 0;
+                            if (KfdAutotuneCache::instance().lookup(mkey, mknob) && mknob == 1) {
+                                prefer_wmma = !prefer_wmma;
+                            }
+                        }
                         const bool m1_ok = (n_tok_ == 1u) && x_f32_al16 && n_sl_ >= 1u &&
                                            (is_ext15 ? (n_sl_ <= 65535u)
                                                      : ((static_cast<uint64_t>((n_ff_w + 1u) >> 1) * n_sl_) <= 0xffffffffULL));
                         const bool is_u32_m4 = is_ext15 || (ag_t->type == GGML_TYPE_Q4_0);
-                        const bool m2_8_ok = !prefer_wmma && (n_tok_ >= 2u && n_tok_ <= 8u) && x_f32_al16 &&
-                                             n_sl_ >= 1u && n_sl_ <= 16u && (P_tot_ <= 128u) &&
+                        const bool m2_8_ok = !prefer_wmma && (n_tok_ >= 2u && n_tok_ <= 16u) && x_f32_al16 &&
+                                             n_sl_ >= 1u && n_sl_ <= 16u && (P_tot_ <= 256u) &&
                                              (!is_u32_m4 || (moe_span_ok(ag_t->type, k_in_, ag_t->nb[1], 2u) &&
                                                              moe_span_ok(au_t->type, k_in_, au_t->nb[1], 2u) &&
                                                              moe_glu_m4_u32_ok(xb, glu_n, bg_t, bu_t)));
@@ -4144,7 +4151,14 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                                                          n_out_ >= 32u && (n_out_ & 3u) == 0u && k_in_ >= 32u &&
                                                          xb->type == GGML_TYPE_F32 && xb->nb[0] == 4u &&
                                                          aligned16(cur_sum->data);
-                                    const bool prefer_wmma = (is_ext15 || is_core5) && wmma_ok && (nt_ > 8u || avg_t_ >= 8u);
+                                    bool prefer_wmma = (is_ext15 || is_core5) && wmma_ok && (nt_ > 8u || avg_t_ >= 8u);
+                                    if (wmma_ok && nt_ >= 5u && nt_ <= 16u && P_tot_ <= 256u) {
+                                        const KfdTuneKey mkey{TUNE_MOE_PATH, static_cast<uint32_t>(as_t->type), nt_, n_out_, k_in_};
+                                        int mknob = 0;
+                                        if (KfdAutotuneCache::instance().lookup(mkey, mknob) && mknob == 1) {
+                                            prefer_wmma = !prefer_wmma;
+                                        }
+                                    }
                                     const bool b_m1_ok = b_no_alias ||
                                                          (ggml_is_contiguous(xb) && xb->ne[2] == 1 && xb->ne[3] == 1 &&
                                                           ggml_nelements(xb) <= 65536);
@@ -4157,7 +4171,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                                     const bool m2_8_ok = !prefer_wmma && base_no_alias &&
                                                          (ids_no_alias || moe_has_ded_dn_m4(as_t->type) ||
                                                           (ids_t->nb[0] == 4u && ids_t->nb[1] == static_cast<size_t>(ns_) * 4u)) &&
-                                                         (nt_ >= 2u && nt_ <= 8u) && x_f32_al16 && (P_tot_ <= 128u) &&
+                                                         (nt_ >= 2u && nt_ <= 16u) && x_f32_al16 && (P_tot_ <= 256u) &&
                                                          (is_u32_m4 ? (moe_span_ok(as_t->type, k_in_, as_t->nb[1], dn_blk32_u32 ? 4u : 2u) &&
                                                                        moe_dn_m4_u32_ok(xb, probs_t, cur_sum, bd_t, sa_t))
                                                                     : (as_t->nb[1] <= 0x10000000ULL));

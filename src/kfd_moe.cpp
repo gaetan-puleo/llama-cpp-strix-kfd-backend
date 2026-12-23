@@ -213,9 +213,18 @@ bool moe_dispatch_mul_mat_id(
     };
     const bool m4_up_type_ok = (as->type == GGML_TYPE_MXFP4 || as->type == GGML_TYPE_Q4_K ||
                                 as->type == GGML_TYPE_Q5_1  || as->type == GGML_TYPE_Q8_0);
+    bool moe_up_use_m4 = (n_tokens >= 2u && n_tokens <= 8u && P_tot64 <= 128ULL && avg_tok <= 4u);
     if (!out_sorted_f16 && act_op <= 5u && m4_up_type_ok && moe_std_m4_ok(as->type, k) &&
-        n_tokens >= 2u && n_tokens <= 8u && n_slots >= 1u && n_slots <= 16u &&
-        P_tot64 <= 128ULL && avg_tok <= 4u && f32_b_al16 && registry &&
+        n_tokens >= 5u && n_tokens <= 16u && n_slots >= 1u && n_slots <= 16u && P_tot64 <= 256ULL) {
+        const KfdTuneKey mkey{TUNE_MOE_PATH, static_cast<uint32_t>(as->type), n_tokens, n, k};
+        int mknob = 0;
+        if (KfdAutotuneCache::instance().lookup(mkey, mknob) && mknob == 1) {
+            moe_up_use_m4 = !moe_up_use_m4;
+        }
+    }
+    if (!out_sorted_f16 && act_op <= 5u && m4_up_type_ok && moe_std_m4_ok(as->type, k) &&
+        moe_up_use_m4 && n_tokens >= 2u && n_tokens <= 16u && n_slots >= 1u && n_slots <= 16u &&
+        P_tot64 <= 256ULL && f32_b_al16 && registry &&
         !moe_ov(out, b) && !moe_ov(out, ids) && !moe_ov(out, as)) {
         void* tbuf = w9a_ensure_moe_tasks(runtime, registry, ids);
         if (tbuf) {
