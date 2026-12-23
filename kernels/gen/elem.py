@@ -985,15 +985,28 @@ def emit_misc_kernels():
         const u32 c1 = c0 + 256u;
         if (c0 >= ne0) return;
         const bool has1 = (c1 < ne0);
-        f32x4 v0 = kfd_slc ? __builtin_nontemporal_load(ap + c0) : ap[c0];
-        f32x4 v1 = has1 ? (kfd_slc ? __builtin_nontemporal_load(ap + c1) : ap[c1]) : (f32x4){0,0,0,0};
+        f32x4 v0, v1 = {0,0,0,0};
+        if (kfd_slc && ((u64)ne0 * 16ull <= 0x70000000ull)) {
+            typedef int el_i32x4_ __attribute__((ext_vector_type(4)));
+            __amdgpu_buffer_rsrc_t ar = __builtin_amdgcn_make_buffer_rsrc((__attribute__((address_space(1))) void *)(u64)ap, 0, 0x7fffffff, 0x31004000u);
+            union { el_i32x4_ i; f32x4 f; } u0, u1;
+            u0.i = __builtin_amdgcn_raw_buffer_load_b128(ar, c0 << 4, 0u, 4);
+            v0 = u0.f;
+            if (has1) {
+                u1.i = __builtin_amdgcn_raw_buffer_load_b128(ar, c1 << 4, 0u, 4);
+                v1 = u1.f;
+            }
+        } else {
+            v0 = ap[c0];
+            if (has1) v1 = ap[c1];
+        }
         if (bp) {
             v0 += bp[c0];
             if (has1) v1 += bp[c1];
         }
         if (kfd_slc) {
-            __builtin_nontemporal_store(v0, dp + c0);
-            if (has1) __builtin_nontemporal_store(v1, dp + c1);
+            __asm__ volatile("global_store_b128 %0, %1, off slc" :: "v"((__attribute__((address_space(1))) f32x4 *)(dp + c0)), "v"(v0) : "memory");
+            if (has1) __asm__ volatile("global_store_b128 %0, %1, off slc" :: "v"((__attribute__((address_space(1))) f32x4 *)(dp + c1)), "v"(v1) : "memory");
         } else {
             dp[c0] = v0;
             if (has1) dp[c1] = v1;
@@ -1196,21 +1209,37 @@ def emit_layout_kernels():
         const f32x4 z4 = {0.0f, 0.0f, 0.0f, 0.0f};
         if (!row_in) {
             #pragma unroll
+            #define EL_ST_F4_SLC_(V_, P_) __asm__ volatile("global_store_b128 %0, %1, off slc" :: "v"((__attribute__((address_space(1))) f32x4 *)(P_)), "v"(V_) : "memory")
             for (u32 k = 0u; k < 4u; ++k) {
                 const u32 c = wg_base + k * 256u + tid;
-                if (c < n4) { if (s3) __builtin_nontemporal_store(z4, dp4 + c); else dp4[c] = z4; }
+                if (c < n4) { if (s3) EL_ST_F4_SLC_(z4, dp4 + c); else dp4[c] = z4; }
             }
+            #undef EL_ST_F4_SLC_
             return;
         }
+        #define EL_ST_F4_SLC_(V_, P_) __asm__ volatile("global_store_b128 %0, %1, off slc" :: "v"((__attribute__((address_space(1))) f32x4 *)(P_)), "v"(V_) : "memory")
         const f32x4 * sp4 = (const f32x4 *)(p0 + (u64)c1 * s0 + (u64)c2 * s1 + (u64)c3 * s2);
+        const bool use_buf_s = (s3 != 0u) && ((u64)sn4 * 16ull <= 0x70000000ull);
+        typedef int el_i32x4_ __attribute__((ext_vector_type(4)));
+        __amdgpu_buffer_rsrc_t sr_ = __builtin_amdgcn_make_buffer_rsrc((__attribute__((address_space(1))) void *)(u64)sp4, 0, 0x7fffffff, 0x31004000u);
         #pragma unroll
         for (u32 k = 0u; k < 4u; ++k) {
             const u32 c = wg_base + k * 256u + tid;
             if (c < n4) {
-                f32x4 v = (c >= lp0_4 && (c - lp0_4) < sn4) ? (s3 ? __builtin_nontemporal_load(sp4 + (c - lp0_4)) : sp4[c - lp0_4]) : z4;
-                if (s3) __builtin_nontemporal_store(v, dp4 + c); else dp4[c] = v;
+                f32x4 v = z4;
+                if (c >= lp0_4 && (c - lp0_4) < sn4) {
+                    if (use_buf_s) {
+                        union { el_i32x4_ i; f32x4 f; } uv_;
+                        uv_.i = __builtin_amdgcn_raw_buffer_load_b128(sr_, (c - lp0_4) << 4, 0u, 4);
+                        v = uv_.f;
+                    } else {
+                        v = sp4[c - lp0_4];
+                    }
+                }
+                if (s3) EL_ST_F4_SLC_(v, dp4 + c); else dp4[c] = v;
             }
         }
+        #undef EL_ST_F4_SLC_
         return;
     }
     if (opcode == 7u || opcode == 8u) {
@@ -1234,9 +1263,13 @@ def emit_layout_kernels():
                 if (c0 >= lp0_4 && (c0 - lp0_4) < sn4 &&
                     c1 >= 0 && (u32)c1 < a5 && c2 >= 0 && (u32)c2 < a6 && c3 >= 0 && (u32)c3 < a7) {
                     const f32x4 * sp4 = (const f32x4 *)(p0 + (u64)c1 * s0 + (u64)c2 * s1 + (u64)c3 * s2);
-                    v = s4 ? __builtin_nontemporal_load(sp4 + (c0 - lp0_4)) : sp4[c0 - lp0_4];
+                    v = sp4[c0 - lp0_4];
                 }
-                if (s4) __builtin_nontemporal_store(v, dp4 + gid); else dp4[gid] = v;
+                if (s4) {
+                    __asm__ volatile("global_store_b128 %0, %1, off slc" :: "v"((__attribute__((address_space(1))) f32x4 *)(dp4 + gid)), "v"(v) : "memory");
+                } else {
+                    dp4[gid] = v;
+                }
             }
         } else {
             float * dp = (float *)dst;
@@ -1503,10 +1536,21 @@ def emit_layout_kernels():
                 const u32 sr = (r32 + tx * 3u + ty * 5u) & 31u;
                 const u8 * q0 = sb + (u64)(i0_base + sr) * s0 + (u64)(i1_base + g8 * 4u) * 4u;
                 const u8 * q1 = sb + (u64)(i0_base + 32u + sr) * s0 + (u64)(i1_base + g8 * 4u) * 4u;
-                u32x4 v00 = a6 ? __builtin_nontemporal_load((const u32x4 *)q0)         : *(const u32x4 *)q0;
-                u32x4 v01 = a6 ? __builtin_nontemporal_load((const u32x4 *)(q0 + 128u)) : *(const u32x4 *)(q0 + 128u);
-                u32x4 v10 = a6 ? __builtin_nontemporal_load((const u32x4 *)q1)         : *(const u32x4 *)q1;
-                u32x4 v11 = a6 ? __builtin_nontemporal_load((const u32x4 *)(q1 + 128u)) : *(const u32x4 *)(q1 + 128u);
+                u32x4 v00, v01, v10, v11;
+                if (a6 && ((u64)(i0_base + 64u) * s0 + (u64)(i1_base + 64u) * 4ull <= 0x70000000ull)) {
+                    typedef int el_i32x4_ __attribute__((ext_vector_type(4)));
+                    __amdgpu_buffer_rsrc_t sr_ = __builtin_amdgcn_make_buffer_rsrc((__attribute__((address_space(1))) void *)(u64)sb, 0, 0x7fffffff, 0x31004000u);
+                    const u32 o0_ = (u32)(q0 - sb), o1_ = (u32)(q1 - sb);
+                    union { el_i32x4_ i; u32x4 u; } u00_, u01_, u10_, u11_;
+                    u00_.i = __builtin_amdgcn_raw_buffer_load_b128(sr_, o0_, 0u, 4);
+                    u01_.i = __builtin_amdgcn_raw_buffer_load_b128(sr_, o0_ + 128u, 0u, 4);
+                    u10_.i = __builtin_amdgcn_raw_buffer_load_b128(sr_, o1_, 0u, 4);
+                    u11_.i = __builtin_amdgcn_raw_buffer_load_b128(sr_, o1_ + 128u, 0u, 4);
+                    v00 = u00_.u; v01 = u01_.u; v10 = u10_.u; v11 = u11_.u;
+                } else {
+                    v00 = *(const u32x4 *)q0; v01 = *(const u32x4 *)(q0 + 128u);
+                    v10 = *(const u32x4 *)q1; v11 = *(const u32x4 *)(q1 + 128u);
+                }
                 const u32 o0 = sr * 65u + g8 * 4u, o1 = (32u + sr) * 65u + g8 * 4u;
                 lds_u.tr32[o0+0u]=v00[0]; lds_u.tr32[o0+1u]=v00[1]; lds_u.tr32[o0+2u]=v00[2]; lds_u.tr32[o0+3u]=v00[3];
                 lds_u.tr32[o0+32u]=v01[0]; lds_u.tr32[o0+33u]=v01[1]; lds_u.tr32[o0+34u]=v01[2]; lds_u.tr32[o0+35u]=v01[3];
@@ -1538,8 +1582,10 @@ def emit_layout_kernels():
                 u8 * q0 = db + (u64)(i1_base + wr) * s3 + (u64)(i0_base + c0) * 4u;
                 u8 * q1 = db + (u64)(i1_base + 32u + wr) * s3 + (u64)(i0_base + c0) * 4u;
                 if (a6) {
-                    __builtin_nontemporal_store(w00, (u32x4 *)q0); __builtin_nontemporal_store(w01, (u32x4 *)(q0 + 128u));
-                    __builtin_nontemporal_store(w10, (u32x4 *)q1); __builtin_nontemporal_store(w11, (u32x4 *)(q1 + 128u));
+                    #define EL_ST_U4_SLC_(V_, P_) __asm__ volatile("global_store_b128 %0, %1, off slc" :: "v"((__attribute__((address_space(1))) u32x4 *)(P_)), "v"(V_) : "memory")
+                    EL_ST_U4_SLC_(w00, q0); EL_ST_U4_SLC_(w01, q0 + 128u);
+                    EL_ST_U4_SLC_(w10, q1); EL_ST_U4_SLC_(w11, q1 + 128u);
+                    #undef EL_ST_U4_SLC_
                 } else {
                     *(u32x4 *)q0 = w00; *(u32x4 *)(q0 + 128u) = w01;
                     *(u32x4 *)q1 = w10; *(u32x4 *)(q1 + 128u) = w11;
@@ -1564,10 +1610,21 @@ def emit_layout_kernels():
                 const u32 sr = (r32 + tx * 3u + ty * 5u) & 31u;
                 const u8 * q0 = sb + (u64)(i0_base + sr) * s0 + (u64)(i1_base + g8 * 4u) * 2u;
                 const u8 * q1 = sb + (u64)(i0_base + 32u + sr) * s0 + (u64)(i1_base + g8 * 4u) * 2u;
-                u32x2 v00 = a6 ? __builtin_nontemporal_load((const u32x2 *)q0)        : *(const u32x2 *)q0;
-                u32x2 v01 = a6 ? __builtin_nontemporal_load((const u32x2 *)(q0 + 64u)) : *(const u32x2 *)(q0 + 64u);
-                u32x2 v10 = a6 ? __builtin_nontemporal_load((const u32x2 *)q1)        : *(const u32x2 *)q1;
-                u32x2 v11 = a6 ? __builtin_nontemporal_load((const u32x2 *)(q1 + 64u)) : *(const u32x2 *)(q1 + 64u);
+                u32x2 v00, v01, v10, v11;
+                if (a6 && ((u64)(i0_base + 64u) * s0 + (u64)(i1_base + 64u) * 2ull <= 0x70000000ull)) {
+                    typedef int el_i32x2_ __attribute__((ext_vector_type(2)));
+                    __amdgpu_buffer_rsrc_t sr_ = __builtin_amdgcn_make_buffer_rsrc((__attribute__((address_space(1))) void *)(u64)sb, 0, 0x7fffffff, 0x31004000u);
+                    const u32 o0_ = (u32)(q0 - sb), o1_ = (u32)(q1 - sb);
+                    union { el_i32x2_ i; u32x2 u; } u00_, u01_, u10_, u11_;
+                    u00_.i = __builtin_amdgcn_raw_buffer_load_b64(sr_, o0_, 0u, 4);
+                    u01_.i = __builtin_amdgcn_raw_buffer_load_b64(sr_, o0_ + 64u, 0u, 4);
+                    u10_.i = __builtin_amdgcn_raw_buffer_load_b64(sr_, o1_, 0u, 4);
+                    u11_.i = __builtin_amdgcn_raw_buffer_load_b64(sr_, o1_ + 64u, 0u, 4);
+                    v00 = u00_.u; v01 = u01_.u; v10 = u10_.u; v11 = u11_.u;
+                } else {
+                    v00 = *(const u32x2 *)q0; v01 = *(const u32x2 *)(q0 + 64u);
+                    v10 = *(const u32x2 *)q1; v11 = *(const u32x2 *)(q1 + 64u);
+                }
                 __attribute__((address_space(3))) u32 * t32 = (__attribute__((address_space(3))) u32 *)lds_u.tr16;
                 const u32 o0 = sr * 33u + g8 * 2u, o1 = (32u + sr) * 33u + g8 * 2u;
                 t32[o0+0u]=v00[0]; t32[o0+1u]=v00[1]; t32[o0+16u]=v01[0]; t32[o0+17u]=v01[1];
@@ -1603,8 +1660,10 @@ def emit_layout_kernels():
                 u8 * q0 = db + (u64)(i1_base + wr) * s3 + (u64)(i0_base + c0) * 2u;
                 u8 * q1 = db + (u64)(i1_base + 32u + wr) * s3 + (u64)(i0_base + c0) * 2u;
                 if (a6) {
-                    __builtin_nontemporal_store(w00, (u32x2 *)q0); __builtin_nontemporal_store(w01, (u32x2 *)(q0 + 64u));
-                    __builtin_nontemporal_store(w10, (u32x2 *)q1); __builtin_nontemporal_store(w11, (u32x2 *)(q1 + 64u));
+                    #define EL_ST_U2_SLC_(V_, P_) __asm__ volatile("global_store_b64 %0, %1, off slc" :: "v"((__attribute__((address_space(1))) u32x2 *)(P_)), "v"(V_) : "memory")
+                    EL_ST_U2_SLC_(w00, q0); EL_ST_U2_SLC_(w01, q0 + 64u);
+                    EL_ST_U2_SLC_(w10, q1); EL_ST_U2_SLC_(w11, q1 + 64u);
+                    #undef EL_ST_U2_SLC_
                 } else {
                     *(u32x2 *)q0 = w00; *(u32x2 *)(q0 + 64u) = w01;
                     *(u32x2 *)q1 = w10; *(u32x2 *)(q1 + 64u) = w11;
@@ -3561,17 +3620,17 @@ static inline u32 w12_23_mod_u32_(u32 x, u32 d, u32 mul, u32 sh) {
     return x - q * d;
 }
 static inline f32x4 w12_23_ld_f32x4_ca_(const __attribute__((address_space(1))) f32x4 * p) { return *p; }
-static inline f32x4 w12_23_ld_f32x4_nt_(const __attribute__((address_space(1))) f32x4 * p) { return __builtin_nontemporal_load(p); }
+static inline f32x4 w12_23_ld_f32x4_nt_(const __attribute__((address_space(1))) f32x4 * p) { return *p; }
 static inline void  w12_23_st_f32x4_ca_(f32x4 v, __attribute__((address_space(1))) f32x4 * p) { *p = v; }
-static inline void  w12_23_st_f32x4_nt_(f32x4 v, __attribute__((address_space(1))) f32x4 * p) { __builtin_nontemporal_store(v, p); }
+static inline void  w12_23_st_f32x4_nt_(f32x4 v, __attribute__((address_space(1))) f32x4 * p) { __asm__ volatile("global_store_b128 %0, %1, off slc" :: "v"(p), "v"(v) : "memory"); }
 static inline u32x4 w12_23_ld_u32x4_ca_(const __attribute__((address_space(1))) u32x4 * p) { return *p; }
-static inline u32x4 w12_23_ld_u32x4_nt_(const __attribute__((address_space(1))) u32x4 * p) { return __builtin_nontemporal_load(p); }
+static inline u32x4 w12_23_ld_u32x4_nt_(const __attribute__((address_space(1))) u32x4 * p) { return *p; }
 static inline void  w12_23_st_u32x4_ca_(u32x4 v, __attribute__((address_space(1))) u32x4 * p) { *p = v; }
-static inline void  w12_23_st_u32x4_nt_(u32x4 v, __attribute__((address_space(1))) u32x4 * p) { __builtin_nontemporal_store(v, p); }
+static inline void  w12_23_st_u32x4_nt_(u32x4 v, __attribute__((address_space(1))) u32x4 * p) { __asm__ volatile("global_store_b128 %0, %1, off slc" :: "v"(p), "v"(v) : "memory"); }
 static inline u32x2 w12_23_ld_u32x2_ca_(const __attribute__((address_space(1))) u32x2 * p) { return *p; }
-static inline u32x2 w12_23_ld_u32x2_nt_(const __attribute__((address_space(1))) u32x2 * p) { return __builtin_nontemporal_load(p); }
+static inline u32x2 w12_23_ld_u32x2_nt_(const __attribute__((address_space(1))) u32x2 * p) { return *p; }
 static inline void  w12_23_st_u32x2_ca_(u32x2 v, __attribute__((address_space(1))) u32x2 * p) { *p = v; }
-static inline void  w12_23_st_u32x2_nt_(u32x2 v, __attribute__((address_space(1))) u32x2 * p) { __builtin_nontemporal_store(v, p); }
+static inline void  w12_23_st_u32x2_nt_(u32x2 v, __attribute__((address_space(1))) u32x2 * p) { __asm__ volatile("global_store_b64 %0, %1, off slc" :: "v"(p), "v"(v) : "memory"); }
 static inline void  w12_23_st_f32x4_rt_fn_(u32 slc, f32x4 v, __attribute__((address_space(1))) f32x4 * p) { if (slc) w12_23_st_f32x4_nt_(v, p); else w12_23_st_f32x4_ca_(v, p); }
 static inline void  w12_23_st_u32x4_rt_fn_(u32 slc, u32x4 v, __attribute__((address_space(1))) u32x4 * p) { if (slc) w12_23_st_u32x4_nt_(v, p); else w12_23_st_u32x4_ca_(v, p); }
 static inline void  w12_23_st_u32x2_rt_fn_(u32 slc, u32x2 v, __attribute__((address_space(1))) u32x2 * p) { if (slc) w12_23_st_u32x2_nt_(v, p); else w12_23_st_u32x2_ca_(v, p); }

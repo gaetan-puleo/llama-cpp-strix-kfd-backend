@@ -140,7 +140,7 @@ static inline u32 shfl_u32_(u32 v, u32 src_lane) {
     return (u32) __builtin_amdgcn_ds_bpermute((int)(src_lane * 4u), (int)v);
 }
 static inline void st_nt_f32x4_(f32x4 v, f32x4 * p) {
-    __builtin_nontemporal_store(v, (__attribute__((address_space(1))) f32x4 *) p);
+    __asm__ volatile("global_store_b128 %0, %1, off slc" :: "v"((__attribute__((address_space(1))) f32x4 *)p), "v"(v) : "memory");
 }
 #define LD_RT_F32X4_(p)   ld_nt_f32x4_(p)
 #define LD_RT_U32X4_(p)   ld_nt_u32x4_(p)

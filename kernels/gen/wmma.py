@@ -3636,21 +3636,19 @@ static inline __amdgpu_buffer_rsrc_t w12_buf_rsrc_(w8b_cptr_t p, u32 nbytes) {
 }
 static inline u32x4 w12_ld_slc_b128_(__amdgpu_buffer_rsrc_t r, u32 off) {
     union { w12_i32x4 iv; u32x4 uv; } u;
-    u.iv = __builtin_amdgcn_raw_buffer_load_b128(r, (int)off, 0, 2);
+    u.iv = __builtin_amdgcn_raw_buffer_load_b128(r, (int)off, 0, 4);
     return u.uv;
 }
 static inline f32x4 w12_ld_slc_f32x4_(__amdgpu_buffer_rsrc_t r, u32 off) {
     union { w12_i32x4 iv; f32x4 fv; } u;
-    u.iv = __builtin_amdgcn_raw_buffer_load_b128(r, (int)off, 0, 2);
+    u.iv = __builtin_amdgcn_raw_buffer_load_b128(r, (int)off, 0, 4);
     return u.fv;
 }
 static inline void w12_st_nt_u32x4_(u32x4 v, w8b_ptr_t p) {
-    union { u32x4 u; f32x4 f; } x;
-    x.u = v;
-    __builtin_nontemporal_store(x.f, (__attribute__((address_space(1))) f32x4 *)p);
+    __asm__ volatile("global_store_b128 %0, %1, off slc" :: "v"(p), "v"(v) : "memory");
 }
 static inline void w12_st_nt_u64_(u64 v, w8b_ptr_t p) {
-    __builtin_nontemporal_store(v, (__attribute__((address_space(1))) u64 *)p);
+    __asm__ volatile("global_store_b64 %0, %1, off slc" :: "v"(p), "v"(v) : "memory");
 }
 static inline float w12_load_f32_(w8b_cptr_t sp, u32 idx, u32 btype) {
     if (btype == 0u) return *(const __attribute__((address_space(1))) float *)(sp + (u64)idx * 4u);

@@ -1982,6 +1982,9 @@ static inline u16 moe_ld_c_so_b16_(__amdgpu_buffer_rsrc_t r, u32 off, u32 soff) 
 static inline u8 moe_ld_c_b8_(__amdgpu_buffer_rsrc_t r, u32 off) {
     return (u8)__builtin_amdgcn_raw_buffer_load_b8(r, (int)off, 0, 0);
 }
+static inline void moe_st_slc_f32_(float v, moe_f32p_t p) {
+    __asm__ volatile("global_store_b32 %0, %1, off slc" :: "v"(p), "v"(v) : "memory");
+}
 static inline u8 moe_ld_c_so_b8_(__amdgpu_buffer_rsrc_t r, u32 off, u32 soff) {
     return (u8)__builtin_amdgcn_raw_buffer_load_b8(r, (int)off, (int)soff, 0);
 }
@@ -7399,7 +7402,7 @@ static inline __attribute__((always_inline)) float moe_act_eval_(float x, u32 ac
                     } else {
                         u32 pair = lds_pr[tok];
                         moe_f32p_t cp = (moe_f32p_t)(c + roff + (u64)(pair & 0xffffu) * c_nb1 + (u64)(pair >> 16) * c_nb2);
-                        if (use_nt_c) __builtin_nontemporal_store(val, cp); else *cp = val;
+                        if (use_nt_c) moe_st_slc_f32_(val, cp); else *cp = val;
                     }
                 }
             }
@@ -7414,7 +7417,7 @@ static inline __attribute__((always_inline)) float moe_act_eval_(float x, u32 ac
                         } else {
                             u32 pair = lds_pr[tok];
                             moe_f32p_t cp = (moe_f32p_t)(c + roff + (u64)(pair & 0xffffu) * c_nb1 + (u64)(pair >> 16) * c_nb2);
-                            if (use_nt_c) __builtin_nontemporal_store(val, cp); else *cp = val;
+                            if (use_nt_c) moe_st_slc_f32_(val, cp); else *cp = val;
                         }
                     }
                 }
@@ -7685,7 +7688,7 @@ static inline __attribute__((always_inline)) float moe_act_eval_(float x, u32 ac
                     } else {
                         u32 pair = lds_pr[tok];
                         moe_f32p_t cp = (moe_f32p_t)(c + roff + (u64)(pair & 0xffffu) * c_nb1 + (u64)(pair >> 16) * c_nb2);
-                        if (use_nt_c) __builtin_nontemporal_store(val, cp); else *cp = val;
+                        if (use_nt_c) moe_st_slc_f32_(val, cp); else *cp = val;
                     }
                 }
             }
@@ -7700,7 +7703,7 @@ static inline __attribute__((always_inline)) float moe_act_eval_(float x, u32 ac
                         } else {
                             u32 pair = lds_pr[tok];
                             moe_f32p_t cp = (moe_f32p_t)(c + roff + (u64)(pair & 0xffffu) * c_nb1 + (u64)(pair >> 16) * c_nb2);
-                            if (use_nt_c) __builtin_nontemporal_store(val, cp); else *cp = val;
+                            if (use_nt_c) moe_st_slc_f32_(val, cp); else *cp = val;
                         }
                     }
                 }

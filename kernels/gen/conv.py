@@ -1178,7 +1178,7 @@ def emit_w12_conv_im2col_kernels():
                 "                                const u32 h0 = (u32)lds_in[o0 + ow_l] | ((u32)lds_in[o1 + ow_l] << 16);\n"
                 "                                const u32 h1 = (u32)lds_in[o2 + ow_l] | ((u32)lds_in[o3 + ow_l] << 16);\n"
                 "                                const u64 hv = (u64)h0 | ((u64)h1 << 32);\n"
-                "                                __builtin_nontemporal_store(hv, (u64 *)(dp + (u64)kl0 * 2u));"
+                "                                __asm__ volatile(\"global_store_b64 %0, %1, off slc\" :: \"v\"((__attribute__((address_space(1))) u64 *)(dp + (u64)kl0 * 2u)), \"v\"(hv) : \"memory\");"
             )
             unaligned_store_stmt = (
                 "                                const u32 h0 = (u32)lds_in[o0 + ow_l] | ((u32)lds_in[o1 + ow_l] << 16);\n"
@@ -1193,7 +1193,7 @@ def emit_w12_conv_im2col_kernels():
         else:
             fast_store_stmt = (
                 "                                f32x4 v = {lds_in[o0 + ow_l], lds_in[o1 + ow_l], lds_in[o2 + ow_l], lds_in[o3 + ow_l]};\n"
-                "                                __builtin_nontemporal_store(v, (f32x4 *)(dp + (u64)kl0 * 4u));"
+                "                                __asm__ volatile(\"global_store_b128 %0, %1, off slc\" :: \"v\"((__attribute__((address_space(1))) f32x4 *)(dp + (u64)kl0 * 4u)), \"v\"(v) : \"memory\");"
             )
             unaligned_store_stmt = (
                 "                                f32x4 v = {lds_in[o0 + ow_l], lds_in[o1 + ow_l], lds_in[o2 + ow_l], lds_in[o3 + ow_l]};\n"
