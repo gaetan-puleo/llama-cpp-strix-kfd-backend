@@ -178,10 +178,11 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
     auto dispatch_f32_unit = [&](ggml_tensor* node, const ggml_tensor* gate, ggml_tensor* fuse_out,
                                  int fuse_umode,
                                  uint64_t g_nb1, uint64_t g_nb2, uint64_t g_nb3,
-                                 uint64_t d_nb1, uint64_t d_nb2, uint64_t d_nb3) -> bool {
+                                 uint64_t d_nb1, uint64_t d_nb2, uint64_t d_nb3,
+                                 const FaSparseOpt* fa_sparse = nullptr) -> bool {
         FaGateOpt fg{gate, fuse_out, static_cast<uint32_t>(fuse_umode), false,
                      g_nb1, g_nb2, g_nb3, d_nb1, d_nb2, d_nb3};
-        bool ok = dispatch_op(runtime, ctx->registry, node, false, &fg);
+        bool ok = dispatch_op(runtime, ctx->registry, node, false, &fg, false, false, fa_sparse);
         if (ok && !fg.applied) {
             if (!runtime.barrier()) return false;
             const uint32_t g_ne0 = static_cast<uint32_t>(fuse_out->ne[0]);
@@ -300,6 +301,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
         int32_t f24_rope_idx = -1;
         int32_t f24_set_rows_idx = -1;
         int32_t f32_unary_idx = -1;
+        int32_t fa_sparse_tkm_idx = -1;
         int32_t fuse_umode = 0;
         uint32_t ev_begin = 0;
         uint32_t ev_end = 0;
@@ -728,13 +730,43 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                         ggml_tensor* nd = cgraph->nodes[pu.node_idx];
                         bool uok = false;
                         if (pu.fuse_kind == 0) {
-                            uok = dispatch_op(runtime, ctx->registry, nd, pu.src0_ro, nullptr, false, pu.moe_ids_valid);
+                            FaSparseOpt fa_sp{};
+                            const FaSparseOpt* fa_sp_ptr = nullptr;
+                            if (pu.fa_sparse_tkm_idx >= 0) {
+                                const ggml_tensor* tkm = cgraph->nodes[pu.fa_sparse_tkm_idx];
+                                if (tkm && tkm->op == GGML_OP_TOP_K_MASK && tkm->src[0] && tkm->src[1] &&
+                                    nd->src[1] && nd->src[1]->ne[1] >= 8 * tkm->src[1]->ne[0]) {
+                                    fa_sp.base_mask = tkm->src[0];
+                                    fa_sp.top_k = tkm->src[1];
+                                    fa_sp_ptr = &fa_sp;
+                                } else {
+                                    uok = false;
+                                }
+                            }
+                            if (pu.fa_sparse_tkm_idx < 0 || fa_sp_ptr != nullptr) {
+                                uok = dispatch_op(runtime, ctx->registry, nd, pu.src0_ro, nullptr, false, pu.moe_ids_valid, fa_sp_ptr);
+                            }
                         } else if (pu.fuse_kind == 32) {
                             ggml_tensor* fo = cgraph->nodes[pu.fuse_out_idx];
                             const ggml_tensor* gate = cgraph->nodes[pu.f32_unary_idx]->src[0];
-                            uok = dispatch_f32_unit(nd, gate, fo, pu.fuse_umode,
-                                                    pu.f32_g_nb1, pu.f32_g_nb2, pu.f32_g_nb3,
-                                                    pu.f32_d_nb1, pu.f32_d_nb2, pu.f32_d_nb3);
+                            FaSparseOpt fa_sp{};
+                            const FaSparseOpt* fa_sp_ptr = nullptr;
+                            if (pu.fa_sparse_tkm_idx >= 0) {
+                                const ggml_tensor* tkm = cgraph->nodes[pu.fa_sparse_tkm_idx];
+                                if (tkm && tkm->op == GGML_OP_TOP_K_MASK && tkm->src[0] && tkm->src[1] &&
+                                    nd->src[1] && nd->src[1]->ne[1] >= 8 * tkm->src[1]->ne[0]) {
+                                    fa_sp.base_mask = tkm->src[0];
+                                    fa_sp.top_k = tkm->src[1];
+                                    fa_sp_ptr = &fa_sp;
+                                } else {
+                                    uok = false;
+                                }
+                            }
+                            if (pu.fa_sparse_tkm_idx < 0 || fa_sp_ptr != nullptr) {
+                                uok = dispatch_f32_unit(nd, gate, fo, pu.fuse_umode,
+                                                        pu.f32_g_nb1, pu.f32_g_nb2, pu.f32_g_nb3,
+                                                        pu.f32_d_nb1, pu.f32_d_nb2, pu.f32_d_nb3, fa_sp_ptr);
+                            }
                         } else if (pu.fuse_kind == 24) {
                             const ggml_tensor* fo = cgraph->nodes[pu.fuse_out_idx];
                             const ggml_tensor* rn = (pu.f24_rope_idx >= 0) ? cgraph->nodes[pu.f24_rope_idx] : nullptr;
@@ -1723,6 +1755,10 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
         uint32_t f41_n   = 0;
         float f41_p0[6]  = {};
         float f41_p1[6]  = {};
+        // Sparse-gather TOP_K_MASK -> FLASH_ATTN_EXT fusion fields
+        const ggml_tensor* fa_sparse_top_k = nullptr;
+        const ggml_tensor* fa_sparse_base_mask = nullptr;
+        int fa_sparse_tkm_idx = -1;
     };
     // Phase 0.5 (Wave-8B): Non-adjacent Prefill CONCAT(3+nt, dim=0) + CPY(conv_state) + SSM_CONV(nc=4) + SILU fusion!
     // Handles both 35B-Q8 (intervening disjoint FILL/GET_ROWS/CPY) and 0.8B (intervening GET_ROWS+CPY reusing s1 buffer).
@@ -5874,6 +5910,134 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
         }
     }
 
+    // Phase 1.5D: 100%-Generic TOP_K_MASK -> FLASH_ATTN_EXT Sparse-Gather Fusion (prefill + decode)
+    static const bool no_sparse_fa = (std::getenv("GGML_KFD_NO_SPARSE_FA") != nullptr);
+    if (!no_fuse && !no_sparse_fa && op_units.size() >= 2u) {
+        bool any_tkm_elided = false;
+        auto unit_writes_overlap = [&](const OpUnit& uu, const MemRange& target) -> bool {
+            if (!uu.write_cnt || uu.w_max <= target.lo || target.hi <= uu.w_min) return false;
+            for (uint32_t wi = 0u; wi < uu.write_cnt; ++wi) {
+                const MemRange& wr = unit_writes[uu.write_off + wi];
+                if (wr.lo < target.hi && target.lo < wr.hi) return true;
+            }
+            return false;
+        };
+        for (size_t ui = 0; ui < op_units.size(); ++ui) {
+            OpUnit& fu = op_units[ui];
+            if (fu.mega_dead || (fu.fuse_kind != 0 && fu.fuse_kind != 32)) continue;
+            ggml_tensor* fa = cgraph->nodes[fu.node_idx];
+            if (!fa || fa->op != GGML_OP_FLASH_ATTN_EXT ||
+                !fa->src[0] || !fa->src[1] || !fa->src[2] || !fa->src[3] ||
+                fa->src[5] || fa->src[6]) continue;
+            const ggml_tensor* tkm = fa->src[3];
+            if (tkm->op != GGML_OP_TOP_K_MASK ||
+                !tkm->src[0] || !tkm->src[1] || tkm->src[2] || tkm->src[3] || tkm->src[4]) continue;
+            const ggml_tensor* q = fa->src[0];
+            const ggml_tensor* k = fa->src[1];
+            const ggml_tensor* v = fa->src[2];
+            const ggml_tensor* base_mask = tkm->src[0];
+            const ggml_tensor* top_k = tkm->src[1];
+            if (q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16) continue;
+            if (q->ne[3] != 1 || k->ne[3] != 1 || v->ne[3] != 1 || q->ne[1] < 1) continue;
+            if (q->ne[0] > 512 || v->ne[0] > 512) continue;
+            if (q->ne[0] <= 256 && v->ne[0] <= 256 && (q->ne[2] / k->ne[2]) < 4) continue;
+            if (op_f32(fa, 1) != 0.0f || op_f32(fa, 2) != 0.0f) continue;
+            if (static_cast<uint64_t>(k->ne[1]) * k->nb[1] > 0x70000000ULL ||
+                static_cast<uint64_t>(v->ne[1]) * v->nb[1] > 0x70000000ULL) continue;
+            if (base_mask->type != GGML_TYPE_F16 && base_mask->type != GGML_TYPE_F32) continue;
+            if (base_mask->ne[0] != k->ne[1] || base_mask->ne[1] != q->ne[1] ||
+                base_mask->ne[2] != 1 || base_mask->ne[3] != 1) continue;
+            if (top_k->type != GGML_TYPE_I32 || top_k->nb[0] != 4u ||
+                top_k->ne[0] <= 0 || top_k->ne[1] != q->ne[1] ||
+                top_k->ne[2] != 1 || top_k->ne[3] != 1) continue;
+            if (k->ne[1] < 8 * top_k->ne[0]) continue;
+            // Strip RESHAPE/VIEW to confirm top_k originates from TOP_K/ARGSORT (distinct indices guaranteed)
+            const ggml_tensor* tk_root = top_k;
+            for (int depth = 0; depth < 4 && tk_root; ++depth) {
+                if (tk_root->op == GGML_OP_RESHAPE || tk_root->op == GGML_OP_VIEW) {
+                    tk_root = tk_root->view_src ? tk_root->view_src : tk_root->src[0];
+                } else {
+                    break;
+                }
+            }
+            if (!tk_root || (tk_root->op != GGML_OP_TOP_K && tk_root->op != GGML_OP_ARGSORT)) continue;
+            // Locate tkm unit prior to fa unit
+            int tkm_ui = -1;
+            for (int pj = static_cast<int>(ui) - 1; pj >= 0; --pj) {
+                if (op_units[pj].mega_dead) continue;
+                if (cgraph->nodes[op_units[pj].node_idx] == tkm) { tkm_ui = pj; break; }
+            }
+            if (tkm_ui < 0) continue;
+            // Verify neither base_mask nor top_k is overwritten between tkm_ui and ui
+            const MemRange r_bm = tensor_range(base_mask);
+            const MemRange r_tk = tensor_range(top_k);
+            const MemRange r_fa = tensor_range(fa);
+            const MemRange r_fo = (fu.fuse_kind == 32 && fu.fuse_out) ? tensor_range(fu.fuse_out) : MemRange{0, 0};
+            if (ranges_overlap(r_fa, r_bm) || (r_fo.lo < r_fo.hi && ranges_overlap(r_fo, r_bm))) continue;
+            const bool tk_aliases_dst = ranges_overlap(r_fa, r_tk) || (r_fo.lo < r_fo.hi && ranges_overlap(r_fo, r_tk));
+            if (tk_aliases_dst && !ggml_is_contiguous(top_k)) continue;
+            bool clobbered = false;
+            for (size_t mid = static_cast<size_t>(tkm_ui) + 1; mid < ui; ++mid) {
+                if (op_units[mid].mega_dead) continue;
+                if (unit_writes_overlap(op_units[mid], r_bm) || unit_writes_overlap(op_units[mid], r_tk)) {
+                    clobbered = true;
+                    break;
+                }
+            }
+            if (clobbered) continue;
+            if (tk_aliases_dst) fu.uses_scratch = true;
+            const int tkm_node_idx = op_units[tkm_ui].node_idx;
+            fu.fa_sparse_top_k = top_k;
+            fu.fa_sparse_base_mask = base_mask;
+            fu.fa_sparse_tkm_idx = tkm_node_idx;
+            // Rebuild fu's read ranges to include base_mask and top_k (preserving RAW hazard on top_k)
+            const uint32_t old_ro = fu.read_off;
+            const uint32_t old_rc = fu.read_cnt;
+            const uint32_t new_ro = static_cast<uint32_t>(unit_reads.size());
+            const MemRange r_tkm = tensor_range(tkm);
+            auto push_sp_r = [&](const MemRange& mr) {
+                if (mr.lo < mr.hi) {
+                    unit_reads.push_back(mr);
+                    if (mr.lo < fu.r_min) fu.r_min = mr.lo;
+                    if (mr.hi > fu.r_max) fu.r_max = mr.hi;
+                }
+            };
+            fu.r_min = UINTPTR_MAX;
+            fu.r_max = 0;
+            for (uint32_t ri_ = 0u; ri_ < old_rc; ++ri_) {
+                const MemRange mr = unit_reads[old_ro + ri_];
+                if (mr.lo == r_tkm.lo && mr.hi == r_tkm.hi) continue;
+                push_sp_r(mr);
+            }
+            push_sp_r(r_bm);
+            push_sp_r(r_tk);
+            fu.read_off = new_ro;
+            fu.read_cnt = static_cast<uint32_t>(unit_reads.size()) - new_ro;
+            // Elide tkm if it is not an OUTPUT and has no other consumer in cgraph besides fa
+            if (!(tkm->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+                bool other_use = false;
+                for (int ci_ = tkm_node_idx + 1; ci_ < n_nodes_g && !other_use; ++ci_) {
+                    if (ci_ == fu.node_idx) continue;
+                    const ggml_tensor* ct = cgraph->nodes[ci_];
+                    if (!ct) continue;
+                    if (ct->view_src == tkm) { other_use = true; break; }
+                    for (int s_ = 0; s_ < GGML_MAX_SRC; ++s_) {
+                        if (ct->src[s_] == tkm) { other_use = true; break; }
+                    }
+                }
+                if (!other_use) {
+                    op_units[tkm_ui].mega_dead = true;
+                    any_tkm_elided = true;
+                }
+            }
+        }
+        if (any_tkm_elided) {
+            op_units.erase(std::remove_if(op_units.begin(), op_units.end(),
+                                          [](const OpUnit& u_) { return u_.mega_dead; }),
+                           op_units.end());
+        }
+    }
+
     // Phase 1.6B (Wave-12 #24 + Wave-14A + Cycle 2.5 MoE): Universal Producer-to-Packed-B Zero-Copy Planner (for prefill nt >= 24!)
     if (!no_fuse && is_prefill_graph) {
         static thread_local std::vector<int> unit_idx_by_node;
@@ -7692,9 +7856,11 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                                                    IC_, OC_, OW_, OH_, OD_, N_,
                                                    op_i32(node, 3), op_i32(node, 4), op_i32(node, 5));
         } else if (fuse_kind == 32) {
+            FaSparseOpt fa_sp{unit.fa_sparse_top_k, unit.fa_sparse_base_mask};
+            const FaSparseOpt* fa_sp_ptr = (fa_sp.top_k && fa_sp.base_mask) ? &fa_sp : nullptr;
             fused_ok = dispatch_f32_unit(node, extra_srcs[0], fuse_out, fuse_umode,
                                          unit.f32_g_nb1, unit.f32_g_nb2, unit.f32_g_nb3,
-                                         unit.f32_d_nb1, unit.f32_d_nb2, unit.f32_d_nb3);
+                                         unit.f32_d_nb1, unit.f32_d_nb2, unit.f32_d_nb3, fa_sp_ptr);
         } else if (fuse_kind == 10) {
             if (ctx->registry->has_soa_overlap(sw_ag)) {
                 const uintptr_t alo = reinterpret_cast<uintptr_t>(sw_ag->data);
@@ -9373,7 +9539,9 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                     }
                 }
             }
-            if (!dispatch_op(runtime, ctx->registry, node, src0_ro, nullptr, dual_pack_b, unit.moe_ids_valid)) {
+            FaSparseOpt fa_sp{unit.fa_sparse_top_k, unit.fa_sparse_base_mask};
+            const FaSparseOpt* fa_sp_ptr = (fa_sp.top_k && fa_sp.base_mask) ? &fa_sp : nullptr;
+            if (!dispatch_op(runtime, ctx->registry, node, src0_ro, nullptr, dual_pack_b, unit.moe_ids_valid, fa_sp_ptr)) {
                 if (do_capture) runtime.abort_capture();
                 std::fprintf(stderr, "ggml-kfd: launch failed for op %d (%s): %s\n",
                              static_cast<int>(node->op), ggml_op_name(node->op),
@@ -9408,6 +9576,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             pu.write_cnt = n_op_writes;
             for (uint32_t w_ = 0u; w_ < n_op_writes; ++w_) cap_writes.push_back(op_writes[w_]);
             pu.moe_ids_valid = unit.moe_ids_valid;
+            pu.fa_sparse_tkm_idx = unit.fa_sparse_tkm_idx;
             pu.src0_ro = ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && node->src[0] && !is_tensor_written(node->src[0]));
             if (fuse_kind == 0 && gdn_l2_idx < 0 && !unit.pack_bf16_b && !unit.pack_f16_b) {
                 const ggml_op op0 = node->op;
@@ -9421,6 +9590,9 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                     pu.can_patch = true;
                 }
                 if (i >= 0 && i < n_nodes_g) cap_node_to_unit[static_cast<size_t>(i)] = static_cast<int32_t>(cap_ui);
+                if (pu.can_patch && unit.fa_sparse_tkm_idx >= 0 && unit.fa_sparse_tkm_idx < n_nodes_g) {
+                    cap_node_to_unit[static_cast<size_t>(unit.fa_sparse_tkm_idx)] = static_cast<int32_t>(cap_ui);
+                }
             } else if (fuse_kind == 32 || fuse_kind == 24 || fuse_kind == FK_SSM_SCAN_CPY) {
                 auto find_in_span = [&](const ggml_tensor* target) -> int32_t {
                     if (!target) return -1;
@@ -9461,6 +9633,9 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                     if (pu.fuse_out_idx >= 0 && node->src[1] && node->src[1]->ne[2] < 16) pu.can_patch = true;
                 }
                 if (pu.can_patch) {
+                    if (unit.fa_sparse_tkm_idx >= 0 && unit.fa_sparse_tkm_idx < n_nodes_g) {
+                        cap_node_to_unit[static_cast<size_t>(unit.fa_sparse_tkm_idx)] = static_cast<int32_t>(cap_ui);
+                    }
                     const int hi_s = std::min(n_nodes_g - 1, unit.fuse_end_idx);
                     for (int k_ = i; k_ <= hi_s; ++k_) {
                         const ggml_tensor* tk = cgraph->nodes[k_];

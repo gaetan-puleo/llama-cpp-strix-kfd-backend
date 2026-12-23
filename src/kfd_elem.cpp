@@ -294,7 +294,7 @@ bool launch_rms_norm_mul_v4(KfdRuntime& rt, uint32_t gx, const RmsNormMulArgs& r
     return launch_args(rt, "k_rms_norm_mul_f32_v4", gx, 1, 1, 256u, 1, 1, a);
 }
 
-bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* node, bool src0_readonly, FaGateOpt* fa_gate, bool dual_pack_b, bool skip_moe_zero_neg) {
+bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* node, bool src0_readonly, FaGateOpt* fa_gate, bool dual_pack_b, bool skip_moe_zero_neg, const FaSparseOpt* fa_sparse) {
     const ggml_tensor* src0 = node->src[0];
     const ggml_tensor* src1 = node->src[1];
     const uint32_t ne0 = static_cast<uint32_t>(node->ne[0]);
@@ -911,7 +911,7 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
             return launch_args(runtime, "k_rope_generic", is_vision ? rows : grid_for(rows, wpw), 1, 1, wpw * 32u, 1, 1, args);
         }
         case GGML_OP_FLASH_ATTN_BACK: return dispatch_fa_back_op(runtime, registry, node);
-        case GGML_OP_FLASH_ATTN_EXT: return dispatch_fa_ext_op(runtime, registry, node, fa_gate);
+        case GGML_OP_FLASH_ATTN_EXT: return dispatch_fa_ext_op(runtime, registry, node, fa_gate, fa_sparse);
         case GGML_OP_RMS_NORM:
         case GGML_OP_NORM: {
             const uint32_t rows = ne1 * ne2 * ne3;

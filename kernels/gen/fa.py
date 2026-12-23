@@ -4016,8 +4016,10 @@ static inline float w9b_tq1_dot4_(u32 q4, u32 p3, f32x4 b) {
     u32 col_start = split_id * chunk_cols;
     u32 col_end = col_start + chunk_cols;
     if (col_end > n_cols) col_end = n_cols;
+    const bool mask_by_ik = (mask_type & 4u) != 0u;
+    const u32 mtype = mask_type & 3u;
 
-    if (mask && col_end > col_start && (col_end - col_start) > 64u) {{
+    if (mask && !mask_by_ik && col_end > col_start && (col_end - col_start) > 64u) {{
         u32 my_first = col_end, my_last = col_start;
         const u64 m_boff = (u64)(b % mask_ne3) * m_nb3;
         for (u32 r = 0u; r < ng; ++r) {{
@@ -4025,7 +4027,7 @@ static inline float w9b_tq1_dot4_(u32 q4, u32 p3, f32x4 b) {
             u32 rt = rid / rk2;
             if (r > 0u && rt == ((rid - 1u) / rk2)) continue;
             const u8 * mr = mask + (u64)rt * m_nb1 + m_boff;
-            if (mask_type == 1u && ((((u64)(mr + (u64)col_start * 2u)) & 15u) == 0u)) {{
+            if (mtype == 1u && ((((u64)(mr + (u64)col_start * 2u)) & 15u) == 0u)) {{
                 for (u32 ic = col_start + tid * 8u; ic < col_end; ic += 128u * 8u) {{
                     if (ic + 8u <= col_end) {{
                         u32x4 v = *(const u32x4 *)(mr + (u64)ic * 2u);
@@ -4084,7 +4086,7 @@ static inline float w9b_tq1_dot4_(u32 q4, u32 p3, f32x4 b) {
         const u32 nt = (col_end - ktile > 16u) ? 16u : (col_end - ktile);
         bool fast_zero_tile = (!mask && !rows && nt == 16u);
         if (mask) {{
-            if (n_q == 1u && mask_type == 1u && !rows) {{
+            if (n_q == 1u && mtype == 1u && !rows) {{
                 const u8 * mb = mask + (u64)(b % mask_ne3) * m_nb3;
                 u16 m16 = (q_l < nt) ? *(const u16 *)(mb + (u64)(ktile + q_l) * 2u) : 0xfc00u;
                 if (__builtin_amdgcn_ballot_w32(m16 != 0xfc00u) == 0u) continue;
@@ -4099,8 +4101,9 @@ static inline float w9b_tq1_dot4_(u32 q4, u32 p3, f32x4 b) {
                             u32 ic = ktile + k0;
                             i32 ik1 = rows ? rows[ic] : (i32)ic;
                             if (ik1 >= 0) {{
-                                float mv = (mask_type == 1u) ? fp16_to_f32(*(const u16 *)(mrow + (u64)ic * 2u))
-                                                             : *(const float *)(mrow + (u64)ic * 4u);
+                                u32 m_idx = mask_by_ik ? (u32)ik1 : ic;
+                                float mv = (mtype == 1u) ? fp16_to_f32(*(const u16 *)(mrow + (u64)m_idx * 2u))
+                                                         : *(const float *)(mrow + (u64)m_idx * 4u);
                                 if (mv != neg_inf_f()) {{ any_v = true; break; }}
                             }}
                         }}
@@ -4132,7 +4135,7 @@ static inline float w9b_tq1_dot4_(u32 q4, u32 p3, f32x4 b) {
                     i32 ik1 = rows ? rows[ic] : (i32)ic;
                     if (ik1 >= 0) {{
                         float mv = 0.0f;
-                        if (mrow) mv = (mask_type == 1u) ? fp16_to_f32(*(const u16 *)(mrow + (u64)ic * 2u)) : *(const float *)(mrow + (u64)ic * 4u);
+                        if (mrow) {{ u32 m_idx = mask_by_ik ? (u32)ik1 : ic; mv = (mtype == 1u) ? fp16_to_f32(*(const u16 *)(mrow + (u64)m_idx * 2u)) : *(const float *)(mrow + (u64)m_idx * 4u); }}
                         if (mv != neg_inf_f()) v0 = (s0[ii] * scale + mv) * 1.4426950408889634f;
                     }}
                 }}
@@ -4373,7 +4376,7 @@ static inline float w9b_tq1_dot4_(u32 q4, u32 p3, f32x4 b) {
         bool pair_live = (nt > 0u);
         bool fast_zero_tile = (!mask && !rows && nt == 16u);
         if (pair_live && mask) {{
-            if (n_q == 1u && mask_type == 1u && !rows) {{
+            if (n_q == 1u && mtype == 1u && !rows) {{
                 const u8 * mb = mask + (u64)(b % mask_ne3) * m_nb3;
                 u16 m16 = (q_l < nt) ? *(const u16 *)(mb + (u64)(ktile + q_l) * 2u) : 0xfc00u;
                 pair_live = (__builtin_amdgcn_ballot_w32(m16 != 0xfc00u) != 0u);
@@ -4388,8 +4391,9 @@ static inline float w9b_tq1_dot4_(u32 q4, u32 p3, f32x4 b) {
                             u32 ic = ktile + k0;
                             i32 ik1 = rows ? rows[ic] : (i32)ic;
                             if (ik1 >= 0) {{
-                                float mv = (mask_type == 1u) ? fp16_to_f32(*(const u16 *)(mrow + (u64)ic * 2u))
-                                                             : *(const float *)(mrow + (u64)ic * 4u);
+                                u32 m_idx = mask_by_ik ? (u32)ik1 : ic;
+                                float mv = (mtype == 1u) ? fp16_to_f32(*(const u16 *)(mrow + (u64)m_idx * 2u))
+                                                         : *(const float *)(mrow + (u64)m_idx * 4u);
                                 if (mv != neg_inf_f()) {{ any_v = true; break; }}
                             }}
                         }}
@@ -4445,7 +4449,7 @@ static inline float w9b_tq1_dot4_(u32 q4, u32 p3, f32x4 b) {
                             i32 ik1 = rows ? rows[ic] : (i32)ic;
                             if (ik1 >= 0) {{
                                 float mv = 0.0f;
-                                if (mrow) mv = (mask_type == 1u) ? fp16_to_f32(*(const u16 *)(mrow + (u64)ic * 2u)) : *(const float *)(mrow + (u64)ic * 4u);
+                                if (mrow) {{ u32 m_idx = mask_by_ik ? (u32)ik1 : ic; mv = (mtype == 1u) ? fp16_to_f32(*(const u16 *)(mrow + (u64)m_idx * 2u)) : *(const float *)(mrow + (u64)m_idx * 4u); }}
                                 if (mv != neg_inf_f()) v0 = (s0[ii] * scale + mv) * 1.4426950408889634f;
                             }}
                         }}
@@ -4923,8 +4927,10 @@ static inline __attribute__((always_inline)) u32 fa_warp_sum_u32_(u32 v) {
     u32 col_start = split_id * chunk_cols;
     u32 col_end = col_start + chunk_cols;
     if (col_end > n_cols) col_end = n_cols;
+    const bool mask_by_ik = (mask_type & 4u) != 0u;
+    const u32 mtype = mask_type & 3u;
 
-    if (mask && col_end > col_start && (col_end - col_start) > 64u) {{
+    if (mask && !mask_by_ik && col_end > col_start && (col_end - col_start) > 64u) {{
         u32 my_first = col_end, my_last = col_start;
         const u64 m_boff = (u64)(b % mask_ne3) * m_nb3;
         for (u32 r = 0u; r < ng; ++r) {{
@@ -4932,7 +4938,7 @@ static inline __attribute__((always_inline)) u32 fa_warp_sum_u32_(u32 v) {
             u32 rt = rid / rk2;
             if (r > 0u && rt == ((rid - 1u) / rk2)) continue;
             const u8 * mr = mask + (u64)rt * m_nb1 + m_boff;
-            if (mask_type == 1u && ((((u64)(mr + (u64)col_start * 2u)) & 15u) == 0u)) {{
+            if (mtype == 1u && ((((u64)(mr + (u64)col_start * 2u)) & 15u) == 0u)) {{
                 for (u32 ic = col_start + tid * 8u; ic < col_end; ic += 128u * 8u) {{
                     if (ic + 8u <= col_end) {{
                         u32x4 v = *(const u32x4 *)(mr + (u64)ic * 2u);
@@ -4991,7 +4997,7 @@ static inline __attribute__((always_inline)) u32 fa_warp_sum_u32_(u32 v) {
         const u32 nt = (col_end - ktile > 16u) ? 16u : (col_end - ktile);
         bool fast_zero_tile = (!mask && !rows && nt == 16u);
         if (mask) {{
-            if (n_q == 1u && mask_type == 1u && !rows) {{
+            if (n_q == 1u && mtype == 1u && !rows) {{
                 const u8 * mb = mask + (u64)(b % mask_ne3) * m_nb3;
                 u16 m16 = (q_l < nt) ? *(const u16 *)(mb + (u64)(ktile + q_l) * 2u) : 0xfc00u;
                 if (__builtin_amdgcn_ballot_w32(m16 != 0xfc00u) == 0u) continue;
@@ -5006,8 +5012,9 @@ static inline __attribute__((always_inline)) u32 fa_warp_sum_u32_(u32 v) {
                             u32 ic = ktile + k0;
                             i32 ik1 = rows ? rows[ic] : (i32)ic;
                             if (ik1 >= 0) {{
-                                float mv = (mask_type == 1u) ? fp16_to_f32(*(const u16 *)(mrow + (u64)ic * 2u))
-                                                             : *(const float *)(mrow + (u64)ic * 4u);
+                                u32 m_idx = mask_by_ik ? (u32)ik1 : ic;
+                                float mv = (mtype == 1u) ? fp16_to_f32(*(const u16 *)(mrow + (u64)m_idx * 2u))
+                                                         : *(const float *)(mrow + (u64)m_idx * 4u);
                                 if (mv != neg_inf_f()) {{ any_v = true; break; }}
                             }}
                         }}
@@ -5039,7 +5046,7 @@ static inline __attribute__((always_inline)) u32 fa_warp_sum_u32_(u32 v) {
                     i32 ik1 = rows ? rows[ic] : (i32)ic;
                     if (ik1 >= 0) {{
                         float mv = 0.0f;
-                        if (mrow) mv = (mask_type == 1u) ? fp16_to_f32(*(const u16 *)(mrow + (u64)ic * 2u)) : *(const float *)(mrow + (u64)ic * 4u);
+                        if (mrow) {{ u32 m_idx = mask_by_ik ? (u32)ik1 : ic; mv = (mtype == 1u) ? fp16_to_f32(*(const u16 *)(mrow + (u64)m_idx * 2u)) : *(const float *)(mrow + (u64)m_idx * 4u); }}
                         if (mv != neg_inf_f()) v0 = (s0[ii] * scale + mv) * 1.4426950408889634f;
                     }}
                 }}
@@ -5166,8 +5173,10 @@ static inline __attribute__((always_inline)) u32 fa_warp_sum_u32_(u32 v) {
     u32 col_start = split_id * chunk_cols;
     u32 col_end = col_start + chunk_cols;
     if (col_end > n_cols) col_end = n_cols;
+    const bool mask_by_ik = (mask_type & 4u) != 0u;
+    const u32 mtype = mask_type & 3u;
 
-    if (mask && col_end > col_start && (col_end - col_start) > 64u) {{
+    if (mask && !mask_by_ik && col_end > col_start && (col_end - col_start) > 64u) {{
         u32 my_first = col_end, my_last = col_start;
         const u64 m_boff = (u64)(b % mask_ne3) * m_nb3;
         for (u32 r = 0u; r < ng; ++r) {{
@@ -5175,7 +5184,7 @@ static inline __attribute__((always_inline)) u32 fa_warp_sum_u32_(u32 v) {
             u32 rt = rid / rk2;
             if (r > 0u && rt == ((rid - 1u) / rk2)) continue;
             const u8 * mr = mask + (u64)rt * m_nb1 + m_boff;
-            if (mask_type == 1u && ((((u64)(mr + (u64)col_start * 2u)) & 15u) == 0u)) {{
+            if (mtype == 1u && ((((u64)(mr + (u64)col_start * 2u)) & 15u) == 0u)) {{
                 for (u32 ic = col_start + tid * 8u; ic < col_end; ic += 128u * 8u) {{
                     if (ic + 8u <= col_end) {{
                         u32x4 v = *(const u32x4 *)(mr + (u64)ic * 2u);
@@ -5275,7 +5284,7 @@ static inline __attribute__((always_inline)) u32 fa_warp_sum_u32_(u32 v) {
         bool pair_live = (nt > 0u);
         bool fast_zero_tile = (!mask && !rows && nt == 16u);
         if (pair_live && mask) {{
-            if (n_q == 1u && mask_type == 1u && !rows) {{
+            if (n_q == 1u && mtype == 1u && !rows) {{
                 const u8 * mb = mask + (u64)(b % mask_ne3) * m_nb3;
                 u16 m16 = (q_l < nt) ? *(const u16 *)(mb + (u64)(ktile + q_l) * 2u) : 0xfc00u;
                 pair_live = (__builtin_amdgcn_ballot_w32(m16 != 0xfc00u) != 0u);
@@ -5290,8 +5299,9 @@ static inline __attribute__((always_inline)) u32 fa_warp_sum_u32_(u32 v) {
                             u32 ic = ktile + k0;
                             i32 ik1 = rows ? rows[ic] : (i32)ic;
                             if (ik1 >= 0) {{
-                                float mv = (mask_type == 1u) ? fp16_to_f32(*(const u16 *)(mrow + (u64)ic * 2u))
-                                                             : *(const float *)(mrow + (u64)ic * 4u);
+                                u32 m_idx = mask_by_ik ? (u32)ik1 : ic;
+                                float mv = (mtype == 1u) ? fp16_to_f32(*(const u16 *)(mrow + (u64)m_idx * 2u))
+                                                         : *(const float *)(mrow + (u64)m_idx * 4u);
                                 if (mv != neg_inf_f()) {{ any_v = true; break; }}
                             }}
                         }}
@@ -5347,7 +5357,7 @@ static inline __attribute__((always_inline)) u32 fa_warp_sum_u32_(u32 v) {
                             i32 ik1 = rows ? rows[ic] : (i32)ic;
                             if (ik1 >= 0) {{
                                 float mv = 0.0f;
-                                if (mrow) mv = (mask_type == 1u) ? fp16_to_f32(*(const u16 *)(mrow + (u64)ic * 2u)) : *(const float *)(mrow + (u64)ic * 4u);
+                                if (mrow) {{ u32 m_idx = mask_by_ik ? (u32)ik1 : ic; mv = (mtype == 1u) ? fp16_to_f32(*(const u16 *)(mrow + (u64)m_idx * 2u)) : *(const float *)(mrow + (u64)m_idx * 4u); }}
                                 if (mv != neg_inf_f()) v0 = (s0[ii] * scale + mv) * 1.4426950408889634f;
                             }}
                         }}
@@ -9676,7 +9686,9 @@ static inline u32x4 w13b_ld_f16_8_tail_buf_rt_fn_(__amdgpu_buffer_rsrc_t r, u32 
         const i32 * rows = kv_rows ? (const i32 *)((const u8 *)kv_rows + (u64)b * rows_nb1) : 0;
         const u8 * mrow = (row_active && mask)
             ? (mask + (u64)my_t * m_nb1 + (u64)(my_h % mask_ne2) * m_nb2 + (u64)(b % mask_ne3) * m_nb3) : 0;
-        const bool simple_row_mask = (mask != 0) && !bias && (max_bias == 0.0f) && (mask_ne2 == 1u) && (n_q == 1u);
+        const bool mask_by_ik = (mask_type & 4u) != 0u;
+        const u32 mtype = mask_type & 3u;
+        const bool simple_row_mask = (mask != 0) && !mask_by_ik && !bias && (max_bias == 0.0f) && (mask_ne2 == 1u) && (n_q == 1u);
         const u8 * sm_row = simple_row_mask ? (mask + (u64)(b % mask_ne3) * m_nb3) : 0;
         float slope = 1.0f;
         if (max_bias > 0.0f) {{
@@ -9691,7 +9703,7 @@ static inline u32x4 w13b_ld_f16_8_tail_buf_rt_fn_(__amdgpu_buffer_rsrc_t r, u32 
         u32 col_lo = col_start;
         u32 col_hi = col_end;
         // Exact 1-time 256-thread Active-Range Mask Pre-Scan (uses lds_s as temp before loop -> 0 extra LDS!)
-        if (mask && !bias && max_bias == 0.0f && col_end > col_start && (col_end - col_start) > 64u) {{
+        if (mask && !mask_by_ik && !bias && max_bias == 0.0f && col_end > col_start && (col_end - col_start) > 64u) {{
             u32 my_first = col_end;
             u32 my_last  = col_start;
             const u64 m_boff = (u64)(b % mask_ne3) * m_nb3;
@@ -9776,7 +9788,7 @@ static inline u32x4 w13b_ld_f16_8_tail_buf_rt_fn_(__amdgpu_buffer_rsrc_t r, u32 
             const u32 nt1 = (nt > 16u) ? (nt - 16u) : 0u;
             bool fast_zero_tile = false;
             if (simple_row_mask) {{
-                if (mask_type == 1u) {{
+                if (mtype == 1u) {{
                     u16 m16 = (lane < nt) ? *(const u16 *)(sm_row + (u64)(ktile + lane) * 2u) : 0xfc00u;
                     if (__builtin_amdgcn_ballot_w32(m16 != 0xfc00u) == 0u) continue;
                     if (nt == 32u && !rows && logit_softcap == 0.0f &&
@@ -9836,11 +9848,14 @@ static inline u32x4 w13b_ld_f16_8_tail_buf_rt_fn_(__amdgpu_buffer_rsrc_t r, u32 
                         #define W13B_DEC_SC_(SV, KOFF) do {{ \
                             u32 kk_ = (KOFF) + half + ii * 2u; float vv_ = neg_inf_f(); \
                             if (kk_ < nt) {{ \
-                                u32 ic_ = ktile + kk_; float mv_ = 0.0f; \
-                                if (mrow) mv_ = (mask_type == 1u) ? fp16_to_f32(*(const u16 *)(mrow + (u64)ic_ * 2u)) : *(const float *)(mrow + (u64)ic_ * 4u); \
-                                if (bias) {{ const float * br_ = (const float *)((const u8 *)bias + ((u64)b*n_q+my_t)*bias_nb2 + (u64)my_h*bias_nb1); const i32 * bn_ = (const i32 *)((const u8 *)bias_idxs + ((u64)b*n_q+my_t)*bins_nb1); mv_ += br_[bn_[ic_]]; }} \
-                                mv_ *= slope; \
-                                if (mv_ != neg_inf_f()) {{ i32 ik1_ = rows ? rows[ic_] : (i32)ic_; if (ik1_ >= 0) {{ vv_ = (SV) * sc; if (logit_softcap != 0.0f) vv_ = logit_softcap * tanhf_(vv_); vv_ = (vv_ + mv_) * 1.4426950408889634f; }} }} \
+                                u32 ic_ = ktile + kk_; i32 ik1_ = rows ? rows[ic_] : (i32)ic_; \
+                                if (ik1_ >= 0) {{ \
+                                    float mv_ = 0.0f; \
+                                    if (mrow) {{ u32 m_idx_ = mask_by_ik ? (u32)ik1_ : ic_; mv_ = (mtype == 1u) ? fp16_to_f32(*(const u16 *)(mrow + (u64)m_idx_ * 2u)) : *(const float *)(mrow + (u64)m_idx_ * 4u); }} \
+                                    if (bias) {{ const float * br_ = (const float *)((const u8 *)bias + ((u64)b*n_q+my_t)*bias_nb2 + (u64)my_h*bias_nb1); const i32 * bn_ = (const i32 *)((const u8 *)bias_idxs + ((u64)b*n_q+my_t)*bins_nb1); mv_ += br_[bn_[ic_]]; }} \
+                                    mv_ *= slope; \
+                                    if (mv_ != neg_inf_f()) {{ vv_ = (SV) * sc; if (logit_softcap != 0.0f) vv_ = logit_softcap * tanhf_(vv_); vv_ = (vv_ + mv_) * 1.4426950408889634f; }} \
+                                }} \
                             }} \
                             (SV) = vv_; m_loc = fmax_hw_(m_loc, vv_); \
                         }} while (0)

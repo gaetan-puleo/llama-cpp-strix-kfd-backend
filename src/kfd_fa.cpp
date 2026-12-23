@@ -5,7 +5,7 @@ namespace kfd_backend {
 bool launch_fa_reduce(KfdRuntime& runtime, void* scratch, const ggml_tensor* sinks,
                              const ggml_tensor* node, FaGateOpt* fa_gate,
                              uint32_t dv_fa, uint32_t n_q, uint32_t n_h, uint32_t n_batch,
-                             uint32_t split, uint64_t rows_total) {
+                             uint32_t split, uint64_t rows_total, bool vbatch_d) {
     if (!runtime.barrier()) return false;
     if (rows_total == 0 || rows_total > 0xffffffffULL) return rows_total == 0;
     const uint32_t gy = (dv_fa + 63u) / 64u;
@@ -18,10 +18,10 @@ bool launch_fa_reduce(KfdRuntime& runtime, void* scratch, const ggml_tensor* sin
     rargs.u32(split); rargs.u32(fa_gate ? fa_gate->umode : 0u);
     rargs.u64(fa_gate ? fa_gate->g_nb1 : 0u);
     rargs.u64(fa_gate ? fa_gate->g_nb2 : 0u);
-    rargs.u64(fa_gate ? fa_gate->g_nb3 : 0u);
+    rargs.u64(fa_gate ? (vbatch_d ? fa_gate->g_nb2 : fa_gate->g_nb3) : 0u);
     rargs.u64(fa_gate ? fa_gate->d_nb1 : node->nb[1]);
     rargs.u64(fa_gate ? fa_gate->d_nb2 : node->nb[2]);
-    rargs.u64(fa_gate ? fa_gate->d_nb3 : node->nb[3]);
+    rargs.u64(fa_gate ? (vbatch_d ? fa_gate->d_nb2 : fa_gate->d_nb3) : (vbatch_d ? node->nb[2] : node->nb[3]));
     rargs.u32(0u); // op=0: reduce
     if (!launch_args_static(runtime, "k_fa_reduce",
                             static_cast<uint32_t>(rows_total), gy, 1, 128, 1, 1, rargs)) return false;
@@ -274,7 +274,7 @@ bool dispatch_fa_back_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_
         default: return false;
     }
 }
-bool dispatch_fa_ext_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* node, FaGateOpt* fa_gate) {
+bool dispatch_fa_ext_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* node, FaGateOpt* fa_gate, const FaSparseOpt* fa_sparse) {
     const ggml_tensor* src0 = node->src[0];
     const ggml_tensor* src1 = node->src[1];
     switch (node->op) {
@@ -300,6 +300,177 @@ bool dispatch_fa_ext_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_t
                                           ((k->type == GGML_TYPE_Q8_0 || k->type == GGML_TYPE_Q4_0) &&
                                            (dk_fa & 31u) == 0u && (dv_fa & 31u) == 0u));
             static const bool no_fa_wmma = std::getenv("GGML_KFD_NO_FA_WMMA") != nullptr;
+            // Fused TOP_K_MASK + FLASH_ATTN_EXT sparse-gather via per-token virtual batching on k_fa_dec_wmma{128,256,512}_f16
+            if (!no_fa_wmma && fa_sparse && fa_sparse->top_k && fa_sparse->base_mask &&
+                !kv_rows && !bias &&
+                q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 &&
+                n_batch == 1u && k->ne[3] == 1 && v->ne[3] == 1 &&
+                dk_fa <= 512u && dv_fa <= 512u &&
+                op_f32(node, 1) == 0.0f && op_f32(node, 2) == 0.0f) {
+                const ggml_tensor* sp_top_k = fa_sparse->top_k;
+                const ggml_tensor* sp_mask  = fa_sparse->base_mask;
+                const uint32_t k_h = static_cast<uint32_t>(k->ne[2]);
+                const uint32_t k_b = 1u;
+                const uint32_t rk2 = n_h / k_h;
+                const uint64_t k_span = static_cast<uint64_t>(k->ne[1]) * k->nb[1];
+                const uint64_t v_span = static_cast<uint64_t>(v->ne[1]) * v->nb[1];
+                const bool is_512 = (dk_fa > 256u || dv_fa > 256u);
+                if (k_span <= 0x70000000ULL && v_span <= 0x70000000ULL && (is_512 || rk2 >= 4u)) {
+                    const bool vbatch = (n_q > 1u);
+                    const uint32_t eff_n_q = 1u;
+                    const uint32_t eff_n_batch = n_q;
+                    const uint32_t eff_n_cols = static_cast<uint32_t>(sp_top_k->ne[0]);
+                    const uint32_t eff_mask_type = (sp_mask->type == GGML_TYPE_F16 ? 1u : 2u) | 4u;
+                    const uint32_t eff_mask_ne2 = 1u;
+                    const uint32_t eff_mask_ne3 = vbatch ? n_q : static_cast<uint32_t>(sp_mask->ne[3]);
+                    const uint64_t eff_q_nb3 = vbatch ? q->nb[1] : q->nb[3];
+                    const uint64_t eff_m_nb3 = vbatch ? sp_mask->nb[1] : sp_mask->nb[3];
+                    const uint64_t eff_rows_nb1 = sp_top_k->nb[1];
+                    const uint64_t rows_total = static_cast<uint64_t>(eff_n_batch) * n_h * eff_n_q;
+                    const uint64_t layer_kv_b = static_cast<uint64_t>(k->ne[1]) *
+                        (ggml_row_size(k->type, k->ne[0]) * k->ne[2] * k->ne[3] +
+                         ggml_row_size(v->type, v->ne[0]) * v->ne[2] * v->ne[3]);
+                    // ggml_gallocr may alias fa dst with top_k (since top_k died at elided TOP_K_MASK); stage top_k in scratch if aliased
+                    const uintptr_t tk_lo = reinterpret_cast<uintptr_t>(sp_top_k->data);
+                    const uintptr_t tk_hi = tk_lo + ggml_nbytes(sp_top_k);
+                    const uintptr_t dst_lo = reinterpret_cast<uintptr_t>(node->data);
+                    const uintptr_t dst_hi = dst_lo + ggml_nbytes(node);
+                    bool tk_aliases_dst = (tk_lo < dst_hi && dst_lo < tk_hi);
+                    if (!tk_aliases_dst && fa_gate && fa_gate->out) {
+                        const uintptr_t fo_lo = reinterpret_cast<uintptr_t>(fa_gate->out->data);
+                        const uintptr_t fo_hi = fo_lo + ggml_nbytes(fa_gate->out);
+                        tk_aliases_dst = (tk_lo < fo_hi && fo_lo < tk_hi);
+                    }
+                    const uint64_t tk_copy_bytes = tk_aliases_dst
+                        ? ((static_cast<uint64_t>(ggml_nbytes(sp_top_k)) + 255ULL) & ~255ULL) : 0ULL;
+                    if (!is_512) {
+                        const bool dec128 = (dk_fa <= 128u && dv_fa <= 128u);
+                        const uint32_t br = dec128 ? 16u : 8u;
+                        const uint32_t bx = 128u;
+                        const uint32_t row_tiles = (rk2 + br - 1u) / br;
+                        const uint64_t base_wgs = static_cast<uint64_t>(eff_n_batch) * k_h * row_tiles;
+                        uint32_t split = 1u;
+                        uint32_t chunk_cols = eff_n_cols;
+                        const uint32_t min_chunk = (eff_n_cols <= 256u) ? 64u : 32u;
+                        kfd_choose_split_kv(base_wgs, eff_n_cols, min_chunk, 120u, 8u, true, split, chunk_cols);
+                        const uint64_t part_bytes = (split > 1u) ? (rows_total * split * (2u + dv_fa) * 4u) : 0ULL;
+                        void* scratch_all = nullptr;
+                        if (tk_copy_bytes + part_bytes > 0ULL) {
+                            scratch_all = registry->ensure_scratch(static_cast<size_t>(tk_copy_bytes + part_bytes));
+                            if (!scratch_all) return false;
+                        }
+                        const void* kv_rows_ptr = sp_top_k->data;
+                        if (tk_aliases_dst) {
+                            if (!launch_copy(runtime, sp_top_k->data, scratch_all, static_cast<uint32_t>(ggml_nelements(sp_top_k)))) return false;
+                            if (!runtime.barrier()) return false;
+                            kv_rows_ptr = scratch_all;
+                        }
+                        void* scratch = (split > 1u) ? static_cast<void*>(static_cast<uint8_t*>(scratch_all) + tk_copy_bytes) : nullptr;
+                        const uint64_t eff_d_nb3 = vbatch ? node->nb[2] : node->nb[3];
+                        const bool use_kv_slc = kfd_kv_use_slc(k, layer_kv_b, row_tiles);
+                        char faname[64];
+                        std::snprintf(faname, sizeof(faname), "k_fa_dec_wmma%u_f16", dec128 ? 128u : 256u);
+                        ArgBuf fargs;
+                        fargs.ptr(q->data); fargs.ptr(k->data); fargs.ptr(v->data);
+                        fargs.ptr(sp_mask->data);
+                        fargs.ptr(sinks ? sinks->data : nullptr);
+                        fargs.ptr(kv_rows_ptr);
+                        fargs.ptr(nullptr); fargs.ptr(nullptr);
+                        fargs.ptr(node->data); fargs.ptr(scratch);
+                        fargs.u32(dk_fa); fargs.u32(dv_fa);
+                        fargs.u32(eff_n_q); fargs.u32(n_h); fargs.u32(eff_n_batch); fargs.u32(eff_n_cols);
+                        fargs.u32(k_h); fargs.u32(k_b);
+                        fargs.u32(eff_mask_ne2); fargs.u32(eff_mask_ne3);
+                        fargs.u32(eff_mask_type); fargs.u32(n_head_log2_of(n_h));
+                        fargs.u32(split); fargs.u32(split > 1u ? 1u : 0u);
+                        fargs.u32(row_tiles); fargs.u32(chunk_cols);
+                        fargs.f32(op_f32(node, 0)); fargs.f32(op_f32(node, 1)); fargs.f32(op_f32(node, 2));
+                        fargs.u64(q->nb[1]); fargs.u64(q->nb[2]); fargs.u64(eff_q_nb3);
+                        fargs.u64(k->nb[1]); fargs.u64(k->nb[2]); fargs.u64(k->nb[3]);
+                        fargs.u64(v->nb[1]); fargs.u64(v->nb[2]); fargs.u64(v->nb[3]);
+                        fargs.u64(node->nb[1]); fargs.u64(node->nb[2]); fargs.u64(eff_d_nb3);
+                        fargs.u64(sp_mask->nb[1]); fargs.u64(sp_mask->nb[2]); fargs.u64(eff_m_nb3);
+                        fargs.u64(0u); fargs.u64(0u); fargs.u64(0u);
+                        fargs.u64(eff_rows_nb1);
+                        fargs.u32(use_kv_slc ? 1u : 0u);
+                        const uint64_t grid = base_wgs * split;
+                        if (grid == 0 || grid > 0xffffffffULL) return grid == 0;
+                        if (!launch_args(runtime, faname, static_cast<uint32_t>(grid), 1, 1, bx, 1, 1, fargs)) return false;
+                        if (split > 1u) {
+                            return launch_fa_reduce(runtime, scratch, sinks, node, fa_gate,
+                                                    dv_fa, eff_n_q, n_h, eff_n_batch, split, rows_total, vbatch);
+                        }
+                        return true;
+                    } else {
+                        const uint32_t br_dec = 16u;
+                        const uint32_t bx_dec = 256u;
+                        const uint32_t row_tiles_dec = (rk2 + br_dec - 1u) / br_dec;
+                        const uint64_t base_wgs_dec = static_cast<uint64_t>(eff_n_batch) * k_h * row_tiles_dec;
+                        uint32_t split_dec = 1u;
+                        uint32_t chunk_cols_dec = eff_n_cols;
+                        const uint32_t min_chunk_dec = (eff_n_cols <= 256u) ? 64u : 32u;
+                        kfd_choose_split_kv(base_wgs_dec, eff_n_cols, min_chunk_dec, 80u, 8u, true, split_dec, chunk_cols_dec);
+                        const uint64_t part_bytes = (split_dec > 1u) ? (rows_total * split_dec * (2u + dv_fa) * 4u) : 0ULL;
+                        void* scratch_all = nullptr;
+                        if (tk_copy_bytes + part_bytes > 0ULL) {
+                            scratch_all = registry->ensure_scratch(static_cast<size_t>(tk_copy_bytes + part_bytes));
+                            if (!scratch_all) return false;
+                        }
+                        const void* kv_rows_ptr = sp_top_k->data;
+                        if (tk_aliases_dst) {
+                            if (!launch_copy(runtime, sp_top_k->data, scratch_all, static_cast<uint32_t>(ggml_nelements(sp_top_k)))) return false;
+                            if (!runtime.barrier()) return false;
+                            kv_rows_ptr = scratch_all;
+                        }
+                        void* scratch = (split_dec > 1u) ? static_cast<void*>(static_cast<uint8_t*>(scratch_all) + tk_copy_bytes) : nullptr;
+                        const bool inline_gate = (fa_gate != nullptr && split_dec == 1u);
+                        const ggml_tensor* dst_t = inline_gate ? fa_gate->out : node;
+                        const uint64_t eff_g_nb3 = inline_gate ? (vbatch ? fa_gate->g_nb2 : fa_gate->g_nb3) : 0u;
+                        const uint64_t eff_d_nb3 = inline_gate ? (vbatch ? fa_gate->d_nb2 : fa_gate->d_nb3)
+                                                               : (vbatch ? dst_t->nb[2] : dst_t->nb[3]);
+                        const bool use_kv_slc = kfd_kv_use_slc(k, layer_kv_b, row_tiles_dec);
+                        ArgBuf fargs;
+                        fargs.ptr(q->data); fargs.ptr(k->data); fargs.ptr(v->data);
+                        fargs.ptr(sp_mask->data);
+                        fargs.ptr(sinks ? sinks->data : nullptr);
+                        fargs.ptr(kv_rows_ptr);
+                        fargs.ptr(nullptr); fargs.ptr(nullptr);
+                        fargs.ptr(inline_gate ? fa_gate->gate->data : nullptr);
+                        fargs.ptr(dst_t->data); fargs.ptr(scratch);
+                        fargs.u32(dk_fa); fargs.u32(dv_fa);
+                        fargs.u32(eff_n_q); fargs.u32(n_h); fargs.u32(eff_n_batch); fargs.u32(eff_n_cols);
+                        fargs.u32(k_h); fargs.u32(k_b);
+                        fargs.u32(eff_mask_ne2); fargs.u32(eff_mask_ne3);
+                        fargs.u32(eff_mask_type); fargs.u32(n_head_log2_of(n_h));
+                        fargs.u32(split_dec); fargs.u32(split_dec > 1u ? 1u : 0u);
+                        fargs.u32(row_tiles_dec); fargs.u32(chunk_cols_dec);
+                        fargs.u32(inline_gate ? fa_gate->umode : 0u);
+                        fargs.f32(op_f32(node, 0)); fargs.f32(op_f32(node, 1)); fargs.f32(op_f32(node, 2));
+                        fargs.u64(q->nb[1]); fargs.u64(q->nb[2]); fargs.u64(eff_q_nb3);
+                        fargs.u64(k->nb[1]); fargs.u64(k->nb[2]); fargs.u64(k->nb[3]);
+                        fargs.u64(v->nb[1]); fargs.u64(v->nb[2]); fargs.u64(v->nb[3]);
+                        fargs.u64(inline_gate ? fa_gate->g_nb1 : 0u);
+                        fargs.u64(inline_gate ? fa_gate->g_nb2 : 0u);
+                        fargs.u64(eff_g_nb3);
+                        fargs.u64(inline_gate ? fa_gate->d_nb1 : dst_t->nb[1]);
+                        fargs.u64(inline_gate ? fa_gate->d_nb2 : dst_t->nb[2]);
+                        fargs.u64(eff_d_nb3);
+                        fargs.u64(sp_mask->nb[1]); fargs.u64(sp_mask->nb[2]); fargs.u64(eff_m_nb3);
+                        fargs.u64(0u); fargs.u64(0u); fargs.u64(0u);
+                        fargs.u64(eff_rows_nb1);
+                        fargs.u32(use_kv_slc ? 1u : 0u);
+                        const uint64_t grid = base_wgs_dec * split_dec;
+                        if (grid == 0 || grid > 0xffffffffULL) return grid == 0;
+                        if (!launch_args(runtime, "k_fa_dec_wmma512_f16", static_cast<uint32_t>(grid), 1, 1, bx_dec, 1, 1, fargs)) return false;
+                        if (inline_gate) fa_gate->applied = true;
+                        if (split_dec > 1u) {
+                            return launch_fa_reduce(runtime, scratch, sinks, node, fa_gate,
+                                                    dv_fa, eff_n_q, n_h, eff_n_batch, split_dec, rows_total, vbatch);
+                        }
+                        return true;
+                    }
+                }
+            }
             if (fa_kv_same_fast && dk_fa <= 256u && dv_fa <= 256u) {
                 const uint32_t k_h = static_cast<uint32_t>(k->ne[2]);
                 const uint32_t k_b = static_cast<uint32_t>(k->ne[3]);
