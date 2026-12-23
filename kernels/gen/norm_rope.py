@@ -1668,6 +1668,9 @@ static inline f32x4 w12p_hc_ld_nt_f32x4_(const __attribute__((address_space(1)))
 static inline void w12p_hc_st_nt_f32x4_(f32x4 v, __attribute__((address_space(1))) f32x4 * p) {
     __builtin_nontemporal_store(v, p);
 }
+static inline void w12p_hc_st_nt_u32x2_(u32x2 v, __attribute__((address_space(1))) u32x2 * p) {
+    __builtin_nontemporal_store(v, p);
+}
 static inline float w12p_hc_warp_sum16_dpp_(float v) {
     float t;
     __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf" : "=v"(t) : "v"(v));
@@ -1888,7 +1891,7 @@ def _emit_hc_down_wmma_branch(tname, bn, use_nt):
                 const __attribute__((address_space(3))) f16 * la_rd = la + cur_buf * 4096u;
                 f32x8 tmp_ = {{0,0,0,0,0,0,0,0}};
                 __builtin_amdgcn_s_setprio(1);
-                #pragma clang loop unroll(disable)
+                #pragma unroll
                 for (u32 ks_ = 0u; ks_ < 64u; ks_ += 16u) {{
                     {vt} fa_ = {lf}(la_rd, wm * 16u + lrc, ks_);
                     {vt} fb_ = {lf}(lb, wn * 16u + lrc, ks_);
@@ -1914,7 +1917,7 @@ def _emit_hc_down_wmma_branch(tname, bn, use_nt):
                 BARRIER();
                 f32x8 tmp_ = {{0,0,0,0,0,0,0,0}};
                 __builtin_amdgcn_s_setprio(1);
-                #pragma clang loop unroll(disable)
+                #pragma unroll
                 for (u32 ks_ = 0u; ks_ < 64u; ks_ += 16u) {{
                     {vt} fa_ = {lf}(la, wm * 16u + lrc, ks_);
                     {vt} fb_ = {lf}(lb, lrc, ks_);
@@ -1939,7 +1942,7 @@ def _emit_hc_down_wmma_branch(tname, bn, use_nt):
         const u32 rem_tok = (nt > t_base) ? ((nt - t_base > {bn}u) ? {bn}u : (nt - t_base)) : 0u;
         if (rem_tok == 0u) return;
         const u32 n_passes = (n_out + {rows_per_pass - 1}u) / {rows_per_pass}u;
-        const float inv_n = 1.0f / (float)n_embd;
+        const float inv_n = fast_rcpf_((float)n_embd);
 
         if (tid < {4 * bn}u) {{
             const u32 ps = tid / {bn}u;
@@ -2010,7 +2013,7 @@ def _emit_hc_down_wmma_branch(tname, bn, use_nt):
                         if (gr < n_out) {{
                             float val = ep[et * {ep_stride}u + r_loc] * d_sc + d_bias;
                             sp[gr] = val;
-                            if (lp && gr < silu_n) lp[gr] = val / (1.0f + fast_expf_(-val));
+                            if (lp && gr < silu_n) lp[gr] = val * fast_rcpf_(1.0f + fast_expf_(-val));
                         }}
                     }}
                 }}
@@ -2755,9 +2758,11 @@ static inline float w12r_dot16_i8_reg_(u32x4 q, f32x4 b0, f32x4 b1, f32x4 b2, f3
         const u32 tid2 = tid + 256u;
         const bool ok1 = tid < n4, ok2 = tid2 < n4;
         const bool use_nt = ((u64)n_embd * (u64)nt >= 1572864ull);
+        const bool use_nt_pad = ((u64)n_embd * (u64)nt >= 2097152ull);
         const float inv_n = fast_rcpf_((float)n_embd);
         #define HC3_LD_(P_) (use_nt ? w12p_hc_ld_nt_f32x4_((P_)) : *(P_))
         #define HC3_ST_(V_, P_) do {{ if (use_nt) w12p_hc_st_nt_f32x4_((V_), (P_)); else *(P_) = (V_); }} while (0)
+        #define HC3_STP_(V_, P_) do {{ if (use_nt_pad) w12p_hc_st_nt_u32x2_((V_), (P_)); else *(P_) = (V_); }} while (0)
         const __attribute__((address_space(1))) f32x4 * x4 = (const __attribute__((address_space(1))) f32x4 *)(x + (u64)it * x_nb1);
         const f32x4 xa = ok1 ? HC3_LD_(x4 + tid)  : (f32x4){{0,0,0,0}};
         const f32x4 xb = ok2 ? HC3_LD_(x4 + tid2) : (f32x4){{0,0,0,0}};
@@ -2794,14 +2799,15 @@ static inline float w12r_dot16_i8_reg_(u32x4 q, f32x4 b0, f32x4 b1, f32x4 b2, f3
             }}
             if (pad_row) {{
                 __attribute__((address_space(1))) u32x2 * bp = (__attribute__((address_space(1))) u32x2 *)(pad_row + (u64)(s * n_embd) * 2u);
-                if (ok1) bp[tid]  = (u32x2){{pack_f16x2_(na[0], na[1]), pack_f16x2_(na[2], na[3])}};
-                if (ok2) bp[tid2] = (u32x2){{pack_f16x2_(nb[0], nb[1]), pack_f16x2_(nb[2], nb[3])}};
+                if (ok1) HC3_STP_(((u32x2){{pack_f16x2_(na[0], na[1]), pack_f16x2_(na[2], na[3])}}), bp + tid);
+                if (ok2) HC3_STP_(((u32x2){{pack_f16x2_(nb[0], nb[1]), pack_f16x2_(nb[2], nb[3])}}), bp + tid2);
             }}
         }}
         if (pad_row && n_out > 4u * n_embd) {{
             const u32 k0 = 4u * n_embd + tid * 4u;
-            if (k0 < n_out) *(__attribute__((address_space(1))) u32x2 *)(pad_row + (u64)k0 * 2u) = (u32x2){{0u, 0u}};
+            if (k0 < n_out) HC3_STP_(((u32x2){{0u, 0u}}), (__attribute__((address_space(1))) u32x2 *)(pad_row + (u64)k0 * 2u));
         }}
+        #undef HC3_STP_
         #undef HC3_LD_
         #undef HC3_ST_
         return;
@@ -2903,8 +2909,10 @@ static inline float w12r_dot16_i8_reg_(u32x4 q, f32x4 b0, f32x4 b1, f32x4 b2, f3
         const u32 tid2 = tid + 256u;
         const bool ok1 = tid < n4, ok2 = tid2 < n4;
         const bool use_nt = ((u64)n_embd * (u64)nt >= 1572864ull);
+        const bool use_nt_pad = ((u64)n_embd * (u64)nt >= 2097152ull);
         #define HC6_LD_(P_) (use_nt ? w12p_hc_ld_nt_f32x4_((P_)) : *(P_))
         #define HC6_ST_(V_, P_) do {{ if (use_nt) w12p_hc_st_nt_f32x4_((V_), (P_)); else *(P_) = (V_); }} while (0)
+        #define HC6_STP_(V_, P_) do {{ if (use_nt_pad) w12p_hc_st_nt_u32x2_((V_), (P_)); else *(P_) = (V_); }} while (0)
         const __attribute__((address_space(1))) f32x4 * gw4 = (const __attribute__((address_space(1))) f32x4 *)x;
         const __attribute__((address_space(1))) f32x4 * gx4 = (const __attribute__((address_space(1))) f32x4 *)(gx + (u64)it * x_nb1);
         const __attribute__((address_space(1))) f32x4 * sh4 = (const __attribute__((address_space(1))) f32x4 *)(shexp + (u64)it * sh_nb1);
@@ -2960,14 +2968,15 @@ static inline float w12r_dot16_i8_reg_(u32x4 q, f32x4 b0, f32x4 b1, f32x4 b2, f3
             }}
             if (pad_row) {{
                 __attribute__((address_space(1))) u32x2 * bp = (__attribute__((address_space(1))) u32x2 *)(pad_row + (u64)(s * n_embd) * 2u);
-                if (ok1) bp[tid]  = (u32x2){{pack_f16x2_(na[0], na[1]), pack_f16x2_(na[2], na[3])}};
-                if (ok2) bp[tid2] = (u32x2){{pack_f16x2_(nb[0], nb[1]), pack_f16x2_(nb[2], nb[3])}};
+                if (ok1) HC6_STP_(((u32x2){{pack_f16x2_(na[0], na[1]), pack_f16x2_(na[2], na[3])}}), bp + tid);
+                if (ok2) HC6_STP_(((u32x2){{pack_f16x2_(nb[0], nb[1]), pack_f16x2_(nb[2], nb[3])}}), bp + tid2);
             }}
         }}
         if (pad_row && n_out > 4u * n_embd) {{
             const u32 k0 = 4u * n_embd + tid * 4u;
-            if (k0 < n_out) *(__attribute__((address_space(1))) u32x2 *)(pad_row + (u64)k0 * 2u) = (u32x2){{0u, 0u}};
+            if (k0 < n_out) HC6_STP_(((u32x2){{0u, 0u}}), (__attribute__((address_space(1))) u32x2 *)(pad_row + (u64)k0 * 2u));
         }}
+        #undef HC6_STP_
         #undef HC6_LD_
         #undef HC6_ST_
         return;

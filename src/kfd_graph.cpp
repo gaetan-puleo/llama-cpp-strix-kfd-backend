@@ -990,7 +990,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
     }
 
     bool is_prefill_graph = false;
-    if (allow_replay && cgraph->n_nodes >= 4) {
+    if (cgraph->n_nodes >= 4) {
         for (int j = 0; j < cgraph->n_nodes; ++j) {
             const ggml_tensor* t = cgraph->nodes[j];
             if (t && (t->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
@@ -7057,19 +7057,22 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             const uint64_t rows = static_cast<uint64_t>(ne1_) * ne2_ * ne3_;
             if (rows > 0 && rows <= 0xffffffffULL) {
                 if (ne2_ == 1u && ne3_ == 1u &&
-                    ((unit.pack_bf16_b != nullptr) != (unit.pack_f16_b != nullptr))) {
-                    const bool is_bf = (unit.pack_bf16_b != nullptr);
+                    (unit.pack_bf16_b != nullptr || unit.pack_f16_b != nullptr)) {
+                    const bool has_both = (unit.pack_bf16_b != nullptr && unit.pack_f16_b != nullptr);
+                    const bool is_bf = (unit.pack_bf16_b != nullptr) &&
+                                       (!unit.pack_f16_b || unit.pack_bf16_uses > unit.pack_f16_uses);
                     const ggml_tensor* b_cons = is_bf ? unit.pack_bf16_b : unit.pack_f16_b;
                     const uint32_t p_uses = is_bf ? unit.pack_bf16_uses : unit.pack_f16_uses;
+                    const bool elide_f32 = unit.pack_elide_f32 && !has_both;
                     PackBLayout lay_p{};
                     void* p_pad = nullptr;
                     const int sp = kfd_alloc_prepack_slot(runtime, ctx->registry, b_cons, is_bf, -1,
-                                                          unit.pack_elide_f32 ? p_uses : 0u, &lay_p, &p_pad);
+                                                          elide_f32 ? p_uses : 0u, &lay_p, &p_pad);
                     if (sp >= 0) {
                         prepacked_slots[0] = sp;
                         DecodeFusedOpArgs o;
                         o.p[0] = x->data; o.p[1] = w->data;
-                        o.d[0] = unit.pack_elide_f32 ? nullptr : fuse_out->data; o.d[1] = p_pad;
+                        o.d[0] = elide_f32 ? nullptr : fuse_out->data; o.d[1] = p_pad;
                         o.op = 10u;
                         o.u[0] = ne0_; o.u[1] = ne1_; o.u[2] = lay_p.k_pad; o.u[3] = is_bf ? 2u : 1u;
                         o.f[0] = op_f32(node, 0); o.f[1] = 1.0f / static_cast<float>(ne0_);
@@ -7103,16 +7106,18 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             fused_ok = dispatch_f24_unit(node, w, f24_rope, f24_set_rows, fuse_out);
         } else if (fuse_kind == 2 || fuse_kind == 4) {
             if (fuse_kind == 2 && fuse_out->ne[2] == 1 && fuse_out->ne[3] == 1 &&
-                ((unit.pack_bf16_b != nullptr) != (unit.pack_f16_b != nullptr))) {
-                const bool is_bf = (unit.pack_bf16_b != nullptr);
+                (unit.pack_bf16_b != nullptr || unit.pack_f16_b != nullptr)) {
+                const bool has_both = (unit.pack_bf16_b != nullptr && unit.pack_f16_b != nullptr);
+                const bool is_bf = (unit.pack_bf16_b != nullptr) &&
+                                   (!unit.pack_f16_b || unit.pack_bf16_uses > unit.pack_f16_uses);
                 const ggml_tensor* b_cons = is_bf ? unit.pack_bf16_b : unit.pack_f16_b;
                 const uint32_t p_uses = is_bf ? unit.pack_bf16_uses : unit.pack_f16_uses;
+                const bool elide_2 = unit.pack_elide_f32 && !has_both;
                 PackBLayout lay_g{};
                 void* p_pad = nullptr;
                 const int sp = kfd_alloc_prepack_slot(runtime, ctx->registry, b_cons, is_bf, -1,
-                                                      unit.pack_elide_f32 ? p_uses : 0u, &lay_g, &p_pad);
+                                                      elide_2 ? p_uses : 0u, &lay_g, &p_pad);
                 if (sp >= 0) {
-                    const bool elide_2 = unit.pack_elide_f32;
                     prepacked_slots[0] = sp;
                     const ggml_tensor* ga = node->src[0];
                     const ggml_tensor* gb = extra_srcs[0];
@@ -7126,7 +7131,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                     fa.u64(ga->nb[1]); fa.u64(gb->nb[1]); fa.u64(fuse_out->nb[1]); fa.u64(lay_g.d_nb1);
                     fa.u32(is_bf ? 1u : 0u);
                     fused_ok = launch_args_static(runtime, "k_glu_swiglu_pack",
-                                                  grid_for(lay_g.k_pad >> 2, 256u), m_g, 1, 256, 1, 1, fa);
+                                                  grid_for(lay_g.k_pad >> 2, 64u), grid_for(m_g, 4u), 1, 256, 1, 1, fa);
                 }
             }
             if (!fused_ok) {
@@ -8156,16 +8161,18 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             const uint32_t ne3_ = static_cast<uint32_t>(fuse_out->ne[3]);
             const uint64_t rows = static_cast<uint64_t>(ne1_) * ne2_ * ne3_;
             if (rows > 0 && rows <= 0xffffffffULL) {
-                if (((unit.pack_bf16_b != nullptr) != (unit.pack_f16_b != nullptr)) && ne3_ == 1u) {
-                    const bool is_bf = (unit.pack_bf16_b != nullptr);
+                if ((unit.pack_bf16_b != nullptr || unit.pack_f16_b != nullptr) && ne3_ == 1u) {
+                    const bool has_both = (unit.pack_bf16_b != nullptr && unit.pack_f16_b != nullptr);
+                    const bool is_bf = (unit.pack_bf16_b != nullptr) &&
+                                       (!unit.pack_f16_b || unit.pack_bf16_uses > unit.pack_f16_uses);
                     const ggml_tensor* b_cons = is_bf ? unit.pack_bf16_b : unit.pack_f16_b;
                     const uint32_t p_uses = is_bf ? unit.pack_bf16_uses : unit.pack_f16_uses;
+                    const bool elide_28 = unit.pack_elide_f32 && !has_both;
                     PackBLayout lb_lay{};
                     void* p_pad = nullptr;
                     const int s_pad = kfd_alloc_prepack_slot(runtime, ctx->registry, b_cons, is_bf, -1,
-                                                             unit.pack_elide_f32 ? p_uses : 0u, &lb_lay, &p_pad);
+                                                             elide_28 ? p_uses : 0u, &lb_lay, &p_pad);
                     if (s_pad >= 0) {
-                        const bool elide_28 = unit.pack_elide_f32;
                         prepacked_slots[0] = s_pad;
                         DecodeFusedOpArgs o;
                         o.p[0] = x->data; o.p[1] = w->data; o.p[2] = z->data;
@@ -8249,16 +8256,18 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             }
         } else if (fuse_kind == 0 && node->op == GGML_OP_GLU &&
                    op_i32(node, 0) >= 0 && op_i32(node, 0) < GGML_GLU_OP_COUNT &&
-                   ((unit.pack_bf16_b != nullptr) != (unit.pack_f16_b != nullptr))) {
-            const bool is_bf = (unit.pack_bf16_b != nullptr);
+                   (unit.pack_bf16_b != nullptr || unit.pack_f16_b != nullptr)) {
+            const bool has_both = (unit.pack_bf16_b != nullptr && unit.pack_f16_b != nullptr);
+            const bool is_bf = (unit.pack_bf16_b != nullptr) &&
+                               (!unit.pack_f16_b || unit.pack_bf16_uses > unit.pack_f16_uses);
             const ggml_tensor* b_cons = is_bf ? unit.pack_bf16_b : unit.pack_f16_b;
             const uint32_t p_uses = is_bf ? unit.pack_bf16_uses : unit.pack_f16_uses;
+            const bool elide_g = unit.pack_elide_f32 && !has_both;
             PackBLayout lay_g{};
             void* p_pad = nullptr;
             const int sp = kfd_alloc_prepack_slot(runtime, ctx->registry, b_cons, is_bf, -1,
-                                                  unit.pack_elide_f32 ? p_uses : 0u, &lay_g, &p_pad);
+                                                  elide_g ? p_uses : 0u, &lay_g, &p_pad);
             if (sp >= 0) {
-                const bool elide_g = unit.pack_elide_f32;
                 prepacked_slots[0] = sp;
                 const ggml_tensor* ga = node->src[0];
                 const ggml_tensor* gb = node->src[1];
@@ -9192,20 +9201,23 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             const uint64_t rows = static_cast<uint64_t>(ne1_) * ne2_ * ne3_;
             if (rows > 0 && rows <= 0xffffffffULL) {
                 if (ne2_ == 1u && ne3_ == 1u &&
-                    ((unit.pack_bf16_b != nullptr) != (unit.pack_f16_b != nullptr))) {
-                    const bool is_bf = (unit.pack_bf16_b != nullptr);
+                    (unit.pack_bf16_b != nullptr || unit.pack_f16_b != nullptr)) {
+                    const bool has_both = (unit.pack_bf16_b != nullptr && unit.pack_f16_b != nullptr);
+                    const bool is_bf = (unit.pack_bf16_b != nullptr) &&
+                                       (!unit.pack_f16_b || unit.pack_bf16_uses > unit.pack_f16_uses);
                     const ggml_tensor* b_cons = is_bf ? unit.pack_bf16_b : unit.pack_f16_b;
                     const uint32_t p_uses = is_bf ? unit.pack_bf16_uses : unit.pack_f16_uses;
+                    const bool elide_50 = unit.pack_elide_f32 && !has_both;
                     PackBLayout lay_p{};
                     void* p_pad = nullptr;
                     const int sp = kfd_alloc_prepack_slot(runtime, ctx->registry, b_cons, is_bf, -1,
-                                                          unit.pack_elide_f32 ? p_uses : 0u, &lay_p, &p_pad);
+                                                          elide_50 ? p_uses : 0u, &lay_p, &p_pad);
                     if (sp >= 0) {
                         prepacked_slots[0] = sp;
                         DecodeFusedOpArgs o;
                         o.p[0] = a->data; o.p[1] = b->data; o.p[2] = w->data;
                         o.d[0] = fuse_out2 ? fuse_out2->data : nullptr;
-                        o.d[1] = unit.pack_elide_f32 ? nullptr : fuse_out->data;
+                        o.d[1] = elide_50 ? nullptr : fuse_out->data;
                         o.d[2] = p_pad;
                         o.op = 11u;
                         o.u[0] = ne0_; o.u[1] = ne1_; o.u[2] = lay_p.k_pad; o.u[3] = is_bf ? 2u : 1u;
@@ -9258,19 +9270,22 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             const uint64_t rows = static_cast<uint64_t>(ne1_) * ne2_ * ne3_;
             if (rows > 0 && rows <= 0xffffffffULL) {
                 if (ne2_ == 1u && ne3_ == 1u &&
-                    ((unit.pack_bf16_b != nullptr) != (unit.pack_f16_b != nullptr))) {
-                    const bool is_bf = (unit.pack_bf16_b != nullptr);
+                    (unit.pack_bf16_b != nullptr || unit.pack_f16_b != nullptr)) {
+                    const bool has_both = (unit.pack_bf16_b != nullptr && unit.pack_f16_b != nullptr);
+                    const bool is_bf = (unit.pack_bf16_b != nullptr) &&
+                                       (!unit.pack_f16_b || unit.pack_bf16_uses > unit.pack_f16_uses);
                     const ggml_tensor* b_cons = is_bf ? unit.pack_bf16_b : unit.pack_f16_b;
                     const uint32_t p_uses = is_bf ? unit.pack_bf16_uses : unit.pack_f16_uses;
+                    const bool elide_52 = unit.pack_elide_f32 && !has_both;
                     PackBLayout lay_p{};
                     void* p_pad = nullptr;
                     const int sp = kfd_alloc_prepack_slot(runtime, ctx->registry, b_cons, is_bf, -1,
-                                                          unit.pack_elide_f32 ? p_uses : 0u, &lay_p, &p_pad);
+                                                          elide_52 ? p_uses : 0u, &lay_p, &p_pad);
                     if (sp >= 0) {
                         prepacked_slots[0] = sp;
                         DecodeFusedOpArgs o;
                         o.p[0] = x->data; o.p[1] = w->data; o.p[2] = b ? b->data : nullptr;
-                        o.d[0] = unit.pack_elide_f32 ? nullptr : fuse_out->data; o.d[1] = p_pad;
+                        o.d[0] = elide_52 ? nullptr : fuse_out->data; o.d[1] = p_pad;
                         o.op = 9u;
                         o.u[0] = ne0_; o.u[1] = ne1_; o.u[2] = lay_p.k_pad; o.u[3] = is_bf ? 2u : 1u;
                         o.f[0] = op_f32(node, 0); o.f[1] = 1.0f / static_cast<float>(ne0_);
@@ -9316,19 +9331,22 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             const uint64_t rows = static_cast<uint64_t>(ne1_) * ne2_ * ne3_;
             if (fuse_umode >= 1) {
                 if (ne2_ == 1u && ne3_ == 1u &&
-                    ((unit.pack_bf16_b != nullptr) != (unit.pack_f16_b != nullptr))) {
-                    const bool is_bf = (unit.pack_bf16_b != nullptr);
+                    (unit.pack_bf16_b != nullptr || unit.pack_f16_b != nullptr)) {
+                    const bool has_both = (unit.pack_bf16_b != nullptr && unit.pack_f16_b != nullptr);
+                    const bool is_bf = (unit.pack_bf16_b != nullptr) &&
+                                       (!unit.pack_f16_b || unit.pack_bf16_uses > unit.pack_f16_uses);
                     const ggml_tensor* b_cons = is_bf ? unit.pack_bf16_b : unit.pack_f16_b;
                     const uint32_t p_uses = is_bf ? unit.pack_bf16_uses : unit.pack_f16_uses;
+                    const bool elide_54 = unit.pack_elide_f32 && !has_both;
                     PackBLayout lay_p{};
                     void* p_pad = nullptr;
                     const int sp = kfd_alloc_prepack_slot(runtime, ctx->registry, b_cons, is_bf, -1,
-                                                          unit.pack_elide_f32 ? p_uses : 0u, &lay_p, &p_pad);
+                                                          elide_54 ? p_uses : 0u, &lay_p, &p_pad);
                     if (sp >= 0) {
                         prepacked_slots[0] = sp;
                         DecodeFusedOpArgs o;
                         o.p[0] = x->data; o.p[1] = bias->data;
-                        o.d[0] = unit.pack_elide_f32 ? nullptr : fuse_out->data; o.d[1] = p_pad;
+                        o.d[0] = elide_54 ? nullptr : fuse_out->data; o.d[1] = p_pad;
                         o.op = 13u;
                         o.u[0] = ne0_; o.u[1] = lay_p.k_pad; o.u[2] = ne1_;
                         o.u[3] = static_cast<uint32_t>(fuse_umode); o.u[4] = is_bf ? 2u : 1u;
