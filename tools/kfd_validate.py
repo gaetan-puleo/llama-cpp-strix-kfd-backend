@@ -37,13 +37,15 @@ def _find_llvm_tool(name: str) -> str:
     return shutil.which(name) or str(Path("/opt/rocm/lib/llvm/bin") / name)
 
 
-LLAMA_DIR = Path(os.environ.get("LLAMA_DIR", "/home/gaetan/llama.cpp"))
+_HOME = Path.home()
+_MODELS_ROOT = Path(os.environ.get("KFD_MODELS_DIR", str(_HOME / "models")))
+LLAMA_DIR = Path(os.environ.get("LLAMA_DIR", str(_HOME / "llama.cpp")))
 LLAMA_BENCH = Path(os.environ.get("KFD_LLAMA_BENCH", str(LLAMA_DIR / "build/bin/llama-bench")))
 LLAMA_COMP = Path(os.environ.get("KFD_LLAMA_COMP", str(LLAMA_DIR / "build/bin/llama-completion")))
 TBO_BIN = Path(os.environ.get("KFD_TBO_BIN", str(LLAMA_DIR / "build-kfd-tests/bin/test-backend-ops")))
 
 MODELS = {
-    "qwen4":   "/home/gaetan/models/Qwen4-35B-A3B-UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf",
+    "qwen4":   str(_MODELS_ROOT / "Qwen4-35B-A3B-UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf"),
     "gemma4":  "/mnt/offload/bench-models/gemma4-26b-a4b/medgemma-2-26B-A4B-it-UD-Q4_K_XL.gguf",
     "gptoss":  "/mnt/offload/bench-models/gpt-oss/gpt-oss-20b-MXFP4.gguf",
     "mamba2":  "/mnt/offload/bench-small-2/mamba2-2.7b-q8_0.gguf",
