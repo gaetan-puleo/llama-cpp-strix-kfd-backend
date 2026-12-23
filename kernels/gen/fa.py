@@ -3893,7 +3893,7 @@ static inline u32 w12_li_sink_u32_(u32 v, u32 dep) {
                             u32 k0_ = h_lim + (b << 3);
                             u32 eo_ = e_base + k0_;
                             {flush_f16_load8}
-                            {{ u32 r_ = 0u; {flush_f16_pack8} if (n_res >= 4096u) w12_tk_st_slc_u32x4_(ov_, dr0 + eo_); else *(u32x4 *)(dr0 + eo_) = ov_; }}
+                            {{ u32 r_ = 0u; {flush_f16_pack8} *(u32x4 *)(dr0 + eo_) = ov_; }}
                         }}
                         for (u32 k = h_lim + (n8 << 3) + tid; k < write_cnt; k += 256u) {{
                             u32 m = W12_RD_RAW_(k);
@@ -3983,7 +3983,7 @@ static inline u32 w12_li_sink_u32_(u32 v, u32 dep) {
                     for (u32 k = tid; k < h_lim; k += 256u) drow[e_pad + k] = h_ninf;
                     const u32 n8 = (pad_cnt - h_lim) >> 3;
                     if (n_res >= 4096u) {{
-                        for (u32 b = tid; b < n8; b += 256u) w12_tk_st_slc_u32x4_(ninfv, drow + e_pad + h_lim + (b << 3));
+                        for (u32 b = tid; b < n8; b += 256u) *(u32x4 *)(drow + e_pad + h_lim + (b << 3)) = ninfv;
                     }} else {{
                         for (u32 b = tid; b < n8; b += 256u) *(u32x4 *)(drow + e_pad + h_lim + (b << 3)) = ninfv;
                     }}
@@ -4882,7 +4882,6 @@ static inline u32 w12_li_sink_u32_(u32 v, u32 dep) {
         const u8 * mp1 = mp0 + 16u * m_nb1;
         u8 *       dp0 = dst + (u64)(tok_w + lh_e) * dst_nb1 + (u64)st   * dst_nb3 + (u64)ik0 * dst_nb0;
         u8 *       dp1 = dp0 + 16u * dst_nb1;
-        const bool use_nt_out = ((u64)n_kv * (u64)nb_tokens >= 4194304ull);
         #pragma unroll
         for (u32 ii = 0u; ii < 8u; ++ii) {
             const u32 r0 = lh_e + ii * 2u;
@@ -4909,12 +4908,12 @@ static inline u32 w12_li_sink_u32_(u32 v, u32 dep) {
                 s11 += fmax_hw_(d1_11[ii], 0.0f) * w1_b;
             }
             if (vt0) {
-                if (ok0) { float v_ = s00 + fp16_to_f32(mv00); if (use_nt_out) w12_tk_st_slc_f32_(v_, dp0);        else *(float *)(dp0)        = v_; }
-                if (ok1) { float v_ = s01 + fp16_to_f32(mv01); if (use_nt_out) w12_tk_st_slc_f32_(v_, dp0 + do_d); else *(float *)(dp0 + do_d) = v_; }
+                if (ok0) *(float *)(dp0)        = s00 + fp16_to_f32(mv00);
+                if (ok1) *(float *)(dp0 + do_d) = s01 + fp16_to_f32(mv01);
             }
             if (vt1) {
-                if (ok0) { float v_ = s10 + fp16_to_f32(mv10); if (use_nt_out) w12_tk_st_slc_f32_(v_, dp1);        else *(float *)(dp1)        = v_; }
-                if (ok1) { float v_ = s11 + fp16_to_f32(mv11); if (use_nt_out) w12_tk_st_slc_f32_(v_, dp1 + do_d); else *(float *)(dp1 + do_d) = v_; }
+                if (ok0) *(float *)(dp1)        = s10 + fp16_to_f32(mv10);
+                if (ok1) *(float *)(dp1 + do_d) = s11 + fp16_to_f32(mv11);
             }
             mp0 += m_step; mp1 += m_step;
             dp0 += d_step; dp1 += d_step;
@@ -5076,7 +5075,6 @@ static inline u32 w12_li_sink_u32_(u32 v, u32 dep) {
         const u8 * mp1 = mp0 + 16u * m_nb1;
         u8 *       dp0 = dst + (u64)(tok_w + lh_e) * dst_nb1 + (u64)st   * dst_nb3 + (u64)ik0 * dst_nb0;
         u8 *       dp1 = dp0 + 16u * dst_nb1;
-        const bool use_nt_out = ((u64)n_kv * (u64)nb_tokens >= 4194304ull);
         #pragma unroll
         for (u32 ii = 0u; ii < 8u; ++ii) {
             const u32 r0 = lh_e + ii * 2u;
@@ -5103,12 +5101,12 @@ static inline u32 w12_li_sink_u32_(u32 v, u32 dep) {
                 s11 += fmax_hw_(d3_11[ii], 0.0f) * w3_b;
             }
             if (vt0) {
-                if (ok0) { float v_ = s00 + fp16_to_f32(mv00); if (use_nt_out) w12_tk_st_slc_f32_(v_, dp0);        else *(float *)(dp0)        = v_; }
-                if (ok1) { float v_ = s01 + fp16_to_f32(mv01); if (use_nt_out) w12_tk_st_slc_f32_(v_, dp0 + do_d); else *(float *)(dp0 + do_d) = v_; }
+                if (ok0) *(float *)(dp0)        = s00 + fp16_to_f32(mv00);
+                if (ok1) *(float *)(dp0 + do_d) = s01 + fp16_to_f32(mv01);
             }
             if (vt1) {
-                if (ok0) { float v_ = s10 + fp16_to_f32(mv10); if (use_nt_out) w12_tk_st_slc_f32_(v_, dp1);        else *(float *)(dp1)        = v_; }
-                if (ok1) { float v_ = s11 + fp16_to_f32(mv11); if (use_nt_out) w12_tk_st_slc_f32_(v_, dp1 + do_d); else *(float *)(dp1 + do_d) = v_; }
+                if (ok0) *(float *)(dp1)        = s10 + fp16_to_f32(mv10);
+                if (ok1) *(float *)(dp1 + do_d) = s11 + fp16_to_f32(mv11);
             }
             mp0 += m_step; mp1 += m_step;
             dp0 += d_step; dp1 += d_step;

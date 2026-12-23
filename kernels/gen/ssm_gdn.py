@@ -1395,6 +1395,7 @@ static inline void gdn_w_kkt_tile_(u32 ti, u32 * mt, u32 * nt) {
         const u64 b_s2 = lds_meta[11];
         float * const out_seq = (float *)lds_meta[12];
         const u64 out_t_stride = (u64)H * 128u;
+        const bool use_nt_vo = ((u64)nt * out_t_stride >= 6291456ull);
 
         #pragma clang loop unroll(disable)
         for (u32 c0 = 0u; c0 < nt; c0 += 16u) {
@@ -1420,7 +1421,17 @@ static inline void gdn_w_kkt_tile_(u32 ti, u32 * mt, u32 * nt) {
                     }
                     qv[u] = ql;
                     kv[u] = kl;
-                    vv[u] = *(const f32x4 *)(v_base + (u64)t * v_s2);
+                    if (use_nt_vo) {
+                        __amdgpu_buffer_rsrc_t rv_r = __builtin_amdgcn_make_buffer_rsrc(
+                            (__attribute__((address_space(1))) void *)(u64)((const u8 *)lds_meta[5] + (u64)t * v_s2),
+                            (short)0, 512, 0x31004000u);
+                        typedef int gdn_i32x4 __attribute__((ext_vector_type(4)));
+                        union { gdn_i32x4 iv; f32x4 fv; } vu;
+                        vu.iv = __builtin_amdgcn_raw_buffer_load_b128(rv_r, (int)(lane * 16u), 0, 4);
+                        vv[u] = vu.fv;
+                    } else {
+                        vv[u] = *(const f32x4 *)(v_base + (u64)t * v_s2);
+                    }
                 } else {
                     qv[u] = (f32x4){0.0f, 0.0f, 0.0f, 0.0f};
                     kv[u] = (f32x4){0.0f, 0.0f, 0.0f, 0.0f};
@@ -1531,7 +1542,14 @@ static inline void gdn_w_kkt_tile_(u32 ti, u32 * mt, u32 * nt) {
             for (u32 r = 0u; r < 8u; ++r) {
                 const u32 i = 2u * r + hi;
                 if (i < nval) {
-                    out_seq[(u64)(c0 + i) * out_t_stride + dv0 + lo] = O[r] + fast_expf_(b16->g_s[i]) * Oi[r];
+                    const float oval = O[r] + fast_expf_(b16->g_s[i]) * Oi[r];
+                    __attribute__((address_space(1))) float * op =
+                        (__attribute__((address_space(1))) float *)(out_seq + (u64)(c0 + i) * out_t_stride + dv0 + lo);
+                    if (use_nt_vo) {
+                        __asm__ volatile("global_store_b32 %0, %1, off slc" :: "v"(op), "v"(oval) : "memory");
+                    } else {
+                        *op = oval;
+                    }
                 }
             }
             const float eGL = fast_expf_(b16->g_s[15]);
@@ -1829,6 +1847,7 @@ static inline void gdn_w_kkt_tile_(u32 ti, u32 * mt, u32 * nt) {
             const bool tok_live = (tok < nval);
             const bool q_live_o = (!rv) || ((gtok % rv) == (rv - 1u));
             float * o_base_tok = (float *)lds_meta[12] + (u64)gtok * H * 128u;
+            const bool use_nt_o64 = ((u64)nt * H * 128u >= 6291456ull);
             #pragma unroll
             for (u32 i = 0u; i < 2u; ++i) {
                 float ov[8];
@@ -1842,20 +1861,36 @@ static inline void gdn_w_kkt_tile_(u32 ti, u32 * mt, u32 * nt) {
                 }
                 const u32 v_col = (ntb + i) * 16u + 8u * hi;
                 if (tok_live && (v0 + v_col) < vv_lim) {
-                    float * op = o_base_tok + v_col;
+                    __attribute__((address_space(1))) f32x4 * op4 =
+                        (__attribute__((address_space(1))) f32x4 *)(o_base_tok + v_col);
                     if (q_live_o) {
-                        *(f32x4 *)(op + 0u) = (f32x4){ov[0], ov[1], ov[2], ov[3]};
-                        *(f32x4 *)(op + 4u) = (f32x4){ov[4], ov[5], ov[6], ov[7]};
+                        const f32x4 a4 = {ov[0], ov[1], ov[2], ov[3]};
+                        const f32x4 b4 = {ov[4], ov[5], ov[6], ov[7]};
+                        if (use_nt_o64) {
+                            __asm__ volatile("global_store_b128 %0, %1, off slc" :: "v"(op4 + 0u), "v"(a4) : "memory");
+                            __asm__ volatile("global_store_b128 %0, %1, off slc" :: "v"(op4 + 1u), "v"(b4) : "memory");
+                        } else {
+                            op4[0] = a4; op4[1] = b4;
+                        }
                     } else if ((fm_flags & 32u) == 0u) {
                         const f32x4 z4 = {0.0f, 0.0f, 0.0f, 0.0f};
-                        *(f32x4 *)(op + 0u) = z4;
-                        *(f32x4 *)(op + 4u) = z4;
+                        if (use_nt_o64) {
+                            __asm__ volatile("global_store_b128 %0, %1, off slc" :: "v"(op4 + 0u), "v"(z4) : "memory");
+                            __asm__ volatile("global_store_b128 %0, %1, off slc" :: "v"(op4 + 1u), "v"(z4) : "memory");
+                        } else {
+                            op4[0] = z4; op4[1] = z4;
+                        }
                     }
                 } else if (tok_live && ((fm_flags & 16u) == 0u)) {
-                    float * op = o_base_tok + v_col;
+                    __attribute__((address_space(1))) f32x4 * op4 =
+                        (__attribute__((address_space(1))) f32x4 *)(o_base_tok + v_col);
                     const f32x4 z4 = {0.0f, 0.0f, 0.0f, 0.0f};
-                    *(f32x4 *)(op + 0u) = z4;
-                    *(f32x4 *)(op + 4u) = z4;
+                    if (use_nt_o64) {
+                        __asm__ volatile("global_store_b128 %0, %1, off slc" :: "v"(op4 + 0u), "v"(z4) : "memory");
+                        __asm__ volatile("global_store_b128 %0, %1, off slc" :: "v"(op4 + 1u), "v"(z4) : "memory");
+                    } else {
+                        op4[0] = z4; op4[1] = z4;
+                    }
                 }
             }
         }
