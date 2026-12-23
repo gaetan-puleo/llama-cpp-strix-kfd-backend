@@ -1485,36 +1485,39 @@ static inline void w9a_zip3_unpack8_(
     out.append(emit_kernel("k_moe_group_m2_8",
         ["const i32 * ids", "u32 * tasks_buf", "u32 n_slots", "u32 n_tokens", "u64 ids_nb0", "u64 ids_nb1"],
         r"""
-    __attribute__((address_space(3), aligned(16))) static u32 lds_key[128];
-    __attribute__((address_space(3), aligned(16))) static u32 lds_pair[128];
+    __attribute__((address_space(3), aligned(16))) static u32 lds_key[256];
+    __attribute__((address_space(3), aligned(16))) static u32 lds_pair[256];
     const u32 tid = LID_X();
     const u32 P = n_slots * n_tokens;
+    const u32 N_sort = (P <= 128u) ? 128u : 256u;
     if (tid < P) {
         u32 tok  = tid / n_slots;
         u32 slot = tid - tok * n_slots;
         i32 e = *(const i32 *)((const u8 *)ids + (u64)slot * ids_nb0 + (u64)tok * ids_nb1);
         lds_key[tid]  = (e < 0) ? 0x7ffffffeu : (u32)e;
         lds_pair[tid] = (tok << 16) | slot;
-    } else {
+    } else if (tid < N_sort) {
         lds_key[tid]  = 0x7fffffffu;
         lds_pair[tid] = 0xffffffffu;
     }
     BARRIER();
-    // 128-element parallel bitonic sort in LDS (deterministic (key, pair) order!)
+    // 128/256-element parallel bitonic sort in LDS (deterministic (key, pair) order!)
     #pragma clang loop unroll(disable)
-    for (u32 k = 2u; k <= 128u; k <<= 1) {
+    for (u32 k = 2u; k <= N_sort; k <<= 1) {
         #pragma clang loop unroll(disable)
         for (u32 j = k >> 1; j > 0u; j >>= 1) {
-            u32 ixj = tid ^ j;
-            if (ixj > tid) {
-                u32 ka = lds_key[tid], kb = lds_key[ixj];
-                u32 pa = lds_pair[tid], pb = lds_pair[ixj];
-                bool asc = ((tid & k) == 0u);
-                bool swp = asc ? (ka > kb || (ka == kb && pa > pb))
-                               : (ka < kb || (ka == kb && pa < pb));
-                if (swp) {
-                    lds_key[tid] = kb; lds_key[ixj] = ka;
-                    lds_pair[tid] = pb; lds_pair[ixj] = pa;
+            if (tid < N_sort) {
+                u32 ixj = tid ^ j;
+                if (ixj > tid) {
+                    u32 ka = lds_key[tid], kb = lds_key[ixj];
+                    u32 pa = lds_pair[tid], pb = lds_pair[ixj];
+                    bool asc = ((tid & k) == 0u);
+                    bool swp = asc ? (ka > kb || (ka == kb && pa > pb))
+                                   : (ka < kb || (ka == kb && pa < pb));
+                    if (swp) {
+                        lds_key[tid] = kb; lds_key[ixj] = ka;
+                        lds_pair[tid] = pb; lds_pair[ixj] = pa;
+                    }
                 }
             }
             BARRIER();
@@ -1546,7 +1549,7 @@ static inline void w9a_zip3_unpack8_(
         tasks_buf[0] = nt;
         tasks_buf[1] = nvalid;
     }
-""", occ16_128))
+""", "amdgpu_flat_work_group_size(256, 256)"))
 
     # Remaining wave9a kernels removed (-6: k_moe_{swiglu,single,down_wsum}_f16bf16_*, k_moe_group_p32, k_swiglu_{q8_0,f16bf16}_m4_slc)
     return out
@@ -9171,9 +9174,9 @@ static inline __attribute__((always_inline)) float moe_act_eval_(float x, u32 ac
     const u32 wid     = uni_u32_(LID_X() >> 5);
     const u32 ni0     = uni_u32_((WG_X() * 2u + wid) * {nrows}u);
     if (ni0 >= n) return;
-    const u32 m       = m_sa_bne1 & 15u;
-    const u32 sa_mode = (m_sa_bne1 >> 4) & 3u;
-    const u32 b_ne1   = m_sa_bne1 >> 8;
+    const u32 m       = m_sa_bne1 & 31u;
+    const u32 sa_mode = (m_sa_bne1 >> 5) & 3u;
+    const u32 b_ne1   = m_sa_bne1 >> 7;
 {has_decls}
     const u32 n_valid = uni_u32_(tasks_buf[1]);
 {"" if tname in ("q5_k", "q6_k") else "    const bool use_dlc = (uni_u32_(kfd_slc & 1u) != 0u);\n    const bool is_soa  = (uni_u32_(kfd_slc & 2u) != 0u);\n"}    const u32 rbytes  = {rbytes_expr(tname)};
@@ -10912,19 +10915,32 @@ static inline __attribute__((always_inline)) float moe_act_eval_(float x, u32 ac
             for t in range(mmax))
         for tname in ("q5_1", "q4_k", "q8_0", "mxfp4"):
             nblk_decl = "const u32 nblocks = k >> 8;" if tname == "q4_k" else "const u32 nblocks = k >> 5;"
-            has_std = False
-            std_hdr = """    const u32 u_lo = 0u, u_hi = n_valid;"""
+            std_hdr = """    const u32 u_lo = probs ? 0u : uni_u32_(WG_Y());
+    const u32 u_hi = probs ? n_valid : (u_lo + 1u);
+    if (!probs && u_lo >= uni_u32_(tasks_buf[0])) return;"""
+            std_neg = """        if (!probs && expert < 0) {
+            if (sub_lane == 15u && (row_half == 0u || has1)) {
+                u64 _ro = (u64)my_row * c_nb0;
+                *(moe_f32p_t)(c + (u64)(p0 & 0xffffu) * p_nb1 + (u64)(p0 >> 16) * p_nb2 + _ro) = 0.0f;
+                if (cnt > 1u) *(moe_f32p_t)(c + (u64)(p1 & 0xffffu) * p_nb1 + (u64)(p1 >> 16) * p_nb2 + _ro) = 0.0f;
+                if (cnt > 2u) *(moe_f32p_t)(c + (u64)(p2 & 0xffffu) * p_nb1 + (u64)(p2 >> 16) * p_nb2 + _ro) = 0.0f;
+                if (cnt > 3u) *(moe_f32p_t)(c + (u64)(p3 & 0xffffu) * p_nb1 + (u64)(p3 >> 16) * p_nb2 + _ro) = 0.0f;
+            }
+            return;
+        }"""
             std_c1 = """            if (!probs) {
-                float v0 = w9a_warp_sum16_dpp_(sa_v * d_0 + bd_v);
+                const u32 act_op = uni_u32_((kfd_slc >> 8) & 7u);
+                float v0 = moe_act_eval_(w9a_warp_sum16_dpp_(sa_v * d_0 + bd_v), act_op);
                 if (sub_lane == 15u && (row_half == 0u || has1))
                     *(moe_f32p_t)(c + (u64)s0_ * p_nb1 + (u64)t0_ * p_nb2 + (u64)my_row * c_nb0) = v0;
                 return;
-            }""" if has_std else ""
+            }"""
             std_cm = """            if (!probs) {
-                float v0 = w9a_warp_sum16_dpp_(sa_v * d_0 + bd_v);
-                float v1 = w9a_warp_sum16_dpp_(sa_v * d_1 + bd_v);
-                float v2 = (cnt > 2u) ? w9a_warp_sum16_dpp_(sa_v * d_2 + bd_v) : 0.0f;
-                float v3 = (cnt > 3u) ? w9a_warp_sum16_dpp_(sa_v * d_3 + bd_v) : 0.0f;
+                const u32 act_op = uni_u32_((kfd_slc >> 8) & 7u);
+                float v0 = moe_act_eval_(w9a_warp_sum16_dpp_(sa_v * d_0 + bd_v), act_op);
+                float v1 = moe_act_eval_(w9a_warp_sum16_dpp_(sa_v * d_1 + bd_v), act_op);
+                float v2 = (cnt > 2u) ? moe_act_eval_(w9a_warp_sum16_dpp_(sa_v * d_2 + bd_v), act_op) : 0.0f;
+                float v3 = (cnt > 3u) ? moe_act_eval_(w9a_warp_sum16_dpp_(sa_v * d_3 + bd_v), act_op) : 0.0f;
                 if (sub_lane == 15u && (row_half == 0u || has1)) {
                     u64 _ro = (u64)my_row * c_nb0;
                     *(moe_f32p_t)(c + (u64)s0_ * p_nb1 + (u64)t0_ * p_nb2 + _ro) = v0;
@@ -10933,8 +10949,8 @@ static inline __attribute__((always_inline)) float moe_act_eval_(float x, u32 ac
                     if (cnt > 3u) *(moe_f32p_t)(c + (u64)s3_ * p_nb1 + (u64)t3_ * p_nb2 + _ro) = v3;
                 }
                 return;
-            }""" if has_std else ""
-            flt_cond = "probs && m > 4u" if has_std else "m > 4u"
+            }"""
+            flt_cond = "probs && m > 4u"
             for csfx, ld in (("", "moe_ld_rt"),):
                 body = f"""    const u32 lane = LID_X() & 31u;
     const u32 wid  = uni_u32_(LID_X() >> 5);
@@ -10964,6 +10980,7 @@ static inline __attribute__((always_inline)) float moe_act_eval_(float x, u32 ac
         const u32 p1     = (cnt > 1u) ? uni_u32_(tasks_buf[tbase + 3u]) : p0;
         const u32 p2     = (cnt > 2u) ? uni_u32_(tasks_buf[tbase + 4u]) : p0;
         const u32 p3     = (cnt > 3u) ? uni_u32_(tasks_buf[tbase + 5u]) : p0;
+{std_neg}
         if ({flt_cond}) {{
             const u32 tok_base_f = uni_u32_(WG_Y() * 4u);
             bool any_in = ((p0 >> 16) - tok_base_f) < 4u;

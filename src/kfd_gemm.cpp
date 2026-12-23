@@ -154,7 +154,7 @@ bool dispatch_fast_mv_mm(
     const uint32_t batch3 = static_cast<uint32_t>(b->ne[3]);
     const uint32_t a_ne2 = static_cast<uint32_t>(a->ne[2]);
     const uint32_t a_ne3 = static_cast<uint32_t>(a->ne[3]);
-    if (n == 0u || m == 0u || m > 8u || k == 0u || a_ne2 == 0u || a_ne3 == 0u) return true;
+    if (n == 0u || m == 0u || m > 16u || k == 0u || a_ne2 == 0u || a_ne3 == 0u) return true;
     if (b->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
         b->nb[0] != sizeof(float) || b->nb[1] == 0 || dst->nb[0] != sizeof(float)) return true;
     const uintptr_t b_addr = reinterpret_cast<uintptr_t>(b->data);
@@ -163,6 +163,59 @@ bool dispatch_fast_mv_mm(
     const void* add_ptr = add_other ? add_other->data : nullptr;
     const uint32_t add_sm = (!add_other || add_other->ne[1] == 1)
         ? 0u : static_cast<uint32_t>(add_other->nb[1] / sizeof(float));
+
+    auto try_lmhead_2stage = [&]() -> int {
+        // returns 0 = not handled, 1 = handled ok, -1 = launch error
+        static const bool no_batch_lmhead = (std::getenv("GGML_KFD_NO_BATCH_LMHEAD_2STAGE") != nullptr);
+        if (m > 1u && no_batch_lmhead) return 0;
+        if (!src0_readonly || !kfd_lmhead_2stage_enabled() || !registry || add_ptr) return 0;
+        if (batch2 != 1u || batch3 != 1u || a_ne2 != 1u || a_ne3 != 1u) return 0;
+        if (n < 65536u || (k & 63u) != 0u || dst->nb[0] != sizeof(float)) return 0;
+        if (m > 1u && ((b->nb[1] & 15u) != 0u || (dst->nb[1] & 3u) != 0u)) return 0;
+        if (!(a->type == GGML_TYPE_Q8_0 || a->type == GGML_TYPE_BF16 ||
+              ((a->type == GGML_TYPE_Q6_K || a->type == GGML_TYPE_Q4_K) && (k & 255u) == 0u))) return 0;
+        const auto ze = registry->find_lmhead_2bit(a);
+        if (!ze) return 0;
+        void* cand_buf = registry->ensure_lmhead_cand_buf();
+        void* topk_ws  = registry->ensure_lmhead_topk_ws();
+        if (!cand_buf || !topk_ws) return 0;
+        const uint32_t n_cand = std::min(kfd_lmhead_topk(), n);
+        if (static_cast<uint64_t>(m) * n_cand * sizeof(int32_t) > 131072ULL) return 0;
+        *handled = true;
+        const bool slc_scr = kfd_use_nt_for(ze->zip_bytes, ze->ptr);
+        ArgBuf s1;
+        s1.ptr(ze->ptr); s1.ptr(b->data); s1.ptr(dst->data); s1.ptr(nullptr);
+        s1.u32(n); s1.u32(k); s1.u64(ze->row_stride); s1.u32(slc_scr ? 1u : 0u);
+        s1.u32(m); s1.u64(b->nb[1]); s1.u64(dst->nb[1]);
+        if (!launch_args_static(runtime, "k_lmhead_2bit_screen", grid_for(n, 16u), (m + 3u) / 4u, 1, 128, 1, 1, s1)) return -1;
+        if (!runtime.barrier()) return -1;
+        for (uint32_t tok = 0u; tok < m; ++tok) {
+            void* dst_t  = static_cast<uint8_t*>(dst->data) + static_cast<size_t>(tok) * dst->nb[1];
+            void* cand_t = static_cast<int32_t*>(cand_buf)  + static_cast<size_t>(tok) * n_cand;
+            ArgBuf th;
+            th.ptr(dst_t); th.ptr(topk_ws); th.u32(n);
+            if (!launch_args_static(runtime, "k_topk_40cu_hist", 80, 1, 1, 256, 1, 1, th)) return -1;
+            if (!runtime.barrier()) return -1;
+            ArgBuf te;
+            te.ptr(dst_t); te.ptr(cand_t); te.ptr(topk_ws); te.u32(n); te.u32(n_cand);
+            if (!launch_args_static(runtime, "k_topk_40cu_emit", 80, 1, 1, 256, 1, 1, te)) return -1;
+            if (!runtime.barrier()) return -1;
+            ArgBuf tf;
+            tf.ptr(dst_t); tf.ptr(cand_t); tf.ptr(topk_ws); tf.u32(n); tf.u32(n_cand);
+            if (!launch_args_static(runtime, "k_topk_40cu_finish", 1, 1, 1, 256, 1, 1, tf)) return -1;
+            if (!runtime.barrier()) return -1;
+        }
+        const bool use_soa = registry->find_soa_exact(a, n, k);
+        if (!use_soa) kfd_ensure_aos(registry, a, false);
+        const bool use_nt_rs = kfd_use_nt_for(static_cast<size_t>(n_cand) * a->nb[1], a->data);
+        ArgBuf s2;
+        s2.ptr(a->data); s2.ptr(b->data); s2.ptr(dst->data); s2.ptr(nullptr);
+        s2.ptr(cand_buf); s2.u32(n_cand); s2.u32(k); s2.u64(a->nb[1]);
+        s2.u32(static_cast<uint32_t>(kv_type_id(a->type)));
+        s2.u32((use_nt_rs ? 1u : 0u) | (use_soa ? 2u : 0u));
+        s2.u64(b->nb[1]); s2.u64(dst->nb[1]); s2.u64(static_cast<uint64_t>(n_cand));
+        return launch_args_static(runtime, "k_lmhead_exact_rescore", n_cand, m, 1, 256, 1, 1, s2) ? 1 : -1;
+    };
 
     // ---- M = 1: Decode Matrix-Vector ----
     if (m == 1u) {
@@ -198,46 +251,7 @@ bool dispatch_fast_mv_mm(
         }
         if (!mv_ok) return true;
 
-        if (src0_readonly && kfd_lmhead_2stage_enabled() && registry && !add_ptr &&
-            n >= 65536u && (k & 63u) == 0u && dst->nb[0] == sizeof(float) &&
-            (a->type == GGML_TYPE_Q8_0 || a->type == GGML_TYPE_BF16 ||
-             ((a->type == GGML_TYPE_Q6_K || a->type == GGML_TYPE_Q4_K) && (k & 255u) == 0u))) {
-            if (const auto ze = registry->find_lmhead_2bit(a)) {
-                void* cand_buf = registry->ensure_lmhead_cand_buf();
-                void* topk_ws  = registry->ensure_lmhead_topk_ws();
-                if (cand_buf && topk_ws) {
-                    *handled = true;
-                    const uint32_t n_cand = std::min(kfd_lmhead_topk(), n);
-                    const bool slc_scr = kfd_use_nt_for(ze->zip_bytes, ze->ptr);
-                    ArgBuf s1;
-                    s1.ptr(ze->ptr); s1.ptr(b->data); s1.ptr(dst->data); s1.ptr(nullptr);
-                    s1.u32(n); s1.u32(k); s1.u64(ze->row_stride); s1.u32(slc_scr ? 1u : 0u);
-                    if (!launch_args_static(runtime, "k_lmhead_2bit_screen", grid_for(n, 16u), 1, 1, 128, 1, 1, s1)) return false;
-                    if (!runtime.barrier()) return false;
-                    ArgBuf th;
-                    th.ptr(dst->data); th.ptr(topk_ws); th.u32(n);
-                    if (!launch_args_static(runtime, "k_topk_40cu_hist", 80, 1, 1, 256, 1, 1, th)) return false;
-                    if (!runtime.barrier()) return false;
-                    ArgBuf te;
-                    te.ptr(dst->data); te.ptr(cand_buf); te.ptr(topk_ws); te.u32(n); te.u32(n_cand);
-                    if (!launch_args_static(runtime, "k_topk_40cu_emit", 80, 1, 1, 256, 1, 1, te)) return false;
-                    if (!runtime.barrier()) return false;
-                    ArgBuf tf;
-                    tf.ptr(dst->data); tf.ptr(cand_buf); tf.ptr(topk_ws); tf.u32(n); tf.u32(n_cand);
-                    if (!launch_args_static(runtime, "k_topk_40cu_finish", 1, 1, 1, 256, 1, 1, tf)) return false;
-                    if (!runtime.barrier()) return false;
-                    const bool use_soa = registry->find_soa_exact(a, n, k);
-                    if (!use_soa) kfd_ensure_aos(registry, a, false);
-                    const bool use_nt_rs = kfd_use_nt_for(static_cast<size_t>(n_cand) * a->nb[1], a->data);
-                    ArgBuf s2;
-                    s2.ptr(a->data); s2.ptr(b->data); s2.ptr(dst->data); s2.ptr(nullptr);
-                    s2.ptr(cand_buf); s2.u32(n_cand); s2.u32(k); s2.u64(a->nb[1]);
-                    s2.u32(static_cast<uint32_t>(kv_type_id(a->type)));
-                    s2.u32((use_nt_rs ? 1u : 0u) | (use_soa ? 2u : 0u));
-                    return launch_args_static(runtime, "k_lmhead_exact_rescore", n_cand, 1, 1, 256, 1, 1, s2);
-                }
-            }
-        }
+        if (const int r_lh = try_lmhead_2stage(); r_lh != 0) return r_lh > 0;
         if (src0_readonly && !kfd_zip_disabled() && registry) {
             if (a->type == GGML_TYPE_BF16) {
                 if (const auto ze = registry->find_zip(a)) {
@@ -324,14 +338,16 @@ bool dispatch_fast_mv_mm(
         return launch_args_static(runtime, kname, use_sk ? n : ((n + 3u) / 4u), 1, 1, 128, 1, 1, fargs);
     }
 
-    // ---- M = 2..8: Small-Batch Register-Tiled MatMul ----
+    // ---- M = 2..16: Batched 2-Stage 2-Bit lm_head; M = 2..8: Small-Batch Register-Tiled MatMul ----
+    if (const int r_lh = try_lmhead_2stage(); r_lh != 0) return r_lh > 0;
+    if (m > 8u) return true;
     const bool m4_soa_cand = (w14d_prec_ok(mm) &&
                              (a->type == GGML_TYPE_Q4_K || a->type == GGML_TYPE_Q5_K ||
                               a->type == GGML_TYPE_Q6_K || a->type == GGML_TYPE_Q5_1) &&
                              batch2 == 1u && batch3 == 1u && a_ne2 == 1u && a_ne3 == 1u &&
                              ((b->nb[1] | b->nb[2] | b->nb[3]) & 15u) == 0u &&
                              w14d_type_ok(a->type, k, false, false)) ||
-                             (m <= 4u && a->type == GGML_TYPE_MXFP4 && (k & 31u) == 0u &&
+                             (m <= 16u && a->type == GGML_TYPE_MXFP4 && (k & 31u) == 0u &&
                               batch2 == 1u && batch3 == 1u && a_ne2 == 1u && a_ne3 == 1u &&
                               ((b->nb[1] | b->nb[2] | b->nb[3]) & 15u) == 0u);
     if (!m4_soa_cand && registry && registry->has_soa_overlap(a)) {
@@ -347,7 +363,7 @@ bool dispatch_fast_mv_mm(
 
     const bool use_sk_m4 = (k >= 1024u) && (n <= 4096u || k >= 8192u);
     if (src0_readonly && !kfd_zip_disabled() && registry && bz == 1u && a_ne2 == 1u && a_ne3 == 1u &&
-        m <= 4u && !use_sk_m4 && n >= 256u) {
+        m <= 16u && !use_sk_m4 && n >= 256u) {
         if (a->type == GGML_TYPE_BF16) {
             if (const auto ze = registry->find_zip(a); ze && ze->fmt == 3) {
                 *handled = true;
@@ -359,7 +375,7 @@ bool dispatch_fast_mv_mm(
                 const bool slc_z = kfd_use_slc_m4(ze->zip_bytes, a->data);
                 zc.u32(slc_z ? 1u : 0u);
                 return launch_args_static(runtime, "k_mall_mm_r2_zip3c_bf16_m4",
-                                          grid_for(n, 8), 1, 1, 128, 1, 1, zc);
+                                          grid_for(n, 8), (m + 3u) / 4u, 1, 128, 1, 1, zc);
             }
         }
     }
@@ -389,7 +405,7 @@ bool dispatch_fast_mv_mm(
         return launch_args_static(runtime, "k_sp_mm_r4_q8_0_m4_slc",
                                   (n + 3u) / 4u, gy_m, bz, 128, 1, 1, w9a);
     }
-    if (m <= 4u && a->type == GGML_TYPE_MXFP4 && (k & 31u) == 0 && static_cast<uint64_t>(k >> 5) * 17u <= 0x7fffffffULL) {
+    if (m <= 16u && a->type == GGML_TYPE_MXFP4 && (k & 31u) == 0 && static_cast<uint64_t>(k >> 5) * 17u <= 0x7fffffffULL) {
         *handled = true;
         const bool mxfp4_soa = m4_soa_cand && registry && registry->find_soa_exact(a, n, k);
         if (!mxfp4_soa && registry && registry->has_soa_overlap(a)) {
@@ -406,7 +422,7 @@ bool dispatch_fast_mv_mm(
         w12m4.u64(dst->nb[0]); w12m4.u64(dst->nb[1]); w12m4.u64(dst->nb[2]); w12m4.u64(dst->nb[3]);
         w12m4.u32(add_sm);
         w12m4.u32((slc_m4 ? 1u : 0u) | (mxfp4_soa ? 2u : 0u));
-        return launch_args_static(runtime, "k_mall_mm_r4_mxfp4_m4", grid_for(n, 16), 1, bz, 128, 1, 1, w12m4);
+        return launch_args_static(runtime, "k_mall_mm_r4_mxfp4_m4", grid_for(n, 16), (m + 3u) / 4u, bz, 128, 1, 1, w12m4);
     }
     return true;
 }
@@ -457,7 +473,7 @@ bool dispatch_mul_mat_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_
                 if (fast_handled) return fast_ok;
             }
             // WAVE-13A small F32 MUL_MAT consolidated into k_mm_generic
-            if (m >= 2u && m <= 8u && !dst_opt) {
+            if (m >= 2u && m <= 16u && !dst_opt) {
                 bool fast_handled = false;
                 const bool fast_ok = dispatch_fast_mv_mm(runtime, registry, node, node, nullptr, src0_readonly, &fast_handled);
                 if (fast_handled) return fast_ok;

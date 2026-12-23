@@ -418,7 +418,7 @@ struct KfdRegistry {
     void* ensure_lmhead_cand_buf() {
         if (!lmhead_cand_buf.va) {
             if (patch_no_realloc) return nullptr;
-            lmhead_cand_buf = runtime.alloc_vram(8192u); // up to 2048 i32 candidate indices
+            lmhead_cand_buf = runtime.alloc_vram(131072u); // up to 16 tokens x 2048 i32 candidate indices
         }
         return lmhead_cand_buf.va ? runtime.address(lmhead_cand_buf) : nullptr;
     }

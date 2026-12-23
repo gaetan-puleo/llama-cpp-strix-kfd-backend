@@ -4091,8 +4091,21 @@ static inline float w9b_tq1_dot4_(u32 q4, u32 p3, f32x4 b) {
                 u16 m16 = (q_l < nt) ? *(const u16 *)(mb + (u64)(ktile + q_l) * 2u) : 0xfc00u;
                 if (__builtin_amdgcn_ballot_w32(m16 != 0xfc00u) == 0u) continue;
                 if (nt == 16u && __builtin_amdgcn_ballot_w32((m16 & 0x7fffu) != 0u) == 0u) fast_zero_tile = true;
+            }} else if (mtype == 1u && !rows && nt == 16u && ((((u64)mask | m_nb1 | m_nb3) & 15u) == 0u)) {{
+                bool any_v = false, any_nz = false;
+                if (row_active) {{
+                    const u32x4 mv4 = *(const u32x4 *)(mrow + (u64)(ktile + half * 8u) * 2u);
+                    #pragma unroll
+                    for (u32 e = 0u; e < 4u; ++e) {{
+                        u32 lo_ = mv4[e] & 0xffffu, hi_ = mv4[e] >> 16;
+                        if (lo_ != 0xfc00u || hi_ != 0xfc00u) any_v = true;
+                        if ((lo_ & 0x7fffu) != 0u || (hi_ & 0x7fffu) != 0u) any_nz = true;
+                    }}
+                }}
+                if (__builtin_amdgcn_ballot_w32(any_v) == 0u) continue;
+                if (__builtin_amdgcn_ballot_w32(any_nz) == 0u) fast_zero_tile = true;
             }} else {{
-                bool any_v = false;
+                bool any_v = false, any_nz = (nt != 16u || rows != 0);
                 if (row_active) {{
                     #pragma unroll
                     for (u32 ii = 0u; ii < 8u; ++ii) {{
@@ -4104,12 +4117,14 @@ static inline float w9b_tq1_dot4_(u32 q4, u32 p3, f32x4 b) {
                                 u32 m_idx = mask_by_ik ? (u32)ik1 : ic;
                                 float mv = (mtype == 1u) ? fp16_to_f32(*(const u16 *)(mrow + (u64)m_idx * 2u))
                                                          : *(const float *)(mrow + (u64)m_idx * 4u);
-                                if (mv != neg_inf_f()) {{ any_v = true; break; }}
+                                if (mv != neg_inf_f()) any_v = true;
+                                if (mv != 0.0f) any_nz = true;
                             }}
                         }}
                     }}
                 }}
                 if (__builtin_amdgcn_ballot_w32(any_v) == 0u) continue;
+                if (nt == 16u && !rows && __builtin_amdgcn_ballot_w32(any_nz) == 0u) fast_zero_tile = true;
             }}
         }}
 {emit_w9b_k_stage(kvname, "0u", ld_p)}
@@ -4381,8 +4396,21 @@ static inline float w9b_tq1_dot4_(u32 q4, u32 p3, f32x4 b) {
                 u16 m16 = (q_l < nt) ? *(const u16 *)(mb + (u64)(ktile + q_l) * 2u) : 0xfc00u;
                 pair_live = (__builtin_amdgcn_ballot_w32(m16 != 0xfc00u) != 0u);
                 if (pair_live && nt == 16u && __builtin_amdgcn_ballot_w32((m16 & 0x7fffu) != 0u) == 0u) fast_zero_tile = true;
+            }} else if (mtype == 1u && !rows && nt == 16u && ((((u64)mask | m_nb1 | m_nb3) & 15u) == 0u)) {{
+                bool any_v = false, any_nz = false;
+                if (row_active) {{
+                    const u32x4 mv4 = *(const u32x4 *)(mrow + (u64)(ktile + half * 8u) * 2u);
+                    #pragma unroll
+                    for (u32 e = 0u; e < 4u; ++e) {{
+                        u32 lo_ = mv4[e] & 0xffffu, hi_ = mv4[e] >> 16;
+                        if (lo_ != 0xfc00u || hi_ != 0xfc00u) any_v = true;
+                        if ((lo_ & 0x7fffu) != 0u || (hi_ & 0x7fffu) != 0u) any_nz = true;
+                    }}
+                }}
+                pair_live = (__builtin_amdgcn_ballot_w32(any_v) != 0u);
+                if (pair_live && __builtin_amdgcn_ballot_w32(any_nz) == 0u) fast_zero_tile = true;
             }} else {{
-                bool any_v = false;
+                bool any_v = false, any_nz = (nt != 16u || rows != 0);
                 if (row_active) {{
                     #pragma unroll
                     for (u32 ii = 0u; ii < 8u; ++ii) {{
@@ -4394,12 +4422,14 @@ static inline float w9b_tq1_dot4_(u32 q4, u32 p3, f32x4 b) {
                                 u32 m_idx = mask_by_ik ? (u32)ik1 : ic;
                                 float mv = (mtype == 1u) ? fp16_to_f32(*(const u16 *)(mrow + (u64)m_idx * 2u))
                                                          : *(const float *)(mrow + (u64)m_idx * 4u);
-                                if (mv != neg_inf_f()) {{ any_v = true; break; }}
+                                if (mv != neg_inf_f()) any_v = true;
+                                if (mv != 0.0f) any_nz = true;
                             }}
                         }}
                     }}
                 }}
                 pair_live = (__builtin_amdgcn_ballot_w32(any_v) != 0u);
+                if (pair_live && nt == 16u && !rows && __builtin_amdgcn_ballot_w32(any_nz) == 0u) fast_zero_tile = true;
             }}
         }}
         f32x8 s0 = {{0,0,0,0,0,0,0,0}};
@@ -5016,8 +5046,21 @@ static inline __attribute__((always_inline)) u32 fa_warp_sum_u32_(u32 v) {
                 u16 m16 = (q_l < nt) ? *(const u16 *)(mb + (u64)(ktile + q_l) * 2u) : 0xfc00u;
                 if (__builtin_amdgcn_ballot_w32(m16 != 0xfc00u) == 0u) continue;
                 if (nt == 16u && __builtin_amdgcn_ballot_w32((m16 & 0x7fffu) != 0u) == 0u) fast_zero_tile = true;
+            }} else if (mtype == 1u && !rows && nt == 16u && ((((u64)mask | m_nb1 | m_nb3) & 15u) == 0u)) {{
+                bool any_v = false, any_nz = false;
+                if (row_active) {{
+                    const u32x4 mv4 = *(const u32x4 *)(mrow + (u64)(ktile + half * 8u) * 2u);
+                    #pragma unroll
+                    for (u32 e = 0u; e < 4u; ++e) {{
+                        u32 lo_ = mv4[e] & 0xffffu, hi_ = mv4[e] >> 16;
+                        if (lo_ != 0xfc00u || hi_ != 0xfc00u) any_v = true;
+                        if ((lo_ & 0x7fffu) != 0u || (hi_ & 0x7fffu) != 0u) any_nz = true;
+                    }}
+                }}
+                if (__builtin_amdgcn_ballot_w32(any_v) == 0u) continue;
+                if (__builtin_amdgcn_ballot_w32(any_nz) == 0u) fast_zero_tile = true;
             }} else {{
-                bool any_v = false;
+                bool any_v = false, any_nz = (nt != 16u || rows != 0);
                 if (row_active) {{
                     #pragma unroll
                     for (u32 ii = 0u; ii < 8u; ++ii) {{
@@ -5029,12 +5072,14 @@ static inline __attribute__((always_inline)) u32 fa_warp_sum_u32_(u32 v) {
                                 u32 m_idx = mask_by_ik ? (u32)ik1 : ic;
                                 float mv = (mtype == 1u) ? fp16_to_f32(*(const u16 *)(mrow + (u64)m_idx * 2u))
                                                          : *(const float *)(mrow + (u64)m_idx * 4u);
-                                if (mv != neg_inf_f()) {{ any_v = true; break; }}
+                                if (mv != neg_inf_f()) any_v = true;
+                                if (mv != 0.0f) any_nz = true;
                             }}
                         }}
                     }}
                 }}
                 if (__builtin_amdgcn_ballot_w32(any_v) == 0u) continue;
+                if (nt == 16u && !rows && __builtin_amdgcn_ballot_w32(any_nz) == 0u) fast_zero_tile = true;
             }}
         }}
 {emit_w11_f16_k_stage("0u", ld_p)}
@@ -5307,8 +5352,21 @@ static inline __attribute__((always_inline)) u32 fa_warp_sum_u32_(u32 v) {
                 u16 m16 = (q_l < nt) ? *(const u16 *)(mb + (u64)(ktile + q_l) * 2u) : 0xfc00u;
                 pair_live = (__builtin_amdgcn_ballot_w32(m16 != 0xfc00u) != 0u);
                 if (pair_live && nt == 16u && __builtin_amdgcn_ballot_w32((m16 & 0x7fffu) != 0u) == 0u) fast_zero_tile = true;
+            }} else if (mtype == 1u && !rows && nt == 16u && ((((u64)mask | m_nb1 | m_nb3) & 15u) == 0u)) {{
+                bool any_v = false, any_nz = false;
+                if (row_active) {{
+                    const u32x4 mv4 = *(const u32x4 *)(mrow + (u64)(ktile + half * 8u) * 2u);
+                    #pragma unroll
+                    for (u32 e = 0u; e < 4u; ++e) {{
+                        u32 lo_ = mv4[e] & 0xffffu, hi_ = mv4[e] >> 16;
+                        if (lo_ != 0xfc00u || hi_ != 0xfc00u) any_v = true;
+                        if ((lo_ & 0x7fffu) != 0u || (hi_ & 0x7fffu) != 0u) any_nz = true;
+                    }}
+                }}
+                pair_live = (__builtin_amdgcn_ballot_w32(any_v) != 0u);
+                if (pair_live && __builtin_amdgcn_ballot_w32(any_nz) == 0u) fast_zero_tile = true;
             }} else {{
-                bool any_v = false;
+                bool any_v = false, any_nz = (nt != 16u || rows != 0);
                 if (row_active) {{
                     #pragma unroll
                     for (u32 ii = 0u; ii < 8u; ++ii) {{
@@ -5320,12 +5378,14 @@ static inline __attribute__((always_inline)) u32 fa_warp_sum_u32_(u32 v) {
                                 u32 m_idx = mask_by_ik ? (u32)ik1 : ic;
                                 float mv = (mtype == 1u) ? fp16_to_f32(*(const u16 *)(mrow + (u64)m_idx * 2u))
                                                          : *(const float *)(mrow + (u64)m_idx * 4u);
-                                if (mv != neg_inf_f()) {{ any_v = true; break; }}
+                                if (mv != neg_inf_f()) any_v = true;
+                                if (mv != 0.0f) any_nz = true;
                             }}
                         }}
                     }}
                 }}
                 pair_live = (__builtin_amdgcn_ballot_w32(any_v) != 0u);
+                if (pair_live && nt == 16u && !rows && __builtin_amdgcn_ballot_w32(any_nz) == 0u) fast_zero_tile = true;
             }}
         }}
         f32x8 s0 = {{0,0,0,0,0,0,0,0}};

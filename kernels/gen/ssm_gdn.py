@@ -1800,7 +1800,7 @@ def _gdn_fast_s128_branch():
         GDN_BARRIER_();
         u32 t_start = 0u;
         u32 qt_qr = 0u; // packed (qt_cur << 4) | qr_cur in 1 SGPR
-        if (nt >= 16u) {
+        if (nt >= 4u) {
             for (; t_start + 4u <= nt; t_start += 4u) {
                 const u32 tw = t_start + wid;
                 const u32 r_val = fm_flags & 0xfu;

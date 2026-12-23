@@ -523,10 +523,10 @@ bool dispatch_fa_ext_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_t
                 const char* kvsfx = (k->type == GGML_TYPE_F16) ? "f16" :
                                     kv_is_f32 ? "f32" :
                                     (k->type == GGML_TYPE_Q8_0) ? "q8_0" : "q4_0";
-                const bool use_w9b_wmma = !no_fa_wmma && !kv_is_float && (rows_group >= 16u && n_q >= 8u);
-                const bool use_wmma = use_w9b_wmma || (!no_fa_wmma && kv_is_float && (rows_group >= 16u && n_q >= 8u) &&
+                const bool use_w9b_wmma = !no_fa_wmma && !kv_is_float && (rows_group >= 48u && n_q >= 8u);
+                const bool use_wmma = use_w9b_wmma || (!no_fa_wmma && kv_is_float && (rows_group >= 48u && n_q >= 8u) &&
                                       (op_i32(node, 3) != GGML_PREC_F32 || k->type == GGML_TYPE_F16));
-                if (!kv_is_float && !use_w9b_wmma && rows_group >= 16u && n_q >= 8u) goto fa_tile_fallback;
+                if (!kv_is_float && !use_w9b_wmma && rows_group >= 48u && n_q >= 8u) goto fa_tile_fallback;
                 const bool w14e_nb_u32 =
                     q->nb[1] <= 0xffffffffULL && q->nb[2] <= 0xffffffffULL && q->nb[3] <= 0xffffffffULL &&
                     k->nb[1] <= 0xffffffffULL && k->nb[2] <= 0xffffffffULL && k->nb[3] <= 0xffffffffULL &&

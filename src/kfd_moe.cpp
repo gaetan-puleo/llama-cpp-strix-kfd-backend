@@ -6,15 +6,15 @@ void* w9a_ensure_moe_tasks(KfdRuntime& runtime, KfdRegistry* registry, const ggm
     if (!registry || !ids || !ids->data) return nullptr;
     const uint32_t n_slots  = static_cast<uint32_t>(ids->ne[0]);
     const uint32_t n_tokens = static_cast<uint32_t>(ids->ne[1]);
-    if (n_slots < 1u || n_slots > 16u || n_tokens < 2u || n_tokens > 8u) return nullptr;
+    if (n_slots < 1u || n_slots > 16u || n_tokens < 2u || n_tokens > 16u) return nullptr;
     const uint32_t P = n_slots * n_tokens;
-    if (P > 128u) return nullptr;
+    if (P > 256u) return nullptr;
     auto& wc = registry->w9a_moe_cache;
     if (wc.valid && wc.ids_ptr == ids->data && wc.n_slots == n_slots && wc.n_tokens == n_tokens &&
-        wc.ids_nb0 == ids->nb[0] && wc.ids_nb1 == ids->nb[1] && registry->moe_buf_bytes >= 4096u) {
+        wc.ids_nb0 == ids->nb[0] && wc.ids_nb1 == ids->nb[1] && registry->moe_buf_bytes >= 8192u) {
         return wc.p_tasks;
     }
-    void* buf = registry->ensure_moe_buf(4096u);
+    void* buf = registry->ensure_moe_buf(8192u);
     if (!buf) return nullptr;
     if (registry->moe_buf_in_use) {
         if (!runtime.barrier_flush_only()) return nullptr;
@@ -25,7 +25,7 @@ void* w9a_ensure_moe_tasks(KfdRuntime& runtime, KfdRegistry* registry, const ggm
     ga.ptr(ids->data); ga.ptr(buf);
     ga.u32(n_slots); ga.u32(n_tokens);
     ga.u64(ids->nb[0]); ga.u64(ids->nb[1]);
-    if (!launch_args(runtime, "k_moe_group_m2_8", 1, 1, 1, 128, 1, 1, ga)) return nullptr;
+    if (!launch_args(runtime, "k_moe_group_m2_8", 1, 1, 1, 256, 1, 1, ga)) return nullptr;
     if (!runtime.barrier()) return nullptr;
     registry->clear_in_use();
     const uintptr_t ilo = reinterpret_cast<uintptr_t>(ids->data);
@@ -202,7 +202,48 @@ bool moe_dispatch_mul_mat_id(
         return launch_args(runtime, kn, grid_for(n, 8u), n_slots, 1, 64, 1, 1, a);
     }
 
-    // 2. Small-Batch M=2..8 standalone (un-fused): per-token k_moe_down_wsum_m1_* with probs=nullptr
+    // 2. Small-Batch M=2..16 standalone (un-fused): deduplicated k_moe_down_wsum_m4_* (probs=nullptr + act_op) for core types,
+    //    falling back to per-token k_moe_down_wsum_m1_* for M=2..8 rare types
+    auto moe_ov = [](const ggml_tensor* t1, const ggml_tensor* t2) -> bool {
+        const uintptr_t a0 = reinterpret_cast<uintptr_t>(t1->data);
+        const uintptr_t a1 = a0 + ggml_nbytes(t1);
+        const uintptr_t b0 = reinterpret_cast<uintptr_t>(t2->data);
+        const uintptr_t b1 = b0 + ggml_nbytes(t2);
+        return a0 < b1 && b0 < a1;
+    };
+    const bool m4_up_type_ok = (as->type == GGML_TYPE_MXFP4 || as->type == GGML_TYPE_Q4_K ||
+                                as->type == GGML_TYPE_Q5_1  || as->type == GGML_TYPE_Q8_0);
+    if (!out_sorted_f16 && act_op <= 5u && m4_up_type_ok && moe_std_m4_ok(as->type, k) &&
+        n_tokens >= 2u && n_tokens <= 8u && n_slots >= 1u && n_slots <= 16u &&
+        P_tot64 <= 128ULL && avg_tok <= 4u && f32_b_al16 && registry &&
+        !moe_ov(out, b) && !moe_ov(out, ids) && !moe_ov(out, as)) {
+        void* tbuf = w9a_ensure_moe_tasks(runtime, registry, ids);
+        if (tbuf) {
+            const bool slc = kfd_use_nt_for(static_cast<size_t>(n) * as->nb[1] * n_slots, as->data);
+            const bool as_soa = moe_m14_soa_ok(as->type) && registry->find_soa_exact(as, n, k);
+            if (!as_soa && registry->has_soa_overlap(as)) {
+                const uintptr_t alo = reinterpret_cast<uintptr_t>(as->data);
+                registry->restore_aos_range(alo, alo + ggml_nbytes(as), false);
+            }
+            char kn[64];
+            std::snprintf(kn, sizeof(kn), "k_moe_down_wsum_m4_%s", type_suffix(as->type));
+            ArgBuf a;
+            a.ptr(as->data); a.ptr(b->data); a.ptr(nullptr); a.ptr(out->data);
+            a.ptr(tbuf); a.ptr(nullptr); a.ptr(sa ? sa->data : nullptr);
+            a.u32(n); a.u32(n_tokens); a.u32(k); a.u32(b_ne1_u); a.u32(sa_mode);
+            a.u64(as->nb[1]); a.u64(as->nb[2]);
+            a.u64(b->nb[1]); a.u64(b->nb[2]);
+            a.u64(out->nb[1]); a.u64(out->nb[2]);
+            a.u64(out->nb[0]); a.u64(0u);
+            a.u64(0u);
+            a.u64(sa ? sa->nb[0] : 0u); a.u64(sa ? sa->nb[1] : 0u);
+            a.u32((slc ? 1u : 0u) | (as_soa ? 2u : 0u) | ((act_op & 7u) << 8u));
+            *handled = true;
+            const bool ok = launch_args(runtime, kn, grid_for(n, 4u), static_cast<uint32_t>(P_tot64), 1, 64, 1, 1, a);
+            if (ok) registry->moe_buf_in_use = true;
+            return ok;
+        }
+    }
     const bool prefer_wmma_m8 = (n_tokens == 8u && moe_allow_wmma && moe_std_m1_ok(as->type, k) &&
                                  n >= 16u && k >= 32u && n_experts <= 512u && avg_tok >= 8u);
     if (!out_sorted_f16 && act_op == 0u && n_tokens >= 2u && n_tokens <= 8u && !prefer_wmma_m8 && moe_std_m4_ok(as->type, k) &&

@@ -1712,6 +1712,9 @@ static inline __attribute__((always_inline)) void w12_mall_zip3_unpack8_(
     const u32 wid  = uni_u32_(LID_X() >> 5);
     const u32 r0   = uni_u32_((WG_X() * 4u + wid) * 4u);
     if (r0 >= n) return;
+    const u32 m_off = uni_u32_(WG_Y() * 4u);
+    if (m_off >= m) return;
+    const u32 m_rem = uni_u32_(m - m_off);
     const bool has1 = (r0 + 1u < n);
     const bool has2 = (r0 + 2u < n);
     const bool has3 = (r0 + 3u < n);
@@ -1729,12 +1732,12 @@ static inline __attribute__((always_inline)) void w12_mall_zip3_unpack8_(
     __amdgpu_buffer_rsrc_t ra1 = w12_mall_buf_rsrc_(has1 ? (a0 + a_nb1)      : a0, rbytes);
     __amdgpu_buffer_rsrc_t ra2 = w12_mall_buf_rsrc_(has2 ? (a0 + a_nb1 * 2u) : a0, rbytes);
     __amdgpu_buffer_rsrc_t ra3 = w12_mall_buf_rsrc_(has3 ? (a0 + a_nb1 * 3u) : a0, rbytes);
-    const u8 * b_b = b + (u64)ib2 * b_nb2 + (u64)ib3 * b_nb3;
-    u8 * c_b       = c + (u64)ib2 * c_nb2 + (u64)ib3 * c_nb3;
+    const u8 * b_b = b + (u64)ib2 * b_nb2 + (u64)ib3 * b_nb3 + (u64)m_off * b_nb1;
+    u8 * c_b       = c + (u64)ib2 * c_nb2 + (u64)ib3 * c_nb3 + (u64)m_off * c_nb1;
     const float * bp0 = (const float *)(b_b);
-    const float * bp1 = (const float *)(b_b + (u64)(m > 1u ? 1u : 0u) * b_nb1);
-    const float * bp2 = (const float *)(b_b + (u64)(m > 2u ? 2u : 0u) * b_nb1);
-    const float * bp3 = (const float *)(b_b + (u64)(m > 3u ? 3u : 0u) * b_nb1);
+    const float * bp1 = (const float *)(b_b + (u64)(m_rem > 1u ? 1u : 0u) * b_nb1);
+    const float * bp2 = (const float *)(b_b + (u64)(m_rem > 2u ? 2u : 0u) * b_nb1);
+    const float * bp3 = (const float *)(b_b + (u64)(m_rem > 3u ? 3u : 0u) * b_nb1);
     float acc00 = 0.0f, acc01 = 0.0f, acc02 = 0.0f, acc03 = 0.0f;
     float acc10 = 0.0f, acc11 = 0.0f, acc12 = 0.0f, acc13 = 0.0f;
     float acc20 = 0.0f, acc21 = 0.0f, acc22 = 0.0f, acc23 = 0.0f;
@@ -1746,13 +1749,14 @@ static inline __attribute__((always_inline)) void w12_mall_zip3_unpack8_(
     w12_mall_warp_sum4_dpp_(&s20, &s21, &s22, &s23, acc20, acc21, acc22, acc23);
     w12_mall_warp_sum4_dpp_(&s30, &s31, &s32, &s33, acc30, acc31, acc32, acc33);
     if (lane == 0u) {
+        const float * add_b = add_p ? (add_p + (u64)m_off * (u64)add_stride_m) : (const float *)0;
         #define W12_M4_ST_(RR_, COND_, V0_, V1_, V2_, V3_) do { \\
             if (COND_) { \\
                 u8 * cr_ = c_b + (u64)(RR_) * c_nb0; \\
-                *(float *)(cr_) = add_p ? ((V0_) + add_p[(u64)(RR_)]) : (V0_); \\
-                if (1u < m) *(float *)(cr_ + c_nb1)      = add_p ? ((V1_) + add_p[(u64)(RR_) + (u64)add_stride_m])      : (V1_); \\
-                if (2u < m) *(float *)(cr_ + c_nb1 * 2u) = add_p ? ((V2_) + add_p[(u64)(RR_) + (u64)add_stride_m * 2u]) : (V2_); \\
-                if (3u < m) *(float *)(cr_ + c_nb1 * 3u) = add_p ? ((V3_) + add_p[(u64)(RR_) + (u64)add_stride_m * 3u]) : (V3_); \\
+                *(float *)(cr_) = add_b ? ((V0_) + add_b[(u64)(RR_)]) : (V0_); \\
+                if (1u < m_rem) *(float *)(cr_ + c_nb1)      = add_b ? ((V1_) + add_b[(u64)(RR_) + (u64)add_stride_m])      : (V1_); \\
+                if (2u < m_rem) *(float *)(cr_ + c_nb1 * 2u) = add_b ? ((V2_) + add_b[(u64)(RR_) + (u64)add_stride_m * 2u]) : (V2_); \\
+                if (3u < m_rem) *(float *)(cr_ + c_nb1 * 3u) = add_b ? ((V3_) + add_b[(u64)(RR_) + (u64)add_stride_m * 3u]) : (V3_); \\
             } \\
         } while (0)
         W12_M4_ST_(r0 + 0u, true, s00, s01, s02, s03);
@@ -2083,12 +2087,16 @@ static inline __attribute__((always_inline)) void w12_mall_zip3_unpack8_(
     const u32 wid  = uni_u32_(LID_X() >> 5);
     const u32 r0   = uni_u32_((WG_X() * 4u + wid) * 2u);
     if (r0 >= n) return;
+    const u32 m_off = uni_u32_(WG_Y() * 4u);
+    if (m_off >= m) return;
+    const u32 m_rem = uni_u32_(m - m_off);
     const bool has1 = (r0 + 1u < n);
     const u32 r1 = has1 ? (r0 + 1u) : r0;
-    const float * bp0 = (const float *)(b);
-    const float * bp1 = (const float *)(b + (u64)(m > 1u ? 1u : 0u) * b_nb1);
-    const float * bp2 = (const float *)(b + (u64)(m > 2u ? 2u : 0u) * b_nb1);
-    const float * bp3 = (const float *)(b + (u64)(m > 3u ? 3u : 0u) * b_nb1);
+    const u8 * b_b = b + (u64)m_off * b_nb1;
+    const float * bp0 = (const float *)(b_b);
+    const float * bp1 = (const float *)(b_b + (u64)(m_rem > 1u ? 1u : 0u) * b_nb1);
+    const float * bp2 = (const float *)(b_b + (u64)(m_rem > 2u ? 2u : 0u) * b_nb1);
+    const float * bp3 = (const float *)(b_b + (u64)(m_rem > 3u ? 3u : 0u) * b_nb1);
     float acc00 = 0.0f, acc01 = 0.0f, acc02 = 0.0f, acc03 = 0.0f;
     float acc10 = 0.0f, acc11 = 0.0f, acc12 = 0.0f, acc13 = 0.0f;
     const u32 * pal_p = (const u32 *)zbuf;
@@ -2231,17 +2239,19 @@ static inline __attribute__((always_inline)) void w12_mall_zip3_unpack8_(
     w12_mall_warp_sum4_dpp_(&s00, &s01, &s02, &s03, acc00, acc01, acc02, acc03);
     w12_mall_warp_sum4_dpp_(&s10, &s11, &s12, &s13, acc10, acc11, acc12, acc13);
     if (lane == 0u) {{
-        u8 * cr0 = c + (u64)r0 * c_nb0;
-        *(float *)(cr0) = add_p ? (s00 + add_p[r0]) : s00;
-        if (1u < m) *(float *)(cr0 + c_nb1)      = add_p ? (s01 + add_p[(u64)r0 + (u64)add_stride_m])      : s01;
-        if (2u < m) *(float *)(cr0 + c_nb1 * 2u) = add_p ? (s02 + add_p[(u64)r0 + (u64)add_stride_m * 2u]) : s02;
-        if (3u < m) *(float *)(cr0 + c_nb1 * 3u) = add_p ? (s03 + add_p[(u64)r0 + (u64)add_stride_m * 3u]) : s03;
+        u8 * c_b = c + (u64)m_off * c_nb1;
+        const float * add_b = add_p ? (add_p + (u64)m_off * (u64)add_stride_m) : (const float *)0;
+        u8 * cr0 = c_b + (u64)r0 * c_nb0;
+        *(float *)(cr0) = add_b ? (s00 + add_b[r0]) : s00;
+        if (1u < m_rem) *(float *)(cr0 + c_nb1)      = add_b ? (s01 + add_b[(u64)r0 + (u64)add_stride_m])      : s01;
+        if (2u < m_rem) *(float *)(cr0 + c_nb1 * 2u) = add_b ? (s02 + add_b[(u64)r0 + (u64)add_stride_m * 2u]) : s02;
+        if (3u < m_rem) *(float *)(cr0 + c_nb1 * 3u) = add_b ? (s03 + add_b[(u64)r0 + (u64)add_stride_m * 3u]) : s03;
         if (has1) {{
-            u8 * cr1 = c + (u64)r1 * c_nb0;
-            *(float *)(cr1) = add_p ? (s10 + add_p[r1]) : s10;
-            if (1u < m) *(float *)(cr1 + c_nb1)      = add_p ? (s11 + add_p[(u64)r1 + (u64)add_stride_m])      : s11;
-            if (2u < m) *(float *)(cr1 + c_nb1 * 2u) = add_p ? (s12 + add_p[(u64)r1 + (u64)add_stride_m * 2u]) : s12;
-            if (3u < m) *(float *)(cr1 + c_nb1 * 3u) = add_p ? (s13 + add_p[(u64)r1 + (u64)add_stride_m * 3u]) : s13;
+            u8 * cr1 = c_b + (u64)r1 * c_nb0;
+            *(float *)(cr1) = add_b ? (s10 + add_b[r1]) : s10;
+            if (1u < m_rem) *(float *)(cr1 + c_nb1)      = add_b ? (s11 + add_b[(u64)r1 + (u64)add_stride_m])      : s11;
+            if (2u < m_rem) *(float *)(cr1 + c_nb1 * 2u) = add_b ? (s12 + add_b[(u64)r1 + (u64)add_stride_m * 2u]) : s12;
+            if (3u < m_rem) *(float *)(cr1 + c_nb1 * 3u) = add_b ? (s13 + add_b[(u64)r1 + (u64)add_stride_m * 3u]) : s13;
         }}
     }}"""
         out.append(emit_kernel("k_mall_mm_r2_zip3c_bf16_m4", z3c_mm_params + ["u32 kfd_slc"], body_m4_z3c, occ_128))

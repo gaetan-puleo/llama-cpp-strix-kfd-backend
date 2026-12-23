@@ -872,7 +872,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 t->op == GGML_OP_MUL_MAT &&
                 op_i32(t, 1) != GGML_HINT_SRC0_IS_HADAMARD &&
                 (t->src[0] && t->src[0]->ne[0] >= 32 && t->src[0]->ne[1] >= 32) &&
-                t->src[1] && t->src[1]->ne[1] >= 9) {
+                t->src[1] && t->src[1]->ne[1] >= 17) {
                 is_prefill_graph = true;
                 break;
             }
@@ -883,7 +883,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
         ctx->registry->ensure_mega_sync_slot(0);
     }
     if (!is_prefill_graph && cgraph->n_nodes >= 2) {
-        ctx->registry->ensure_moe_buf(4096u);
+        ctx->registry->ensure_moe_buf(8192u);
     }
     // WAVE-7B: Pre-pack HC_UP 4-row interleaved buffers BEFORE begin_capture() so PM4 replay never hangs!
     if (!is_prefill_graph && cgraph->n_nodes >= 2) {
@@ -1410,7 +1410,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             const ggml_tensor* a = t->src[0];
             const ggml_tensor* b = t->src[1];
             if (b->type != GGML_TYPE_F32 || t->type != GGML_TYPE_F32) continue;
-            if (b->ne[1] != 1 || a->ne[1] < 65536 || a->ne[2] != 1 || a->ne[3] != 1 || b->ne[2] != 1 || b->ne[3] != 1) continue;
+            if (b->ne[1] < 1 || b->ne[1] > 16 || a->ne[1] < 65536 || a->ne[2] != 1 || a->ne[3] != 1 || b->ne[2] != 1 || b->ne[3] != 1) continue;
             if (a->type != GGML_TYPE_Q8_0 && a->type != GGML_TYPE_Q6_K &&
                 a->type != GGML_TYPE_Q4_K && a->type != GGML_TYPE_BF16) continue;
             if (is_tensor_written(a)) continue;
@@ -1427,7 +1427,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 const ggml_tensor* b = t->src[1];
                 if (!a || !b || t->src[3]) continue;
                 if (b->type != GGML_TYPE_F32 || t->type != GGML_TYPE_F32) continue;
-                if (b->ne[1] < 1 || b->ne[1] > 8 || a->ne[2] != 1 || a->ne[3] != 1 || b->ne[2] != 1 || b->ne[3] != 1) continue;
+                if (b->ne[1] < 1 || b->ne[1] > 16 || a->ne[2] != 1 || a->ne[3] != 1 || b->ne[2] != 1 || b->ne[3] != 1) continue;
                 if (is_tensor_written(a)) continue;
                 if (!t->src[2] && a->type == GGML_TYPE_BF16) {
                     if (!ctx->registry->find_hc_pack(a).has_value()) {
@@ -1554,7 +1554,8 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 return true;
             }
             switch (a->type) {
-                case GGML_TYPE_MXFP4: return m <= 4u && (k & 31u) == 0 && static_cast<uint64_t>(k >> 5) * 17u <= 0x7fffffffULL;
+                case GGML_TYPE_MXFP4: return m <= 8u && (k & 31u) == 0 && static_cast<uint64_t>(k >> 5) * 17u <= 0x7fffffffULL;
+                case GGML_TYPE_Q8_0:  return (k & 31u) == 0 && (a_addr & 1u) == 0 && (a->nb[1] & 1u) == 0;
                 default: return false;
             }
         }
@@ -1649,7 +1650,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             const int64_t gdn_nt = g->src[2]->ne[2];
             const int64_t gdn_ns = g->src[2]->ne[3];
             if (g->src[2]->ne[0] != 128 || g->src[3]->ne[0] == g->src[2]->ne[0]) continue; // S==128, non-KDA
-            const bool allow_pure_l2 = (gdn_nt <= 4) || (!no_prefill_gdn_l2 && gdn_nt >= 32);
+            const bool allow_pure_l2 = (gdn_nt <= 4) || !no_prefill_gdn_l2;
             if (!allow_pure_l2 && no_gdn_pad_fuse) continue;
             if (g->src[0]->type != GGML_TYPE_F32 || g->src[1]->type != GGML_TYPE_F32 || g->src[2]->type != GGML_TYPE_F32) continue;
             if (g->src[0]->nb[0] != 4u || g->src[1]->nb[0] != 4u || g->src[2]->nb[0] != 4u) continue;
@@ -8246,7 +8247,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 if (m_rt >= 2u && m_rt <= 8u) {
                     const bool can_f34_grp = k_top >= 1u && k_top <= 16u &&
                                              (m_rt * k_top <= 128u) && fuse_out2->nb[0] == sizeof(int32_t);
-                    void* tasks_buf = can_f34_grp ? ctx->registry->ensure_moe_buf(4096u) : nullptr;
+                    void* tasks_buf = can_f34_grp ? ctx->registry->ensure_moe_buf(8192u) : nullptr;
                     if (tasks_buf) {
                         if (ctx->registry->moe_buf_in_use) {
                             if (!runtime.barrier_flush_only()) {
@@ -10202,14 +10203,14 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                         bool ok_m4 = true;
                         if (probs_alias) {
                             const uint32_t P = ns * nt;
-                            if (P > 128u) {
+                            if (P > 256u) {
                                 ok_m4 = false;
                             } else if (ctx->registry->moe_buf_in_use) {
                                 ok_m4 = runtime.barrier_flush_only();
                                 if (ok_m4) ctx->registry->clear_in_use();
                             }
                             if (ok_m4) {
-                                void* p_probs = static_cast<uint8_t*>(tbuf) + 3328u;
+                                void* p_probs = static_cast<uint8_t*>(tbuf) + 6400u;
                                 ok_m4 = launch_copy(runtime, probs->data, p_probs, P) && runtime.barrier();
                                 if (ok_m4) {
                                     ctx->registry->clear_in_use();
@@ -10225,7 +10226,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                             a.ptr(as->data); a.ptr(b->data); a.ptr(probs_ptr); a.ptr(fuse_out->data);
                             a.ptr(tbuf); a.ptr(bd ? bd->data : nullptr); a.ptr(sa ? sa->data : nullptr);
                             if (use_u32) {
-                                const uint32_t packed_m = (nt & 15u) | ((sa_m & 3u) << 4) | (static_cast<uint32_t>(b->ne[1]) << 8);
+                                const uint32_t packed_m = (nt & 31u) | ((sa_m & 3u) << 5) | (static_cast<uint32_t>(b->ne[1]) << 7);
                                 a.u32(n); a.u32(k); a.u32(packed_m);
                                 a.u32(static_cast<uint32_t>(as->nb[1])); a.u64(as->nb[2]);
                                 a.u32(static_cast<uint32_t>(b->nb[1])); a.u32(static_cast<uint32_t>(b->nb[2]));
