@@ -270,7 +270,11 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
         uint8_t op;
         uint8_t type;
         uint16_t flags;
-        uint32_t src_mask;
+        uint16_t src_mask;
+        uint8_t is_non_comp;
+        uint8_t _pad;
+        int32_t view_src_node; // >= 0 if view_src == nodes[view_src_node] (with view_src_node < j)
+        int32_t _pad2;
         const void* data;
         const void* view_src_data;
         const void* root_data;
@@ -284,11 +288,13 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
     };
     struct SrcSnap {
         const void* data;
-        const void* root_data;
+        const ggml_tensor* tensor_ptr;
+        int32_t src_node_idx; // >= 0 if src == nodes[src_node_idx] (compute node, < j)
         uint8_t type;
         uint8_t slot;
-        uint16_t _pad;
-        int32_t _pad2;
+        uint8_t is_static_weight;
+        uint8_t _pad;
+        const void* root_data;
         int64_t ne[4];
         size_t nb[4];
     };
@@ -438,49 +444,65 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 param_unit_gen = 1u;
             }
         }
+        bool any_changed = false;
         for (int j = 0; j < n_nodes_c; ++j) {
+            if (j + 8 < n_nodes_c) {
+                const char* p = reinterpret_cast<const char*>(nodes_p[j + 8]);
+                if (p) {
+                    __builtin_prefetch(p, 0, 3);
+                    __builtin_prefetch(p + 192, 0, 3);
+                }
+            }
             const ggml_tensor* t = nodes_p[j];
             const MetaSnap& m = ms[j];
-            if (!t) { if (m.op != 0xff) return false; continue; }
-            if (m.op != static_cast<uint8_t>(t->op) ||
-                m.type != static_cast<uint8_t>(t->type) ||
-                m.flags != static_cast<uint16_t>(t->flags & 0xffff)) return false;
-            const bool is_non_comp = ((t->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
-                                      t->op == GGML_OP_NONE || t->op == GGML_OP_RESHAPE ||
-                                      t->op == GGML_OP_VIEW || t->op == GGML_OP_PERMUTE ||
-                                      t->op == GGML_OP_TRANSPOSE);
-            const void* cur_vs_data = t->view_src ? t->view_src->data : nullptr;
-            if (is_non_comp) {
-                if (m.data != t->data || m.view_src_data != cur_vs_data) {
+            if (__builtin_expect(!t, 0)) { if (m.op != 0xff) return false; continue; }
+            if (__builtin_expect(m.op != static_cast<uint8_t>(t->op) ||
+                                 m.type != static_cast<uint8_t>(t->type) ||
+                                 m.flags != static_cast<uint16_t>(t->flags & 0xffff), 0)) return false;
+            const bool vs_match = (!any_changed && m.view_src_node >= 0 && t->view_src == nodes_p[m.view_src_node])
+                                ? true
+                                : (m.view_src_data == (t->view_src ? t->view_src->data : nullptr));
+            if (m.is_non_comp) {
+                if (__builtin_expect(m.data != t->data || !vs_match, 0)) {
                     if (!try_param) return false;
                     const ggml_tensor* rt = root_tensor_of(t);
                     if (!rt || rt->data != m.root_data) return false;
+                    any_changed = true;
                 }
                 continue;
             }
-            if (ci >= n_comp) return false;
+            if (__builtin_expect(ci >= n_comp, 0)) return false;
             const uint32_t comp_idx = static_cast<uint32_t>(ci);
             const ComputeSnap& c = cs[ci++];
-            if (c.node_idx != j) return false;
+            if (__builtin_expect(c.node_idx != j, 0)) return false;
             const bool op_params_diff = !eq64_fast(c.op_params, t->op_params);
             if (__builtin_expect(op_params_diff, 0)) {
                 if (!try_param || t->op != GGML_OP_GATED_DELTA_NET ||
                     c.op_params[0] != t->op_params[0]) return false;
             }
             const bool ne_nb_diff = (!eq32_fast(c.ne, t->ne) || !eq32_fast(c.nb, t->nb));
-            bool node_diff = (m.data != t->data || m.view_src_data != cur_vs_data || ne_nb_diff || op_params_diff);
+            bool node_diff = (m.data != t->data || !vs_match || ne_nb_diff || op_params_diff);
             const uint32_t src_begin = static_cast<uint32_t>(si);
             uint32_t mask = 0u;
+            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                mask |= (t->src[s] != nullptr) ? (1u << s) : 0u;
+            }
+            if (__builtin_expect(mask != m.src_mask, 0)) return false;
             bool src0_diff = false;
             bool src_ne_nb_diff = false;
             bool src2_ne0_diff = false;
-            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            for (uint32_t mm = mask; mm; mm &= (mm - 1u)) {
+                const int s = __builtin_ctz(mm);
                 const ggml_tensor* st = t->src[s];
-                if (!st) continue;
-                mask |= (1u << s);
-                if (si >= n_srcs) return false;
+                if (__builtin_expect(si >= n_srcs, 0)) return false;
                 const SrcSnap& sc = ss[si++];
-                if (sc.slot != static_cast<uint8_t>(s) || sc.type != static_cast<uint8_t>(st->type)) return false;
+                if (__builtin_expect(!any_changed && sc.src_node_idx >= 0 && st == nodes_p[sc.src_node_idx], 1)) {
+                    continue;
+                }
+                if (__builtin_expect(sc.is_static_weight && st == sc.tensor_ptr && st->data == sc.data, 1)) {
+                    continue;
+                }
+                if (__builtin_expect(sc.type != static_cast<uint8_t>(st->type), 0)) return false;
                 const bool s_shape_diff = (!eq32_fast(sc.ne, st->ne) || !eq32_fast(sc.nb, st->nb));
                 const bool sdiff = (sc.data != st->data || s_shape_diff);
                 if (__builtin_expect(sdiff, 0)) {
@@ -496,8 +518,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                     if (s == 2 && sc.ne[0] != st->ne[0]) src2_ne0_diff = true;
                 }
             }
-            if (mask != m.src_mask) return false;
-            if (node_diff) {
+            if (__builtin_expect(node_diff, 0)) {
                 if (!try_param) return false;
                 if (m.data != t->data) {
                     const ggml_tensor* rt = root_tensor_of(t);
@@ -520,6 +541,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                     if (ne_nb_diff || src_ne_nb_diff) return false;
                 }
                 out_exact = false;
+                any_changed = true;
                 param_changed_nodes.push_back({j, comp_idx, src_begin, static_cast<uint32_t>(si) - src_begin});
                 if (param_unit_mark[static_cast<size_t>(ui)] != param_unit_gen) {
                     param_unit_mark[static_cast<size_t>(ui)] = param_unit_gen;
@@ -11227,22 +11249,37 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             cg.meta.resize(static_cast<size_t>(cgraph->n_nodes));
             cg.comp.clear(); cg.comp.reserve(static_cast<size_t>(cgraph->n_nodes / 2 + 16));
             cg.srcs.clear(); cg.srcs.reserve(static_cast<size_t>(cgraph->n_nodes));
+            std::unordered_map<const ggml_tensor*, int32_t> ptr_to_node;
+            ptr_to_node.reserve(static_cast<size_t>(cgraph->n_nodes) * 2u);
             for (int j = 0; j < cgraph->n_nodes; ++j) {
                 const ggml_tensor* t = cgraph->nodes[j];
                 MetaSnap& m = cg.meta[static_cast<size_t>(j)];
-                if (!t) { m = {0xff, 0, 0, 0, nullptr, nullptr, nullptr}; continue; }
+                if (!t) {
+                    m = {0xff, 0, 0, 0, 1, 0, -1, 0, nullptr, nullptr, nullptr};
+                    continue;
+                }
+                const bool is_non_comp = ((t->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+                                          t->op == GGML_OP_NONE || t->op == GGML_OP_RESHAPE ||
+                                          t->op == GGML_OP_VIEW || t->op == GGML_OP_PERMUTE ||
+                                          t->op == GGML_OP_TRANSPOSE);
                 m.op = static_cast<uint8_t>(t->op);
                 m.type = static_cast<uint8_t>(t->type);
                 m.flags = static_cast<uint16_t>(t->flags & 0xffff);
                 m.src_mask = 0u;
+                m.is_non_comp = is_non_comp ? 1u : 0u;
+                m._pad = 0u;
+                m.view_src_node = -1;
+                if (t->view_src) {
+                    auto it_vs = ptr_to_node.find(t->view_src);
+                    if (it_vs != ptr_to_node.end()) m.view_src_node = it_vs->second;
+                }
+                m._pad2 = 0;
                 m.data = t->data;
                 m.view_src_data = t->view_src ? t->view_src->data : nullptr;
                 const ggml_tensor* rt_j = root_tensor_of(t);
                 m.root_data = rt_j ? rt_j->data : nullptr;
-                if ((t->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
-                    t->op == GGML_OP_NONE || t->op == GGML_OP_RESHAPE ||
-                    t->op == GGML_OP_VIEW || t->op == GGML_OP_PERMUTE ||
-                    t->op == GGML_OP_TRANSPOSE) continue;
+                ptr_to_node.emplace(t, j);
+                if (is_non_comp) continue;
                 ComputeSnap c{};
                 c.node_idx = j;
                 std::memcpy(c.ne, t->ne, sizeof(c.ne));
@@ -11252,13 +11289,26 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 for (int s = 0; s < GGML_MAX_SRC; ++s) {
                     const ggml_tensor* st = t->src[s];
                     if (!st) continue;
-                    m.src_mask |= (1u << s);
+                    m.src_mask |= static_cast<uint16_t>(1u << s);
                     SrcSnap sc{};
                     sc.data = st->data;
-                    const ggml_tensor* srt = root_tensor_of(st);
-                    sc.root_data = srt ? srt->data : nullptr;
+                    sc.tensor_ptr = st;
+                    sc.src_node_idx = -1;
+                    auto it_st = ptr_to_node.find(st);
+                    if (it_st != ptr_to_node.end() && it_st->second < j &&
+                        !cg.meta[static_cast<size_t>(it_st->second)].is_non_comp) {
+                        sc.src_node_idx = it_st->second;
+                    }
                     sc.type = static_cast<uint8_t>(st->type);
                     sc.slot = static_cast<uint8_t>(s);
+                    sc.is_static_weight = (sc.src_node_idx < 0 &&
+                                           st->op == GGML_OP_NONE && st->view_src == nullptr &&
+                                           st->buffer != nullptr &&
+                                           (st->flags & (GGML_TENSOR_FLAG_INPUT | GGML_TENSOR_FLAG_OUTPUT |
+                                                         GGML_TENSOR_FLAG_PARAM | GGML_TENSOR_FLAG_COMPUTE)) == 0) ? 1u : 0u;
+                    sc._pad = 0u;
+                    const ggml_tensor* srt = root_tensor_of(st);
+                    sc.root_data = srt ? srt->data : nullptr;
                     std::memcpy(sc.ne, st->ne, sizeof(sc.ne));
                     std::memcpy(sc.nb, st->nb, sizeof(sc.nb));
                     cg.srcs.push_back(sc);
