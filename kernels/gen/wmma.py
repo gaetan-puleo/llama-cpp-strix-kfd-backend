@@ -1144,19 +1144,22 @@ static inline u32x4 wmma_dq8_any_f16_(const u8 * row_p, u32 k0, u32 k, u32 atype
             b_decl_f32, b_load_f16_f32 = b_f16_pass_code(64, 16, 4)
             def wmma_slice_f32(ks_val):
                 lines = [
-                    f"            f16x16 fa0 = lds_load_f16x16_bk64_s_(lds_a, wm * 32u + 0u + lane_rc, {ks_val}u);",
-                    f"            f16x16 fa1 = lds_load_f16x16_bk64_s_(lds_a, wm * 32u + 16u + lane_rc, {ks_val}u);",
-                    f"            f16x16 fb_cur = lds_load_f16x16_bk64_s_(lds_b, wn * 32u + lane_rc, {ks_val}u);",
-                    f"            f16x16 fb_nxt_0 = lds_load_f16x16_bk64_s_(lds_b, wn * 32u + 16u + lane_rc, {ks_val}u);",
-                    "            __builtin_amdgcn_s_setprio(1);",
-                    "            acc_0_0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fb_cur, fa0, acc_0_0);",
-                    "            acc_0_1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fb_cur, fa1, acc_0_1);",
-                    "            __builtin_amdgcn_s_setprio(0);",
-                    "            fb_cur = fb_nxt_0;",
-                    "            __builtin_amdgcn_s_setprio(1);",
-                    "            acc_1_0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fb_cur, fa0, acc_1_0);",
-                    "            acc_1_1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fb_cur, fa1, acc_1_1);",
-                    "            __builtin_amdgcn_s_setprio(0);",
+                    "            if (wn_live) {",
+                    f"                f16x16 fa0 = lds_load_f16x16_bk64_s_(lds_a, wm * 32u + 0u + lane_rc, {ks_val}u);",
+                    f"                f16x16 fa1 = lds_load_f16x16_bk64_s_(lds_a, wm * 32u + 16u + lane_rc, {ks_val}u);",
+                    f"                f16x16 fb_cur = lds_load_f16x16_bk64_s_(lds_b, wn * 32u + lane_rc, {ks_val}u);",
+                    "                __builtin_amdgcn_s_setprio(1);",
+                    "                acc_0_0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fb_cur, fa0, acc_0_0);",
+                    "                acc_0_1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fb_cur, fa1, acc_0_1);",
+                    "                __builtin_amdgcn_s_setprio(0);",
+                    "                if (wn_hi) {",
+                    f"                    f16x16 fb_nxt_0 = lds_load_f16x16_bk64_s_(lds_b, wn * 32u + 16u + lane_rc, {ks_val}u);",
+                    "                    __builtin_amdgcn_s_setprio(1);",
+                    "                    acc_1_0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fb_nxt_0, fa0, acc_1_0);",
+                    "                    acc_1_1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fb_nxt_0, fa1, acc_1_1);",
+                    "                    __builtin_amdgcn_s_setprio(0);",
+                    "                }",
+                    "            }",
                 ]
                 return "\n".join(lines)
             commit_a_f32 = "\n".join(
@@ -1222,6 +1225,8 @@ static inline u32x4 wmma_dq8_any_f16_(const u8 * row_p, u32 k0, u32 k, u32 atype
     const u32 lane_half = lane >> 4;
     const bool m_full = (m_tile * 64u + 64u <= n);
     const bool n_full = (n_tile * 64u + 64u <= m);
+    const bool wn_live = (uni_u32_(n_tile * 64u + wn * 32u) < m);
+    const bool wn_hi   = (uni_u32_(n_tile * 64u + wn * 32u + 16u) < m);
     f32x8 acc_0_0 = {{0,0,0,0,0,0,0,0}};
     f32x8 acc_0_1 = {{0,0,0,0,0,0,0,0}};
     f32x8 acc_1_0 = {{0,0,0,0,0,0,0,0}};
@@ -1269,9 +1274,30 @@ static inline u32x4 wmma_dq8_any_f16_(const u8 * row_p, u32 k0, u32 k, u32 atype
         fp_align_chk = " && ((((u64)a_b | a_nb1) & 15u) == 0u)" if tname in ("f16", "bf16", "f32") else ""
         koff64_expr = "((nk >= 32u) ? ((m_tile * 7u) & 31u) : ((nk >= 16u) ? ((m_tile * 7u) & 15u) : 0u))" if tname in ("f16", "bf16", "f32") else "0u"
 
-        def slice64(buf_e, ks_v):
+        def slice64(buf_e, ks_v, partial=False):
             c0 = f"(({ks_v // 8}u ^ sw_r) * 8u)"
             c1 = f"(({ks_v // 8 + 1}u ^ sw_r) * 8u)"
+            if partial:
+                return f"""            if (wn_live) {{
+                const __attribute__((address_space(3))) f16 * ap0 = la + ({buf_e}) * 2048u + a_r_off + {c0};
+                const __attribute__((address_space(3))) f16 * ap1 = la + ({buf_e}) * 2048u + a_r_off + {c1};
+                const __attribute__((address_space(3))) f16 * bp0 = lb + ({buf_e}) * 2048u + b_r_off + {c0};
+                const __attribute__((address_space(3))) f16 * bp1 = lb + ({buf_e}) * 2048u + b_r_off + {c1};
+                {vt} fa0 = {lf}(ap0,           ap1);
+                {vt} fa1 = {lf}(ap0 + 16u*32u, ap1 + 16u*32u);
+                {vt} fb0 = {lf}(bp0,           bp1);
+                __builtin_amdgcn_s_setprio(1);
+                acc_0_0 = {wi}(fb0, fa0, acc_0_0);
+                acc_0_1 = {wi}(fb0, fa1, acc_0_1);
+                __builtin_amdgcn_s_setprio(0);
+                if (wn_hi) {{
+                    {vt} fb1 = {lf}(bp0 + 16u*32u, bp1 + 16u*32u);
+                    __builtin_amdgcn_s_setprio(1);
+                    acc_1_0 = {wi}(fb1, fa0, acc_1_0);
+                    acc_1_1 = {wi}(fb1, fa1, acc_1_1);
+                    __builtin_amdgcn_s_setprio(0);
+                }}
+            }}"""
             return f"""            {{
                 const __attribute__((address_space(3))) f16 * ap0 = la + ({buf_e}) * 2048u + a_r_off + {c0};
                 const __attribute__((address_space(3))) f16 * ap1 = la + ({buf_e}) * 2048u + a_r_off + {c1};
@@ -1333,6 +1359,8 @@ static inline u32x4 wmma_dq8_any_f16_(const u8 * row_p, u32 k0, u32 k, u32 atype
     const u32 tok1 = tok0 + 32u;
     const bool m_full = (m_tile * 64u + 64u <= n);
     const bool n_full = (n_tile * 64u + 64u <= m);
+    const bool wn_live = (uni_u32_(n_tile * 64u + wn * 32u) < m);
+    const bool wn_hi   = (uni_u32_(n_tile * 64u + wn * 32u + 16u) < m);
     f32x8 acc_0_0 = {{0,0,0,0,0,0,0,0}};
     f32x8 acc_0_1 = {{0,0,0,0,0,0,0,0}};
     f32x8 acc_1_0 = {{0,0,0,0,0,0,0,0}};
@@ -1428,8 +1456,8 @@ static inline u32x4 wmma_dq8_any_f16_(const u8 * row_p, u32 k0, u32 k, u32 atype
                     *(__attribute__((address_space(3))) u32x4 *)(lb + s_off + 32u*32u) = pb1;
                 }}
                 BARRIER();
-{slice64("0u", 0)}
-{slice64("0u", 16)}
+{slice64("0u", 0, True)}
+{slice64("0u", 16, True)}
                 BARRIER();
             }}
         }}
@@ -1476,9 +1504,30 @@ static inline u32x4 wmma_dq8_any_f16_(const u8 * row_p, u32 k0, u32 k, u32 atype
         vt = "i16x16" if is_bf else "f16x16"
         lf = "lds_ld2_i16_" if is_bf else "lds_ld2_f16_"
         wi = "__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32" if is_bf else "__builtin_amdgcn_wmma_f32_16x16x16_f16_w32"
-        def sl64(buf_e, ks_v):
+        def sl64(buf_e, ks_v, partial=False):
             c0 = f"(({ks_v // 8}u ^ sw_r) * 8u)"
             c1 = f"(({ks_v // 8 + 1}u ^ sw_r) * 8u)"
+            if partial:
+                return f"""                if (wn_live) {{
+                    const __attribute__((address_space(3))) f16 * ap0 = la + ({buf_e}) * 2048u + a_r_off + {c0};
+                    const __attribute__((address_space(3))) f16 * ap1 = la + ({buf_e}) * 2048u + a_r_off + {c1};
+                    const __attribute__((address_space(3))) f16 * bp0 = lb + ({buf_e}) * 2048u + b_r_off + {c0};
+                    const __attribute__((address_space(3))) f16 * bp1 = lb + ({buf_e}) * 2048u + b_r_off + {c1};
+                    {vt} fa0 = {lf}(ap0,           ap1);
+                    {vt} fa1 = {lf}(ap0 + 16u*32u, ap1 + 16u*32u);
+                    {vt} fb0 = {lf}(bp0,           bp1);
+                    __builtin_amdgcn_s_setprio(1);
+                    acc_0_0 = {wi}(fb0, fa0, acc_0_0);
+                    acc_0_1 = {wi}(fb0, fa1, acc_0_1);
+                    __builtin_amdgcn_s_setprio(0);
+                    if (wn_hi) {{
+                        {vt} fb1 = {lf}(bp0 + 16u*32u, bp1 + 16u*32u);
+                        __builtin_amdgcn_s_setprio(1);
+                        acc_1_0 = {wi}(fb1, fa0, acc_1_0);
+                        acc_1_1 = {wi}(fb1, fa1, acc_1_1);
+                        __builtin_amdgcn_s_setprio(0);
+                    }}
+                }}"""
             return f"""                {{
                     const __attribute__((address_space(3))) f16 * ap0 = la + ({buf_e}) * 2048u + a_r_off + {c0};
                     const __attribute__((address_space(3))) f16 * ap1 = la + ({buf_e}) * 2048u + a_r_off + {c1};
@@ -1579,8 +1628,8 @@ static inline u32x4 wmma_dq8_any_f16_(const u8 * row_p, u32 k0, u32 k, u32 atype
                 *(__attribute__((address_space(3))) u32x4 *)(lb + s_off)           = pb0;
                 *(__attribute__((address_space(3))) u32x4 *)(lb + s_off + 32u*32u) = pb1;
                 BARRIER();
-{sl64("0u", 0)}
-{sl64("0u", 16)}
+{sl64("0u", 0, True)}
+{sl64("0u", 16, True)}
                 BARRIER();
             }}
         }}"""
@@ -1622,6 +1671,8 @@ static inline u32x4 wmma_dq8_any_f16_(const u8 * row_p, u32 k0, u32 k, u32 atype
     const u32 tok1 = tok0 + 32u;
     const bool m_full = (m_tile * 64u + 64u <= n);
     const bool n_full = (n_tile * 64u + 64u <= m);
+    const bool wn_live = (uni_u32_(n_tile * 64u + wn * 32u) < m);
+    const bool wn_hi   = (uni_u32_(n_tile * 64u + wn * 32u + 16u) < m);
     f32x8 acc_0_0 = {{0,0,0,0,0,0,0,0}};
     f32x8 acc_0_1 = {{0,0,0,0,0,0,0,0}};
     f32x8 acc_1_0 = {{0,0,0,0,0,0,0,0}};
@@ -1709,6 +1760,8 @@ static inline u32x4 wmma_dq8_any_f16_(const u8 * row_p, u32 k0, u32 k, u32 atype
     const u32 row1 = row0 + 32u;
     const u32 tok0 = n_tile * 64u + sr0;
     const u32 tok1 = tok0 + 32u;
+    const bool wn_live = (uni_u32_(n_tile * 64u + wn * 32u) < m);
+    const bool wn_hi   = (uni_u32_(n_tile * 64u + wn * 32u + 16u) < m);
     f32x8 acc_0_0 = {0,0,0,0,0,0,0,0};
     f32x8 acc_0_1 = {0,0,0,0,0,0,0,0};
     f32x8 acc_1_0 = {0,0,0,0,0,0,0,0};
@@ -1745,24 +1798,30 @@ static inline u32x4 wmma_dq8_any_f16_(const u8 * row_p, u32 k0, u32 k, u32 atype
         *(__attribute__((address_space(3))) u32x4 *)(lb + s_off)           = pb0;
         *(__attribute__((address_space(3))) u32x4 *)(lb + s_off + 32u*32u) = pb1;
         BARRIER();
-        #pragma unroll
-        for (u32 ks = 0u; ks < 32u; ks += 16u) {
-            const u32 c0 = ((ks >> 3) ^ sw_r) * 8u;
-            const u32 c1 = (((ks >> 3) + 1u) ^ sw_r) * 8u;
-            const __attribute__((address_space(3))) f16 * ap0 = la + a_r_off + c0;
-            const __attribute__((address_space(3))) f16 * ap1 = la + a_r_off + c1;
-            const __attribute__((address_space(3))) f16 * bp0 = lb + b_r_off + c0;
-            const __attribute__((address_space(3))) f16 * bp1 = lb + b_r_off + c1;
-            f16x16 fa0 = lds_ld2_f16_(ap0,           ap1);
-            f16x16 fa1 = lds_ld2_f16_(ap0 + 16u*32u, ap1 + 16u*32u);
-            f16x16 fb0 = lds_ld2_f16_(bp0,           bp1);
-            f16x16 fb1 = lds_ld2_f16_(bp0 + 16u*32u, bp1 + 16u*32u);
-            __builtin_amdgcn_s_setprio(1);
-            acc_0_0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fb0, fa0, acc_0_0);
-            acc_0_1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fb0, fa1, acc_0_1);
-            acc_1_0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fb1, fa0, acc_1_0);
-            acc_1_1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fb1, fa1, acc_1_1);
-            __builtin_amdgcn_s_setprio(0);
+        if (wn_live) {
+            #pragma unroll
+            for (u32 ks = 0u; ks < 32u; ks += 16u) {
+                const u32 c0 = ((ks >> 3) ^ sw_r) * 8u;
+                const u32 c1 = (((ks >> 3) + 1u) ^ sw_r) * 8u;
+                const __attribute__((address_space(3))) f16 * ap0 = la + a_r_off + c0;
+                const __attribute__((address_space(3))) f16 * ap1 = la + a_r_off + c1;
+                const __attribute__((address_space(3))) f16 * bp0 = lb + b_r_off + c0;
+                const __attribute__((address_space(3))) f16 * bp1 = lb + b_r_off + c1;
+                f16x16 fa0 = lds_ld2_f16_(ap0,           ap1);
+                f16x16 fa1 = lds_ld2_f16_(ap0 + 16u*32u, ap1 + 16u*32u);
+                f16x16 fb0 = lds_ld2_f16_(bp0,           bp1);
+                __builtin_amdgcn_s_setprio(1);
+                acc_0_0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fb0, fa0, acc_0_0);
+                acc_0_1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fb0, fa1, acc_0_1);
+                __builtin_amdgcn_s_setprio(0);
+                if (wn_hi) {
+                    f16x16 fb1 = lds_ld2_f16_(bp0 + 16u*32u, bp1 + 16u*32u);
+                    __builtin_amdgcn_s_setprio(1);
+                    acc_1_0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fb1, fa0, acc_1_0);
+                    acc_1_1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fb1, fa1, acc_1_1);
+                    __builtin_amdgcn_s_setprio(0);
+                }
+            }
         }
         BARRIER();
     }

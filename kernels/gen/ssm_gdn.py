@@ -2058,6 +2058,7 @@ def _gdn_fast_branch(S_val, kda_val):
 
 def emit_gdn_kernel():
     out = []
+    out.append("typedef float ssm_gdn_f32x4_u __attribute__((ext_vector_type(4), aligned(4)));\n")
     out.append(emit_kernel("k_gated_delta_net",
         ["const u8 * q", "const u8 * k", "const u8 * v",
          "const u8 * g", "const u8 * beta", "const u8 * state_in",
@@ -2075,20 +2076,144 @@ def emit_gdn_kernel():
          "u64 pk_nb1", "u64 pk_nb2", "u64 pk_nb3",
          "u64 pv_nb1", "u64 pv_nb2", "u64 pv_nb3",
          "u64 pgb_nb1", "u64 pgb_nb2", "u64 pgb_nb3"], """
-    u32 lane = LID_X();
-    u32 wg = WG_X();
-    u32 h = wg % H;
-    u32 seq = wg / H;
+    const u32 fast_s128 = (S == 128u && kda == 0u && qkv_type == 0u) ? 1u : 0u;
+    const u32 tid = LID_X();
+    const u32 wg = WG_X();
+    const u32 hg = fast_s128 ? (wg >> 3) : wg;
+    const u32 h = hg % H;
+    const u32 seq = hg / H;
     if (seq >= ns) return;
-    u32 iq1 = h % neq1;
-    u32 ik1 = h % nek1;
-    u32 iq3 = seq / rq3;
-    u32 ik3 = seq / rk3;
-    u64 attn_elems = (u64) S * H * nt * ns;
-    u64 snap_stride = (u64) S * S * H * ns;
-    float * out = (float *) dst;
-    float * s_out = out + attn_elems + ((u64) seq * H + h) * S * S;
+
+    __attribute__((address_space(3), aligned(8))) static u64 lds_meta[20];
+    if (tid == 0u) {
+        const u32 iq1 = h % neq1;
+        const u32 ik1 = h % nek1;
+        const u32 iq3 = seq / rq3;
+        const u32 ik3 = seq / rk3;
+        const u64 attn_elems = (u64) S * H * nt * ns;
+        float * out_p = (float *) dst;
+        lds_meta[0]  = (u64) (q + (u64) iq3 * q_nb3 + (u64) iq1 * q_nb1);
+        lds_meta[1]  = q_nb2;
+        lds_meta[2]  = (u64) (k + (u64) ik3 * k_nb3 + (u64) ik1 * k_nb1);
+        lds_meta[3]  = k_nb2;
+        lds_meta[4]  = (u64) (v + (u64) seq * v_nb3 + (u64) h * v_nb1);
+        lds_meta[5]  = v_nb2;
+        lds_meta[6]  = (u64) (g + (u64) seq * g_nb3 + (u64) h * g_nb1);
+        lds_meta[7]  = g_nb2;
+        lds_meta[8]  = (u64) (beta + (u64) seq * b_nb3 + (u64) h * b_nb1);
+        lds_meta[9]  = b_nb2;
+        lds_meta[10] = (u64) (out_p + ((u64) seq * nt * H + h) * S);
+        lds_meta[11] = (u64) (out_p + attn_elems + ((u64) seq * H + h) * S * S);
+        lds_meta[12] = (u64) S * S * H * ns * 4u;
+        lds_meta[13] = (u64) (pk + (u64) seq * pk_nb3 + (u64) ik1 * pk_nb1);
+        lds_meta[14] = pk_nb2;
+        lds_meta[15] = (u64) (pv + (u64) seq * pv_nb3 + (u64) h * pv_nb1);
+        lds_meta[16] = pv_nb2;
+        lds_meta[17] = (u64) (pgb + (u64) seq * pgb_nb3 + (u64) h * pgb_nb1);
+        lds_meta[18] = pgb_nb2;
+        lds_meta[19] = (u64) H * S * 4u;
+    }
+    BARRIER();
+
     const float * s_in = (const float *) state_in + (u64) seq * state_seq_stride + (u64) h * S * S;
+    const i32 n_r = has_replay ? ((const i32 *) n_rep)[seq] : 0;
+
+    if (fast_s128) {
+        // Fast 8-WG/head (bx=128, 16 state rows/WG in VGPRs) path for speculative/MTP
+        // replay (has_replay, keep) and multi-snapshot (K > 1) GDN S=128 F32.
+        const u32 lane = tid & 31u;
+        const u32 wid = tid >> 5;
+        const u32 jbase = ((wg & 7u) * 4u + wid) * 4u;
+        const u32 c4 = lane * 4u;
+
+        f32x4 s0 = *(const ssm_gdn_f32x4_u *) (s_in + (u64) (jbase + 0u) * 128u + c4);
+        f32x4 s1 = *(const ssm_gdn_f32x4_u *) (s_in + (u64) (jbase + 1u) * 128u + c4);
+        f32x4 s2 = *(const ssm_gdn_f32x4_u *) (s_in + (u64) (jbase + 2u) * 128u + c4);
+        f32x4 s3 = *(const ssm_gdn_f32x4_u *) (s_in + (u64) (jbase + 3u) * 128u + c4);
+
+        const u32 keep_replay = (has_replay != 0u && keep != 0u) ? 1u : 0u;
+        if (has_replay != 0u) {
+            for (i32 t = 0; t < n_r; ++t) {
+                const f32x4 kv = *(const ssm_gdn_f32x4_u *) ((const u8 *) lds_meta[13] + (u64) t * lds_meta[14] + c4 * 4u);
+                const f32x4 vv = *(const ssm_gdn_f32x4_u *) ((const u8 *) lds_meta[15] + (u64) t * lds_meta[16] + jbase * 4u);
+                const float gv = *(const float *) ((const u8 *) lds_meta[17] + (u64) t * lds_meta[18]);
+                const float bv = ssm_uni_f32_(*(const float *) ((const u8 *) lds_meta[17] + (u64) (n_pend + t) * lds_meta[18]));
+                const float gsc = ssm_uni_f32_(fast_expf_(gv));
+                s0 *= gsc; s1 *= gsc; s2 *= gsc; s3 *= gsc;
+                float pk0 = s0[0]*kv[0] + s0[1]*kv[1] + s0[2]*kv[2] + s0[3]*kv[3];
+                float pk1 = s1[0]*kv[0] + s1[1]*kv[1] + s1[2]*kv[2] + s1[3]*kv[3];
+                float pk2 = s2[0]*kv[0] + s2[1]*kv[1] + s2[2]*kv[2] + s2[3]*kv[3];
+                float pk3 = s3[0]*kv[0] + s3[1]*kv[1] + s3[2]*kv[2] + s3[3]*kv[3];
+                float sk0, sk1, sk2, sk3;
+                ssm_warp_sum4_dpp_(&sk0, &sk1, &sk2, &sk3, pk0, pk1, pk2, pk3);
+                const float d0 = ssm_uni_f32_((vv[0] - sk0) * bv);
+                const float d1 = ssm_uni_f32_((vv[1] - sk1) * bv);
+                const float d2 = ssm_uni_f32_((vv[2] - sk2) * bv);
+                const float d3 = ssm_uni_f32_((vv[3] - sk3) * bv);
+                s0 += kv * d0; s1 += kv * d1; s2 += kv * d2; s3 += kv * d3;
+            }
+            if (keep_replay != 0u) {
+                float * s_out_p = (float *) lds_meta[11];
+                *(ssm_gdn_f32x4_u *) (s_out_p + (u64) (jbase + 0u) * 128u + c4) = s0;
+                *(ssm_gdn_f32x4_u *) (s_out_p + (u64) (jbase + 1u) * 128u + c4) = s1;
+                *(ssm_gdn_f32x4_u *) (s_out_p + (u64) (jbase + 2u) * 128u + c4) = s2;
+                *(ssm_gdn_f32x4_u *) (s_out_p + (u64) (jbase + 3u) * 128u + c4) = s3;
+            }
+        }
+
+        const float scale = 0.08838834764831845f;
+        for (u32 t = 0; t < nt; ++t) {
+            const f32x4 qv = *(const ssm_gdn_f32x4_u *) ((const u8 *) lds_meta[0] + (u64) t * lds_meta[1] + c4 * 4u);
+            const f32x4 kv = *(const ssm_gdn_f32x4_u *) ((const u8 *) lds_meta[2] + (u64) t * lds_meta[3] + c4 * 4u);
+            const f32x4 vv = *(const ssm_gdn_f32x4_u *) ((const u8 *) lds_meta[4] + (u64) t * lds_meta[5] + jbase * 4u);
+            const float gv = *(const float *) ((const u8 *) lds_meta[6] + (u64) t * lds_meta[7]);
+            const float bv = ssm_uni_f32_(*(const float *) ((const u8 *) lds_meta[8] + (u64) t * lds_meta[9]));
+            const float gsc = ssm_uni_f32_(fast_expf_(gv));
+            s0 *= gsc; s1 *= gsc; s2 *= gsc; s3 *= gsc;
+            float pk0 = s0[0]*kv[0] + s0[1]*kv[1] + s0[2]*kv[2] + s0[3]*kv[3];
+            float pk1 = s1[0]*kv[0] + s1[1]*kv[1] + s1[2]*kv[2] + s1[3]*kv[3];
+            float pk2 = s2[0]*kv[0] + s2[1]*kv[1] + s2[2]*kv[2] + s2[3]*kv[3];
+            float pk3 = s3[0]*kv[0] + s3[1]*kv[1] + s3[2]*kv[2] + s3[3]*kv[3];
+            float sk0, sk1, sk2, sk3;
+            ssm_warp_sum4_dpp_(&sk0, &sk1, &sk2, &sk3, pk0, pk1, pk2, pk3);
+            const float d0 = ssm_uni_f32_((vv[0] - sk0) * bv);
+            const float d1 = ssm_uni_f32_((vv[1] - sk1) * bv);
+            const float d2 = ssm_uni_f32_((vv[2] - sk2) * bv);
+            const float d3 = ssm_uni_f32_((vv[3] - sk3) * bv);
+            s0 += kv * d0; s1 += kv * d1; s2 += kv * d2; s3 += kv * d3;
+            float pq0 = s0[0]*qv[0] + s0[1]*qv[1] + s0[2]*qv[2] + s0[3]*qv[3];
+            float pq1 = s1[0]*qv[0] + s1[1]*qv[1] + s1[2]*qv[2] + s1[3]*qv[3];
+            float pq2 = s2[0]*qv[0] + s2[1]*qv[1] + s2[2]*qv[2] + s2[3]*qv[3];
+            float pq3 = s3[0]*qv[0] + s3[1]*qv[1] + s3[2]*qv[2] + s3[3]*qv[3];
+            float sq0, sq1, sq2, sq3;
+            ssm_warp_sum4_dpp_(&sq0, &sq1, &sq2, &sq3, pq0, pq1, pq2, pq3);
+            if (lane == 0u) {
+                float * y_t = (float *) ((u8 *) lds_meta[10] + (u64) t * lds_meta[19]) + jbase;
+                *(ssm_gdn_f32x4_u *) y_t = (f32x4){sq0 * scale, sq1 * scale, sq2 * scale, sq3 * scale};
+            }
+            if (K > 1u) {
+                const u32 slot = nt - 1u - t;
+                if (slot < K && (keep_replay == 0u || slot != 0u)) {
+                    float * snap = (float *) ((u8 *) lds_meta[11] + (u64) slot * lds_meta[12]);
+                    *(ssm_gdn_f32x4_u *) (snap + (u64) (jbase + 0u) * 128u + c4) = s0;
+                    *(ssm_gdn_f32x4_u *) (snap + (u64) (jbase + 1u) * 128u + c4) = s1;
+                    *(ssm_gdn_f32x4_u *) (snap + (u64) (jbase + 2u) * 128u + c4) = s2;
+                    *(ssm_gdn_f32x4_u *) (snap + (u64) (jbase + 3u) * 128u + c4) = s3;
+                }
+            }
+        }
+        if (keep_replay == 0u && (K <= 1u || nt == 0u)) {
+            float * s_out_p = (float *) lds_meta[11];
+            *(ssm_gdn_f32x4_u *) (s_out_p + (u64) (jbase + 0u) * 128u + c4) = s0;
+            *(ssm_gdn_f32x4_u *) (s_out_p + (u64) (jbase + 1u) * 128u + c4) = s1;
+            *(ssm_gdn_f32x4_u *) (s_out_p + (u64) (jbase + 2u) * 128u + c4) = s2;
+            *(ssm_gdn_f32x4_u *) (s_out_p + (u64) (jbase + 3u) * 128u + c4) = s3;
+        }
+        return;
+    }
+
+    const u32 lane = tid;
+    float * s_out = (float *) lds_meta[11];
     const u32 esz = (qkv_type == 0u) ? 4u : 2u;
     float scale = 1.0f / sqrtf((float) S);
 
@@ -2097,20 +2222,13 @@ def emit_gdn_kernel():
         for (u32 i = 0; i < S; ++i) s_out[(u64) j * S + i] = s_in[(u64) j * S + i];
     }
 
-    const u8 * pk_seq = pk + (u64) seq * pk_nb3 + (u64) ik1 * pk_nb1;
-    const u8 * pv_seq = pv + (u64) seq * pv_nb3 + (u64) h * pv_nb1;
-    const u8 * pgb_seq = pgb + (u64) seq * pgb_nb3 + (u64) h * pgb_nb1;
-    const i32 * nrep_p = (const i32 *) n_rep;
-    i32 n_r = 0;
-    if (has_replay) n_r = nrep_p[seq];
-
     // replay pending tokens
     if (has_replay) {
         for (i32 t = 0; t < n_r; ++t) {
-            const float * kd = (const float *) (pk_seq + (u64) t * pk_nb2);
-            const float * vd = (const float *) (pv_seq + (u64) t * pv_nb2);
-            const float * gd = (const float *) (pgb_seq + (u64) t * pgb_nb2);
-            float beta_val = *(const float *) (pgb_seq + (u64) (n_pend + t) * pgb_nb2);
+            const float * kd = (const float *) ((const u8 *) lds_meta[13] + (u64) t * lds_meta[14]);
+            const float * vd = (const float *) ((const u8 *) lds_meta[15] + (u64) t * lds_meta[16]);
+            const float * gd = (const float *) ((const u8 *) lds_meta[17] + (u64) t * lds_meta[18]);
+            float beta_val = *(const float *) ((const u8 *) lds_meta[17] + (u64) (n_pend + t) * lds_meta[18]);
             for (u32 j = lane; j < S; j += 32u) {
                 float * row = s_out + (u64) j * S;
                 if (kda) {
@@ -2127,19 +2245,13 @@ def emit_gdn_kernel():
         }
     }
 
-    const u8 * q_seq = q + (u64) iq3 * q_nb3 + (u64) iq1 * q_nb1;
-    const u8 * k_seq = k + (u64) ik3 * k_nb3 + (u64) ik1 * k_nb1;
-    const u8 * v_seq = v + (u64) seq * v_nb3 + (u64) h * v_nb1;
-    const u8 * g_seq = g + (u64) seq * g_nb3 + (u64) h * g_nb1;
-    const u8 * b_seq = beta + (u64) seq * b_nb3 + (u64) h * b_nb1;
-
     for (u32 t = 0; t < nt; ++t) {
-        const u8 * q_t = q_seq + (u64) t * q_nb2;
-        const u8 * k_t = k_seq + (u64) t * k_nb2;
-        const u8 * v_t = v_seq + (u64) t * v_nb2;
-        const u8 * g_t = g_seq + (u64) t * g_nb2;
-        float beta_val = *(const float *) (b_seq + (u64) t * b_nb2);
-        float * y_t = out + (((u64) seq * nt + t) * H + h) * S;
+        const u8 * q_t = (const u8 *) lds_meta[0] + (u64) t * lds_meta[1];
+        const u8 * k_t = (const u8 *) lds_meta[2] + (u64) t * lds_meta[3];
+        const u8 * v_t = (const u8 *) lds_meta[4] + (u64) t * lds_meta[5];
+        const u8 * g_t = (const u8 *) lds_meta[6] + (u64) t * lds_meta[7];
+        float beta_val = *(const float *) ((const u8 *) lds_meta[8] + (u64) t * lds_meta[9]);
+        float * y_t = (float *) ((u8 *) lds_meta[10] + (u64) t * lds_meta[19]);
         for (u32 j = lane; j < S; j += 32u) {
             float * row = s_out + (u64) j * S;
             if (kda) {
@@ -2168,8 +2280,7 @@ def emit_gdn_kernel():
             if (K > 1u) {
                 u32 slot = nt - 1u - t;
                 if (slot < K) {
-                    float * snap = out + attn_elems + (u64) slot * snap_stride
-                                 + ((u64) seq * H + h) * S * S + (u64) j * S;
+                    float * snap = (float *) ((u8 *) lds_meta[11] + (u64) slot * lds_meta[12]) + (u64) j * S;
                     for (u32 i = 0; i < S; ++i) snap[i] = row[i];
                 }
             }
@@ -2180,10 +2291,10 @@ def emit_gdn_kernel():
             for (u32 i = 0; i < S; ++i) s_out[(u64) j * S + i] = s_in[(u64) j * S + i];
         }
         for (i32 t = 0; t < n_r; ++t) {
-            const float * kd = (const float *) (pk_seq + (u64) t * pk_nb2);
-            const float * vd = (const float *) (pv_seq + (u64) t * pv_nb2);
-            const float * gd = (const float *) (pgb_seq + (u64) t * pgb_nb2);
-            float beta_val = *(const float *) (pgb_seq + (u64) (n_pend + t) * pgb_nb2);
+            const float * kd = (const float *) ((const u8 *) lds_meta[13] + (u64) t * lds_meta[14]);
+            const float * vd = (const float *) ((const u8 *) lds_meta[15] + (u64) t * lds_meta[16]);
+            const float * gd = (const float *) ((const u8 *) lds_meta[17] + (u64) t * lds_meta[18]);
+            float beta_val = *(const float *) ((const u8 *) lds_meta[17] + (u64) (n_pend + t) * lds_meta[18]);
             for (u32 j = lane; j < S; j += 32u) {
                 float * row = s_out + (u64) j * S;
                 if (kda) {

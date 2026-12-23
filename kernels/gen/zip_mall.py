@@ -2087,18 +2087,9 @@ static inline __attribute__((always_inline)) void w12_mall_zip3_unpack8_(
     const u32 wid  = uni_u32_(LID_X() >> 5);
     const u32 r0   = uni_u32_((WG_X() * 4u + wid) * 2u);
     if (r0 >= n) return;
-    const u32 m_off = uni_u32_(WG_Y() * 4u);
-    if (m_off >= m) return;
-    const u32 m_rem = uni_u32_(m - m_off);
+    const u32 m_u  = uni_u32_(m);
     const bool has1 = (r0 + 1u < n);
     const u32 r1 = has1 ? (r0 + 1u) : r0;
-    const u8 * b_b = b + (u64)m_off * b_nb1;
-    const float * bp0 = (const float *)(b_b);
-    const float * bp1 = (const float *)(b_b + (u64)(m_rem > 1u ? 1u : 0u) * b_nb1);
-    const float * bp2 = (const float *)(b_b + (u64)(m_rem > 2u ? 2u : 0u) * b_nb1);
-    const float * bp3 = (const float *)(b_b + (u64)(m_rem > 3u ? 3u : 0u) * b_nb1);
-    float acc00 = 0.0f, acc01 = 0.0f, acc02 = 0.0f, acc03 = 0.0f;
-    float acc10 = 0.0f, acc11 = 0.0f, acc12 = 0.0f, acc13 = 0.0f;
     const u32 * pal_p = (const u32 *)zbuf;
     const u32 pal_lo = uni_u32_(((pal_p[0] >> 23) & 0xffu)
                               | (((pal_p[1] >> 23) & 0xffu) << 8)
@@ -2123,58 +2114,176 @@ static inline __attribute__((always_inline)) void w12_mall_zip3_unpack8_(
     __amdgpu_buffer_rsrc_t rr1 = w12_mall_buf_rsrc_(rp1, 0x7fffffffu);
     const u32 rel_base = nsteps * 352u;
     const u32 esc_base = rel_base + rel_pad;
-    if (nsteps > 0u) {{
-        const __attribute__((address_space(1))) u32 * rel_p0 = (const __attribute__((address_space(1))) u32 *)(rp0 + rel_base);
-        const __attribute__((address_space(1))) u32 * rel_p1 = (const __attribute__((address_space(1))) u32 *)(rp1 + rel_base);
-        const u32 e0_end = w12_mall_sload_u16_(rel_p0, nsteps);
-        const u32 e1_end = w12_mall_sload_u16_(rel_p1, nsteps);
-        u32x2 sm0_c = {ld}_b64_(rr0, sm_off), sm1_c = {ld}_b64_(rr1, sm_off);
-        u32   ex0_c = {ld}_b32_(rr0, ex_off), ex1_c = {ld}_b32_(rr1, ex_off);
-        if (__builtin_expect((e0_end | e1_end) == 0u, 1)) {{
-            #pragma clang loop unroll(disable)
-            for (u32 s_c = 0u; s_c + 1u < nsteps; ++s_c) {{
-                u32 kb = (s_c * 32u + lane) * 8u;
-                f32x4 ba0 = *(const f32x4 *)(bp0 + kb), bb0 = *(const f32x4 *)(bp0 + kb + 4u);
-                f32x4 ba1 = *(const f32x4 *)(bp1 + kb), bb1 = *(const f32x4 *)(bp1 + kb + 4u);
-                f32x4 ba2 = *(const f32x4 *)(bp2 + kb), bb2 = *(const f32x4 *)(bp2 + kb + 4u);
-                f32x4 ba3 = *(const f32x4 *)(bp3 + kb), bb3 = *(const f32x4 *)(bp3 + kb + 4u);
-                __builtin_amdgcn_sched_barrier(0);
-                u32 tn = (s_c + 1u) * 352u;
-                u32x2 sm0_n = {ld}_b64_(rr0, tn + sm_off), sm1_n = {ld}_b64_(rr1, tn + sm_off);
-                u32   ex0_n = {ld}_b32_(rr0, tn + ex_off), ex1_n = {ld}_b32_(rr1, tn + ex_off);
-                __builtin_amdgcn_sched_barrier(0);
-                f32x4 wa0, wb0, wa1, wb1;
-                w12_mall_zip3_unpack8_bulk_(sm0_c, ex0_c, pal_lo, pal_hi, w_lo, w_hi, b_sh, 0u, 1u, 0u, 0u, rr0, esc_base, 1u, &wa0, &wb0);
-                w12_mall_zip3_unpack8_bulk_(sm1_c, ex1_c, pal_lo, pal_hi, w_lo, w_hi, b_sh, 0u, 1u, 0u, 0u, rr1, esc_base, 1u, &wa1, &wb1);
-                acc00 += wa0[0]*ba0[0] + wa0[1]*ba0[1] + wa0[2]*ba0[2] + wa0[3]*ba0[3] + wb0[0]*bb0[0] + wb0[1]*bb0[1] + wb0[2]*bb0[2] + wb0[3]*bb0[3];
-                acc01 += wa0[0]*ba1[0] + wa0[1]*ba1[1] + wa0[2]*ba1[2] + wa0[3]*ba1[3] + wb0[0]*bb1[0] + wb0[1]*bb1[1] + wb0[2]*bb1[2] + wb0[3]*bb1[3];
-                acc02 += wa0[0]*ba2[0] + wa0[1]*ba2[1] + wa0[2]*ba2[2] + wa0[3]*ba2[3] + wb0[0]*bb2[0] + wb0[1]*bb2[1] + wb0[2]*bb2[2] + wb0[3]*bb2[3];
-                acc03 += wa0[0]*ba3[0] + wa0[1]*ba3[1] + wa0[2]*ba3[2] + wa0[3]*ba3[3] + wb0[0]*bb3[0] + wb0[1]*bb3[1] + wb0[2]*bb3[2] + wb0[3]*bb3[3];
-                acc10 += wa1[0]*ba0[0] + wa1[1]*ba0[1] + wa1[2]*ba0[2] + wa1[3]*ba0[3] + wb1[0]*bb0[0] + wb1[1]*bb0[1] + wb1[2]*bb0[2] + wb1[3]*bb0[3];
-                acc11 += wa1[0]*ba1[0] + wa1[1]*ba1[1] + wa1[2]*ba1[2] + wa1[3]*ba1[3] + wb1[0]*bb1[0] + wb1[1]*bb1[1] + wb1[2]*bb1[2] + wb1[3]*bb1[3];
-                acc12 += wa1[0]*ba2[0] + wa1[1]*ba2[1] + wa1[2]*ba2[2] + wa1[3]*ba2[3] + wb1[0]*bb2[0] + wb1[1]*bb2[1] + wb1[2]*bb2[2] + wb1[3]*bb2[3];
-                acc13 += wa1[0]*ba3[0] + wa1[1]*ba3[1] + wa1[2]*ba3[2] + wa1[3]*ba3[3] + wb1[0]*bb3[0] + wb1[1]*bb3[1] + wb1[2]*bb3[2] + wb1[3]*bb3[3];
-                sm0_c = sm0_n; sm1_c = sm1_n; ex0_c = ex0_n; ex1_c = ex1_n;
+    if (__builtin_expect(m_u <= 4u, 1)) {{
+        const u32 m_off = uni_u32_(WG_Y() * 4u);
+        if (m_off >= m_u) return;
+        const u32 m_rem = uni_u32_(m_u - m_off);
+        const u8 * b_b = b + (u64)m_off * b_nb1;
+        const float * bp0 = (const float *)(b_b);
+        const float * bp1 = (const float *)(b_b + (u64)(m_rem > 1u ? 1u : 0u) * b_nb1);
+        const float * bp2 = (const float *)(b_b + (u64)(m_rem > 2u ? 2u : 0u) * b_nb1);
+        const float * bp3 = (const float *)(b_b + (u64)(m_rem > 3u ? 3u : 0u) * b_nb1);
+        float acc00 = 0.0f, acc01 = 0.0f, acc02 = 0.0f, acc03 = 0.0f;
+        float acc10 = 0.0f, acc11 = 0.0f, acc12 = 0.0f, acc13 = 0.0f;
+        if (nsteps > 0u) {{
+            const __attribute__((address_space(1))) u32 * rel_p0 = (const __attribute__((address_space(1))) u32 *)(rp0 + rel_base);
+            const __attribute__((address_space(1))) u32 * rel_p1 = (const __attribute__((address_space(1))) u32 *)(rp1 + rel_base);
+            const u32 e0_end = w12_mall_sload_u16_(rel_p0, nsteps);
+            const u32 e1_end = w12_mall_sload_u16_(rel_p1, nsteps);
+            u32x2 sm0_c = {ld}_b64_(rr0, sm_off), sm1_c = {ld}_b64_(rr1, sm_off);
+            u32   ex0_c = {ld}_b32_(rr0, ex_off), ex1_c = {ld}_b32_(rr1, ex_off);
+            if (__builtin_expect((e0_end | e1_end) == 0u, 1)) {{
+                #pragma clang loop unroll(disable)
+                for (u32 s_c = 0u; s_c + 1u < nsteps; ++s_c) {{
+                    u32 kb = (s_c * 32u + lane) * 8u;
+                    f32x4 ba0 = *(const f32x4 *)(bp0 + kb), bb0 = *(const f32x4 *)(bp0 + kb + 4u);
+                    f32x4 ba1 = *(const f32x4 *)(bp1 + kb), bb1 = *(const f32x4 *)(bp1 + kb + 4u);
+                    f32x4 ba2 = *(const f32x4 *)(bp2 + kb), bb2 = *(const f32x4 *)(bp2 + kb + 4u);
+                    f32x4 ba3 = *(const f32x4 *)(bp3 + kb), bb3 = *(const f32x4 *)(bp3 + kb + 4u);
+                    __builtin_amdgcn_sched_barrier(0);
+                    u32 tn = (s_c + 1u) * 352u;
+                    u32x2 sm0_n = {ld}_b64_(rr0, tn + sm_off), sm1_n = {ld}_b64_(rr1, tn + sm_off);
+                    u32   ex0_n = {ld}_b32_(rr0, tn + ex_off), ex1_n = {ld}_b32_(rr1, tn + ex_off);
+                    __builtin_amdgcn_sched_barrier(0);
+                    f32x4 wa0, wb0, wa1, wb1;
+                    w12_mall_zip3_unpack8_bulk_(sm0_c, ex0_c, pal_lo, pal_hi, w_lo, w_hi, b_sh, 0u, 1u, 0u, 0u, rr0, esc_base, 1u, &wa0, &wb0);
+                    w12_mall_zip3_unpack8_bulk_(sm1_c, ex1_c, pal_lo, pal_hi, w_lo, w_hi, b_sh, 0u, 1u, 0u, 0u, rr1, esc_base, 1u, &wa1, &wb1);
+                    acc00 += wa0[0]*ba0[0] + wa0[1]*ba0[1] + wa0[2]*ba0[2] + wa0[3]*ba0[3] + wb0[0]*bb0[0] + wb0[1]*bb0[1] + wb0[2]*bb0[2] + wb0[3]*bb0[3];
+                    acc01 += wa0[0]*ba1[0] + wa0[1]*ba1[1] + wa0[2]*ba1[2] + wa0[3]*ba1[3] + wb0[0]*bb1[0] + wb0[1]*bb1[1] + wb0[2]*bb1[2] + wb0[3]*bb1[3];
+                    acc02 += wa0[0]*ba2[0] + wa0[1]*ba2[1] + wa0[2]*ba2[2] + wa0[3]*ba2[3] + wb0[0]*bb2[0] + wb0[1]*bb2[1] + wb0[2]*bb2[2] + wb0[3]*bb2[3];
+                    acc03 += wa0[0]*ba3[0] + wa0[1]*ba3[1] + wa0[2]*ba3[2] + wa0[3]*ba3[3] + wb0[0]*bb3[0] + wb0[1]*bb3[1] + wb0[2]*bb3[2] + wb0[3]*bb3[3];
+                    acc10 += wa1[0]*ba0[0] + wa1[1]*ba0[1] + wa1[2]*ba0[2] + wa1[3]*ba0[3] + wb1[0]*bb0[0] + wb1[1]*bb0[1] + wb1[2]*bb0[2] + wb1[3]*bb0[3];
+                    acc11 += wa1[0]*ba1[0] + wa1[1]*ba1[1] + wa1[2]*ba1[2] + wa1[3]*ba1[3] + wb1[0]*bb1[0] + wb1[1]*bb1[1] + wb1[2]*bb1[2] + wb1[3]*bb1[3];
+                    acc12 += wa1[0]*ba2[0] + wa1[1]*ba2[1] + wa1[2]*ba2[2] + wa1[3]*ba2[3] + wb1[0]*bb2[0] + wb1[1]*bb2[1] + wb1[2]*bb2[2] + wb1[3]*bb2[3];
+                    acc13 += wa1[0]*ba3[0] + wa1[1]*ba3[1] + wa1[2]*ba3[2] + wa1[3]*ba3[3] + wb1[0]*bb3[0] + wb1[1]*bb3[1] + wb1[2]*bb3[2] + wb1[3]*bb3[3];
+                    sm0_c = sm0_n; sm1_c = sm1_n; ex0_c = ex0_n; ex1_c = ex1_n;
+                }}
+                {{
+                    u32 kb = ((nsteps - 1u) * 32u + lane) * 8u;
+                    f32x4 ba0 = *(const f32x4 *)(bp0 + kb), bb0 = *(const f32x4 *)(bp0 + kb + 4u);
+                    f32x4 ba1 = *(const f32x4 *)(bp1 + kb), bb1 = *(const f32x4 *)(bp1 + kb + 4u);
+                    f32x4 ba2 = *(const f32x4 *)(bp2 + kb), bb2 = *(const f32x4 *)(bp2 + kb + 4u);
+                    f32x4 ba3 = *(const f32x4 *)(bp3 + kb), bb3 = *(const f32x4 *)(bp3 + kb + 4u);
+                    f32x4 wa0, wb0, wa1, wb1;
+                    w12_mall_zip3_unpack8_bulk_(sm0_c, ex0_c, pal_lo, pal_hi, w_lo, w_hi, b_sh, 0u, 1u, 0u, 0u, rr0, esc_base, 1u, &wa0, &wb0);
+                    w12_mall_zip3_unpack8_bulk_(sm1_c, ex1_c, pal_lo, pal_hi, w_lo, w_hi, b_sh, 0u, 1u, 0u, 0u, rr1, esc_base, 1u, &wa1, &wb1);
+                    acc00 += wa0[0]*ba0[0] + wa0[1]*ba0[1] + wa0[2]*ba0[2] + wa0[3]*ba0[3] + wb0[0]*bb0[0] + wb0[1]*bb0[1] + wb0[2]*bb0[2] + wb0[3]*bb0[3];
+                    acc01 += wa0[0]*ba1[0] + wa0[1]*ba1[1] + wa0[2]*ba1[2] + wa0[3]*ba1[3] + wb0[0]*bb1[0] + wb0[1]*bb1[1] + wb0[2]*bb1[2] + wb0[3]*bb1[3];
+                    acc02 += wa0[0]*ba2[0] + wa0[1]*ba2[1] + wa0[2]*ba2[2] + wa0[3]*ba2[3] + wb0[0]*bb2[0] + wb0[1]*bb2[1] + wb0[2]*bb2[2] + wb0[3]*bb2[3];
+                    acc03 += wa0[0]*ba3[0] + wa0[1]*ba3[1] + wa0[2]*ba3[2] + wa0[3]*ba3[3] + wb0[0]*bb3[0] + wb0[1]*bb3[1] + wb0[2]*bb3[2] + wb0[3]*bb3[3];
+                    acc10 += wa1[0]*ba0[0] + wa1[1]*ba0[1] + wa1[2]*ba0[2] + wa1[3]*ba0[3] + wb1[0]*bb0[0] + wb1[1]*bb0[1] + wb1[2]*bb0[2] + wb1[3]*bb0[3];
+                    acc11 += wa1[0]*ba1[0] + wa1[1]*ba1[1] + wa1[2]*ba1[2] + wa1[3]*ba1[3] + wb1[0]*bb1[0] + wb1[1]*bb1[1] + wb1[2]*bb1[2] + wb1[3]*bb1[3];
+                    acc12 += wa1[0]*ba2[0] + wa1[1]*ba2[1] + wa1[2]*ba2[2] + wa1[3]*ba2[3] + wb1[0]*bb2[0] + wb1[1]*bb2[1] + wb1[2]*bb2[2] + wb1[3]*bb2[3];
+                    acc13 += wa1[0]*ba3[0] + wa1[1]*ba3[1] + wa1[2]*ba3[2] + wa1[3]*ba3[3] + wb1[0]*bb3[0] + wb1[1]*bb3[1] + wb1[2]*bb3[2] + wb1[3]*bb3[3];
+                }}
+            }} else {{
+                const u32 eb0_ok = (e0_end <= 128u) ? 1u : 0u;
+                const u32 eb1_ok = (e1_end <= 128u) ? 1u : 0u;
+                u32 eb4_0 = 0u, eb4_1 = 0u;
+                if (e0_end != 0u && eb0_ok != 0u) {{
+                    const u32 nw0 = (e0_end + 3u) >> 2;
+                    eb4_0 = {ld}_b32_(rr0, esc_base + ((lane < nw0) ? lane : 0u) * 4u);
+                }}
+                if (e1_end != 0u && eb1_ok != 0u) {{
+                    const u32 nw1 = (e1_end + 3u) >> 2;
+                    eb4_1 = {ld}_b32_(rr1, esc_base + ((lane < nw1) ? lane : 0u) * 4u);
+                }}
+                const u32 is_slc_u = (kfd_slc != 0u) ? 1u : 0u;
+                u32 e00_t = 0u, e01_t = 0u;
+                #pragma clang loop unroll(disable)
+                for (u32 s_c = 0u; s_c + 1u < nsteps; ++s_c) {{
+                    u32 kb = (s_c * 32u + lane) * 8u;
+                    f32x4 ba0 = *(const f32x4 *)(bp0 + kb), bb0 = *(const f32x4 *)(bp0 + kb + 4u);
+                    f32x4 ba1 = *(const f32x4 *)(bp1 + kb), bb1 = *(const f32x4 *)(bp1 + kb + 4u);
+                    f32x4 ba2 = *(const f32x4 *)(bp2 + kb), bb2 = *(const f32x4 *)(bp2 + kb + 4u);
+                    f32x4 ba3 = *(const f32x4 *)(bp3 + kb), bb3 = *(const f32x4 *)(bp3 + kb + 4u);
+                    const u32 e10_t = w12_mall_sload_u16_(rel_p0, s_c + 1u);
+                    const u32 e11_t = w12_mall_sload_u16_(rel_p1, s_c + 1u);
+                    __builtin_amdgcn_sched_barrier(0);
+                    u32 tn = (s_c + 1u) * 352u;
+                    u32x2 sm0_n = {ld}_b64_(rr0, tn + sm_off), sm1_n = {ld}_b64_(rr1, tn + sm_off);
+                    u32   ex0_n = {ld}_b32_(rr0, tn + ex_off), ex1_n = {ld}_b32_(rr1, tn + ex_off);
+                    __builtin_amdgcn_sched_barrier(0);
+                    f32x4 wa0, wb0, wa1, wb1;
+                    w12_mall_zip3_unpack8_bulk_(sm0_c, ex0_c, pal_lo, pal_hi, w_lo, w_hi, b_sh, e10_t - e00_t, eb0_ok, eb4_0, e00_t, rr0, esc_base + e00_t, is_slc_u, &wa0, &wb0);
+                    w12_mall_zip3_unpack8_bulk_(sm1_c, ex1_c, pal_lo, pal_hi, w_lo, w_hi, b_sh, e11_t - e01_t, eb1_ok, eb4_1, e01_t, rr1, esc_base + e01_t, is_slc_u, &wa1, &wb1);
+                    acc00 += wa0[0]*ba0[0] + wa0[1]*ba0[1] + wa0[2]*ba0[2] + wa0[3]*ba0[3] + wb0[0]*bb0[0] + wb0[1]*bb0[1] + wb0[2]*bb0[2] + wb0[3]*bb0[3];
+                    acc01 += wa0[0]*ba1[0] + wa0[1]*ba1[1] + wa0[2]*ba1[2] + wa0[3]*ba1[3] + wb0[0]*bb1[0] + wb0[1]*bb1[1] + wb0[2]*bb1[2] + wb0[3]*bb1[3];
+                    acc02 += wa0[0]*ba2[0] + wa0[1]*ba2[1] + wa0[2]*ba2[2] + wa0[3]*ba2[3] + wb0[0]*bb2[0] + wb0[1]*bb2[1] + wb0[2]*bb2[2] + wb0[3]*bb2[3];
+                    acc03 += wa0[0]*ba3[0] + wa0[1]*ba3[1] + wa0[2]*ba3[2] + wa0[3]*ba3[3] + wb0[0]*bb3[0] + wb0[1]*bb3[1] + wb0[2]*bb3[2] + wb0[3]*bb3[3];
+                    acc10 += wa1[0]*ba0[0] + wa1[1]*ba0[1] + wa1[2]*ba0[2] + wa1[3]*ba0[3] + wb1[0]*bb0[0] + wb1[1]*bb0[1] + wb1[2]*bb0[2] + wb1[3]*bb0[3];
+                    acc11 += wa1[0]*ba1[0] + wa1[1]*ba1[1] + wa1[2]*ba1[2] + wa1[3]*ba1[3] + wb1[0]*bb1[0] + wb1[1]*bb1[1] + wb1[2]*bb1[2] + wb1[3]*bb1[3];
+                    acc12 += wa1[0]*ba2[0] + wa1[1]*ba2[1] + wa1[2]*ba2[2] + wa1[3]*ba2[3] + wb1[0]*bb2[0] + wb1[1]*bb2[1] + wb1[2]*bb2[2] + wb1[3]*bb2[3];
+                    acc13 += wa1[0]*ba3[0] + wa1[1]*ba3[1] + wa1[2]*ba3[2] + wa1[3]*ba3[3] + wb1[0]*bb3[0] + wb1[1]*bb3[1] + wb1[2]*bb3[2] + wb1[3]*bb3[3];
+                    sm0_c = sm0_n; sm1_c = sm1_n; ex0_c = ex0_n; ex1_c = ex1_n; e00_t = e10_t; e01_t = e11_t;
+                }}
+                {{
+                    u32 kb = ((nsteps - 1u) * 32u + lane) * 8u;
+                    f32x4 ba0 = *(const f32x4 *)(bp0 + kb), bb0 = *(const f32x4 *)(bp0 + kb + 4u);
+                    f32x4 ba1 = *(const f32x4 *)(bp1 + kb), bb1 = *(const f32x4 *)(bp1 + kb + 4u);
+                    f32x4 ba2 = *(const f32x4 *)(bp2 + kb), bb2 = *(const f32x4 *)(bp2 + kb + 4u);
+                    f32x4 ba3 = *(const f32x4 *)(bp3 + kb), bb3 = *(const f32x4 *)(bp3 + kb + 4u);
+                    f32x4 wa0, wb0, wa1, wb1;
+                    w12_mall_zip3_unpack8_bulk_(sm0_c, ex0_c, pal_lo, pal_hi, w_lo, w_hi, b_sh, e0_end - e00_t, eb0_ok, eb4_0, e00_t, rr0, esc_base + e00_t, is_slc_u, &wa0, &wb0);
+                    w12_mall_zip3_unpack8_bulk_(sm1_c, ex1_c, pal_lo, pal_hi, w_lo, w_hi, b_sh, e1_end - e01_t, eb1_ok, eb4_1, e01_t, rr1, esc_base + e01_t, is_slc_u, &wa1, &wb1);
+                    acc00 += wa0[0]*ba0[0] + wa0[1]*ba0[1] + wa0[2]*ba0[2] + wa0[3]*ba0[3] + wb0[0]*bb0[0] + wb0[1]*bb0[1] + wb0[2]*bb0[2] + wb0[3]*bb0[3];
+                    acc01 += wa0[0]*ba1[0] + wa0[1]*ba1[1] + wa0[2]*ba1[2] + wa0[3]*ba1[3] + wb0[0]*bb1[0] + wb0[1]*bb1[1] + wb0[2]*bb1[2] + wb0[3]*bb1[3];
+                    acc02 += wa0[0]*ba2[0] + wa0[1]*ba2[1] + wa0[2]*ba2[2] + wa0[3]*ba2[3] + wb0[0]*bb2[0] + wb0[1]*bb2[1] + wb0[2]*bb2[2] + wb0[3]*bb2[3];
+                    acc03 += wa0[0]*ba3[0] + wa0[1]*ba3[1] + wa0[2]*ba3[2] + wa0[3]*ba3[3] + wb0[0]*bb3[0] + wb0[1]*bb3[1] + wb0[2]*bb3[2] + wb0[3]*bb3[3];
+                    acc10 += wa1[0]*ba0[0] + wa1[1]*ba0[1] + wa1[2]*ba0[2] + wa1[3]*ba0[3] + wb1[0]*bb0[0] + wb1[1]*bb0[1] + wb1[2]*bb0[2] + wb1[3]*bb0[3];
+                    acc11 += wa1[0]*ba1[0] + wa1[1]*ba1[1] + wa1[2]*ba1[2] + wa1[3]*ba1[3] + wb1[0]*bb1[0] + wb1[1]*bb1[1] + wb1[2]*bb1[2] + wb1[3]*bb1[3];
+                    acc12 += wa1[0]*ba2[0] + wa1[1]*ba2[1] + wa1[2]*ba2[2] + wa1[3]*ba2[3] + wb1[0]*bb2[0] + wb1[1]*bb2[1] + wb1[2]*bb2[2] + wb1[3]*bb2[3];
+                    acc13 += wa1[0]*ba3[0] + wa1[1]*ba3[1] + wa1[2]*ba3[2] + wa1[3]*ba3[3] + wb1[0]*bb3[0] + wb1[1]*bb3[1] + wb1[2]*bb3[2] + wb1[3]*bb3[3];
+                }}
             }}
-            {{
-                u32 kb = ((nsteps - 1u) * 32u + lane) * 8u;
-                f32x4 ba0 = *(const f32x4 *)(bp0 + kb), bb0 = *(const f32x4 *)(bp0 + kb + 4u);
-                f32x4 ba1 = *(const f32x4 *)(bp1 + kb), bb1 = *(const f32x4 *)(bp1 + kb + 4u);
-                f32x4 ba2 = *(const f32x4 *)(bp2 + kb), bb2 = *(const f32x4 *)(bp2 + kb + 4u);
-                f32x4 ba3 = *(const f32x4 *)(bp3 + kb), bb3 = *(const f32x4 *)(bp3 + kb + 4u);
-                f32x4 wa0, wb0, wa1, wb1;
-                w12_mall_zip3_unpack8_bulk_(sm0_c, ex0_c, pal_lo, pal_hi, w_lo, w_hi, b_sh, 0u, 1u, 0u, 0u, rr0, esc_base, 1u, &wa0, &wb0);
-                w12_mall_zip3_unpack8_bulk_(sm1_c, ex1_c, pal_lo, pal_hi, w_lo, w_hi, b_sh, 0u, 1u, 0u, 0u, rr1, esc_base, 1u, &wa1, &wb1);
-                acc00 += wa0[0]*ba0[0] + wa0[1]*ba0[1] + wa0[2]*ba0[2] + wa0[3]*ba0[3] + wb0[0]*bb0[0] + wb0[1]*bb0[1] + wb0[2]*bb0[2] + wb0[3]*bb0[3];
-                acc01 += wa0[0]*ba1[0] + wa0[1]*ba1[1] + wa0[2]*ba1[2] + wa0[3]*ba1[3] + wb0[0]*bb1[0] + wb0[1]*bb1[1] + wb0[2]*bb1[2] + wb0[3]*bb1[3];
-                acc02 += wa0[0]*ba2[0] + wa0[1]*ba2[1] + wa0[2]*ba2[2] + wa0[3]*ba2[3] + wb0[0]*bb2[0] + wb0[1]*bb2[1] + wb0[2]*bb2[2] + wb0[3]*bb2[3];
-                acc03 += wa0[0]*ba3[0] + wa0[1]*ba3[1] + wa0[2]*ba3[2] + wa0[3]*ba3[3] + wb0[0]*bb3[0] + wb0[1]*bb3[1] + wb0[2]*bb3[2] + wb0[3]*bb3[3];
-                acc10 += wa1[0]*ba0[0] + wa1[1]*ba0[1] + wa1[2]*ba0[2] + wa1[3]*ba0[3] + wb1[0]*bb0[0] + wb1[1]*bb0[1] + wb1[2]*bb0[2] + wb1[3]*bb0[3];
-                acc11 += wa1[0]*ba1[0] + wa1[1]*ba1[1] + wa1[2]*ba1[2] + wa1[3]*ba1[3] + wb1[0]*bb1[0] + wb1[1]*bb1[1] + wb1[2]*bb1[2] + wb1[3]*bb1[3];
-                acc12 += wa1[0]*ba2[0] + wa1[1]*ba2[1] + wa1[2]*ba2[2] + wa1[3]*ba2[3] + wb1[0]*bb2[0] + wb1[1]*bb2[1] + wb1[2]*bb2[2] + wb1[3]*bb2[3];
-                acc13 += wa1[0]*ba3[0] + wa1[1]*ba3[1] + wa1[2]*ba3[2] + wa1[3]*ba3[3] + wb1[0]*bb3[0] + wb1[1]*bb3[1] + wb1[2]*bb3[2] + wb1[3]*bb3[3];
+        }}
+        float s00, s01, s02, s03, s10, s11, s12, s13;
+        w12_mall_warp_sum4_dpp_(&s00, &s01, &s02, &s03, acc00, acc01, acc02, acc03);
+        w12_mall_warp_sum4_dpp_(&s10, &s11, &s12, &s13, acc10, acc11, acc12, acc13);
+        if (lane == 0u) {{
+            u8 * c_b = c + (u64)m_off * c_nb1;
+            const float * add_b = add_p ? (add_p + (u64)m_off * (u64)add_stride_m) : (const float *)0;
+            u8 * cr0 = c_b + (u64)r0 * c_nb0;
+            *(float *)(cr0) = add_b ? (s00 + add_b[r0]) : s00;
+            if (1u < m_rem) *(float *)(cr0 + c_nb1)      = add_b ? (s01 + add_b[(u64)r0 + (u64)add_stride_m])      : s01;
+            if (2u < m_rem) *(float *)(cr0 + c_nb1 * 2u) = add_b ? (s02 + add_b[(u64)r0 + (u64)add_stride_m * 2u]) : s02;
+            if (3u < m_rem) *(float *)(cr0 + c_nb1 * 3u) = add_b ? (s03 + add_b[(u64)r0 + (u64)add_stride_m * 3u]) : s03;
+            if (has1) {{
+                u8 * cr1 = c_b + (u64)r1 * c_nb0;
+                *(float *)(cr1) = add_b ? (s10 + add_b[r1]) : s10;
+                if (1u < m_rem) *(float *)(cr1 + c_nb1)      = add_b ? (s11 + add_b[(u64)r1 + (u64)add_stride_m])      : s11;
+                if (2u < m_rem) *(float *)(cr1 + c_nb1 * 2u) = add_b ? (s12 + add_b[(u64)r1 + (u64)add_stride_m * 2u]) : s12;
+                if (3u < m_rem) *(float *)(cr1 + c_nb1 * 3u) = add_b ? (s13 + add_b[(u64)r1 + (u64)add_stride_m * 3u]) : s13;
             }}
-        }} else {{
+        }}
+    }} else {{
+        const u32 m_off = uni_u32_(WG_Y() * 8u);
+        if (m_off >= m_u) return;
+        const u32 m_rem = uni_u32_(m_u - m_off);
+        const u8 * b_b = b + (u64)m_off * b_nb1;
+        const float * bp0 = (const float *)(b_b);
+        const float * bp1 = (const float *)(b_b + (u64)(m_rem > 1u ? 1u : 0u) * b_nb1);
+        const float * bp2 = (const float *)(b_b + (u64)(m_rem > 2u ? 2u : 0u) * b_nb1);
+        const float * bp3 = (const float *)(b_b + (u64)(m_rem > 3u ? 3u : 0u) * b_nb1);
+        const float * bp4 = (const float *)(b_b + (u64)(m_rem > 4u ? 4u : 0u) * b_nb1);
+        const float * bp5 = (const float *)(b_b + (u64)(m_rem > 5u ? 5u : 0u) * b_nb1);
+        const float * bp6 = (const float *)(b_b + (u64)(m_rem > 6u ? 6u : 0u) * b_nb1);
+        const float * bp7 = (const float *)(b_b + (u64)(m_rem > 7u ? 7u : 0u) * b_nb1);
+        float acc00 = 0.0f, acc01 = 0.0f, acc02 = 0.0f, acc03 = 0.0f;
+        float acc04 = 0.0f, acc05 = 0.0f, acc06 = 0.0f, acc07 = 0.0f;
+        float acc10 = 0.0f, acc11 = 0.0f, acc12 = 0.0f, acc13 = 0.0f;
+        float acc14 = 0.0f, acc15 = 0.0f, acc16 = 0.0f, acc17 = 0.0f;
+        #define Z3C_DOT8_TOK_(BP_, A0_, A1_) do {{ \\
+            f32x4 ba_ = *(const f32x4 *)((BP_) + kb), bb_ = *(const f32x4 *)((BP_) + kb + 4u); \\
+            (A0_) += wa0[0]*ba_[0] + wa0[1]*ba_[1] + wa0[2]*ba_[2] + wa0[3]*ba_[3] + wb0[0]*bb_[0] + wb0[1]*bb_[1] + wb0[2]*bb_[2] + wb0[3]*bb_[3]; \\
+            (A1_) += wa1[0]*ba_[0] + wa1[1]*ba_[1] + wa1[2]*ba_[2] + wa1[3]*ba_[3] + wb1[0]*bb_[0] + wb1[1]*bb_[1] + wb1[2]*bb_[2] + wb1[3]*bb_[3]; \\
+            __builtin_amdgcn_sched_barrier(0); \\
+        }} while (0)
+        if (nsteps > 0u) {{
+            const __attribute__((address_space(1))) u32 * rel_p0 = (const __attribute__((address_space(1))) u32 *)(rp0 + rel_base);
+            const __attribute__((address_space(1))) u32 * rel_p1 = (const __attribute__((address_space(1))) u32 *)(rp1 + rel_base);
+            const u32 e0_end = w12_mall_sload_u16_(rel_p0, nsteps);
+            const u32 e1_end = w12_mall_sload_u16_(rel_p1, nsteps);
             const u32 eb0_ok = (e0_end <= 128u) ? 1u : 0u;
             const u32 eb1_ok = (e1_end <= 128u) ? 1u : 0u;
             u32 eb4_0 = 0u, eb4_1 = 0u;
@@ -2187,71 +2296,51 @@ static inline __attribute__((always_inline)) void w12_mall_zip3_unpack8_(
                 eb4_1 = {ld}_b32_(rr1, esc_base + ((lane < nw1) ? lane : 0u) * 4u);
             }}
             const u32 is_slc_u = (kfd_slc != 0u) ? 1u : 0u;
+            const bool no_esc = ((e0_end | e1_end) == 0u);
             u32 e00_t = 0u, e01_t = 0u;
             #pragma clang loop unroll(disable)
-            for (u32 s_c = 0u; s_c + 1u < nsteps; ++s_c) {{
-                u32 kb = (s_c * 32u + lane) * 8u;
-                f32x4 ba0 = *(const f32x4 *)(bp0 + kb), bb0 = *(const f32x4 *)(bp0 + kb + 4u);
-                f32x4 ba1 = *(const f32x4 *)(bp1 + kb), bb1 = *(const f32x4 *)(bp1 + kb + 4u);
-                f32x4 ba2 = *(const f32x4 *)(bp2 + kb), bb2 = *(const f32x4 *)(bp2 + kb + 4u);
-                f32x4 ba3 = *(const f32x4 *)(bp3 + kb), bb3 = *(const f32x4 *)(bp3 + kb + 4u);
-                const u32 e10_t = w12_mall_sload_u16_(rel_p0, s_c + 1u);
-                const u32 e11_t = w12_mall_sload_u16_(rel_p1, s_c + 1u);
-                __builtin_amdgcn_sched_barrier(0);
-                u32 tn = (s_c + 1u) * 352u;
-                u32x2 sm0_n = {ld}_b64_(rr0, tn + sm_off), sm1_n = {ld}_b64_(rr1, tn + sm_off);
-                u32   ex0_n = {ld}_b32_(rr0, tn + ex_off), ex1_n = {ld}_b32_(rr1, tn + ex_off);
+            for (u32 s_c = 0u; s_c < nsteps; ++s_c) {{
+                const u32 tc = s_c * 352u;
+                const u32x2 sm0_c = {ld}_b64_(rr0, tc + sm_off), sm1_c = {ld}_b64_(rr1, tc + sm_off);
+                const u32   ex0_c = {ld}_b32_(rr0, tc + ex_off), ex1_c = {ld}_b32_(rr1, tc + ex_off);
+                const u32 e10_t = no_esc ? 0u : w12_mall_sload_u16_(rel_p0, s_c + 1u);
+                const u32 e11_t = no_esc ? 0u : w12_mall_sload_u16_(rel_p1, s_c + 1u);
                 __builtin_amdgcn_sched_barrier(0);
                 f32x4 wa0, wb0, wa1, wb1;
                 w12_mall_zip3_unpack8_bulk_(sm0_c, ex0_c, pal_lo, pal_hi, w_lo, w_hi, b_sh, e10_t - e00_t, eb0_ok, eb4_0, e00_t, rr0, esc_base + e00_t, is_slc_u, &wa0, &wb0);
                 w12_mall_zip3_unpack8_bulk_(sm1_c, ex1_c, pal_lo, pal_hi, w_lo, w_hi, b_sh, e11_t - e01_t, eb1_ok, eb4_1, e01_t, rr1, esc_base + e01_t, is_slc_u, &wa1, &wb1);
-                acc00 += wa0[0]*ba0[0] + wa0[1]*ba0[1] + wa0[2]*ba0[2] + wa0[3]*ba0[3] + wb0[0]*bb0[0] + wb0[1]*bb0[1] + wb0[2]*bb0[2] + wb0[3]*bb0[3];
-                acc01 += wa0[0]*ba1[0] + wa0[1]*ba1[1] + wa0[2]*ba1[2] + wa0[3]*ba1[3] + wb0[0]*bb1[0] + wb0[1]*bb1[1] + wb0[2]*bb1[2] + wb0[3]*bb1[3];
-                acc02 += wa0[0]*ba2[0] + wa0[1]*ba2[1] + wa0[2]*ba2[2] + wa0[3]*ba2[3] + wb0[0]*bb2[0] + wb0[1]*bb2[1] + wb0[2]*bb2[2] + wb0[3]*bb2[3];
-                acc03 += wa0[0]*ba3[0] + wa0[1]*ba3[1] + wa0[2]*ba3[2] + wa0[3]*ba3[3] + wb0[0]*bb3[0] + wb0[1]*bb3[1] + wb0[2]*bb3[2] + wb0[3]*bb3[3];
-                acc10 += wa1[0]*ba0[0] + wa1[1]*ba0[1] + wa1[2]*ba0[2] + wa1[3]*ba0[3] + wb1[0]*bb0[0] + wb1[1]*bb0[1] + wb1[2]*bb0[2] + wb1[3]*bb0[3];
-                acc11 += wa1[0]*ba1[0] + wa1[1]*ba1[1] + wa1[2]*ba1[2] + wa1[3]*ba1[3] + wb1[0]*bb1[0] + wb1[1]*bb1[1] + wb1[2]*bb1[2] + wb1[3]*bb1[3];
-                acc12 += wa1[0]*ba2[0] + wa1[1]*ba2[1] + wa1[2]*ba2[2] + wa1[3]*ba2[3] + wb1[0]*bb2[0] + wb1[1]*bb2[1] + wb1[2]*bb2[2] + wb1[3]*bb2[3];
-                acc13 += wa1[0]*ba3[0] + wa1[1]*ba3[1] + wa1[2]*ba3[2] + wa1[3]*ba3[3] + wb1[0]*bb3[0] + wb1[1]*bb3[1] + wb1[2]*bb3[2] + wb1[3]*bb3[3];
-                sm0_c = sm0_n; sm1_c = sm1_n; ex0_c = ex0_n; ex1_c = ex1_n; e00_t = e10_t; e01_t = e11_t;
-            }}
-            {{
-                u32 kb = ((nsteps - 1u) * 32u + lane) * 8u;
-                f32x4 ba0 = *(const f32x4 *)(bp0 + kb), bb0 = *(const f32x4 *)(bp0 + kb + 4u);
-                f32x4 ba1 = *(const f32x4 *)(bp1 + kb), bb1 = *(const f32x4 *)(bp1 + kb + 4u);
-                f32x4 ba2 = *(const f32x4 *)(bp2 + kb), bb2 = *(const f32x4 *)(bp2 + kb + 4u);
-                f32x4 ba3 = *(const f32x4 *)(bp3 + kb), bb3 = *(const f32x4 *)(bp3 + kb + 4u);
-                f32x4 wa0, wb0, wa1, wb1;
-                w12_mall_zip3_unpack8_bulk_(sm0_c, ex0_c, pal_lo, pal_hi, w_lo, w_hi, b_sh, e0_end - e00_t, eb0_ok, eb4_0, e00_t, rr0, esc_base + e00_t, is_slc_u, &wa0, &wb0);
-                w12_mall_zip3_unpack8_bulk_(sm1_c, ex1_c, pal_lo, pal_hi, w_lo, w_hi, b_sh, e1_end - e01_t, eb1_ok, eb4_1, e01_t, rr1, esc_base + e01_t, is_slc_u, &wa1, &wb1);
-                acc00 += wa0[0]*ba0[0] + wa0[1]*ba0[1] + wa0[2]*ba0[2] + wa0[3]*ba0[3] + wb0[0]*bb0[0] + wb0[1]*bb0[1] + wb0[2]*bb0[2] + wb0[3]*bb0[3];
-                acc01 += wa0[0]*ba1[0] + wa0[1]*ba1[1] + wa0[2]*ba1[2] + wa0[3]*ba1[3] + wb0[0]*bb1[0] + wb0[1]*bb1[1] + wb0[2]*bb1[2] + wb0[3]*bb1[3];
-                acc02 += wa0[0]*ba2[0] + wa0[1]*ba2[1] + wa0[2]*ba2[2] + wa0[3]*ba2[3] + wb0[0]*bb2[0] + wb0[1]*bb2[1] + wb0[2]*bb2[2] + wb0[3]*bb2[3];
-                acc03 += wa0[0]*ba3[0] + wa0[1]*ba3[1] + wa0[2]*ba3[2] + wa0[3]*ba3[3] + wb0[0]*bb3[0] + wb0[1]*bb3[1] + wb0[2]*bb3[2] + wb0[3]*bb3[3];
-                acc10 += wa1[0]*ba0[0] + wa1[1]*ba0[1] + wa1[2]*ba0[2] + wa1[3]*ba0[3] + wb1[0]*bb0[0] + wb1[1]*bb0[1] + wb1[2]*bb0[2] + wb1[3]*bb0[3];
-                acc11 += wa1[0]*ba1[0] + wa1[1]*ba1[1] + wa1[2]*ba1[2] + wa1[3]*ba1[3] + wb1[0]*bb1[0] + wb1[1]*bb1[1] + wb1[2]*bb1[2] + wb1[3]*bb1[3];
-                acc12 += wa1[0]*ba2[0] + wa1[1]*ba2[1] + wa1[2]*ba2[2] + wa1[3]*ba2[3] + wb1[0]*bb2[0] + wb1[1]*bb2[1] + wb1[2]*bb2[2] + wb1[3]*bb2[3];
-                acc13 += wa1[0]*ba3[0] + wa1[1]*ba3[1] + wa1[2]*ba3[2] + wa1[3]*ba3[3] + wb1[0]*bb3[0] + wb1[1]*bb3[1] + wb1[2]*bb3[2] + wb1[3]*bb3[3];
+                const u32 kb = (s_c * 32u + lane) * 8u;
+                Z3C_DOT8_TOK_(bp0, acc00, acc10); Z3C_DOT8_TOK_(bp1, acc01, acc11);
+                Z3C_DOT8_TOK_(bp2, acc02, acc12); Z3C_DOT8_TOK_(bp3, acc03, acc13);
+                Z3C_DOT8_TOK_(bp4, acc04, acc14); Z3C_DOT8_TOK_(bp5, acc05, acc15);
+                Z3C_DOT8_TOK_(bp6, acc06, acc16); Z3C_DOT8_TOK_(bp7, acc07, acc17);
+                e00_t = e10_t; e01_t = e11_t;
             }}
         }}
-    }}
-    float s00, s01, s02, s03, s10, s11, s12, s13;
-    w12_mall_warp_sum4_dpp_(&s00, &s01, &s02, &s03, acc00, acc01, acc02, acc03);
-    w12_mall_warp_sum4_dpp_(&s10, &s11, &s12, &s13, acc10, acc11, acc12, acc13);
-    if (lane == 0u) {{
-        u8 * c_b = c + (u64)m_off * c_nb1;
-        const float * add_b = add_p ? (add_p + (u64)m_off * (u64)add_stride_m) : (const float *)0;
-        u8 * cr0 = c_b + (u64)r0 * c_nb0;
-        *(float *)(cr0) = add_b ? (s00 + add_b[r0]) : s00;
-        if (1u < m_rem) *(float *)(cr0 + c_nb1)      = add_b ? (s01 + add_b[(u64)r0 + (u64)add_stride_m])      : s01;
-        if (2u < m_rem) *(float *)(cr0 + c_nb1 * 2u) = add_b ? (s02 + add_b[(u64)r0 + (u64)add_stride_m * 2u]) : s02;
-        if (3u < m_rem) *(float *)(cr0 + c_nb1 * 3u) = add_b ? (s03 + add_b[(u64)r0 + (u64)add_stride_m * 3u]) : s03;
-        if (has1) {{
-            u8 * cr1 = c_b + (u64)r1 * c_nb0;
-            *(float *)(cr1) = add_b ? (s10 + add_b[r1]) : s10;
-            if (1u < m_rem) *(float *)(cr1 + c_nb1)      = add_b ? (s11 + add_b[(u64)r1 + (u64)add_stride_m])      : s11;
-            if (2u < m_rem) *(float *)(cr1 + c_nb1 * 2u) = add_b ? (s12 + add_b[(u64)r1 + (u64)add_stride_m * 2u]) : s12;
-            if (3u < m_rem) *(float *)(cr1 + c_nb1 * 3u) = add_b ? (s13 + add_b[(u64)r1 + (u64)add_stride_m * 3u]) : s13;
+        #undef Z3C_DOT8_TOK_
+        float s00, s01, s02, s03, s04, s05, s06, s07;
+        float s10, s11, s12, s13, s14, s15, s16, s17;
+        w12_mall_warp_sum4_dpp_(&s00, &s01, &s02, &s03, acc00, acc01, acc02, acc03);
+        w12_mall_warp_sum4_dpp_(&s04, &s05, &s06, &s07, acc04, acc05, acc06, acc07);
+        w12_mall_warp_sum4_dpp_(&s10, &s11, &s12, &s13, acc10, acc11, acc12, acc13);
+        w12_mall_warp_sum4_dpp_(&s14, &s15, &s16, &s17, acc14, acc15, acc16, acc17);
+        if (lane == 0u) {{
+            u8 * c_b = c + (u64)m_off * c_nb1;
+            const float * add_b = add_p ? (add_p + (u64)m_off * (u64)add_stride_m) : (const float *)0;
+            #define Z3C_ST8_(RR_, V0_, V1_, V2_, V3_, V4_, V5_, V6_, V7_) do {{ \\
+                u8 * cr_ = c_b + (u64)(RR_) * c_nb0; \\
+                *(float *)(cr_) = add_b ? ((V0_) + add_b[(u64)(RR_)]) : (V0_); \\
+                if (1u < m_rem) *(float *)(cr_ + c_nb1 * 1u) = add_b ? ((V1_) + add_b[(u64)(RR_) + (u64)add_stride_m * 1u]) : (V1_); \\
+                if (2u < m_rem) *(float *)(cr_ + c_nb1 * 2u) = add_b ? ((V2_) + add_b[(u64)(RR_) + (u64)add_stride_m * 2u]) : (V2_); \\
+                if (3u < m_rem) *(float *)(cr_ + c_nb1 * 3u) = add_b ? ((V3_) + add_b[(u64)(RR_) + (u64)add_stride_m * 3u]) : (V3_); \\
+                if (4u < m_rem) *(float *)(cr_ + c_nb1 * 4u) = add_b ? ((V4_) + add_b[(u64)(RR_) + (u64)add_stride_m * 4u]) : (V4_); \\
+                if (5u < m_rem) *(float *)(cr_ + c_nb1 * 5u) = add_b ? ((V5_) + add_b[(u64)(RR_) + (u64)add_stride_m * 5u]) : (V5_); \\
+                if (6u < m_rem) *(float *)(cr_ + c_nb1 * 6u) = add_b ? ((V6_) + add_b[(u64)(RR_) + (u64)add_stride_m * 6u]) : (V6_); \\
+                if (7u < m_rem) *(float *)(cr_ + c_nb1 * 7u) = add_b ? ((V7_) + add_b[(u64)(RR_) + (u64)add_stride_m * 7u]) : (V7_); \\
+            }} while (0)
+            Z3C_ST8_(r0, s00, s01, s02, s03, s04, s05, s06, s07);
+            if (has1) Z3C_ST8_(r1, s10, s11, s12, s13, s14, s15, s16, s17);
+            #undef Z3C_ST8_
         }}
     }}"""
         out.append(emit_kernel("k_mall_mm_r2_zip3c_bf16_m4", z3c_mm_params + ["u32 kfd_slc"], body_m4_z3c, occ_128))

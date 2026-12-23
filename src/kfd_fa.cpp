@@ -1785,7 +1785,10 @@ bool dispatch_ssm_gdn_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_
                     node->data, nullptr, qkv_type, S, H, nt, ns, K, kda, neq1, nek1, rq3, rk3,
                     0, 0u, 0u, 0.0f, 0.0f, 0.0f, 0.0f, slc_u, fmode);
             }
-            return launch_gdn_unified(runtime, ns * H, 32,
+            const bool gdn_fast_s128 = (S == 128u && kda == 0u && qkv_type == 0u);
+            const uint32_t gdn_gx = gdn_fast_s128 ? (ns * H * 8u) : (ns * H);
+            const uint32_t gdn_bx = gdn_fast_s128 ? 128u : 32u;
+            return launch_gdn_unified(runtime, gdn_gx, gdn_bx,
                 q, k, v, g, beta, state, pk, pv, pgb, nrep,
                 node->data, nullptr, qkv_type, S, H, nt, ns, K, kda, neq1, nek1, rq3, rk3,
                 n_pend, keep, has_replay ? 1u : 0u, 0.0f, 0.0f, 0.0f, 0.0f, 0u, 0u);

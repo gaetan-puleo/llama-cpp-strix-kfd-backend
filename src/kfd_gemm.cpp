@@ -375,7 +375,7 @@ bool dispatch_fast_mv_mm(
                 const bool slc_z = kfd_use_slc_m4(ze->zip_bytes, a->data);
                 zc.u32(slc_z ? 1u : 0u);
                 return launch_args_static(runtime, "k_mall_mm_r2_zip3c_bf16_m4",
-                                          grid_for(n, 8), (m + 3u) / 4u, 1, 128, 1, 1, zc);
+                                          grid_for(n, 8), (m + 7u) / 8u, 1, 128, 1, 1, zc);
             }
         }
     }
@@ -393,7 +393,7 @@ bool dispatch_fast_mv_mm(
     if (a->type == GGML_TYPE_Q8_0 && (k & 31u) == 0u && (a_al & 1u) == 0u) {
         *handled = true;
         kfd_ensure_aos(registry, a, false);
-        const uint32_t gy_m = (m + 3u) / 4u;
+        const uint32_t gy_m = (m + 7u) / 8u;
         ArgBuf w9a;
         w9a.ptr(a->data); w9a.ptr(b->data); w9a.ptr(dst->data); w9a.ptr(add_ptr);
         w9a.u32(n); w9a.u32(m); w9a.u32(k);

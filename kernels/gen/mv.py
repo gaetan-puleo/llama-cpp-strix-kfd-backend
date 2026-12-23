@@ -3172,75 +3172,38 @@ static inline void w12sp_zip4_unpack8_(
         # k_sp_mm_r4_fp16_m4_slc removed (routed to wmma_64 / mm_generic)
 
         # 3B) Raw Q8_0 r4 with XOR-swizzled bank-free lds_b (16 KiB) + b128-before-half-lane-b16!
-        q8_lds_fma = "\n".join(
-            f"                {{ f32x4 bt_ = {'lds_b[cur]' if mmax == 4 else 'lds_b'}[{t}][w_ * 32u + (lane ^ (w_ * 2u))]; "
+        #     m <= 4: double-buffered lds_b[2][4][128] (16 KiB, 100% untouched);
+        #     m >  4: 1-pass 8-token lds_b[8][128] (same 16 KiB LDS, gy=(m+7)/8, reads A once per 8 tokens!).
+        q8_lds_fma4 = "\n".join(
+            f"                    {{ f32x4 bt_ = lds_b[cur * 4u + {t}u][w_ * 32u + (lane ^ (w_ * 2u))]; "
             f"acc{t} += f0_*bt_[0] + f1_*bt_[1] + f2_*bt_[2] + f3_*bt_[3]; }}"
-            for t in range(mmax)
+            for t in range(4)
         )
-        q8_tail_fma = "\n".join(
+        q8_lds_fma8 = "\n".join(
+            f"                    {{ f32x4 bt_ = lds_b[{t}u][w_ * 32u + (lane ^ (w_ * 2u))]; "
+            f"acc{t} += f0_*bt_[0] + f1_*bt_[1] + f2_*bt_[2] + f3_*bt_[3]; }}"
+            + ("\n                    __builtin_amdgcn_sched_barrier(0);" if t == 3 else "")
+            for t in range(8)
+        )
+        q8_tail_fma4 = "\n".join(
             f"                {{ f32x4 bt_ = *(const f32x4 *)(bp{t} + kb_ + w_ * 4u); "
             f"acc{t} += f0_*bt_[0] + f1_*bt_[1] + f2_*bt_[2] + f3_*bt_[3]; }}"
-            for t in range(mmax)
+            for t in range(4)
         )
-        if mmax == 4:
-            q8_r4_lds_decl = "    __attribute__((address_space(3), aligned(16))) static f32x4 lds_b[2][4][128];"
-            q8_r4_coop_decl = "    const f32x4 * my_bv0 = (const f32x4 *)(b_m + (u64)(wid < m_rem_p ? wid : 0u) * b_nb1);"
-            q8_r4_prologue_ld = """        u32 sb0 = 0u * 128u;
-        f32x4 p0_0 = my_bv0[sb0 + lane],       p0_1 = my_bv0[sb0 + 32u + lane];
-        f32x4 p0_2 = my_bv0[sb0 + 64u + lane], p0_3 = my_bv0[sb0 + 96u + lane];
-        lds_b[0][wid][w_sw + 0u  + b_sw] = p0_0; lds_b[0][wid][w_sw + 8u  + b_sw] = p0_1;
-        lds_b[0][wid][w_sw + 16u + b_sw] = p0_2; lds_b[0][wid][w_sw + 24u + b_sw] = p0_3;"""
-            q8_r4_loop_next_ld = """            f32x4 n0 = {0,0,0,0}, n1 = {0,0,0,0}, n2 = {0,0,0,0}, n3 = {0,0,0,0};
-            if (has_n) {
-                if (row_ok) {
-                    u32 off_n = ((s + 1u) * 16u + bi_l) * 34u;
-                    q_n = w12sp_ld_slc_b128_(r_a, off_n + q_add);
-                    if (g2 == 0u) d_n = (u32)w12sp_ld_slc_b16_(r_a, off_n);
-                }
-                u32 sbn = (s + 1u) * 128u;
-                n0 = my_bv0[sbn + lane];       n1 = my_bv0[sbn + 32u + lane];
-                n2 = my_bv0[sbn + 64u + lane]; n3 = my_bv0[sbn + 96u + lane];
-            }"""
-            q8_r4_loop_next_st = """            if (has_n) {
-                lds_b[nxt][wid][w_sw + 0u  + b_sw] = n0; lds_b[nxt][wid][w_sw + 8u  + b_sw] = n1;
-                lds_b[nxt][wid][w_sw + 16u + b_sw] = n2; lds_b[nxt][wid][w_sw + 24u + b_sw] = n3;
-                BARRIER();
-                q_c = q_n; d_c = d_n;
-            }"""
-        else:
-            q8_r4_lds_decl = "    __attribute__((address_space(3), aligned(16))) static f32x4 lds_b[8][128];"
-            q8_r4_coop_decl = (
-                "    const f32x4 * my_bv0 = (const f32x4 *)(b_b + (u64)(wid < m ? wid : 0u) * b_nb1);\n"
-                "    const f32x4 * my_bv1 = (const f32x4 *)(b_b + (u64)((wid + 4u) < m ? (wid + 4u) : 0u) * b_nb1);"
-            )
-            q8_r4_prologue_ld = """        lds_b[wid][w_sw + 0u  + b_sw] = my_bv0[lane];       lds_b[wid][w_sw + 8u  + b_sw] = my_bv0[32u + lane];
-        lds_b[wid][w_sw + 16u + b_sw] = my_bv0[64u + lane]; lds_b[wid][w_sw + 24u + b_sw] = my_bv0[96u + lane];
-        lds_b[wid + 4u][w_sw + 0u  + b_sw] = my_bv1[lane];       lds_b[wid + 4u][w_sw + 8u  + b_sw] = my_bv1[32u + lane];
-        lds_b[wid + 4u][w_sw + 16u + b_sw] = my_bv1[64u + lane]; lds_b[wid + 4u][w_sw + 24u + b_sw] = my_bv1[96u + lane];"""
-            q8_r4_loop_next_ld = """            if (has_n && row_ok) {
-                u32 off_n = ((s + 1u) * 16u + bi_l) * 34u;
-                q_n = w12sp_ld_slc_b128_(r_a, off_n + q_add);
-                if (g2 == 0u) d_n = (u32)w12sp_ld_slc_b16_(r_a, off_n);
-            }"""
-            q8_r4_loop_next_st = """            if (has_n) {
-                BARRIER();
-                u32 sbn = (s + 1u) * 128u;
-                lds_b[wid][w_sw + 0u  + b_sw] = my_bv0[sbn + lane];       lds_b[wid][w_sw + 8u  + b_sw] = my_bv0[sbn + 32u + lane];
-                lds_b[wid][w_sw + 16u + b_sw] = my_bv0[sbn + 64u + lane]; lds_b[wid][w_sw + 24u + b_sw] = my_bv0[sbn + 96u + lane];
-                lds_b[wid + 4u][w_sw + 0u  + b_sw] = my_bv1[sbn + lane];       lds_b[wid + 4u][w_sw + 8u  + b_sw] = my_bv1[sbn + 32u + lane];
-                lds_b[wid + 4u][w_sw + 16u + b_sw] = my_bv1[sbn + 64u + lane]; lds_b[wid + 4u][w_sw + 24u + b_sw] = my_bv1[sbn + 96u + lane];
-                BARRIER();
-                q_c = q_n; d_c = d_n;
-            }"""
-        body_q8_r4 = f"""{q8_r4_lds_decl}
+        q8_tail_fma = q8_tail_fma4
+        q8_tail_fma8 = "\n".join(
+            f"                {{ f32x4 bt_ = *(const f32x4 *)(bp{t} + kb_ + w_ * 4u); "
+            f"acc{t} += f0_*bt_[0] + f1_*bt_[1] + f2_*bt_[2] + f3_*bt_[3]; }}"
+            + ("\n                __builtin_amdgcn_sched_barrier(0);" if t in (3, 7) else "")
+            for t in range(8)
+        )
+        body_q8_r4 = f"""    __attribute__((address_space(3), aligned(16))) static f32x4 lds_b[8][128];
     const u32 lane = LID_X() & 31u;
     const u32 wid  = uni_u32_(LID_X() >> 5);
     const u32 row  = uni_u32_(WG_X() * 4u + wid);
     const bool row_ok = (row < n);
 {batch_setup}
     const u8 * arow = a + (u64)ia2 * a_nb2 + (u64)ia3 * a_nb3 + (u64)(row_ok ? row : 0u) * a_nb1;
-    {" ".join(f"float acc{t} = 0.0f;" for t in range(mmax))}
-    const f32x4 * my_bv0 = (const f32x4 *)(b_b + (u64)uni_u32_((WG_Y() * 4u + wid) < m ? (WG_Y() * 4u + wid) : 0u) * b_nb1);
     const u32 bi_l = lane >> 1;
     const u32 g2   = lane & 1u;
     const u32 q_add = 2u + g2 * 16u;
@@ -3249,61 +3212,181 @@ static inline void w12sp_zip4_unpack8_(
     const u32 w_sw = (lane & 3u) * 32u;
     const u32 b_sw = (lane >> 2) ^ ((lane & 3u) * 2u);
     __amdgpu_buffer_rsrc_t r_a = w12sp_buf_rsrc_(arow, row_ok ? (nblocks * 34u) : 0u);
-    if (nsteps > 0u) {{
-        u32x4 q_c = {{0,0,0,0}};
-        u32 d_c = 0u;
-        if (row_ok) {{
-            u32 off_c = bi_l * 34u;
-            q_c = w12sp_ld_slc_b128_(r_a, off_c + q_add);
-            if (g2 == 0u) d_c = (u32)w12sp_ld_slc_b16_(r_a, off_c);
-        }}
-{q8_r4_prologue_ld}
-        BARRIER();
-        #pragma clang loop unroll(disable)
-        for (u32 s = 0u; s < nsteps; ++s) {{
-            {"const u32 cur = s & 1u, nxt = cur ^ 1u;" if mmax == 4 else ""}
-            const bool has_n = (s + 1u < nsteps);
-            u32x4 q_n = {{0,0,0,0}};
-            u32 d_n = 0u;
-{q8_r4_loop_next_ld}
+    const u32 m_u = uni_u32_(m);
+    if (__builtin_expect(m_u <= 4u, 1)) {{
+        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+        const f32x4 * my_bv0 = (const f32x4 *)(b_b + (u64)uni_u32_((WG_Y() * 4u + wid) < m_u ? (WG_Y() * 4u + wid) : 0u) * b_nb1);
+        if (nsteps > 0u) {{
+            u32x4 q_c = {{0,0,0,0}};
+            u32 d_c = 0u;
             if (row_ok) {{
+                u32 off_c = bi_l * 34u;
+                q_c = w12sp_ld_slc_b128_(r_a, off_c + q_add);
+                if (g2 == 0u) d_c = (u32)w12sp_ld_slc_b16_(r_a, off_c);
+            }}
+            lds_b[wid][w_sw + 0u  + b_sw] = my_bv0[lane];       lds_b[wid][w_sw + 8u  + b_sw] = my_bv0[32u + lane];
+            lds_b[wid][w_sw + 16u + b_sw] = my_bv0[64u + lane]; lds_b[wid][w_sw + 24u + b_sw] = my_bv0[96u + lane];
+            BARRIER();
+            #pragma clang loop unroll(disable)
+            for (u32 s = 0u; s < nsteps; ++s) {{
+                const u32 cur = s & 1u, nxt = cur ^ 1u;
+                const bool has_n = (s + 1u < nsteps);
+                u32x4 q_n = {{0,0,0,0}};
+                u32 d_n = 0u;
+                f32x4 n0 = {{0,0,0,0}}, n1 = {{0,0,0,0}}, n2 = {{0,0,0,0}}, n3 = {{0,0,0,0}};
+                if (has_n) {{
+                    if (row_ok) {{
+                        u32 off_n = ((s + 1u) * 16u + bi_l) * 34u;
+                        q_n = w12sp_ld_slc_b128_(r_a, off_n + q_add);
+                        if (g2 == 0u) d_n = (u32)w12sp_ld_slc_b16_(r_a, off_n);
+                    }}
+                    u32 sbn = (s + 1u) * 128u;
+                    n0 = my_bv0[sbn + lane];       n1 = my_bv0[sbn + 32u + lane];
+                    n2 = my_bv0[sbn + 64u + lane]; n3 = my_bv0[sbn + 96u + lane];
+                }}
+                if (row_ok) {{
+                    float df_ = fp16_to_f32((u16)w12sp_dpp_even_u32_(d_c));
+                    float n128_ = -128.0f * df_;
+                    _Pragma("unroll")
+                    for (u32 w_ = 0u; w_ < 4u; ++w_) {{
+                        u32 u_ = q_c[w_] ^ 0x80808080u;
+                        float f0_, f1_, f2_, f3_;
+                        w12sp_u8x4_f32_(u_, df_, n128_, &f0_, &f1_, &f2_, &f3_);
+{q8_lds_fma4}
+                    }}
+                }}
+                if (has_n) {{
+                    lds_b[nxt * 4u + wid][w_sw + 0u  + b_sw] = n0; lds_b[nxt * 4u + wid][w_sw + 8u  + b_sw] = n1;
+                    lds_b[nxt * 4u + wid][w_sw + 16u + b_sw] = n2; lds_b[nxt * 4u + wid][w_sw + 24u + b_sw] = n3;
+                    BARRIER();
+                    q_c = q_n; d_c = d_n;
+                }}
+            }}
+        }}
+        if (row_ok && (nsteps << 4) < nblocks) {{
+            const u32 m_off_t = uni_u32_(WG_Y() * 4u);
+            const float * bp0 = (const float *)(b_b + (u64)uni_u32_((m_off_t + 0u) < m_u ? (m_off_t + 0u) : 0u) * b_nb1);
+            const float * bp1 = (const float *)(b_b + (u64)uni_u32_((m_off_t + 1u) < m_u ? (m_off_t + 1u) : 0u) * b_nb1);
+            const float * bp2 = (const float *)(b_b + (u64)uni_u32_((m_off_t + 2u) < m_u ? (m_off_t + 2u) : 0u) * b_nb1);
+            const float * bp3 = (const float *)(b_b + (u64)uni_u32_((m_off_t + 3u) < m_u ? (m_off_t + 3u) : 0u) * b_nb1);
+            for (u32 b_c = (nsteps << 4) + bi_l; b_c < nblocks; b_c += 16u) {{
+                u32 off_c = b_c * 34u;
+                u32x4 q_c = w12sp_ld_slc_b128_(r_a, off_c + q_add);
+                u32 d_c = 0u;
+                if (g2 == 0u) d_c = (u32)w12sp_ld_slc_b16_(r_a, off_c);
                 float df_ = fp16_to_f32((u16)w12sp_dpp_even_u32_(d_c));
                 float n128_ = -128.0f * df_;
+                u32 kb_ = b_c * 32u + g2 * 16u;
                 _Pragma("unroll")
                 for (u32 w_ = 0u; w_ < 4u; ++w_) {{
                     u32 u_ = q_c[w_] ^ 0x80808080u;
                     float f0_, f1_, f2_, f3_;
                     w12sp_u8x4_f32_(u_, df_, n128_, &f0_, &f1_, &f2_, &f3_);
-{q8_lds_fma}
+{q8_tail_fma4}
                 }}
             }}
-{q8_r4_loop_next_st}
         }}
-    }}
-    if (row_ok && (nsteps << 4) < nblocks) {{
-        const u32 m_off_t = uni_u32_(WG_Y() * 4u);
-        const float * bp0 = (const float *)(b_b + (u64)uni_u32_((m_off_t + 0u) < m ? (m_off_t + 0u) : 0u) * b_nb1);
-        const float * bp1 = (const float *)(b_b + (u64)uni_u32_((m_off_t + 1u) < m ? (m_off_t + 1u) : 0u) * b_nb1);
-        const float * bp2 = (const float *)(b_b + (u64)uni_u32_((m_off_t + 2u) < m ? (m_off_t + 2u) : 0u) * b_nb1);
-        const float * bp3 = (const float *)(b_b + (u64)uni_u32_((m_off_t + 3u) < m ? (m_off_t + 3u) : 0u) * b_nb1);
-        for (u32 b_c = (nsteps << 4) + bi_l; b_c < nblocks; b_c += 16u) {{
-            u32 off_c = b_c * 34u;
-            u32x4 q_c = w12sp_ld_slc_b128_(r_a, off_c + q_add);
+{epi_r4_guarded(4)}
+    }} else {{
+        const u32 m_off = uni_u32_(WG_Y() * 8u);
+        if (m_off >= m_u) return;
+        const u32 m_rem = uni_u32_(m_u - m_off);
+        const u8 * b_m = b_b + (u64)m_off * b_nb1;
+        const f32x4 * my_bv0 = (const f32x4 *)(b_m + (u64)uni_u32_(wid < m_rem ? wid : 0u) * b_nb1);
+        const f32x4 * my_bv1 = (const f32x4 *)(b_m + (u64)uni_u32_((wid + 4u) < m_rem ? (wid + 4u) : 0u) * b_nb1);
+        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+        float acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;
+        if (nsteps > 0u) {{
+            u32x4 q_c = {{0,0,0,0}};
             u32 d_c = 0u;
-            if (g2 == 0u) d_c = (u32)w12sp_ld_slc_b16_(r_a, off_c);
-            float df_ = fp16_to_f32((u16)w12sp_dpp_even_u32_(d_c));
-            float n128_ = -128.0f * df_;
-            u32 kb_ = b_c * 32u + g2 * 16u;
-            _Pragma("unroll")
-            for (u32 w_ = 0u; w_ < 4u; ++w_) {{
-                u32 u_ = q_c[w_] ^ 0x80808080u;
-                float f0_, f1_, f2_, f3_;
-                w12sp_u8x4_f32_(u_, df_, n128_, &f0_, &f1_, &f2_, &f3_);
-{q8_tail_fma}
+            if (row_ok) {{
+                u32 off_c = bi_l * 34u;
+                q_c = w12sp_ld_slc_b128_(r_a, off_c + q_add);
+                if (g2 == 0u) d_c = (u32)w12sp_ld_slc_b16_(r_a, off_c);
+            }}
+            lds_b[wid][w_sw + 0u  + b_sw] = my_bv0[lane];       lds_b[wid][w_sw + 8u  + b_sw] = my_bv0[32u + lane];
+            lds_b[wid][w_sw + 16u + b_sw] = my_bv0[64u + lane]; lds_b[wid][w_sw + 24u + b_sw] = my_bv0[96u + lane];
+            lds_b[wid + 4u][w_sw + 0u  + b_sw] = my_bv1[lane];       lds_b[wid + 4u][w_sw + 8u  + b_sw] = my_bv1[32u + lane];
+            lds_b[wid + 4u][w_sw + 16u + b_sw] = my_bv1[64u + lane]; lds_b[wid + 4u][w_sw + 24u + b_sw] = my_bv1[96u + lane];
+            BARRIER();
+            #pragma clang loop unroll(disable)
+            for (u32 s = 0u; s < nsteps; ++s) {{
+                const bool has_n = (s + 1u < nsteps);
+                u32x4 q_n = {{0,0,0,0}};
+                u32 d_n = 0u;
+                if (has_n && row_ok) {{
+                    u32 off_n = ((s + 1u) * 16u + bi_l) * 34u;
+                    q_n = w12sp_ld_slc_b128_(r_a, off_n + q_add);
+                    if (g2 == 0u) d_n = (u32)w12sp_ld_slc_b16_(r_a, off_n);
+                }}
+                if (row_ok) {{
+                    float df_ = fp16_to_f32((u16)w12sp_dpp_even_u32_(d_c));
+                    float n128_ = -128.0f * df_;
+                    _Pragma("unroll")
+                    for (u32 w_ = 0u; w_ < 4u; ++w_) {{
+                        u32 u_ = q_c[w_] ^ 0x80808080u;
+                        float f0_, f1_, f2_, f3_;
+                        w12sp_u8x4_f32_(u_, df_, n128_, &f0_, &f1_, &f2_, &f3_);
+{q8_lds_fma8}
+                        __builtin_amdgcn_sched_barrier(0);
+                    }}
+                }}
+                if (has_n) {{
+                    BARRIER();
+                    u32 sbn = (s + 1u) * 128u;
+                    lds_b[wid][w_sw + 0u  + b_sw] = my_bv0[sbn + lane];       lds_b[wid][w_sw + 8u  + b_sw] = my_bv0[sbn + 32u + lane];
+                    lds_b[wid][w_sw + 16u + b_sw] = my_bv0[sbn + 64u + lane]; lds_b[wid][w_sw + 24u + b_sw] = my_bv0[sbn + 96u + lane];
+                    lds_b[wid + 4u][w_sw + 0u  + b_sw] = my_bv1[sbn + lane];       lds_b[wid + 4u][w_sw + 8u  + b_sw] = my_bv1[sbn + 32u + lane];
+                    lds_b[wid + 4u][w_sw + 16u + b_sw] = my_bv1[sbn + 64u + lane]; lds_b[wid + 4u][w_sw + 24u + b_sw] = my_bv1[sbn + 96u + lane];
+                    BARRIER();
+                    q_c = q_n; d_c = d_n;
+                }}
+            }}
+        }}
+        if (row_ok && (nsteps << 4) < nblocks) {{
+            const float * bp0 = (const float *)(b_m);
+            const float * bp1 = (const float *)(b_m + (u64)(m_rem > 1u ? 1u : 0u) * b_nb1);
+            const float * bp2 = (const float *)(b_m + (u64)(m_rem > 2u ? 2u : 0u) * b_nb1);
+            const float * bp3 = (const float *)(b_m + (u64)(m_rem > 3u ? 3u : 0u) * b_nb1);
+            const float * bp4 = (const float *)(b_m + (u64)(m_rem > 4u ? 4u : 0u) * b_nb1);
+            const float * bp5 = (const float *)(b_m + (u64)(m_rem > 5u ? 5u : 0u) * b_nb1);
+            const float * bp6 = (const float *)(b_m + (u64)(m_rem > 6u ? 6u : 0u) * b_nb1);
+            const float * bp7 = (const float *)(b_m + (u64)(m_rem > 7u ? 7u : 0u) * b_nb1);
+            for (u32 b_c = (nsteps << 4) + bi_l; b_c < nblocks; b_c += 16u) {{
+                u32 off_c = b_c * 34u;
+                u32x4 q_c = w12sp_ld_slc_b128_(r_a, off_c + q_add);
+                u32 d_c = 0u;
+                if (g2 == 0u) d_c = (u32)w12sp_ld_slc_b16_(r_a, off_c);
+                float df_ = fp16_to_f32((u16)w12sp_dpp_even_u32_(d_c));
+                float n128_ = -128.0f * df_;
+                u32 kb_ = b_c * 32u + g2 * 16u;
+                _Pragma("unroll")
+                for (u32 w_ = 0u; w_ < 4u; ++w_) {{
+                    u32 u_ = q_c[w_] ^ 0x80808080u;
+                    float f0_, f1_, f2_, f3_;
+                    w12sp_u8x4_f32_(u_, df_, n128_, &f0_, &f1_, &f2_, &f3_);
+{q8_tail_fma8}
+                }}
+            }}
+        }}
+        if (row_ok) {{
+            float s0, s1, s2, s3, s4, s5, s6, s7;
+            mv_warp_sum4_dpp_(&s0, &s1, &s2, &s3, acc0, acc1, acc2, acc3);
+            mv_warp_sum4_dpp_(&s4, &s5, &s6, &s7, acc4, acc5, acc6, acc7);
+            if (lane == 0u) {{
+                u8 * cr_ = c_b + (u64)row * c_nb0 + (u64)m_off * c_nb1;
+                const float * add_b = add_p ? (add_p + (u64)row + (u64)m_off * (u64)add_stride_m) : (const float *)0;
+                *(float *)(cr_) = add_b ? (s0 + add_b[0u]) : s0;
+                if (1u < m_rem) *(float *)(cr_ + c_nb1 * 1u) = add_b ? (s1 + add_b[(u64)add_stride_m * 1u]) : s1;
+                if (2u < m_rem) *(float *)(cr_ + c_nb1 * 2u) = add_b ? (s2 + add_b[(u64)add_stride_m * 2u]) : s2;
+                if (3u < m_rem) *(float *)(cr_ + c_nb1 * 3u) = add_b ? (s3 + add_b[(u64)add_stride_m * 3u]) : s3;
+                if (4u < m_rem) *(float *)(cr_ + c_nb1 * 4u) = add_b ? (s4 + add_b[(u64)add_stride_m * 4u]) : s4;
+                if (5u < m_rem) *(float *)(cr_ + c_nb1 * 5u) = add_b ? (s5 + add_b[(u64)add_stride_m * 5u]) : s5;
+                if (6u < m_rem) *(float *)(cr_ + c_nb1 * 6u) = add_b ? (s6 + add_b[(u64)add_stride_m * 6u]) : s6;
+                if (7u < m_rem) *(float *)(cr_ + c_nb1 * 7u) = add_b ? (s7 + add_b[(u64)add_stride_m * 7u]) : s7;
             }}
         }}
     }}
-{epi_r4_guarded(mmax)}
 """
         out.append(emit_kernel(f"k_sp_mm_r4_q8_0_m{mmax}_slc", mm_params, body_q8_r4, occ16_128))
 

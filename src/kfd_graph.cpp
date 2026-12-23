@@ -9921,6 +9921,27 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                                                use_u32 ? 64 : 128, 1, 1, a);
                         if (fused_ok) ctx->registry->moe_buf_in_use = true;
                     }
+                } else if ((sw_ag->type == GGML_TYPE_Q5_K || sw_ag->type == GGML_TYPE_Q6_K) &&
+                           n_tokens >= 2u && n_tokens <= 16u && n_slots * n_tokens <= 256u &&
+                           fuse_out->nb[0] == 4u) {
+                    void* tbuf = w9a_ensure_moe_tasks(runtime, ctx->registry, ids);
+                    if (tbuf) {
+                        std::snprintf(kn, sizeof(kn), "k_moe_glu_m1_%s", type_suffix(sw_ag->type));
+                        ArgBuf a;
+                        a.ptr(ag_ptr); a.ptr(au_ptr);
+                        a.ptr(b->data); a.ptr(fuse_out->data); a.ptr(tbuf);
+                        a.ptr(bg_ptr); a.ptr(bu_ptr);
+                        a.u32(n); a.u32(k); a.u32(n_slots); a.u32(static_cast<uint32_t>(b->ne[1]));
+                        a.u32(unit.moe_glu_op); a.f32(fuse_f0); a.f32(fuse_f1);
+                        a.u64(b->nb[2]);
+                        a.u64(sw_ag->nb[1]); a.u64(sw_ag->nb[2]);
+                        a.u64(sw_au->nb[1]); a.u64(sw_au->nb[2]);
+                        a.u64(b->nb[1]); a.u64(fuse_out->nb[2]); a.u64(fuse_out->nb[1]);
+                        a.u64(bg ? bg->nb[1] : 0u); a.u64(bu ? bu->nb[1] : 0u);
+                        a.u32(kfd_slc_val | 4u);
+                        fused_ok = launch_args(runtime, kn, grid_for(n, 4u), n_slots * n_tokens, 1, 64, 1, 1, a);
+                        if (fused_ok) ctx->registry->moe_buf_in_use = true;
+                    }
                 } else {
                     if (glu_ded_m1) std::snprintf(kn, sizeof(kn), "k_moe_glu_m1_%s", type_suffix(sw_ag->type));
                     else std::snprintf(kn, sizeof(kn), "k_moe_glu_m1_rare");
@@ -10259,6 +10280,46 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                             }
                             a.u32(kfd_slc_val);
                             fused_ok = launch_args(runtime, kn, grid_for(n, 4u), (nt + 3u) / 4u, 1, 64, 1, 1, a);
+                            if (fused_ok) ctx->registry->moe_buf_in_use = true;
+                        }
+                    }
+                } else if ((as->type == GGML_TYPE_Q5_K || as->type == GGML_TYPE_Q6_K) &&
+                           nt >= 2u && nt <= 16u && ns * nt <= 256u &&
+                           fuse_out->nb[0] == 4u && probs->nb[1] == 4u && (probs->nb[2] & 3u) == 0u) {
+                    void* tbuf = w9a_ensure_moe_tasks(runtime, ctx->registry, ids);
+                    if (tbuf) {
+                        const bool probs_alias = ranges_overlap(tensor_range(fuse_out), tensor_range(probs));
+                        const void* probs_ptr = probs->data;
+                        uint64_t probs_nb2 = probs->nb[2];
+                        bool ok_m4 = true;
+                        if (probs_alias) {
+                            const uint32_t P = ns * nt;
+                            if (ctx->registry->moe_buf_in_use) {
+                                ok_m4 = runtime.barrier_flush_only();
+                                if (ok_m4) ctx->registry->clear_in_use();
+                            }
+                            if (ok_m4) {
+                                void* p_probs = static_cast<uint8_t*>(tbuf) + 6400u;
+                                ok_m4 = launch_copy(runtime, probs->data, p_probs, P) && runtime.barrier();
+                                if (ok_m4) {
+                                    ctx->registry->clear_in_use();
+                                    probs_ptr = p_probs;
+                                    probs_nb2 = static_cast<uint64_t>(ns) * sizeof(float);
+                                }
+                            }
+                        }
+                        if (ok_m4) {
+                            std::snprintf(kn, sizeof(kn), "k_moe_down_wsum_m1_%s", type_suffix(as->type));
+                            ArgBuf a;
+                            a.ptr(as->data); a.ptr(b->data); a.ptr(probs_ptr); a.ptr(fuse_out->data);
+                            a.ptr(tbuf); a.ptr(bd ? bd->data : nullptr); a.ptr(sa ? sa->data : nullptr);
+                            a.u32(n); a.u32(k); a.u32(nt); a.u32(static_cast<uint32_t>(b->ne[1])); a.u32(sa_m);
+                            a.u64(b->nb[2]); a.u64(as->nb[1]); a.u64(as->nb[2]);
+                            a.u64(b->nb[1]); a.u64(fuse_out->nb[1]);
+                            a.u64(bd ? bd->nb[1] : 0u);
+                            a.u64(sa ? sa->nb[0] : 0u); a.u64(sa ? sa->nb[1] : 0u);
+                            a.u32(kfd_slc_val | 4u | (static_cast<uint32_t>(probs_nb2 >> 2) << 16u));
+                            fused_ok = launch_args(runtime, kn, grid_for(n, 8u), (nt + 3u) / 4u, 1, 64, 1, 1, a);
                             if (fused_ok) ctx->registry->moe_buf_in_use = true;
                         }
                     }
