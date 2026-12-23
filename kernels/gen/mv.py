@@ -84,87 +84,6 @@ $inner
     }
 """)
 
-def mm_generic_inner(tname, blk, nbytes):
-    return f"""                for (u32 e = 0; e < BLK; e += 32u) {{
-                    u32 j = e + lane;
-                    u32 kk = kbase + j;
-                    if (kk < k) {{
-                        float w = dq_{tname}(blkptr, (i32) j);
-                        u32 boff = bb * BLK + j;
-                        acc0 += w * lds_b[boff];
-                        if (mt_n > 1u) acc1 += w * lds_b[chunk_k + boff];
-                        if (mt_n > 2u) acc2 += w * lds_b[2u * chunk_k + boff];
-                        if (mt_n > 3u) acc3 += w * lds_b[3u * chunk_k + boff];
-                    }}
-                }}"""
-
-def mm_mul_terms(wvar, jexpr):
-    lines = [f"                    acc0 += {wvar} * lds_b[bb * BLK + {jexpr}];"]
-    for c in range(1, 4):
-        lines.append(f"                    if (mt_n > {c}u) acc{c} += {wvar} * lds_b[{c}u * chunk_k + bb * BLK + {jexpr}];")
-    return "\n".join(lines)
-
-def mm_q4_k_inner():
-    out = ["""            float d = fp16_to_f32(load_u16(blkptr));
-            float dmin = fp16_to_f32(load_u16(blkptr + 2));
-            u32 sw0 = load_u32(blkptr + 4);
-            u32 sw1 = load_u32(blkptr + 8);
-            u32 sw2 = load_u32(blkptr + 12);
-            u32 q0 = blkptr[16 + lane];
-            u32 q1 = blkptr[48 + lane];
-            u32 q2 = blkptr[80 + lane];
-            u32 q3 = blkptr[112 + lane];"""]
-    words = ["sw0", "sw1", "sw2"]
-    def sb(i):
-        return f"(({words[i // 4]} >> {(i % 4) * 8}u) & 0xffu)"
-    qvars = ["q0", "q1", "q2", "q3"]
-    for g in range(8):
-        if g < 4:
-            sc = f"({sb(g)} & 63u)"
-            mn = f"({sb(g + 4)} & 63u)"
-        else:
-            sc = f"(({sb(g + 4)} & 15u) | (({sb(g - 4)} >> 6) << 4))"
-            mn = f"(({sb(g + 4)} >> 4) | (({sb(g)} >> 6) << 4))"
-        chunk = g // 2
-        which = g % 2
-        nib = f"({qvars[chunk]} & 15u)" if which == 0 else f"({qvars[chunk]} >> 4)"
-        jexpr = f"{g * 32}u + lane"
-        out.append(f"""            {{
-                u32 sc_ = {sc};
-                u32 mn_ = {mn};
-                float w_ = (d * (float) sc_) * (float) {nib} - (dmin * (float) mn_);
-{mm_mul_terms('w_', jexpr)}
-            }}""")
-    return "\n".join(out)
-
-def mm_q6_k_inner():
-    out = ["""            float d = fp16_to_f32(load_u16(blkptr + 208));
-            u32 ql00 = blkptr[lane];
-            u32 ql01 = blkptr[32 + lane];
-            u32 ql10 = blkptr[64 + lane];
-            u32 ql11 = blkptr[96 + lane];
-            u32 qh0 = blkptr[128 + lane];
-            u32 qh1 = blkptr[160 + lane];
-            u32 sel = (lane >= 16u) ? 1u : 0u;"""]
-    for h in range(2):
-        qh = f"qh{h}"
-        for seg in range(4):
-            if h == 0:
-                qlb = "ql00" if (seg & 1) == 0 else "ql01"
-            else:
-                qlb = "ql10" if (seg & 1) == 0 else "ql11"
-            nib = f"({qlb} & 15u)" if seg < 2 else f"({qlb} >> 4)"
-            high = f"(({qh} >> {2 * seg}u) & 3u)"
-            sidx = f"({h * 8}u + {seg * 2}u + sel)"
-            jexpr = f"{(h * 4 + seg) * 32}u + lane"
-            out.append(f"""            {{
-                i32 q6_ = (i32) ({nib} | ({high} << 4)) - 32;
-                i32 sc_ = (i32) (i8) blkptr[192 + {sidx}];
-                float w_ = d * (float) sc_ * (float) q6_;
-{mm_mul_terms('w_', jexpr)}
-            }}""")
-    return "\n".join(out)
-
 def emit_fast_mm_kernels():
     out = []
     # Non-kernel helpers placed in h_fam_mv.h: true gfx1151 aux=4 (dlc) buffer loads + SWAR dequant
@@ -1010,82 +929,7 @@ __attribute__(({attr_s})) void {name}({sig}) {{
         if (row < silu_n) silu_dst[row] = val * fast_rcpf_(1.0f + fast_expf_(-val));
     }
 """, occ256_mv))
-    # 8-warp Split-K F32 MV + s_rot anti-camping (aux=4 dlc / aux=0 ca)
-    def mk_sk8_f32(is_dlc):
-        ld_init = "__amdgpu_buffer_rsrc_t ra = mv_buf_rsrc_(a + (u64)row * a_nb1, k * 4u);" if is_dlc else "const f32x4 * av = (const f32x4 *)(a + (u64)row * a_nb1);"
-        ld_v = (lambda idx: f"mv_ld_dlc_f32x4_(ra, ({idx}) * 16u)") if is_dlc else (lambda idx: f"av[{idx}]")
-        return f"""
-    __attribute__((address_space(3), aligned(16))) static float lds_r[8];
-    const u32 lane = LID_X() & 31u;
-    const u32 wid  = uni_u32_(LID_X() >> 5);
-    const u32 row  = uni_u32_(WG_X());
-    if (row >= n) return;
-    {ld_init}
-    const f32x4 * bv = (const f32x4 *) b;
-    const u32 n4 = k >> 2;
-    const u32 nsteps = n4 >> 5;
-    const u32 s_rot = (nsteps >= 8u) ? ((row * 3u) & 7u) : 0u;
-    float acc = 0.0f;
-    u32 s = wid;
-    for (; s + 8u < nsteps; s += 16u) {{
-        u32 s0 = s + s_rot; if (s0 >= nsteps) s0 -= nsteps;
-        u32 s1 = s0 + 8u; if (s1 >= nsteps) s1 -= nsteps;
-        u32 i0 = s0 * 32u + lane, i1 = s1 * 32u + lane;
-        f32x4 v0 = {ld_v('i0')}, v1 = {ld_v('i1')}, bb0 = bv[i0], bb1 = bv[i1];
-        acc += v0[0]*bb0[0]+v0[1]*bb0[1]+v0[2]*bb0[2]+v0[3]*bb0[3]
-             + v1[0]*bb1[0]+v1[1]*bb1[1]+v1[2]*bb1[2]+v1[3]*bb1[3];
-    }}
-    for (; s < nsteps; s += 8u) {{
-        u32 s0 = s + s_rot; if (s0 >= nsteps) s0 -= nsteps;
-        u32 i0 = s0 * 32u + lane;
-        f32x4 v0 = {ld_v('i0')}, bb0 = bv[i0];
-        acc += v0[0]*bb0[0]+v0[1]*bb0[1]+v0[2]*bb0[2]+v0[3]*bb0[3];
-    }}
-    float ws = mv_warp_sum_dpp_(acc);
-    if (lane == 0u) lds_r[wid] = ws;
-    BARRIER();
-    if (LID_X() == 0u) {{
-        float sum = (lds_r[0]+lds_r[1])+(lds_r[2]+lds_r[3])+(lds_r[4]+lds_r[5])+(lds_r[6]+lds_r[7]);
-        *(float *)(c + (u64)row * c_nb0) = add_p ? (sum + add_p[row]) : sum;
-    }}
-"""
-    # k_mv_sk8_f32 removed (routed to k_mv_sk_f32)
-
-    # 2-warp Split-K BF16 MV for k==512, n>=1024 (aux=4 dlc / aux=0 ca)
-    def mk_sk2_bf16(is_dlc):
-        ld_body = """
-        __amdgpu_buffer_rsrc_t ra = mv_buf_rsrc_(a + (u64)row * a_nb1, k * 2u);
-        const f32x4 * bv = (const f32x4 *) b;
-        const u32 idx = half * 32u + lane;
-        u32x4 w0 = mv_ld_dlc_b128_(ra, idx * 16u);""" if is_dlc else """
-        const u32x4 * av = (const u32x4 *)(a + (u64)row * a_nb1);
-        const f32x4 * bv = (const f32x4 *) b;
-        const u32 idx = half * 32u + lane;
-        u32x4 w0 = av[idx];"""
-        return f"""
-    __attribute__((address_space(3), aligned(16))) static float lds_r[4];
-    const u32 lane = LID_X() & 31u;
-    const u32 wid  = uni_u32_(LID_X() >> 5);
-    const u32 r2   = wid >> 1;
-    const u32 half = wid & 1u;
-    const u32 row  = uni_u32_(WG_X() * 2u + r2);
-    if (row < n) {{
-{ld_body}
-        f32x4 ba = bv[idx*2u], bb = bv[idx*2u+1u];
-        float acc = bf16_to_f32((u16)w0[0])*ba[0] + bf16_to_f32((u16)(w0[0]>>16))*ba[1]
-                  + bf16_to_f32((u16)w0[1])*ba[2] + bf16_to_f32((u16)(w0[1]>>16))*ba[3]
-                  + bf16_to_f32((u16)w0[2])*bb[0] + bf16_to_f32((u16)(w0[2]>>16))*bb[1]
-                  + bf16_to_f32((u16)w0[3])*bb[2] + bf16_to_f32((u16)(w0[3]>>16))*bb[3];
-        float ws = mv_warp_sum_dpp_(acc);
-        if (lane == 0u) lds_r[wid] = ws;
-    }}
-    BARRIER();
-    if (row < n && half == 0u && lane == 0u) {{
-        float sum = lds_r[r2*2u] + lds_r[r2*2u+1u];
-        *(float *)(c + (u64)row * c_nb0) = add_p ? (sum + add_p[row]) : sum;
-    }}
-"""
-    # k_mv_sk2_bf16 removed (routed to k_mv_sk_fp16)
+    # k_mv_sk8_f32 and k_mv_sk2_bf16 removed (routed to k_mv_sk_f32 / k_mv_sk_fp16)
 
     # Split-K (4 warps/row) Q8_0 Gate+Up+SwiGLU: 2 lanes/block b128, contiguous warp split, B-before-A_next (AoS + R=4 AoSoA)
     def mk_sk_swiglu_q8(is_dlc, is_soa=False):
@@ -1210,61 +1054,6 @@ __attribute__(({attr_s})) void {name}({sig}) {{
         mk_sk_swiglu_q8(True, True),  mk_sk_swiglu_q8(False, True),  "(u64)(k >> 6) * 1088ULL <= 0x7fffffffULL",
         attrs=occ128_sw))
 
-    # Fused MV(hc_up [256, n_embd*4] Q8_0) + DSV4_HC_PRE(gated, hc=4): aux=4 dlc / aux=0 ca + mv_dot8_i8_f32x4_!
-    def mk_hc_pre_q8(is_dlc):
-        ld_init = """
-    const u32 rbytes = nblocks * 34u;
-    __amdgpu_buffer_rsrc_t r0 = mv_buf_rsrc_(p0, rbytes);
-    __amdgpu_buffer_rsrc_t r1 = mv_buf_rsrc_(p1, rbytes);
-    __amdgpu_buffer_rsrc_t r2 = mv_buf_rsrc_(p2, rbytes);
-    __amdgpu_buffer_rsrc_t r3 = mv_buf_rsrc_(p3, rbytes);""" if is_dlc else ""
-        ld_body = """
-        u32 boff = bi * 34u;
-        u16 d0 = mv_ld_dlc_b16_(r0, boff), d1 = mv_ld_dlc_b16_(r1, boff);
-        u16 d2 = mv_ld_dlc_b16_(r2, boff), d3 = mv_ld_dlc_b16_(r3, boff);
-        u32x2 q0 = mv_ld_dlc_b64_(r0, boff + 2u + g * 8u), q1 = mv_ld_dlc_b64_(r1, boff + 2u + g * 8u);
-        u32x2 q2 = mv_ld_dlc_b64_(r2, boff + 2u + g * 8u), q3 = mv_ld_dlc_b64_(r3, boff + 2u + g * 8u);""" if is_dlc else """
-        u64 boff = (u64)bi * 34u;
-        u16 d0 = *(const u16_u *)(p0 + boff), d1 = *(const u16_u *)(p1 + boff);
-        u16 d2 = *(const u16_u *)(p2 + boff), d3 = *(const u16_u *)(p3 + boff);
-        u32x2 q0 = *(const u32x2_u *)(p0 + boff + 2u + g * 8u), q1 = *(const u32x2_u *)(p1 + boff + 2u + g * 8u);
-        u32x2 q2 = *(const u32x2_u *)(p2 + boff + 2u + g * 8u), q3 = *(const u32x2_u *)(p3 + boff + 2u + g * 8u);"""
-        return f"""
-    const u32 lane = LID_X() & 31u;
-    const u32 wid  = uni_u32_(LID_X() >> 5);
-    const u32 i0   = uni_u32_(WG_X() * 4u + wid);
-    if (i0 >= n_embd) return;
-    const float * bf = (const float *) h;
-    const u64 st = (u64) n_embd * a_nb1;
-    const u8 * p0 = a + (u64) i0 * a_nb1;
-    const u8 * p1 = p0 + st;
-    const u8 * p2 = p1 + st;
-    const u8 * p3 = p2 + st;
-    const u32 bi_l = lane >> 2;
-    const u32 g    = lane & 3u;
-    const u32 nblocks = k >> 5;
-{ld_init}
-    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-    for (u32 bi = bi_l; bi < nblocks; bi += 8u) {{
-{ld_body}
-        f32x4 va = *(const f32x4 *)(bf + bi * 32u + g * 8u);
-        f32x4 vb = *(const f32x4 *)(bf + bi * 32u + g * 8u + 4u);
-        float vs = 128.0f * (va[0]+va[1]+va[2]+va[3]+vb[0]+vb[1]+vb[2]+vb[3]);
-        a0 += fp16_to_f32(d0) * mv_dot8_i8_f32x4_(q0[0], q0[1], va, vb, vs);
-        a1 += fp16_to_f32(d1) * mv_dot8_i8_f32x4_(q1[0], q1[1], va, vb, vs);
-        a2 += fp16_to_f32(d2) * mv_dot8_i8_f32x4_(q2[0], q2[1], va, vb, vs);
-        a3 += fp16_to_f32(d3) * mv_dot8_i8_f32x4_(q3[0], q3[1], va, vb, vs);
-    }}
-    float s0, s1, s2, s3;
-    mv_warp_sum4_dpp_(&s0, &s1, &s2, &s3, a0, a1, a2, a3);
-    if (lane == 0u) {{
-        float c0 = *(const float *)(x + 0u * x_nb1 + (u64)i0 * 4u) * fast_rcpf_(1.0f + fast_expf_(-s0));
-        float c1 = *(const float *)(x + 1u * x_nb1 + (u64)i0 * 4u) * fast_rcpf_(1.0f + fast_expf_(-s1));
-        float c2 = *(const float *)(x + 2u * x_nb1 + (u64)i0 * 4u) * fast_rcpf_(1.0f + fast_expf_(-s2));
-        float c3 = *(const float *)(x + 3u * x_nb1 + (u64)i0 * 4u) * fast_rcpf_(1.0f + fast_expf_(-s3));
-        ((float *)dst)[i0] = (c0 + c1 + c2 + c3) * scale;
-    }}
-"""
     # k_mv_hc_pre_q8_0 removed (routed to k_hc_pre_q8_0_m2_8_slc with m=1)
 
     # k_mv_gdn_f16 removed (non-flagship F16 GDN; unfused k_mv_sk_fp16 + k_decode_fused_op handles it)
@@ -2343,33 +2132,6 @@ static inline void w12_mvq_dot16_i8_pair_(u32x4 qg, u32x4 qu, const float * bp,
                 f"k_mvq_sk_{tname}", mv_params,
                 _mk_sk(False), _mk_sk(True)))
 
-        def _mk_sw(is_soa):
-            sc = soa_setup_code if is_soa else setup_code
-            r_init = (sw_soa_init() if is_soa else
-                      f"    const u32 rbytes = nblocks * {blk_bytes}u;\n"
-                      f"    __amdgpu_buffer_rsrc_t rg = w12_mvq_buf_rsrc_(ag + (u64)row * ag_nb1, rbytes);\n"
-                      f"    __amdgpu_buffer_rsrc_t ru = w12_mvq_buf_rsrc_(au + (u64)row * au_nb1, rbytes);")
-            ld = sw_soa_load if is_soa else _sw_aos_load
-            use_in = (tname == "q8_0")
-            return f"""    const u32 lane = LID_X() & 31u;
-    const u32 wid  = uni_u32_(LID_X() >> 5);
-    const u32 row  = uni_u32_(WG_X() * 4u + wid);
-    if (row >= n) return;
-    const u32 nblocks = k >> {k_shift};
-    const u32 nsteps  = nblocks >> {step_shift};
-{sc}
-{r_init}
-    const float * bf = (const float *) b;
-    float g0 = 0.0f, u0 = 0.0f;
-    if (__builtin_expect(uni_u32_(kfd_slc & 1u) != 0u, 1)) {{
-{_mvq_pipe_loop(sw_decl, ld, sw_asgn, sw_comp, is_soa, "slc", False, inline_next=use_in)}
-    }} else {{
-{_mvq_pipe_loop(sw_decl, ld, sw_asgn, sw_comp, is_soa, "c", False, inline_next=use_in)}
-    }}
-    float sg = mv_warp_sum_dpp_(g0);
-    float su = mv_warp_sum_dpp_(u0);
-    if (lane == 0u) *(float *)(c + (u64)row * c_nb0) = (sg * fast_rcpf_(1.0f + fast_expf_(-sg))) * su;"""
-
         def _mk_sw_q45(csfx, is_sk):
             is_q5 = (tname == "q5_k")
             tile_b = 2816 if is_q5 else 2304
@@ -2567,45 +2329,6 @@ static inline void w12_mvq_dot16_i8_pair_(u32x4 qg, u32x4 qu, const float * bp,
             return emit_kernel(name, kparams + ["u32 kfd_slc"], full_body, occ_128)
 
         # 3) k_mvq_swiglu_* removed (q8_0 -> k_mv_sk_swiglu_q8_0; q4_k -> k_mvq_sk_swiglu_q4_k; q5_k/q6_k -> unfused)
-
-        def _mk_sk_sw(is_soa):
-            sc = soa_setup_code if is_soa else setup_code
-            r_init = (sw_soa_init() if is_soa else
-                      f"    const u32 rbytes = nblocks * {blk_bytes}u;\n"
-                      f"    __amdgpu_buffer_rsrc_t rg = w12_mvq_buf_rsrc_(ag + (u64)row * ag_nb1, rbytes);\n"
-                      f"    __amdgpu_buffer_rsrc_t ru = w12_mvq_buf_rsrc_(au + (u64)row * au_nb1, rbytes);")
-            ld = sw_soa_load if is_soa else _sw_aos_load
-            return f"""    __attribute__((address_space(3), aligned(16))) static float lds_g[4];
-    __attribute__((address_space(3), aligned(16))) static float lds_u[4];
-    const u32 lane = LID_X() & 31u;
-    const u32 wid  = uni_u32_(LID_X() >> 5);
-    const u32 row  = uni_u32_(WG_X());
-    if (row >= n) return;
-    const u32 nblocks  = k >> {k_shift};
-    const u32 b_per_w  = uni_u32_((nblocks + 3u) >> 2);
-    const u32 b_start  = uni_u32_(wid * b_per_w);
-    const u32 b_end    = uni_u32_((b_start + b_per_w < nblocks) ? (b_start + b_per_w) : nblocks);
-    const u32 w_blocks = uni_u32_((b_end > b_start) ? (b_end - b_start) : 0u);
-    const u32 w_steps  = uni_u32_(w_blocks >> {step_shift});
-{sc}
-{r_init}
-    const float * bf = (const float *) b;
-    float g0 = 0.0f, u0 = 0.0f;
-    if (__builtin_expect(uni_u32_(kfd_slc & 1u) != 0u, 1)) {{
-{_mvq_pipe_loop(sw_decl, ld, sw_asgn, sw_comp, is_soa, "slc", True, inline_next=False)}
-    }} else {{
-{_mvq_pipe_loop(sw_decl, ld, sw_asgn, sw_comp, is_soa, "c", True, inline_next=False)}
-    }}
-    float sg = mv_warp_sum_dpp_(g0);
-    float su = mv_warp_sum_dpp_(u0);
-    if (lane == 0u) {{ lds_g[wid] = sg; lds_u[wid] = su; }}
-    BARRIER();
-    if (LID_X() == 0u) {{
-        float tg = (lds_g[0] + lds_g[1]) + (lds_g[2] + lds_g[3]);
-        float tu = (lds_u[0] + lds_u[1]) + (lds_u[2] + lds_u[3]);
-        *(float *)(c + (u64)row * c_nb0) = (tg * fast_rcpf_(1.0f + fast_expf_(-tg))) * tu;
-    }}"""
-
         # 4) Fused FFN Gate+Up+SwiGLU Split-K: keep q4_k only (q5_k/q6_k -> unfused k_mvq_sk_* + k_glu_f32_v4_flat)
         if tname == "q4_k":
             out.append(emit_mvq_dlc_split(
@@ -2822,14 +2545,6 @@ static inline void w12sp_zip4_unpack8_(
         lines.append("    " + " ".join(f"float acc{t} = 0.0f;" for t in range(mmax)))
         return "\n".join(lines)
 
-    def lds_dot8_all(mmax, lds_expr):
-        return "\n".join(
-            f"        {{ f32x4 ba_ = {lds_expr}[{t}][lane], bb_ = {lds_expr}[{t}][32u + lane]; "
-            f"acc{t} += wa_[0]*ba_[0] + wa_[1]*ba_[1] + wa_[2]*ba_[2] + wa_[3]*ba_[3] "
-            f"+ wb_[0]*bb_[0] + wb_[1]*bb_[1] + wb_[2]*bb_[2] + wb_[3]*bb_[3]; }}"
-            for t in range(mmax)
-        )
-
     def glb_dot8_all(mmax, koff_expr):
         return "\n".join(
             f"        {{ f32x4 ba_ = *(const f32x4 *)(bp{t} + ({koff_expr})), bb_ = *(const f32x4 *)(bp{t} + ({koff_expr}) + 4u); "
@@ -2837,53 +2552,6 @@ static inline void w12sp_zip4_unpack8_(
             f"+ wb_[0]*bb_[0] + wb_[1]*bb_[1] + wb_[2]*bb_[2] + wb_[3]*bb_[3]; }}"
             for t in range(mmax)
         )
-
-    def coop_ld_b256_r4_decls(mmax):
-        if mmax == 4:
-            return "    const f32x4 * my_bv0 = (const f32x4 *)(b_m + (u64)(wid < m_rem_p ? wid : 0u) * b_nb1);"
-        return (
-            "    const f32x4 * my_bv0 = (const f32x4 *)(b_b + (u64)(wid < m ? wid : 0u) * b_nb1);\n"
-            "    const f32x4 * my_bv1 = (const f32x4 *)(b_b + (u64)((wid + 4u) < m ? (wid + 4u) : 0u) * b_nb1);"
-        )
-
-    def coop_ld_b256_r4_issue(mmax, step_expr, pfx):
-        if mmax == 4:
-            return (
-                f"        f32x4 {pfx}a0 = my_bv0[({step_expr}) * 64u + lane];\n"
-                f"        f32x4 {pfx}a1 = my_bv0[({step_expr}) * 64u + 32u + lane];"
-            )
-        return (
-            f"        f32x4 {pfx}a0 = my_bv0[({step_expr}) * 64u + lane];\n"
-            f"        f32x4 {pfx}a1 = my_bv0[({step_expr}) * 64u + 32u + lane];\n"
-            f"        f32x4 {pfx}b0 = my_bv1[({step_expr}) * 64u + lane];\n"
-            f"        f32x4 {pfx}b1 = my_bv1[({step_expr}) * 64u + 32u + lane];"
-        )
-
-    def coop_ld_b256_r4_store(mmax, buf_expr, pfx):
-        if mmax == 4:
-            return (
-                f"        lds_b[{buf_expr}][wid][widx]       = {pfx}a0;\n"
-                f"        lds_b[{buf_expr}][wid][widx + 16u] = {pfx}a1;"
-            )
-        return (
-            f"        lds_b[{buf_expr}][wid][widx]           = {pfx}a0;\n"
-            f"        lds_b[{buf_expr}][wid][widx + 16u]     = {pfx}a1;\n"
-            f"        lds_b[{buf_expr}][wid + 4u][widx]      = {pfx}b0;\n"
-            f"        lds_b[{buf_expr}][wid + 4u][widx + 16u] = {pfx}b1;"
-        )
-
-    def coop_ld_b256_sk2r2_store(mmax, step_expr, buf_expr):
-        # r_loc (0 or 1) splits tokens in half; sub_w (0 or 1) selects buf_expr (0=even, 1=odd)
-        lines = []
-        half_m = mmax // 2
-        for j in range(half_m):
-            lines.append(
-                f"        {{ u32 tk_ = r_loc * {half_m}u + {j}u; u32 gtk_ = m_off + tk_; "
-                f"const f32x4 * bv_ = (const f32x4 *)(b_b + (u64)(gtk_ < m ? gtk_ : 0u) * b_nb1); "
-                f"f32x4 v0_ = bv_[({step_expr}) * 64u + lane]; f32x4 v1_ = bv_[({step_expr}) * 64u + 32u + lane]; "
-                f"lds.b[{buf_expr}][tk_][widx] = v0_; lds.b[{buf_expr}][tk_][widx + 16u] = v1_; }}"
-            )
-        return "\n".join(lines)
 
     def epi_r4_guarded(mmax):
         lines = ["    if (row_ok) {"]
@@ -2898,43 +2566,6 @@ static inline void w12sp_zip4_unpack8_(
                 f"add_p ? (acc{t} + add_p[(u64)row + (u64)(m_off + {t}u) * add_stride_m]) : acc{t};"
             )
         lines.append("        }")
-        lines.append("    }")
-        return "\n".join(lines)
-
-    def epi_sk2r2(mmax):
-        lines = ["    if (row_ok) {"]
-        for t in range(mmax):
-            lines.append(f"        acc{t} = mv_warp_sum_dpp_(acc{t});")
-        lines.append("    }")
-        lines.append("    BARRIER();")
-        lines.append("    if (row_ok && lane == 0u) {")
-        for t in range(mmax):
-            lines.append(f"        lds.red[wid * {mmax}u + {t}u] = acc{t};")
-        lines.append("    }")
-        lines.append("    BARRIER();")
-        lines.append("    const u32 m_off_e = uni_u32_(WG_Y() * 4u);")
-        lines.append(f"    if (row_ok && sub_w == 0u && lane < {mmax}u && (m_off_e + lane) < m) {{")
-        lines.append("        u32 t_ = m_off_e + lane;")
-        lines.append(f"        float res = lds.red[(r_loc * 2u) * {mmax}u + lane] + lds.red[(r_loc * 2u + 1u) * {mmax}u + lane];")
-        lines.append("        *(float *)(c_b + (u64)row * c_nb0 + (u64)t_ * c_nb1) = "
-                     "add_p ? (res + add_p[(u64)row + (u64)t_ * add_stride_m]) : res;")
-        lines.append("    }")
-        return "\n".join(lines)
-
-    def epi_sk4(mmax, lds_nm="lds_r"):
-        lines = [f"    acc{t} = mv_warp_sum_dpp_(acc{t});" for t in range(mmax)]
-        lines.append("    if (lane == 0u) {")
-        for t in range(mmax):
-            lines.append(f"        {lds_nm}[wid * {mmax}u + {t}u] = acc{t};")
-        lines.append("    }")
-        lines.append("    BARRIER();")
-        lines.append("    const u32 m_off = uni_u32_(WG_Y() * 4u);")
-        lines.append(f"    if (LID_X() < {mmax}u && (m_off + LID_X()) < m) {{")
-        lines.append("        u32 lt = LID_X();")
-        lines.append("        u32 t  = m_off + lt;")
-        lines.append(f"        float res = ({lds_nm}[lt] + {lds_nm}[{mmax}u + lt]) + ({lds_nm}[{2*mmax}u + lt] + {lds_nm}[{3*mmax}u + lt]);")
-        lines.append("        *(float *)(c_b + (u64)row * c_nb0 + (u64)t * c_nb1) = "
-                     "add_p ? (res + add_p[(u64)row + (u64)t * add_stride_m]) : res;")
         lines.append("    }")
         return "\n".join(lines)
 

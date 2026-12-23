@@ -135,13 +135,19 @@ static inline float flash_dq_type_(u32 t, const u8 * blk, u32 j) {{
     }}
     if (sinks) {{
         float sk = sinks[h];
-        if (sk > M) {{
+        if (M == neg_inf_f()) {{
+            if (sk > neg_inf_f()) {{
+                M = sk;
+                for (u32 d = lane; d < dv; d += 32u) lds_acc[d] = 0.0f;
+                S = 1.0f;
+            }}
+        }} else if (sk > M) {{
             float ms = expf(M - sk);
             M = sk;
             for (u32 d = lane; d < dv; d += 32u) lds_acc[d] *= ms;
             S *= ms;
             S += 1.0f;
-        }} else {{
+        }} else if (sk > neg_inf_f()) {{
             S += expf(sk - M);
         }}
     }}
@@ -1932,8 +1938,9 @@ static inline __attribute__((always_inline)) u32 fa_warp_sum_u32_(u32 v) {
                 float s_scale = 1.0f;
                 if (sinks) {{
                     float sk = sinks[hg];
-                    if (sk > Mf_ln) {{ s_scale = fast_expf_(Mf_ln - sk); Sf = Sf * s_scale + 1.0f; }}
-                    else {{ Sf += fast_expf_(sk - Mf_ln); }}
+                    if (Mf_ln == neg_inf_f()) {{ if (sk > neg_inf_f()) {{ s_scale = 0.0f; Sf = 1.0f; }} }}
+                    else if (sk > Mf_ln) {{ s_scale = fast_expf_(Mf_ln - sk); Sf = Sf * s_scale + 1.0f; }}
+                    else if (sk > neg_inf_f()) {{ Sf += fast_expf_(sk - Mf_ln); }}
                 }}
                 float invS = (Sf == 0.0f) ? 0.0f : (s_scale * fast_rcpf_(Sf));
                 float * drow = (float *)(dst + (u64)b * d_nb3 + (u64)tg * d_nb2 + (u64)hg * d_nb1);
@@ -2280,8 +2287,9 @@ static inline __attribute__((always_inline)) u32 fa_warp_sum_u32_(u32 v) {
                 float s_scale = 1.0f;
                 if (sinks) {{
                     float sk = sinks[hg];
-                    if (sk > Mf_ln) {{ s_scale = fast_expf_(Mf_ln - sk); Sf = Sf * s_scale + 1.0f; }}
-                    else {{ Sf += fast_expf_(sk - Mf_ln); }}
+                    if (Mf_ln == neg_inf_f()) {{ if (sk > neg_inf_f()) {{ s_scale = 0.0f; Sf = 1.0f; }} }}
+                    else if (sk > Mf_ln) {{ s_scale = fast_expf_(Mf_ln - sk); Sf = Sf * s_scale + 1.0f; }}
+                    else if (sk > neg_inf_f()) {{ Sf += fast_expf_(sk - Mf_ln); }}
                 }}
                 float invS = (Sf == 0.0f) ? 0.0f : (s_scale * fast_rcpf_(Sf));
                 float * drow = (float *)(dst + (u64)b * d_nb3 + (u64)tg * d_nb2 + (u64)hg * d_nb1);

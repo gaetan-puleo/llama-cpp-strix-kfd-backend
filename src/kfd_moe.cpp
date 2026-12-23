@@ -189,13 +189,6 @@ bool moe_dispatch_mul_mat_id(
 
     // 2. Small-Batch M=2..16 standalone (un-fused): deduplicated k_moe_down_wsum_m4_* (probs=nullptr + act_op) for core types,
     //    falling back to per-token k_moe_down_wsum_m1_* for M=2..8 rare types
-    auto moe_ov = [](const ggml_tensor* t1, const ggml_tensor* t2) -> bool {
-        const uintptr_t a0 = reinterpret_cast<uintptr_t>(t1->data);
-        const uintptr_t a1 = a0 + ggml_nbytes(t1);
-        const uintptr_t b0 = reinterpret_cast<uintptr_t>(t2->data);
-        const uintptr_t b1 = b0 + ggml_nbytes(t2);
-        return a0 < b1 && b0 < a1;
-    };
     const bool m4_up_type_ok = (as->type == GGML_TYPE_MXFP4 || as->type == GGML_TYPE_Q4_K ||
                                 as->type == GGML_TYPE_Q5_1  || as->type == GGML_TYPE_Q8_0);
     bool moe_up_use_m4 = (n_tokens >= 2u && n_tokens <= 8u && P_tot64 <= 128ULL && avg_tok <= 4u);
@@ -209,8 +202,7 @@ bool moe_dispatch_mul_mat_id(
     }
     if (!out_sorted_f16 && act_op <= 5u && m4_up_type_ok && moe_std_m4_ok(as->type, k) &&
         moe_up_use_m4 && n_tokens >= 2u && n_tokens <= 16u && n_slots >= 1u && n_slots <= 16u &&
-        P_tot64 <= 256ULL && f32_b_al16 && registry &&
-        !moe_ov(out, b) && !moe_ov(out, ids) && !moe_ov(out, as)) {
+        P_tot64 <= 256ULL && f32_b_al16 && registry) {
         void* tbuf = w9a_ensure_moe_tasks(runtime, registry, ids);
         if (tbuf) {
             const bool slc = kfd_use_nt_for(static_cast<size_t>(n) * as->nb[1] * n_slots, as->data);

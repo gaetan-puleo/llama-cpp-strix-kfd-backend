@@ -67,40 +67,6 @@ static inline u32 pack_bf16x2_(float a, float b) {
     return (u32)f32_to_bf16_u16_(a) | ((u32)f32_to_bf16_u16_(b) << 16);
 }
 
-static inline f16x16 lds_load_f16x16_(const __attribute__((address_space(3))) f16 * p) {
-    const __attribute__((address_space(3))) u32x4 * vp = (const __attribute__((address_space(3))) u32x4 *) p;
-    u32x4 lo = vp[0], hi = vp[1];
-    union { u32 u[8]; f16x16 f; } r;
-    r.u[0] = lo[0]; r.u[1] = lo[1]; r.u[2] = lo[2]; r.u[3] = lo[3];
-    r.u[4] = hi[0]; r.u[5] = hi[1]; r.u[6] = hi[2]; r.u[7] = hi[3];
-    return r.f;
-}
-static inline f16x16 lds_load_f16x16_b64_(const __attribute__((address_space(3))) f16 * p) {
-    const __attribute__((address_space(3))) u32x2 * vp = (const __attribute__((address_space(3))) u32x2 *) p;
-    u32x2 a0 = vp[0], a1 = vp[1], a2 = vp[2], a3 = vp[3];
-    union { u32 u[8]; f16x16 f; } r;
-    r.u[0] = a0[0]; r.u[1] = a0[1]; r.u[2] = a1[0]; r.u[3] = a1[1];
-    r.u[4] = a2[0]; r.u[5] = a2[1]; r.u[6] = a3[0]; r.u[7] = a3[1];
-    return r.f;
-}
-static inline u32 w11_warp_min_u32_(u32 v, u32 lane) {
-    u32 o;
-    o = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^ 16u) * 4u), (int)v); if (o < v) v = o;
-    o = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^  8u) * 4u), (int)v); if (o < v) v = o;
-    o = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^  4u) * 4u), (int)v); if (o < v) v = o;
-    o = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^  2u) * 4u), (int)v); if (o < v) v = o;
-    o = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^  1u) * 4u), (int)v); if (o < v) v = o;
-    return v;
-}
-static inline u32 w11_warp_max_u32_(u32 v, u32 lane) {
-    u32 o;
-    o = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^ 16u) * 4u), (int)v); if (o > v) v = o;
-    o = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^  8u) * 4u), (int)v); if (o > v) v = o;
-    o = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^  4u) * 4u), (int)v); if (o > v) v = o;
-    o = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^  2u) * 4u), (int)v); if (o > v) v = o;
-    o = (u32)__builtin_amdgcn_ds_bpermute((int)((lane ^  1u) * 4u), (int)v); if (o > v) v = o;
-    return v;
-}
 static inline f16x16 w14e_ld_q_f16x16_bperm_(
     const float * qp, u32 d0, u32 dk_, bool row_active, u32 lane, u32 half) {
     u32x4 my8 = {0u, 0u, 0u, 0u};
@@ -187,28 +153,11 @@ static inline void st_nt_f32x4_(f32x4 v, f32x4 * p) {
 #define LD_C_U32_(p)      (*(const u32 *)(p))
 #define LD_C_U32_U_(p)    (*(const u32_u *)(p))
 #define LD_C_U16_U_(p)    (*(const u16_u *)(p))
-#define LD_GDN_RT_F32X4_(p) (kfd_slc ? ld_nt_f32x4_(p) : *(const f32x4 *)(p))
-#define ST_RT_F32X4_(v, p) do { if (kfd_slc) st_nt_f32x4_((v), (p)); else *(p) = (v); } while (0)
-static inline f32x4 ld_glc_f32x4_(const f32x4 * p) {
-    f32x4 v;
-    __asm__ volatile("global_load_b128 %0, %1, off glc\n\ts_waitcnt vmcnt(0)"
-                     : "=&v"(v) : "v"((const __attribute__((address_space(1))) f32x4 *)p) : "memory");
-    return v;
-}
 static inline float ld_glc_f32_(const float * p) {
     float v;
     __asm__ volatile("global_load_b32 %0, %1, off glc\n\ts_waitcnt vmcnt(0)"
                      : "=&v"(v) : "v"((const __attribute__((address_space(1))) float *)p) : "memory");
     return v;
-}
-static inline void ld_glc_f32x4_2_(const f32x4 * p0, const f32x4 * p1, f32x4 * o0, f32x4 * o1) {
-    f32x4 v0, v1;
-    __asm__ volatile("global_load_b128 %0, %2, off glc\n\tglobal_load_b128 %1, %3, off glc\n\ts_waitcnt vmcnt(0)"
-                     : "=&v"(v0), "=&v"(v1)
-                     : "v"((const __attribute__((address_space(1))) f32x4 *)p0),
-                       "v"((const __attribute__((address_space(1))) f32x4 *)p1)
-                     : "memory");
-    *o0 = v0; *o1 = v1;
 }
 
 static inline u32 pack_f16_mul_i8_(f16 d, i8 q0, i8 q1) {
@@ -333,37 +282,6 @@ static inline i16x16 lds_ld2_i16_(const __attribute__((address_space(3))) f16 * 
     return res.v;
 }
 
-static inline u32 pack_f16_fma_u4_sc_(f16 dl, f16 ml, u32 q0, u32 q1) {
-    f16x2 dv = {dl, dl};
-    f16x2 mv = {ml, ml};
-    f16x2 qv = {(f16) q0, (f16) q1};
-    f16x2 rv = dv * qv + mv;
-    union { f16x2 f; u32 w; } u;
-    u.f = rv;
-    return u.w;
-}
-
-static inline i16x16 lds_load_i16x16_(const __attribute__((address_space(3))) f16 * p) {
-    u32x4 lo = *(const __attribute__((address_space(3))) u32x4 *)(p);
-    u32x4 hi = *(const __attribute__((address_space(3))) u32x4 *)(p + 8u);
-    union { u32 u[8]; i16x16 f; } res;
-    res.u[0] = lo[0]; res.u[1] = lo[1]; res.u[2] = lo[2]; res.u[3] = lo[3];
-    res.u[4] = hi[0]; res.u[5] = hi[1]; res.u[6] = hi[2]; res.u[7] = hi[3];
-    return res.f;
-}
-
-static inline f16x16 lds_load_f16x16_bk64_(const __attribute__((address_space(3))) f16 * base, u32 r, u32 ks) {
-    const u32 sw = (r >> 1) & 7u;
-    const u32 c0 = (ks >> 3) ^ sw;
-    const u32 c1 = ((ks >> 3) + 1u) ^ sw;
-    u32x4 lo = *(const __attribute__((address_space(3))) u32x4 *)(base + r * 64u + c0 * 8u);
-    u32x4 hi = *(const __attribute__((address_space(3))) u32x4 *)(base + r * 64u + c1 * 8u);
-    union { u32 u[8]; f16x16 f; } res;
-    res.u[0] = lo[0]; res.u[1] = lo[1]; res.u[2] = lo[2]; res.u[3] = lo[3];
-    res.u[4] = hi[0]; res.u[5] = hi[1]; res.u[6] = hi[2]; res.u[7] = hi[3];
-    return res.f;
-}
-
 static inline f16x16 lds_load_f16x16_pad40_(const __attribute__((address_space(3))) f16 * row_ptr, u32 ks) {
     const __attribute__((address_space(3))) u32x4 * vp = (const __attribute__((address_space(3))) u32x4 *)(row_ptr + ks);
     u32x4 lo = vp[0], hi = vp[1];
@@ -371,29 +289,6 @@ static inline f16x16 lds_load_f16x16_pad40_(const __attribute__((address_space(3
     res.u[0] = lo[0]; res.u[1] = lo[1]; res.u[2] = lo[2]; res.u[3] = lo[3];
     res.u[4] = hi[0]; res.u[5] = hi[1]; res.u[6] = hi[2]; res.u[7] = hi[3];
     return res.f;
-}
-
-static inline i16x16 lds_load_i16x16_bk64_(const __attribute__((address_space(3))) f16 * base, u32 r, u32 ks) {
-    const u32 sw = (r >> 1) & 7u;
-    const u32 c0 = (ks >> 3) ^ sw;
-    const u32 c1 = ((ks >> 3) + 1u) ^ sw;
-    u32x4 lo = *(const __attribute__((address_space(3))) u32x4 *)(base + r * 64u + c0 * 8u);
-    u32x4 hi = *(const __attribute__((address_space(3))) u32x4 *)(base + r * 64u + c1 * 8u);
-    union { u32 u[8]; i16x16 v; } res;
-    res.u[0] = lo[0]; res.u[1] = lo[1]; res.u[2] = lo[2]; res.u[3] = lo[3];
-    res.u[4] = hi[0]; res.u[5] = hi[1]; res.u[6] = hi[2]; res.u[7] = hi[3];
-    return res.v;
-}
-
-static inline i16x16 lds_load_i16x16_bk128_(const __attribute__((address_space(3))) f16 * base, u32 r, u32 ks) {
-    u32 g0 = ((ks >> 3) ^ (r & 15u));
-    u32 g1 = (((ks >> 3) + 1u) ^ (r & 15u));
-    u32x4 v0 = *(const __attribute__((address_space(3))) u32x4 *)(base + r * 128u + g0 * 8u);
-    u32x4 v1 = *(const __attribute__((address_space(3))) u32x4 *)(base + r * 128u + g1 * 8u);
-    union { u32 u[8]; i16x16 h; } u;
-    u.u[0]=v0[0]; u.u[1]=v0[1]; u.u[2]=v0[2]; u.u[3]=v0[3];
-    u.u[4]=v1[0]; u.u[5]=v1[1]; u.u[6]=v1[2]; u.u[7]=v1[3];
-    return u.h;
 }
 
 static inline f16x16 lds_load_f16x16_bk128_(const __attribute__((address_space(3))) f16 * base, u32 r, u32 ks) {
@@ -405,15 +300,6 @@ static inline f16x16 lds_load_f16x16_bk128_(const __attribute__((address_space(3
     u.u[0]=v0[0]; u.u[1]=v0[1]; u.u[2]=v0[2]; u.u[3]=v0[3];
     u.u[4]=v1[0]; u.u[5]=v1[1]; u.u[6]=v1[2]; u.u[7]=v1[3];
     return u.h;
-}
-
-static inline i16x16 lds_load_i16x16_pad40_(const __attribute__((address_space(3))) f16 * row_ptr, u32 ks) {
-    const __attribute__((address_space(3))) u32x4 * vp = (const __attribute__((address_space(3))) u32x4 *)(row_ptr + ks);
-    u32x4 lo = vp[0], hi = vp[1];
-    union { u32 u[8]; i16x16 v; } res;
-    res.u[0] = lo[0]; res.u[1] = lo[1]; res.u[2] = lo[2]; res.u[3] = lo[3];
-    res.u[4] = hi[0]; res.u[5] = hi[1]; res.u[6] = hi[2]; res.u[7] = hi[3];
-    return res.v;
 }
 
 static inline f16x16 lds_load_f16x16_bk32_(const __attribute__((address_space(3))) f16 * base, u32 r, u32 ks) {
@@ -480,18 +366,6 @@ static inline f16x16 lds_load_f16x16_bk32_s_(const __attribute__((address_space(
     res.u[0] = lo[0]; res.u[1] = lo[1]; res.u[2] = lo[2]; res.u[3] = lo[3];
     res.u[4] = hi[0]; res.u[5] = hi[1]; res.u[6] = hi[2]; res.u[7] = hi[3];
     return res.f;
-}
-
-static inline i16x16 lds_load_i16x16_bk32_s_(const __attribute__((address_space(3))) f16 * base, u32 r, u32 ks) {
-    const u32 sw = (r >> 1) & 3u;
-    const u32 c0 = (ks >> 3) ^ sw;
-    const u32 c1 = ((ks >> 3) + 1u) ^ sw;
-    u32x4 lo = *(const __attribute__((address_space(3))) u32x4 *)(base + r * 32u + c0 * 8u);
-    u32x4 hi = *(const __attribute__((address_space(3))) u32x4 *)(base + r * 32u + c1 * 8u);
-    union { u32 u[8]; i16x16 v; } res;
-    res.u[0] = lo[0]; res.u[1] = lo[1]; res.u[2] = lo[2]; res.u[3] = lo[3];
-    res.u[4] = hi[0]; res.u[5] = hi[1]; res.u[6] = hi[2]; res.u[7] = hi[3];
-    return res.v;
 }
 
 static inline f16x16 lds_load_f16x16_bk32_s2_(const __attribute__((address_space(3))) f16 * base, u32 r, u32 ks) {
@@ -580,15 +454,6 @@ static inline f16x16 lds_load_f16x16_bk16_(const __attribute__((address_space(3)
     return res.f;
 }
 
-static inline f16x16 global_load_f16x16_(const f16 * p) {
-    const u32x4 * vp = (const u32x4 *) p;
-    u32x4 lo = vp[0], hi = vp[1];
-    union { u32 u[8]; f16x16 f; } res;
-    res.u[0] = lo[0]; res.u[1] = lo[1]; res.u[2] = lo[2]; res.u[3] = lo[3];
-    res.u[4] = hi[0]; res.u[5] = hi[1]; res.u[6] = hi[2]; res.u[7] = hi[3];
-    return res.f;
-}
-
 static inline float exp2f_hw_(float x) {
     float r;
     __asm__("v_exp_f32 %0, %1" : "=v"(r) : "v"(x));
@@ -612,22 +477,6 @@ static inline float max_f32x8_(f32x8 s) {
     float b = fmax3_hw_(s[3], s[4], s[5]);
     float c = fmax_hw_(s[6], s[7]);
     return fmax3_hw_(a, b, c);
-}
-
-static inline u32x2 pack_q4_lo_(u32 w, f16x2 d2) {
-    f16x2 a = {(f16)((i32)(w & 15u) - 8), (f16)((i32)((w >> 8) & 15u) - 8)};
-    f16x2 b = {(f16)((i32)((w >> 16) & 15u) - 8), (f16)((i32)((w >> 24) & 15u) - 8)};
-    union { f16x2 f; u32 u; } ua, ub;
-    ua.f = a * d2; ub.f = b * d2;
-    return (u32x2){ua.u, ub.u};
-}
-
-static inline u32x2 pack_q4_hi_(u32 w, f16x2 d2) {
-    f16x2 a = {(f16)((i32)((w >> 4) & 15u) - 8), (f16)((i32)((w >> 12) & 15u) - 8)};
-    f16x2 b = {(f16)((i32)((w >> 20) & 15u) - 8), (f16)((i32)((w >> 28) & 15u) - 8)};
-    union { f16x2 f; u32 u; } ua, ub;
-    ua.f = a * d2; ub.f = b * d2;
-    return (u32x2){ua.u, ub.u};
 }
 
 static inline u32x2 pack_q8_(u32 w, f16x2 d2) {
@@ -686,12 +535,6 @@ static inline float dot16_i8_f32_(u32x4 q, const float * bp) {
     return s - 128.0f * bsum;
 }
 
-static inline float lut16_bpermute_(u32 lut_u, u32 idx4) {
-    union { u32 u; float f; } r;
-    r.u = (u32) __builtin_amdgcn_ds_bpermute((int)(idx4 << 2), (int) lut_u);
-    return r.f;
-}
-
 extern u32 __builtin_amdgcn_workitem_id_x(void);
 extern u32 __builtin_amdgcn_workitem_id_y(void);
 extern u32 __builtin_amdgcn_workitem_id_z(void);
@@ -716,7 +559,6 @@ extern float fabsf(float);
 #define BARRIER() __asm__ volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory")
 #define GBARRIER() __asm__ volatile("s_waitcnt vmcnt(0)\n\ts_waitcnt lgkmcnt(0)\n\ts_waitcnt_vscnt null, 0\n\tbuffer_gl0_inv\n\ts_barrier" ::: "memory")
 #define LID_X() __builtin_amdgcn_workitem_id_x()
-#define LID_Y() __builtin_amdgcn_workitem_id_y()
 #define WG_X() __builtin_amdgcn_workgroup_id_x()
 #define WG_Y() __builtin_amdgcn_workgroup_id_y()
 #define WG_Z() __builtin_amdgcn_workgroup_id_z()
@@ -753,9 +595,6 @@ static inline u16 load_u16(const void * p) {
 }
 static inline u32 load_u32(const void * p) {
     return *(const u32_u *) p;
-}
-static inline u64 load_u64(const void * p) {
-    return (u64) (*(const u32_u *) p) | ((u64) (*(const u32_u *) ((const u8 *) p + 4)) << 32);
 }
 static inline float fp16_to_f32(u16 h) {
     union { u16 u; _Float16 f; } v;
@@ -822,91 +661,6 @@ static inline float zip_bf16_esc_fixup_(const u8 * zbuf, u64 esc_off_byte, u64 e
         fix += u32_as_f32_(p[1]) * bf[p[0]];
     }
     return fix;
-}
-static inline float zip_bf16_3_dot8_(
-    u32x2 sm, u32 ex_raw, u32 pal_v,
-    u32 w_lo, u32 w_hi, u32 b_sh,
-    u32 n_esc, u32 esc_b, const u8 * esc_tile,
-    f32x4 ba, f32x4 bb)
-{
-    u32 lo = (u32) __builtin_amdgcn_ds_bpermute((int) w_lo, (int) ex_raw);
-    u32 hi = (u32) __builtin_amdgcn_ds_bpermute((int) w_hi, (int) ex_raw);
-    u32 ex24 = __builtin_amdgcn_alignbit(hi, lo, b_sh);
-    u32 e0 = (u32) __builtin_amdgcn_ds_bpermute((int)((ex24 << 2)  & 0x1cu), (int) pal_v);
-    u32 e1 = (u32) __builtin_amdgcn_ds_bpermute((int)((ex24 >> 1)  & 0x1cu), (int) pal_v);
-    u32 e2 = (u32) __builtin_amdgcn_ds_bpermute((int)((ex24 >> 4)  & 0x1cu), (int) pal_v);
-    u32 e3 = (u32) __builtin_amdgcn_ds_bpermute((int)((ex24 >> 7)  & 0x1cu), (int) pal_v);
-    u32 e4 = (u32) __builtin_amdgcn_ds_bpermute((int)((ex24 >> 10) & 0x1cu), (int) pal_v);
-    u32 e5 = (u32) __builtin_amdgcn_ds_bpermute((int)((ex24 >> 13) & 0x1cu), (int) pal_v);
-    u32 e6 = (u32) __builtin_amdgcn_ds_bpermute((int)((ex24 >> 16) & 0x1cu), (int) pal_v);
-    u32 e7 = (u32) __builtin_amdgcn_ds_bpermute((int)((ex24 >> 19) & 0x1cu), (int) pal_v);
-    if (n_esc != 0u) {
-        u32 is7 = ex24 & (ex24 >> 1) & (ex24 >> 2) & 0x00249249u;
-        if (__builtin_expect(n_esc <= 32u, 1)) {
-            u32 m0 = (u32) __builtin_amdgcn_ballot_w32((is7 & 0x000001u) != 0u);
-            u32 m1 = (u32) __builtin_amdgcn_ballot_w32((is7 & 0x000008u) != 0u);
-            u32 m2 = (u32) __builtin_amdgcn_ballot_w32((is7 & 0x000040u) != 0u);
-            u32 m3 = (u32) __builtin_amdgcn_ballot_w32((is7 & 0x000200u) != 0u);
-            u32 m4 = (u32) __builtin_amdgcn_ballot_w32((is7 & 0x001000u) != 0u);
-            u32 m5 = (u32) __builtin_amdgcn_ballot_w32((is7 & 0x008000u) != 0u);
-            u32 m6 = (u32) __builtin_amdgcn_ballot_w32((is7 & 0x040000u) != 0u);
-            u32 m7 = (u32) __builtin_amdgcn_ballot_w32((is7 & 0x200000u) != 0u);
-            u32 c1 = (u32) __builtin_popcount(m0);
-            u32 c2 = c1 + (u32) __builtin_popcount(m1);
-            u32 c3 = c2 + (u32) __builtin_popcount(m2);
-            u32 c4 = c3 + (u32) __builtin_popcount(m3);
-            u32 c5 = c4 + (u32) __builtin_popcount(m4);
-            u32 c6 = c5 + (u32) __builtin_popcount(m5);
-            u32 c7 = c6 + (u32) __builtin_popcount(m6);
-            u32 r0 = (u32) __builtin_amdgcn_ds_bpermute((int)((__builtin_amdgcn_mbcnt_lo(m0, 0u) & 31u) * 4u), (int) esc_b);
-            u32 r1 = (u32) __builtin_amdgcn_ds_bpermute((int)((__builtin_amdgcn_mbcnt_lo(m1, c1) & 31u) * 4u), (int) esc_b);
-            u32 r2 = (u32) __builtin_amdgcn_ds_bpermute((int)((__builtin_amdgcn_mbcnt_lo(m2, c2) & 31u) * 4u), (int) esc_b);
-            u32 r3 = (u32) __builtin_amdgcn_ds_bpermute((int)((__builtin_amdgcn_mbcnt_lo(m3, c3) & 31u) * 4u), (int) esc_b);
-            u32 r4 = (u32) __builtin_amdgcn_ds_bpermute((int)((__builtin_amdgcn_mbcnt_lo(m4, c4) & 31u) * 4u), (int) esc_b);
-            u32 r5 = (u32) __builtin_amdgcn_ds_bpermute((int)((__builtin_amdgcn_mbcnt_lo(m5, c5) & 31u) * 4u), (int) esc_b);
-            u32 r6 = (u32) __builtin_amdgcn_ds_bpermute((int)((__builtin_amdgcn_mbcnt_lo(m6, c6) & 31u) * 4u), (int) esc_b);
-            u32 r7 = (u32) __builtin_amdgcn_ds_bpermute((int)((__builtin_amdgcn_mbcnt_lo(m7, c7) & 31u) * 4u), (int) esc_b);
-            e0 = (is7 & 0x000001u) ? (r0 << 23) : e0;
-            e1 = (is7 & 0x000008u) ? (r1 << 23) : e1;
-            e2 = (is7 & 0x000040u) ? (r2 << 23) : e2;
-            e3 = (is7 & 0x000200u) ? (r3 << 23) : e3;
-            e4 = (is7 & 0x001000u) ? (r4 << 23) : e4;
-            e5 = (is7 & 0x008000u) ? (r5 << 23) : e5;
-            e6 = (is7 & 0x040000u) ? (r6 << 23) : e6;
-            e7 = (is7 & 0x200000u) ? (r7 << 23) : e7;
-        } else {
-            u32 cur = 0u, m;
-            m = (u32) __builtin_amdgcn_ballot_w32((is7 & 0x000001u) != 0u);
-            if (m) { if (is7 & 0x000001u) e0 = ((u32) esc_tile[__builtin_amdgcn_mbcnt_lo(m, cur)]) << 23; cur += (u32) __builtin_popcount(m); }
-            m = (u32) __builtin_amdgcn_ballot_w32((is7 & 0x000008u) != 0u);
-            if (m) { if (is7 & 0x000008u) e1 = ((u32) esc_tile[__builtin_amdgcn_mbcnt_lo(m, cur)]) << 23; cur += (u32) __builtin_popcount(m); }
-            m = (u32) __builtin_amdgcn_ballot_w32((is7 & 0x000040u) != 0u);
-            if (m) { if (is7 & 0x000040u) e2 = ((u32) esc_tile[__builtin_amdgcn_mbcnt_lo(m, cur)]) << 23; cur += (u32) __builtin_popcount(m); }
-            m = (u32) __builtin_amdgcn_ballot_w32((is7 & 0x000200u) != 0u);
-            if (m) { if (is7 & 0x000200u) e3 = ((u32) esc_tile[__builtin_amdgcn_mbcnt_lo(m, cur)]) << 23; cur += (u32) __builtin_popcount(m); }
-            m = (u32) __builtin_amdgcn_ballot_w32((is7 & 0x001000u) != 0u);
-            if (m) { if (is7 & 0x001000u) e4 = ((u32) esc_tile[__builtin_amdgcn_mbcnt_lo(m, cur)]) << 23; cur += (u32) __builtin_popcount(m); }
-            m = (u32) __builtin_amdgcn_ballot_w32((is7 & 0x008000u) != 0u);
-            if (m) { if (is7 & 0x008000u) e5 = ((u32) esc_tile[__builtin_amdgcn_mbcnt_lo(m, cur)]) << 23; cur += (u32) __builtin_popcount(m); }
-            m = (u32) __builtin_amdgcn_ballot_w32((is7 & 0x040000u) != 0u);
-            if (m) { if (is7 & 0x040000u) e6 = ((u32) esc_tile[__builtin_amdgcn_mbcnt_lo(m, cur)]) << 23; cur += (u32) __builtin_popcount(m); }
-            m = (u32) __builtin_amdgcn_ballot_w32((is7 & 0x200000u) != 0u);
-            if (m) { if (is7 & 0x200000u) e7 = ((u32) esc_tile[__builtin_amdgcn_mbcnt_lo(m, cur)]) << 23; cur += (u32) __builtin_popcount(m); }
-        }
-    }
-    u32 s0 = sm[0], s1 = sm[1];
-    u32 f0 = e0 | ((s0 << 24) & 0x80000000u) | ((s0 & 0x7fu) << 16);
-    u32 f1 = e1 | ((s0 << 16) & 0x80000000u) | ((s0 << 8) & 0x007f0000u);
-    u32 f2 = e2 | ((s0 << 8)  & 0x80000000u) | (s0 & 0x007f0000u);
-    u32 f3 = e3 | (s0         & 0x80000000u) | ((s0 >> 8) & 0x007f0000u);
-    float r = u32_as_f32_(f0) * ba[0] + u32_as_f32_(f1) * ba[1]
-            + u32_as_f32_(f2) * ba[2] + u32_as_f32_(f3) * ba[3];
-    u32 f4 = e4 | ((s1 << 24) & 0x80000000u) | ((s1 & 0x7fu) << 16);
-    u32 f5 = e5 | ((s1 << 16) & 0x80000000u) | ((s1 << 8) & 0x007f0000u);
-    u32 f6 = e6 | ((s1 << 8)  & 0x80000000u) | (s1 & 0x007f0000u);
-    u32 f7 = e7 | (s1         & 0x80000000u) | ((s1 >> 8) & 0x007f0000u);
-    return r + u32_as_f32_(f4) * bb[0] + u32_as_f32_(f5) * bb[1]
-             + u32_as_f32_(f6) * bb[2] + u32_as_f32_(f7) * bb[3];
 }
 
 
@@ -1268,7 +1022,7 @@ static inline float warp_max_dpp_(float v) {
     union { float f; u32 u; } a, b;
     a.f = v;
     b.u = (u32) __builtin_amdgcn_ds_bpermute((int)((__builtin_amdgcn_mbcnt_lo(~0u, 0u) ^ 16u) * 4u), (int)a.u);
-    return (a.f > b.f) ? a.f : b.f;
+    return fmax_hw_(a.f, b.f);
 }
 static inline void warp_sum4_dpp_(float * o0, float * o1, float * o2, float * o3,
                                   float v0, float v1, float v2, float v3) {
@@ -1276,21 +1030,6 @@ static inline void warp_sum4_dpp_(float * o0, float * o1, float * o2, float * o3
     *o1 = warp_sum_dpp_(v1);
     *o2 = warp_sum_dpp_(v2);
     *o3 = warp_sum_dpp_(v3);
-}
-static inline void warp_sum2_(float * o0, float * o1, float v0, float v1, u32 lane) {
-    union { float f; u32 u; } A0, A1, B0, B1;
-    A0.f = v0; A1.f = v1;
-#define WS2_STEP(OFF) do { \
-        u32 addr_ = (lane ^ (OFF)) * 4u; \
-        B0.u = (u32) __builtin_amdgcn_ds_bpermute((int) addr_, (int) A0.u); \
-        B1.u = (u32) __builtin_amdgcn_ds_bpermute((int) addr_, (int) A1.u); \
-        A0.f += B0.f; A1.f += B1.f; \
-    } while (0)
-    WS2_STEP(16u); WS2_STEP(8u); WS2_STEP(4u); WS2_STEP(2u); WS2_STEP(1u);
-#undef WS2_STEP
-    B0.u = (u32) __builtin_amdgcn_ds_bpermute(0, (int) A0.u);
-    B1.u = (u32) __builtin_amdgcn_ds_bpermute(0, (int) A1.u);
-    *o0 = B0.f; *o1 = B1.f;
 }
 static inline float warp_max_(float v, u32 lane) {
     union { float f; u32 u; } a, b;
@@ -1316,42 +1055,6 @@ static inline float warp_min_(float v, u32 lane) {
     b.u = (u32) __builtin_amdgcn_ds_bpermute(0, (int) a.u);
     return b.f;
 }
-static inline float warp_sum16_(float v, u32 lane) {
-    union { float f; u32 u; } a, b;
-    a.f = v;
-#define WS16_STEP(OFF) do { \
-        b.u = (u32) __builtin_amdgcn_ds_bpermute((int) ((lane ^ (OFF)) * 4u), (int) a.u); \
-        a.f += b.f; \
-    } while (0)
-    WS16_STEP(8u); WS16_STEP(4u); WS16_STEP(2u); WS16_STEP(1u);
-#undef WS16_STEP
-    b.u = (u32) __builtin_amdgcn_ds_bpermute((int) ((lane & 16u) * 4u), (int) a.u);
-    return b.f;
-}
-static inline float warp_sum32_seq_(float v, u32 lane) {
-    (void) lane;
-    union { float f; u32 u; } src, tmp;
-    src.f = v;
-    float s = 0.0f;
-    #pragma unroll
-    for (u32 i = 0u; i < 32u; ++i) {
-        tmp.u = (u32) __builtin_amdgcn_ds_bpermute((int) (i * 4u), (int) src.u);
-        s += tmp.f;
-    }
-    return s;
-}
-static inline float warp_sum16_seq_(float v, u32 lane) {
-    union { float f; u32 u; } src, tmp;
-    src.f = v;
-    const u32 base = (lane & 16u) * 4u;
-    float s = 0.0f;
-    #pragma unroll
-    for (u32 i = 0u; i < 16u; ++i) {
-        tmp.u = (u32) __builtin_amdgcn_ds_bpermute((int) (base + i * 4u), (int) src.u);
-        s += tmp.f;
-    }
-    return s;
-}
 static inline float warp_max_abs_val_(float v, u32 lane) {
     union { float f; u32 u; } av, bv, aa, ba;
     av.f = v; aa.f = fabsf(v); u32 ai = lane;
@@ -1366,40 +1069,6 @@ static inline float warp_max_abs_val_(float v, u32 lane) {
 #undef WMA_STEP
     bv.u = (u32) __builtin_amdgcn_ds_bpermute(0, (int) av.u);
     return bv.f;
-}
-static inline float warp_max_abs16_val_(float v, u32 lane) {
-    union { float f; u32 u; } av, bv, aa, ba;
-    av.f = v; aa.f = fabsf(v); u32 ai = lane & 15u;
-#define WMA16_STEP(OFF) do { \
-        u32 addr_ = (lane ^ (OFF)) * 4u; \
-        bv.u = (u32) __builtin_amdgcn_ds_bpermute((int) addr_, (int) av.u); \
-        ba.u = (u32) __builtin_amdgcn_ds_bpermute((int) addr_, (int) aa.u); \
-        u32 bi = (u32) __builtin_amdgcn_ds_bpermute((int) addr_, (int) ai); \
-        if (ba.f > aa.f || (ba.f == aa.f && bi < ai)) { av.u = bv.u; aa.u = ba.u; ai = bi; } \
-    } while (0)
-    WMA16_STEP(8u); WMA16_STEP(4u); WMA16_STEP(2u); WMA16_STEP(1u);
-#undef WMA16_STEP
-    bv.u = (u32) __builtin_amdgcn_ds_bpermute((int) ((lane & 16u) * 4u), (int) av.u);
-    return bv.f;
-}
-static inline int q_best_iq4_fast_(float x) {
-    if (x < -4.5f) {
-        if (x < -57.0f) {
-            if (x < -93.5f) return (x < -115.5f) ? 0 : 1;
-            return (x < -74.0f) ? 2 : 3;
-        } else {
-            if (x < -28.5f) return (x < -42.0f) ? 4 : 5;
-            return (x < -16.0f) ? 6 : 7;
-        }
-    } else {
-        if (x < 45.5f) {
-            if (x < 19.0f) return (x < 7.0f) ? 8 : 9;
-            return (x < 31.5f) ? 10 : 11;
-        } else {
-            if (x < 79.0f) return (x < 61.0f) ? 12 : 13;
-            return (x < 101.0f) ? 14 : 15;
-        }
-    }
 }
 static inline float dpp_quad_xor1_(float x) {
     union { float f; int i; } a, b;
@@ -1418,27 +1087,6 @@ static inline u32 dpp_quad_xor1_u32_(u32 x) {
 }
 static inline u32 dpp_quad_xor2_u32_(u32 x) {
     return (u32)__builtin_amdgcn_mov_dpp((int)x, 0x4e, 0xf, 0xf, 1);
-}
-static inline float fast_rcp_nr_(float x) {
-    float r = __builtin_amdgcn_rcpf(x);
-    return r * (2.0f - x * r);
-}
-static inline float q_best_iq4_f_(float x) {
-    float t0 = (x < -115.5f) ? -127.0f : -104.0f;
-    float t1 = (x < -74.0f)  ? -83.0f  : -65.0f;
-    float t2 = (x < -42.0f)  ? -49.0f  : -35.0f;
-    float t3 = (x < -16.0f)  ? -22.0f  : -10.0f;
-    float t4 = (x < 7.0f)    ?  1.0f   :  13.0f;
-    float t5 = (x < 31.5f)   ?  25.0f  :  38.0f;
-    float t6 = (x < 61.0f)   ?  53.0f  :  69.0f;
-    float t7 = (x < 101.0f)  ?  89.0f  :  113.0f;
-    float u0 = (x < -93.5f)  ? t0 : t1;
-    float u1 = (x < -28.5f)  ? t2 : t3;
-    float u2 = (x < 19.0f)   ? t4 : t5;
-    float u3 = (x < 79.0f)   ? t6 : t7;
-    float v0 = (x < -57.0f)  ? u0 : u1;
-    float v1 = (x < 45.5f)   ? u2 : u3;
-    return (x < -4.5f) ? v0 : v1;
 }
 static inline u32 f32_radix_key_(float v, u32 asc) {
     union { float f; u32 u; } cv;
@@ -1491,17 +1139,6 @@ extern __attribute__((address_space(3))) double lds_double[64];
 # ---------------------------------------------------------------------------
 # Quantized / float dequantization functions
 # ---------------------------------------------------------------------------
-
-QTYPES = []
-
-def add_qtype(name, ggml_type, blk, nbytes, body):
-    """body is C code returning float; blk points to block start, j in [0,blk)."""
-    QTYPES.append((name, ggml_type, blk, nbytes))
-    return f"""
-static inline float dq_{name}(const u8 * blk, i32 j) {{
-{body}
-}}
-"""
 
 def emit_dequant_funcs():
     out = []
@@ -1909,30 +1546,18 @@ def _nt_weight_loads(code):
     return code
 
 NT_DUP_KERNELS = {
-    "k_mv1_f32", "k_mv_sk_f32",
-    "k_mv1_f16", "k_mv_sk_f16",
-    "k_mv1_bf16", "k_mv_sk_bf16",
     "k_mv1_q8_0",
-    "k_mv1_q4_0", "k_mv_sk_q4_0",
-    "k_mv1_q4_1", "k_mv_sk_q4_1",
-    "k_mv1_q5_1", "k_mv_sk_q5_1",
-    "k_mv1_mxfp4", "k_mv_sk_mxfp4",
-    "k_mv8_bf16",
-    "k_mv_swiglu_bf16", "k_mv_sk_swiglu_bf16", "k_mv_sk_swiglu_f16", "k_mv_swiglu_f16",
-    "k_mv_sk_swiglu_q8_0", "k_mv_swiglu_q8_0",
-    "k_mv_hc_pre_bf16", "k_mv_hc_pre_q8_0", "k_mv_sk8_f32", "k_mv_sk2_bf16",
-    # Legacy fmt=1 (zip_bf16) and fmt=2 (zip3_bf16) dense kernels removed (superseded by zip3c fmt=3)
-    "k_mega_moe_router_sk8_f32", "k_mega_moe_router_bf16", "k_mega_moe_router_zip3_bf16",
+    "k_mv1_mxfp4",
+    "k_mv_sk_f32",
+    "k_mv_sk_q4_0",
+    "k_mv_sk_q5_1",
+    "k_mv_sk_mxfp4",
+    "k_mv_sk_swiglu_q8_0",
 }
 
 _RT_SLC_REPLS = (
-    ("LD_RT_F32X4_(",              "ld_nt_f32x4_(",              "LD_C_F32X4_("),
-    ("LD_RT_U32X4_U_(",            "ld_nt_u32x4_u_(",            "LD_C_U32X4_U_("),
     ("LD_RT_U32X4_(",              "ld_nt_u32x4_(",              "LD_C_U32X4_("),
     ("LD_RT_U32X2_(",              "ld_nt_u32x2_(",              "LD_C_U32X2_("),
-    ("LD_RT_U32_U_(",              "ld_nt_u32_u_(",              "LD_C_U32_U_("),
-    ("LD_RT_U32_(",                "ld_nt_u32_(",                "LD_C_U32_("),
-    ("LD_RT_U16_U_(",              "ld_nt_u16_u_(",              "LD_C_U16_U_("),
     ("w9b_ld_rt_",                 "w9b_ld_slc_",                "w9b_ld_c_"),
     ("w13b_ld_f16_8_tail_buf_rt_", "w13b_ld_f16_8_tail_buf_slc_","w13b_ld_f16_8_tail_buf_c_"),
     ("w12_mvq_ld_b128_rt_",        "w12_mvq_ld_b128_slc_",       "w12_mvq_ld_b128_c_"),
@@ -2020,12 +1645,8 @@ __attribute__(({attr_s})) void {name}({sig}) {{
 """
 
 # ---------------------------------------------------------------------------
-# Unary / GLU / elementwise kernels
+# Quantized copy metadata
 # ---------------------------------------------------------------------------
-
-FLOAT_TYPES = [("f32", "float", "u8", ""), ("f16", "u16", "u8", ""), ("bf16", "u16", "u8", "")]
-
-BINARY_OPS = ["add", "sub", "mul", "div"]
 
 QCOPY_QUANT = [
     "q4_0", "q4_1", "q5_0", "q5_1", "q8_0", "q2_k", "q3_k", "q4_k", "q5_k", "q6_k",
@@ -2041,8 +1662,8 @@ def qmeta(name):
 __all__ = [
     "Path", "Template", "math", "re", "sys",
     "pack_bytes", "IQ4NL_LO", "IQ4NL_HI", "IQ4NL_LO2", "IQ4NL_HI2", "FP4_LO", "FP4_HI",
-    "PRELUDE", "QTYPES", "add_qtype", "emit_dequant_funcs", "QTYPE_META",
+    "PRELUDE", "emit_dequant_funcs", "QTYPE_META",
     "_nt_weight_loads", "NT_DUP_KERNELS", "_RT_SLC_REPLS", "_split_lds_and_exec",
     "_emit_slc_split", "_INLINE_SLC_KERNELS_PREFIXES", "emit_kernel",
-    "FLOAT_TYPES", "BINARY_OPS", "QCOPY_QUANT", "qmeta",
+    "QCOPY_QUANT", "qmeta",
 ]

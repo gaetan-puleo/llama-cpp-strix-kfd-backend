@@ -201,6 +201,7 @@ ggml_backend_buffer_t buft_alloc_buffer(ggml_backend_buffer_type_t buft, size_t 
     }
     KfdBuffer* ctx = new (std::nothrow) KfdBuffer;
     if (!ctx) return nullptr;
+    ctx->registry_ref = registry->shared_from_this();
     ctx->registry = registry;
     ctx->size = size;
     if (size != 0) {
@@ -1344,6 +1345,7 @@ ggml_backend_t dev_init_backend(ggml_backend_dev_t dev, const char*) {
     }
     KfdBackend* ctx = new (std::nothrow) KfdBackend;
     if (!ctx) return nullptr;
+    ctx->registry_ref = registry->shared_from_this();
     ctx->registry = registry;
     ctx->backend.device = dev;
     ctx->backend.context = ctx;
@@ -1378,38 +1380,42 @@ ggml_backend_dev_t reg_get_device(ggml_backend_reg_t reg, size_t index) {
 void* reg_get_proc_address(ggml_backend_reg_t, const char*) { return nullptr; }
 
 ggml_backend_reg_t make_registry() {
-    KfdRegistry* ctx = new (std::nothrow) KfdRegistry;
-    if (!ctx) return nullptr;
-    ctx->tuning = KfdTuning::load();
-    ctx->reg.api_version = GGML_BACKEND_API_VERSION;
-    ctx->reg.context = ctx;
-    ctx->reg.iface = {};
-    ctx->reg.iface.get_name = reg_get_name;
-    ctx->reg.iface.get_device_count = reg_get_device_count;
-    ctx->reg.iface.get_device = reg_get_device;
-    ctx->reg.iface.get_proc_address = reg_get_proc_address;
-    ctx->dev.reg = &ctx->reg;
-    ctx->dev.context = ctx;
-    ctx->dev.iface = {};
-    ctx->dev.iface.get_name = dev_get_name;
-    ctx->dev.iface.get_description = dev_get_description;
-    ctx->dev.iface.get_memory = dev_get_memory;
-    ctx->dev.iface.get_type = dev_get_type;
-    ctx->dev.iface.get_props = dev_get_props;
-    ctx->dev.iface.init_backend = dev_init_backend;
-    ctx->dev.iface.get_buffer_type = dev_get_buffer_type;
-    ctx->dev.iface.supports_op = dev_supports_op;
-    ctx->dev.iface.supports_buft = dev_supports_buft;
-    ctx->dev.iface.offload_op = dev_offload_op;
-    ctx->buft.device = &ctx->dev;
-    ctx->buft.context = ctx;
-    ctx->buft.iface = {};
-    ctx->buft.iface.get_name = buft_get_name;
-    ctx->buft.iface.alloc_buffer = buft_alloc_buffer;
-    ctx->buft.iface.get_alignment = buft_get_alignment;
-    ctx->buft.iface.get_max_size = buft_get_max_size;
-    ctx->buft.iface.is_host = buft_is_host;
-    return &ctx->reg;
+    static std::once_flag init_once;
+    static std::shared_ptr<KfdRegistry> singleton;
+    std::call_once(init_once, []() {
+        auto ctx = std::make_shared<KfdRegistry>();
+        ctx->tuning = KfdTuning::load();
+        ctx->reg.api_version = GGML_BACKEND_API_VERSION;
+        ctx->reg.context = ctx.get();
+        ctx->reg.iface = {};
+        ctx->reg.iface.get_name = reg_get_name;
+        ctx->reg.iface.get_device_count = reg_get_device_count;
+        ctx->reg.iface.get_device = reg_get_device;
+        ctx->reg.iface.get_proc_address = reg_get_proc_address;
+        ctx->dev.reg = &ctx->reg;
+        ctx->dev.context = ctx.get();
+        ctx->dev.iface = {};
+        ctx->dev.iface.get_name = dev_get_name;
+        ctx->dev.iface.get_description = dev_get_description;
+        ctx->dev.iface.get_memory = dev_get_memory;
+        ctx->dev.iface.get_type = dev_get_type;
+        ctx->dev.iface.get_props = dev_get_props;
+        ctx->dev.iface.init_backend = dev_init_backend;
+        ctx->dev.iface.get_buffer_type = dev_get_buffer_type;
+        ctx->dev.iface.supports_op = dev_supports_op;
+        ctx->dev.iface.supports_buft = dev_supports_buft;
+        ctx->dev.iface.offload_op = dev_offload_op;
+        ctx->buft.device = &ctx->dev;
+        ctx->buft.context = ctx.get();
+        ctx->buft.iface = {};
+        ctx->buft.iface.get_name = buft_get_name;
+        ctx->buft.iface.alloc_buffer = buft_alloc_buffer;
+        ctx->buft.iface.get_alignment = buft_get_alignment;
+        ctx->buft.iface.get_max_size = buft_get_max_size;
+        ctx->buft.iface.is_host = buft_is_host;
+        singleton = std::move(ctx);
+    });
+    return singleton ? &singleton->reg : nullptr;
 }
 
 

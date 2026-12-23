@@ -1785,7 +1785,7 @@ def emit_w12_conv_2d_3d_wmma_kernels():
         const bool is_contig = (k_nb0 == esz) && (k_nb1 == (u64)KW * esz) && (k_nb2 == (u64)k_tot * esz);
         const u64 base_out = ((u64)(ic_blk * k_tot) * oc_pad + oc) * 32u + lane;
         __attribute__((address_space(3))) f16 * lds_w = lds_p + wid * 288u;
-        if (is_contig && oc < OC && ic_base + 32u <= IC) {
+        if (is_contig && k_tot <= 9u && oc < OC && ic_base + 32u <= IC) {
             w12_conv_cptr_t sp = ker + (u64)oc * k_nb3 + (u64)ic_base * k_nb2;
             if (ktype == 1u) {
                 const __attribute__((address_space(1))) f16 * fp = (const __attribute__((address_space(1))) f16 *)sp;
@@ -1830,7 +1830,7 @@ def emit_w12_conv_2d_3d_wmma_kernels():
         const bool is_contig = (k_nb0 == esz) && (k_nb1 == (u64)KW * esz)
                             && (k_nb2 == (u64)k_xy_tot * esz) && (k_nb3 == (u64)k_tot * esz);
         __attribute__((address_space(3))) f16 * lds_w = lds_p + wid * 864u;
-        if (is_contig && oc < OC && ic_base + 32u <= IC) {
+        if (is_contig && k_tot <= 27u && oc < OC && ic_base + 32u <= IC) {
             w12_conv_cptr_t sp = ker + (u64)(ic_base + IC * oc) * k_nb3;
             if (ktype == 1u) {
                 const __attribute__((address_space(1))) f16 * fp = (const __attribute__((address_space(1))) f16 *)sp;

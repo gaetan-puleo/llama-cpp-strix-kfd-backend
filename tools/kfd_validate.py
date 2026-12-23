@@ -182,14 +182,20 @@ def check_werror(repo: Path, build: Path) -> None:
     m = re.search(r"^CMAKE_CXX_COMPILER:[^=]*=(.+)$", cache, re.M)
     cxx = m.group(1).strip() if m else "c++"
     cmd = [
-        cxx, "-std=c++17", "-O3", "-Wall", "-Wextra", "-Werror",
+        cxx, "-std=c++17", "-O3", "-mavx2", "-Wall", "-Wextra", "-Werror",
         "-I", str(repo / "include"), "-I", str(repo / "src"),
         "-I", "/home/gaetan/llama.cpp/ggml/include",
         "-I", "/home/gaetan/llama.cpp/ggml/src",
         "-I", "/opt/rocm/include",
         "-fsyntax-only",
         str(repo / "src/ggml_kfd.cpp"),
+        str(repo / "src/kfd_gemm.cpp"),
+        str(repo / "src/kfd_moe.cpp"),
+        str(repo / "src/kfd_fa.cpp"),
+        str(repo / "src/kfd_elem.cpp"),
+        str(repo / "src/kfd_graph.cpp"),
         str(repo / "src/kfd_runtime.cpp"),
+        str(repo / "src/kfd_tuning.cpp"),
     ]
     subprocess.run(cmd, check=True)
     print("[CXX] STRICT_WERROR_OK", flush=True)

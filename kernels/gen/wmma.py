@@ -641,36 +641,6 @@ static inline u32x4 wmma_dq8_any_f16_(const u8 * row_p, u32 k0, u32 k, u32 atype
             }}"""
         return decl, load_p
 
-    # Direct F32 B for sm (small batch m=2..23 -> avoids extra kernel launch!)
-    def b_f32_pass_code(BN, stride_b, n_passes_b):
-        decl = "f32x4 tmp_b0, tmp_b1;"
-        def load_p(p, kb):
-            if p >= n_passes_b:
-                return ""
-            return f"""
-            {{
-                const u32 tok = n_tile * {BN}u + sr0 + {p * stride_b}u;
-                const u32 k0 = {kb} + g8 * 8u;
-                if (b_inb) {{
-                    const float * bp = (const float *)(b_b + (u64) tok * b_nb1 + (u64) k0 * 4u);
-                    tmp_b0 = *(const f32x4 *)bp;
-                    tmp_b1 = *(const f32x4 *)(bp + 4u);
-                }} else {{
-                    const float * bp = (const float *)(b_b + (u64) tok * b_nb1);
-                    tmp_b0 = (f32x4){{(tok<m&&k0+0u<k)?bp[k0+0u]:0.0f,(tok<m&&k0+1u<k)?bp[k0+1u]:0.0f,(tok<m&&k0+2u<k)?bp[k0+2u]:0.0f,(tok<m&&k0+3u<k)?bp[k0+3u]:0.0f}};
-                    tmp_b1 = (f32x4){{(tok<m&&k0+4u<k)?bp[k0+4u]:0.0f,(tok<m&&k0+5u<k)?bp[k0+5u]:0.0f,(tok<m&&k0+6u<k)?bp[k0+6u]:0.0f,(tok<m&&k0+7u<k)?bp[k0+7u]:0.0f}};
-                }}
-            }}"""
-        def pack_p(p, kb, dst_var, is_bf16=False):
-            if p >= n_passes_b:
-                return ""
-            pfn = "pack_bf16x2_" if is_bf16 else "pack_f16x2_"
-            return f"""
-            {dst_var} = (u32x4){{
-                {pfn}(tmp_b0[0], tmp_b0[1]), {pfn}(tmp_b0[2], tmp_b0[3]),
-                {pfn}(tmp_b1[0], tmp_b1[1]), {pfn}(tmp_b1[2], tmp_b1[3])}};"""
-        return decl, load_p, pack_p
-
     WMMA_TYPES = [t[0] for t in QTYPE_META]
     W14D_REPLACED_WMMA_TYPES = {"q2_k", "tq2_0", "iq2_xxs", "iq2_xs", "iq2_s", "iq3_xxs", "iq3_s", "iq1_s", "iq1_m"}
     blk_map_all = {t[0]: (t[2], t[3]) for t in QTYPE_META}
@@ -3332,7 +3302,7 @@ static inline i16x16 w8b_lds_load_i16x16_bk32_(const __attribute__((address_spac
     const i32 slot_in = ((const __attribute__((address_space(1))) i32 *)ids)[seq];
     const u32 g = h / (nh / ng);
     const float ah = ((const __attribute__((address_space(1))) float *)A)[h];
-    w8b_cptr_t s_in_h = s_in + (u64)(u32)slot_in * s_nb3 + (u64)h * s_nb2;
+    w8b_cptr_t s_in_h = (slot_in >= 0) ? (s_in + (u64)(u32)slot_in * s_nb3 + (u64)h * s_nb2) : s_in;
     w8b_cptr_t x_seq  = x  + (u64)seq * x_nb3 + (u64)h * nr * 4u;
     w8b_cptr_t dt_seq = dt + (u64)seq * dt_nb2 + (u64)h * 4u;
     w8b_cptr_t b_seq  = B  + (u64)seq * b_nb3 + (u64)g * nc * 4u;
@@ -3344,7 +3314,7 @@ static inline i16x16 w8b_lds_load_i16x16_bk32_(const __attribute__((address_spac
         const u32 tid0 = LID_X(), lane0 = tid0 & 31u, wid0 = tid0 >> 5;
         const u32 lrc0 = lane0 & 15u, lh0 = lane0 >> 4;
         const u32 my_r = rbase + lrc0;
-        if (my_r < nr) {
+        if (my_r < nr && slot_in >= 0) {
             const __attribute__((address_space(1))) float * sp = (const __attribute__((address_space(1))) float *)(s_in_h + (u64)my_r * nc * 4u);
             #pragma unroll
             for (u32 ii = 0u; ii < 8u; ++ii) {

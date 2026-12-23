@@ -1751,26 +1751,26 @@ static inline void quant_block_k2_(u32 qtype, float * lbuf, u8 * dst_p) {{
     } else {
         for (u32 j = 0u; j < BLK; ++j) lbuf[j] = load_float_type(src, soff + (u64)j * s_esize, stype);
     }"""
-    out.append(emit_kernel("k_copy_quant_generic", cq_params, r"""
+    out.append("#pragma clang fp contract(off)\n#pragma clang fp reciprocal(off)\n" + emit_kernel("k_copy_quant_generic", cq_params, r"""
     __attribute__((address_space(3), aligned(16))) static float lds_q[32 * 256];
     u32 BLK, BLKB, BSH;
     flash_type_info_(qtype, &BLK, &BLKB, &BSH);
     const u32 lane = LID_X();
     const u32 jb = WG_X() * 32u + lane;
-    float * lbuf = (BLK <= 64u) ? (lds_mm + lane * BLK) : (lds_q + lane * BLK);""" + cq_tail + "\n    quant_block_simple_(qtype, lbuf, dst + doff);\n"))
+    float * lbuf = (BLK <= 64u) ? (lds_mm + lane * BLK) : (lds_q + lane * BLK);""" + cq_tail + "\n    quant_block_simple_(qtype, lbuf, dst + doff);\n",
+        "amdgpu_flat_work_group_size(32, 32)") + "\n#pragma clang fp contract(fast)\n#pragma clang fp reciprocal(on)\n")
     for ktag, qfn in (("k1", "quant_block_k1_"), ("k2", "quant_block_k2_")):
-        out.append(emit_kernel(f"k_copy_quant_{ktag}_generic", cq_params, r"""
+        out.append("#pragma clang fp contract(off)\n#pragma clang fp reciprocal(off)\n" + emit_kernel(f"k_copy_quant_{ktag}_generic", cq_params, r"""
     if (LID_X() != 0u) return;
     u32 BLK, BLKB, BSH;
     flash_type_info_(qtype, &BLK, &BLKB, &BSH);
     const u32 jb = WG_X();
     float * lbuf = lds_mm;""" + cq_tail + f"\n    {qfn}(qtype, lbuf, dst + doff);\n",
-            "amdgpu_flat_work_group_size(32, 32), amdgpu_waves_per_eu(1, 2)"))
+            "amdgpu_flat_work_group_size(32, 32), amdgpu_waves_per_eu(1, 2)") + "\n#pragma clang fp contract(fast)\n#pragma clang fp reciprocal(on)\n")
 
     # k_set_rows_generic (0 LDS, 0 spills: float + warp_q, mode 0..8)
     # mode: 0=float_generic(32t), 1=f32_to_f16(128t), 2=f32_to_f32(128t), 3=f32_to_bf16(128t),
     #       4=warp_q8_0(128t), 5=warp_q4_0(128t), 6=warp_q4_1(128t), 7=warp_q5_0(128t), 8=warp_q5_1(128t)
-    out.append("#pragma clang fp contract(off)\n#pragma clang fp reciprocal(off)\n")
     sr_q_params = ["const u8 * src", "u8 * dst", "const u8 * c",
                    "u32 stype", "u32 dtype", "u32 idx_is_i64",
                    "u32 nc", "u32 nr_total", "u32 b_ne1", "u32 b_ne2",
@@ -1779,7 +1779,7 @@ static inline void quant_block_k2_(u32 qtype, float * lbuf, u8 * dst_p) {{
                    "u64 s_nb1", "u64 s_nb2", "u64 s_nb3",
                    "u64 d_nb1", "u64 d_nb2", "u64 d_nb3"]
     sr_params = sr_q_params + ["u32 mode"]
-    out.append(emit_kernel("k_set_rows_generic", sr_params, r"""
+    out.append("#pragma clang fp contract(off)\n#pragma clang fp reciprocal(off)\n" + emit_kernel("k_set_rows_generic", sr_params, r"""
     if (mode >= 4u && mode <= 8u) {
         const u32 tid = LID_X();
         const u32 lane = tid & 31u;
@@ -1943,8 +1943,7 @@ static inline void quant_block_k2_(u32 qtype, float * lbuf, u8 * dst_p) {{
     } else {
         for (u32 col = tid; col < nc; col += 128u) dp[col] = sp[col];
     }
-""", attrs="amdgpu_flat_work_group_size(32, 128)"))
-    out.append("#pragma clang fp contract(fast)\n#pragma clang fp reciprocal(on)\n")
+""", attrs="amdgpu_flat_work_group_size(32, 128)") + "\n#pragma clang fp contract(fast)\n#pragma clang fp reciprocal(on)\n")
 
     sr_mid = r"""
     u32 i03 = r / (b_ne2 * b_ne1);
@@ -1967,23 +1966,24 @@ static inline void quant_block_k2_(u32 qtype, float * lbuf, u8 * dst_p) {{
         } else {
             for (u32 j = 0; j < BLK; ++j) lbuf[j] = load_float_type(srow, (u64)(b * BLK + j) * se, stype);
         }"""
-    out.append(emit_kernel("k_set_rows_quant_generic", sr_q_params, r"""
+    out.append("#pragma clang fp contract(off)\n#pragma clang fp reciprocal(off)\n" + emit_kernel("k_set_rows_quant_generic", sr_q_params, r"""
     __attribute__((address_space(3), aligned(16))) static float lds_q[32 * 256];
     u32 BLK, BLKB, BSH;
     flash_type_info_(dtype, &BLK, &BLKB, &BSH);
     const u32 lane = LID_X();
     const u32 r = WG_X();
     if (r >= nr_total) return;
-    float * lbuf = (BLK <= 64u) ? (lds_mm + lane * BLK) : (lds_q + lane * BLK);""" + sr_mid + "\n    for (u32 b = lane; b < nblocks; b += 32u) {" + sr_load + "\n        quant_block_simple_(dtype, lbuf, drow + (u64) b * BLKB);\n    }\n"))
+    float * lbuf = (BLK <= 64u) ? (lds_mm + lane * BLK) : (lds_q + lane * BLK);""" + sr_mid + "\n    for (u32 b = lane; b < nblocks; b += 32u) {" + sr_load + "\n        quant_block_simple_(dtype, lbuf, drow + (u64) b * BLKB);\n    }\n",
+        "amdgpu_flat_work_group_size(32, 32)") + "\n#pragma clang fp contract(fast)\n#pragma clang fp reciprocal(on)\n")
     for ktag, qfn in (("k1", "quant_block_k1_"), ("k2", "quant_block_k2_")):
-        out.append(emit_kernel(f"k_set_rows_quant_{ktag}_generic", sr_q_params, r"""
+        out.append("#pragma clang fp contract(off)\n#pragma clang fp reciprocal(off)\n" + emit_kernel(f"k_set_rows_quant_{ktag}_generic", sr_q_params, r"""
     if (LID_X() != 0u) return;
     u32 BLK, BLKB, BSH;
     flash_type_info_(dtype, &BLK, &BLKB, &BSH);
     const u32 r = WG_X();
     if (r >= nr_total) return;
     float * lbuf = lds_mm;""" + sr_mid + "\n    for (u32 b = 0u; b < nblocks; ++b) {" + sr_load + f"\n        {qfn}(dtype, lbuf, drow + (u64) b * BLKB);\n    }}\n",
-            "amdgpu_flat_work_group_size(32, 32), amdgpu_waves_per_eu(1, 2)"))
+            "amdgpu_flat_work_group_size(32, 32), amdgpu_waves_per_eu(1, 2)") + "\n#pragma clang fp contract(fast)\n#pragma clang fp reciprocal(on)\n")
     return out
 
 
@@ -2262,14 +2262,14 @@ def emit_training_math_kernels():
         float mean = (lds_a[0]+lds_a[1]+lds_a[2]+lds_a[3]+lds_a[4]+lds_a[5]+lds_a[6]+lds_a[7]) / (float)total_group;
         float sum2 = 0.0f;
         for (u64 k = tid; k < total_group; k += 256u) {
-            u32 c = (u32)(k / plane); u32 rem = (u32)(k - (u64)c * plane); u32 i1 = rem / u0, i0 = rem - i1 * u0;
+            u32 c = (u32)(k / plane); u64 rem = k - (u64)c * plane; u32 i1 = (u32)(rem / u0), i0 = (u32)(rem - (u64)i1 * u0);
             float v = ((const float *)(a3 + (u64)(c0 + c) * s1 + (u64)i1 * s0))[i0] - mean; sum2 += v * v;
         }
         { float wr_ = warp_sum_(sum2, lane); if (lane == 0u) lds_b[wid] = wr_; }
         BARRIER();
         float scale = fast_rsqrtf_((lds_b[0]+lds_b[1]+lds_b[2]+lds_b[3]+lds_b[4]+lds_b[5]+lds_b[6]+lds_b[7]) / (float)total_group + f0);
         for (u64 k = tid; k < total_group; k += 256u) {
-            u32 c = (u32)(k / plane); u32 rem = (u32)(k - (u64)c * plane); u32 i1 = rem / u0, i0 = rem - i1 * u0;
+            u32 c = (u32)(k / plane); u64 rem = k - (u64)c * plane; u32 i1 = (u32)(rem / u0), i0 = (u32)(rem - (u64)i1 * u0);
             float v = ((const float *)(a3 + (u64)(c0 + c) * s1 + (u64)i1 * s0))[i0];
             ((float *)(d3 + (u64)(c0 + c) * s4 + (u64)i1 * s3))[i0] = (v - mean) * scale;
         }
@@ -2382,7 +2382,7 @@ def emit_training_math_kernels():
                 float v = q0[i], y = q1[i];
                 lp01 += v * y; lp1 += y;
                 if (v > lmax) { lsum = (lmax == neg_inf_f()) ? 1.0f : (lsum * fast_expf_(lmax - v) + 1.0f); lmax = v; }
-                else lsum += fast_expf_(v - lmax);
+                else if (v != neg_inf_f()) lsum += fast_expf_(v - lmax);
             }
             { float wr_ = w12_23_warp_max_dpp_(lmax); if (lane == 0u) lds_a[wid] = wr_; }
             BARRIER();
@@ -2417,11 +2417,19 @@ def emit_training_math_kernels():
         float mx = fmaxf_(fmaxf_(fmaxf_(lds_a[0],lds_a[1]), fmaxf_(lds_a[2],lds_a[3])),
                           fmaxf_(fmaxf_(lds_a[4],lds_a[5]), fmaxf_(lds_a[6],lds_a[7])));
         float lsum = 0.0f;
-        for (u32 i = tid; i < u0; i += 256u) lsum += fast_expf_(sp[i] - mx);
+        for (u32 i = tid; i < u0; i += 256u) {
+            float v = sp[i];
+            if (mx != neg_inf_f() && v != neg_inf_f()) lsum += fast_expf_(v - mx);
+        }
         { float wr_ = warp_sum_(lsum, lane); if (lane == 0u) lds_b[wid] = wr_; }
         BARRIER();
-        float inv = fast_rcpf_(lds_b[0]+lds_b[1]+lds_b[2]+lds_b[3]+lds_b[4]+lds_b[5]+lds_b[6]+lds_b[7]);
-        for (u32 i = tid; i < u0; i += 256u) dp[i] = (fast_expf_(sp[i] - mx) * inv - lp[i]) * d_by_nr;
+        float sum = lds_b[0]+lds_b[1]+lds_b[2]+lds_b[3]+lds_b[4]+lds_b[5]+lds_b[6]+lds_b[7];
+        float inv = (sum > 0.0f) ? fast_rcpf_(sum) : 0.0f;
+        for (u32 i = tid; i < u0; i += 256u) {
+            float v = sp[i];
+            float e = (mx == neg_inf_f() || v == neg_inf_f()) ? 0.0f : fast_expf_(v - mx);
+            dp[i] = (e * inv - lp[i]) * d_by_nr;
+        }
         return;
     }
     if (opcode == 18u || opcode == 19u) {
@@ -3579,7 +3587,7 @@ static inline __attribute__((always_inline)) float w12_23_warp_max_dpp_(float v)
     __asm__("v_max_f32_dpp %0, %1, %1 row_half_mirror row_mask:0xf bank_mask:0xf" : "=v"(t) : "v"(v));
     __asm__("v_max_f32_dpp %0, %1, %1 row_mirror row_mask:0xf bank_mask:0xf" : "=v"(v) : "v"(t));
     __asm__("v_permlanex16_b32 %0, %1, 0, 0" : "=v"(t) : "v"(v));
-    return (v > t) ? v : t;
+    return fmax_hw_(v, t);
 }
 static inline __attribute__((always_inline)) float w12_23_lds8_sum_(__attribute__((address_space(3))) const float * lds) {
     const f32x4 a = *(__attribute__((address_space(3))) const f32x4 *)(lds);
@@ -4626,9 +4634,9 @@ static inline float w13f_sub8_sum_dpp_(float v, u32 lane) {
         }
         float mx = (mode == 0u) ? w13f_quad_max_dpp_(v) : w13f_sub8_max_dpp_(v, lane);
         if (sinks && sink > mx) mx = sink;
-        float e = (j < ne0 && v > neg_inf_f()) ? exp2f_hw_(v - mx) : 0.0f;
+        float e = (j < ne0 && v != neg_inf_f()) ? exp2f_hw_(v - mx) : 0.0f;
         float sum = (mode == 0u) ? w13f_quad_sum_dpp_(e) : w13f_sub8_sum_dpp_(e, lane);
-        if (sinks && sink > neg_inf_f()) sum += exp2f_hw_(sink - mx);
+        if (sinks && sink != neg_inf_f()) sum += exp2f_hw_(sink - mx);
         float inv = (sum == 0.0f) ? 0.0f : fast_rcpf_(sum);
         if (j < ne0) dp[j] = e * inv;
         return;
@@ -4643,9 +4651,9 @@ static inline float w13f_sub8_sum_dpp_(float v, u32 lane) {
         }
         float mx = w12_23_warp_max_dpp_(v0);
         if (sinks && sink > mx) mx = sink;
-        float e0 = (lane < ne0 && v0 > neg_inf_f()) ? exp2f_hw_(v0 - mx) : 0.0f;
+        float e0 = (lane < ne0 && v0 != neg_inf_f()) ? exp2f_hw_(v0 - mx) : 0.0f;
         float sum = w12_23_warp_sum_dpp_(e0);
-        if (sinks && sink > neg_inf_f()) sum += exp2f_hw_(sink - mx);
+        if (sinks && sink != neg_inf_f()) sum += exp2f_hw_(sink - mx);
         float inv = (sum == 0.0f) ? 0.0f : fast_rcpf_(sum);
         if (lane < ne0) dp[lane] = e0 * inv;
         return;
@@ -4663,12 +4671,12 @@ static inline float w13f_sub8_sum_dpp_(float v, u32 lane) {
                 if (k1 < ne0) v1 += sl_l2 * *(const __attribute__((address_space(1))) float *)(mp + (u64)k1 * 4u);
             }
         }
-        float mx = w12_23_warp_max_dpp_(fmaxf_(v0, v1));
+        float mx = w12_23_warp_max_dpp_(fmax_hw_(v0, v1));
         if (sinks && sink > mx) mx = sink;
-        float e0 = (v0 > neg_inf_f()) ? exp2f_hw_(v0 - mx) : 0.0f;
-        float e1 = (k1 < ne0 && v1 > neg_inf_f()) ? exp2f_hw_(v1 - mx) : 0.0f;
+        float e0 = (v0 != neg_inf_f()) ? exp2f_hw_(v0 - mx) : 0.0f;
+        float e1 = (k1 < ne0 && v1 != neg_inf_f()) ? exp2f_hw_(v1 - mx) : 0.0f;
         float sum = w12_23_warp_sum_dpp_(e0 + e1);
-        if (sinks && sink > neg_inf_f()) sum += exp2f_hw_(sink - mx);
+        if (sinks && sink != neg_inf_f()) sum += exp2f_hw_(sink - mx);
         float inv = (sum == 0.0f) ? 0.0f : fast_rcpf_(sum);
         dp[lane] = e0 * inv;
         if (k1 < ne0) dp[k1] = e1 * inv;
@@ -4691,14 +4699,14 @@ static inline float w13f_sub8_sum_dpp_(float v, u32 lane) {
             if (k3 < ne0) v3 += sl_l2 * *(const __attribute__((address_space(1))) float *)(mp + (u64)k3 * 4u);
         }
     }
-    float mx = w12_23_warp_max_dpp_(fmaxf_(fmaxf_(v0, v1), fmaxf_(v2, v3)));
+    float mx = w12_23_warp_max_dpp_(fmax_hw_(fmax_hw_(v0, v1), fmax_hw_(v2, v3)));
     if (sinks && sink > mx) mx = sink;
-    float e0 = (v0 > neg_inf_f()) ? exp2f_hw_(v0 - mx) : 0.0f;
-    float e1 = (v1 > neg_inf_f()) ? exp2f_hw_(v1 - mx) : 0.0f;
-    float e2 = (k2 < ne0 && v2 > neg_inf_f()) ? exp2f_hw_(v2 - mx) : 0.0f;
-    float e3 = (k3 < ne0 && v3 > neg_inf_f()) ? exp2f_hw_(v3 - mx) : 0.0f;
+    float e0 = (v0 != neg_inf_f()) ? exp2f_hw_(v0 - mx) : 0.0f;
+    float e1 = (v1 != neg_inf_f()) ? exp2f_hw_(v1 - mx) : 0.0f;
+    float e2 = (k2 < ne0 && v2 != neg_inf_f()) ? exp2f_hw_(v2 - mx) : 0.0f;
+    float e3 = (k3 < ne0 && v3 != neg_inf_f()) ? exp2f_hw_(v3 - mx) : 0.0f;
     float sum = w12_23_warp_sum_dpp_((e0 + e1) + (e2 + e3));
-    if (sinks && sink > neg_inf_f()) sum += exp2f_hw_(sink - mx);
+    if (sinks && sink != neg_inf_f()) sum += exp2f_hw_(sink - mx);
     float inv = (sum == 0.0f) ? 0.0f : fast_rcpf_(sum);
     dp[lane] = e0 * inv; dp[lane + 32u] = e1 * inv;
     if (k2 < ne0) dp[k2] = e2 * inv;

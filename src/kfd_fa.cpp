@@ -279,7 +279,9 @@ bool launch_gdn_wmma_c64(KfdRuntime& rt, KfdRegistry* registry,
     }
     if (kfd_autotune_probing()) {
         // Probe into a temporary state buffer so recurrent state is never mutated during timing!
-        const size_t st_bytes = static_cast<size_t>(ns) * static_cast<size_t>(H) * 16384u * sizeof(float);
+        const size_t head_b = static_cast<size_t>(H) * 16384u * sizeof(float);
+        const size_t stride_b = std::max(head_b, static_cast<size_t>(state->nb[3]));
+        const size_t st_bytes = (ns > 1u) ? (static_cast<size_t>(ns - 1u) * stride_b + head_b) : head_b;
         KfdAllocation probe_st = rt.alloc(st_bytes);
         if (probe_st.va) {
             void* pst = rt.address(probe_st);

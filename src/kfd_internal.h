@@ -18,6 +18,7 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <new>
@@ -313,6 +314,7 @@ static inline KfdFastDiv32 kfd_make_fast_div32(uint32_t d) {
 struct KfdRegistry;
 
 struct KfdBuffer {
+    std::shared_ptr<KfdRegistry> registry_ref;
     KfdRegistry* registry = nullptr;
     KfdAllocation allocation{};
     size_t size = 0;
@@ -321,10 +323,11 @@ struct KfdBuffer {
 struct KfdBackend {
     ggml_backend backend{};
     ggml_guid guid{};
+    std::shared_ptr<KfdRegistry> registry_ref;
     KfdRegistry* registry = nullptr;
 };
 
-struct KfdRegistry {
+struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
     ggml_backend_reg reg{};
     ggml_backend_device dev{};
     ggml_backend_buffer_type buft{};
