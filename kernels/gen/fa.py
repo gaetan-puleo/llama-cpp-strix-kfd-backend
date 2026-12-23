@@ -5767,7 +5767,7 @@ static inline void w12_fa_v_perm_store_bk32_s_(
     __attribute__((address_space(3), aligned(16))) static f16   lds_kv[32 * 256];
     __attribute__((address_space(3), aligned(16))) static float lds_sh[64 * 32];
     __attribute__((address_space(3), aligned(16))) static float lds_ms[64];
-    __attribute__((address_space(3), aligned(16))) static u32   lds_meta[84];
+    __attribute__((address_space(3), aligned(16))) static u32   lds_meta[276];
     __attribute__((address_space(3))) u32 * const lds_any    = lds_meta;
     __attribute__((address_space(3))) u32 * const lds_scan   = lds_meta + 4u;
     __attribute__((address_space(3))) u32 * const lds_tflags = lds_meta + 20u;
@@ -5873,11 +5873,11 @@ static inline void w12_fa_v_perm_store_bk32_s_(
         bool use_tflags = false;
         if (mask && !bias && max_bias == 0.0f && col_end > col_start && (col_end - col_start) > 64u) {{
             use_tflags = (!kv_rows && logit_softcap == 0.0f && mask_type == 1u &&
-                          (((col_end - col_start + 31u) >> 5) <= 1024u) &&
+                          (((col_end - col_start + 31u) >> 5) <= 4096u) &&
                           ((((u64)(mask + (u64)col_start * 2u)) & 15u) == 0u) &&
                           ((m_nb1 | m_nb2 | m_nb3) & 15u) == 0u);
             if (use_tflags) {{
-                if (tid < 64u) lds_tflags[tid] = 0u;
+                if (tid < 256u) lds_tflags[tid] = 0u;
                 BARRIER();
             }}
             u32 my_first = col_end;
@@ -8605,7 +8605,7 @@ static inline u32x4 w13b_ld_f16_8_tail_buf_rt_fn_(__amdgpu_buffer_rsrc_t r, u32 
     __attribute__((address_space(3), aligned(16))) static float lds_sh[4 * 3 * 512];
     __attribute__((address_space(3), aligned(16))) static float lds_ms[64];
     __attribute__((address_space(3), aligned(16))) static i32   lds_rows[32];
-    __attribute__((address_space(3), aligned(16))) static u32   lds_meta[100];
+    __attribute__((address_space(3), aligned(16))) static u32   lds_meta[292];
     __attribute__((address_space(3))) u32 * const lds_any    = lds_meta;
     __attribute__((address_space(3))) u32 * const lds_scan   = lds_meta + 4u;
     __attribute__((address_space(3))) u32 * const lds_tflags = lds_meta + 36u;
@@ -8737,11 +8737,11 @@ static inline u32x4 w13b_ld_f16_8_tail_buf_rt_fn_(__amdgpu_buffer_rsrc_t r, u32 
         // Exact 1-time 512-thread Active-Range Mask Pre-Scan + 2-bit Tile Bitmap (-1 barrier/tile!)
         if (mask && !bias && max_bias == 0.0f && col_end > col_start && (col_end - col_start) > 64u) {{
             use_tflags = (!kv_rows && logit_softcap == 0.0f && mask_type == 1u &&
-                          (((col_end - col_start + 31u) >> 5) <= 1024u) &&
+                          (((col_end - col_start + 31u) >> 5) <= 4096u) &&
                           ((((u64)(mask + (u64)col_start * 2u)) & 15u) == 0u) &&
                           ((m_nb1 | m_nb2 | m_nb3) & 15u) == 0u);
             if (use_tflags) {{
-                if (tid < 64u) lds_tflags[tid] = 0u;
+                if (tid < 256u) lds_tflags[tid] = 0u;
                 BARRIER();
             }}
             u32 my_first = col_end;
@@ -10947,11 +10947,13 @@ static inline float w14e_alibi_slope_(u32 h, u32 n_head_log2, float max_bias) {
                     u32 d8_v = dg * 8u;
                     u32 k0_v = kg * 4u;
                     u32x4 r0 = {{0u,0u,0u,0u}}, r1 = {{0u,0u,0u,0u}}, r2 = {{0u,0u,0u,0u}}, r3 = {{0u,0u,0u,0u}};
-                    if ({"!kv_rows && " if use_rows else ""}dv_ == 128u && ({nt_expr}) == 32u) {{
-                        r0 = *(const u32x4_u *)(vbase + (u64)(({kt_expr}) + k0_v + 0u) * v_nb1 + (u64)d8_v * 2u);
-                        r1 = *(const u32x4_u *)(vbase + (u64)(({kt_expr}) + k0_v + 1u) * v_nb1 + (u64)d8_v * 2u);
-                        r2 = *(const u32x4_u *)(vbase + (u64)(({kt_expr}) + k0_v + 2u) * v_nb1 + (u64)d8_v * 2u);
-                        r3 = *(const u32x4_u *)(vbase + (u64)(({kt_expr}) + k0_v + 3u) * v_nb1 + (u64)d8_v * 2u);
+                    if ({"!kv_rows && " if use_rows else ""}(dv_ == 128u || dv_ == 64u) && ({nt_expr}) == 32u) {{
+                        if (d8_v < dv_) {{
+                            r0 = *(const u32x4_u *)(vbase + (u64)(({kt_expr}) + k0_v + 0u) * v_nb1 + (u64)d8_v * 2u);
+                            r1 = *(const u32x4_u *)(vbase + (u64)(({kt_expr}) + k0_v + 1u) * v_nb1 + (u64)d8_v * 2u);
+                            r2 = *(const u32x4_u *)(vbase + (u64)(({kt_expr}) + k0_v + 2u) * v_nb1 + (u64)d8_v * 2u);
+                            r3 = *(const u32x4_u *)(vbase + (u64)(({kt_expr}) + k0_v + 3u) * v_nb1 + (u64)d8_v * 2u);
+                        }}
                     }} else if (d8_v < dv_) {{
                         bool full8_v = (d8_v + 8u <= dv_);
                         if (k0_v + 0u < ({nt_expr})) {{ i32 ik_ = {ik_f(0)}; if (ik_ >= 0) {{ const u8 * vp = vbase + (u64)(u32)ik_ * v_nb1; r0 = full8_v ? *(const u32x4_u *)(vp + (u64)d8_v * 2u) : w13b_ld_f16_8_tail_(vp, d8_v, dv_); }} }}
@@ -10959,7 +10961,7 @@ static inline float w14e_alibi_slope_(u32 h, u32 n_head_log2, float max_bias) {
                         if (k0_v + 2u < ({nt_expr})) {{ i32 ik_ = {ik_f(2)}; if (ik_ >= 0) {{ const u8 * vp = vbase + (u64)(u32)ik_ * v_nb1; r2 = full8_v ? *(const u32x4_u *)(vp + (u64)d8_v * 2u) : w13b_ld_f16_8_tail_(vp, d8_v, dv_); }} }}
                         if (k0_v + 3u < ({nt_expr})) {{ i32 ik_ = {ik_f(3)}; if (ik_ >= 0) {{ const u8 * vp = vbase + (u64)(u32)ik_ * v_nb1; r3 = full8_v ? *(const u32x4_u *)(vp + (u64)d8_v * 2u) : w13b_ld_f16_8_tail_(vp, d8_v, dv_); }} }}
                     }}
-                    w12_fa_v_perm_store_bk32_s_(lds_v, d8_v, dg & 7u, k0_v >> 3, k0_v & 4u, r0, r1, r2, r3);
+                    if (d8_v < dv_) w12_fa_v_perm_store_bk32_s_(lds_v, d8_v, dg & 7u, k0_v >> 3, k0_v & 4u, r0, r1, r2, r3);
                 }}"""
         elif kvname == "q8_0":
             v_ld = (lambda r_off, dst: f"""
@@ -11036,9 +11038,11 @@ static inline float w14e_alibi_slope_(u32 h, u32 n_head_log2, float max_bias) {
                 pk_g8 = tk_ & 15u; pk_kb = tk_ >> 4;
                 u32 d8_k = pk_g8 * 8u;
                 u32 nt_n = (col_end - next_kt > 32u) ? 32u : (col_end - next_kt);
-                if (dk_ == 128u && nt_n == 32u) {{
-                    pk0 = *(const u32x4_u *)(kbase + (u64)(next_kt + pk_kb +  0u) * k_nb1 + (u64)d8_k * 2u);
-                    pk1 = *(const u32x4_u *)(kbase + (u64)(next_kt + pk_kb + 16u) * k_nb1 + (u64)d8_k * 2u);
+                if ((dk_ == 128u || dk_ == 64u) && nt_n == 32u) {{
+                    if (d8_k < dk_) {{
+                        pk0 = *(const u32x4_u *)(kbase + (u64)(next_kt + pk_kb +  0u) * k_nb1 + (u64)d8_k * 2u);
+                        pk1 = *(const u32x4_u *)(kbase + (u64)(next_kt + pk_kb + 16u) * k_nb1 + (u64)d8_k * 2u);
+                    }}
                 }} else if (d8_k < dk_) {{
                     bool full8_k = (d8_k + 8u <= dk_);
                     if (pk_kb +  0u < nt_n) {{ const u8 * kp = kbase + (u64)(next_kt + pk_kb +  0u) * k_nb1; pk0 = full8_k ? *(const u32x4_u *)(kp + (u64)d8_k * 2u) : w13b_ld_f16_8_tail_(kp, d8_k, dk_); }}
@@ -11054,9 +11058,11 @@ static inline float w14e_alibi_slope_(u32 h, u32 n_head_log2, float max_bias) {
             }}
             __builtin_amdgcn_sched_barrier(0);
             if (next_kt < col_end) {{
-                u32 sw_k = (pk_g8 ^ pk_kb) * 8u;
-                *(__attribute__((address_space(3))) u32x4 *)(lds_k + (pk_kb +  0u) * 128u + sw_k) = pk0;
-                *(__attribute__((address_space(3))) u32x4 *)(lds_k + (pk_kb + 16u) * 128u + sw_k) = pk1;
+                if (pk_g8 * 8u < dk_) {{
+                    u32 sw_k = (pk_g8 ^ pk_kb) * 8u;
+                    *(__attribute__((address_space(3))) u32x4 *)(lds_k + (pk_kb +  0u) * 128u + sw_k) = pk0;
+                    *(__attribute__((address_space(3))) u32x4 *)(lds_k + (pk_kb + 16u) * 128u + sw_k) = pk1;
+                }}
                 BARRIER();
             }}"""
             if kvname == "f16" else f"""
@@ -11085,9 +11091,11 @@ static inline float w14e_alibi_slope_(u32 h, u32 n_head_log2, float max_bias) {
                 pk_g8 = tk_ & 15u; pk_kb = tk_ >> 4;
                 u32 d8_k = pk_g8 * 8u;
                 u32 nt_n = (col_hi - next_kt > 32u) ? 32u : (col_hi - next_kt);
-                if (dk_ == 128u && nt_n == 32u) {{
-                    pk0 = *(const u32x4_u *)(kbase + (u64)(next_kt + pk_kb +  0u) * k_nb1 + (u64)d8_k * 2u);
-                    pk1 = *(const u32x4_u *)(kbase + (u64)(next_kt + pk_kb + 16u) * k_nb1 + (u64)d8_k * 2u);
+                if ((dk_ == 128u || dk_ == 64u) && nt_n == 32u) {{
+                    if (d8_k < dk_) {{
+                        pk0 = *(const u32x4_u *)(kbase + (u64)(next_kt + pk_kb +  0u) * k_nb1 + (u64)d8_k * 2u);
+                        pk1 = *(const u32x4_u *)(kbase + (u64)(next_kt + pk_kb + 16u) * k_nb1 + (u64)d8_k * 2u);
+                    }}
                 }} else if (d8_k < dk_) {{
                     bool full8_k = (d8_k + 8u <= dk_);
                     if (pk_kb +  0u < nt_n) {{ const u8 * kp = kbase + (u64)(next_kt + pk_kb +  0u) * k_nb1; pk0 = full8_k ? *(const u32x4_u *)(kp + (u64)d8_k * 2u) : w13b_ld_f16_8_tail_(kp, d8_k, dk_); }}
@@ -11107,9 +11115,11 @@ static inline float w14e_alibi_slope_(u32 h, u32 n_head_log2, float max_bias) {
             if (!kv_rows) {{
                 u32 nt_n = (col_hi - ktile > 32u) ? 32u : (col_hi - ktile);
 {emit_w14e_mask_check(32, "ktile", "nt_n", True)}
-                u32 sw_k = (pk_g8 ^ pk_kb) * 8u;
-                *(__attribute__((address_space(3))) u32x4 *)(lds_k + (pk_kb +  0u) * 128u + sw_k) = pk0;
-                *(__attribute__((address_space(3))) u32x4 *)(lds_k + (pk_kb + 16u) * 128u + sw_k) = pk1;
+                if (pk_g8 * 8u < dk_) {{
+                    u32 sw_k = (pk_g8 ^ pk_kb) * 8u;
+                    *(__attribute__((address_space(3))) u32x4 *)(lds_k + (pk_kb +  0u) * 128u + sw_k) = pk0;
+                    *(__attribute__((address_space(3))) u32x4 *)(lds_k + (pk_kb + 16u) * 128u + sw_k) = pk1;
+                }}
                 BARRIER();
                 u32 any_v = __builtin_amdgcn_readfirstlane(lds_any[ping * 2u]);
                 zero_mask = (__builtin_amdgcn_readfirstlane(lds_any[ping * 2u + 1u]) == 0u);
@@ -11215,7 +11225,7 @@ static inline float w14e_alibi_slope_(u32 h, u32 n_head_log2, float max_bias) {
                 __asm__ volatile("" : "+v"(ql_qk_));
 {qk128_sd_unr}
             }}
-            if (d_half == 1u && row_active) {{
+            if (d_half == 1u && row_active && 64u < dk_) {{
 {sh_store_128}
             }}
             BARRIER();
@@ -11306,7 +11316,7 @@ static inline float w14e_alibi_slope_(u32 h, u32 n_head_log2, float max_bias) {
                 __asm__ volatile("" : "+v"(ql_qk_));
 {qk128_sd_unr}
             }}
-            if (d_half == 1u && row_active) {{
+            if (d_half == 1u && row_active && 64u < dk_) {{
 {sh_store_128}
             }}
             BARRIER();
