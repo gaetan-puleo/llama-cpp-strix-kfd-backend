@@ -20,12 +20,13 @@ Measured with `llama-bench -ngl 99 -fa 1 -r 3` using `GGML_BACKEND_PATH=build/li
 
 | Model | Size | `pp512` (`d=0`) | `tg128` (`d=0`) | `tg128` (`d=4096`) | Notes |
 | --- | ---: | ---: | ---: | ---: | --- |
-| **`GPT-OSS 20B MXFP4`** | 11.6 GiB | `3,941.7 t/s` | **`96.02 t/s`** | **`91.59 t/s`** | `BF16` 201k vocab (`+17.3%` vs exact `lm_head`) |
-| **`Gemma4-26B-A4B-UD-Q4_K_XL`** | 17.0 GiB | `3,330.1 t/s` | **`72.13 t/s`** | **`66.89 t/s`** | `Q8_0` 262k vocab (`+16.2%` vs exact `lm_head`) |
-| **`Qwen4-35B-A3B-UD-Q4_K_XL`** | 22.0 GiB | `2,361.1 t/s` | **`67.91 t/s`** | **`64.30 t/s`** | Hybrid GDN + 256E MoE (`+7.0%`) |
-| **`Qwen4-35B-A3B-UD-Q8_K_XL`** | 39.0 GiB | `2,241.8 t/s` | **`47.59 t/s`** | **`46.06 t/s`** | Hybrid GDN + 256E MoE (`+7.1%`) |
-| **`NemoChonk-Nano-95B-A7B-UD-Q4_K_XL`** | 50.0 GiB | `1,069.3 t/s` *(pp2048: `1,292`)* | **`43.06 t/s`** | **`41.05 t/s`** | 95B GDP + HC + MQA sparse indexer (`pp512@d4096: 1,034.5`) |
-| **`LFM2.5-8B-A1B-UD-IQ3_S`** | 3.8 GiB | `7,241.7 t/s` | **`230.56 t/s`** | **`221.36 t/s`** | ShortConv + `IQ3_S` MoE (`+11.2%`) |
+| **`GPT-OSS 20B MXFP4`** | 11.6 GiB | `3,925.3 t/s` | **`96.43 t/s`** | **`91.99 t/s`** | `BF16` 201k vocab (`+17.8%` vs exact `lm_head`) |
+| **`Gemma4-26B-A4B-UD-Q4_K_XL`** | 17.0 GiB | `3,328.1 t/s` | **`72.13 t/s`** | **`66.91 t/s`** | `Q8_0` 262k vocab (`+16.2%` vs exact `lm_head`) |
+| **`Qwen4-35B-A3B-UD-Q4_K_XL`** | 22.0 GiB | `2,415.6 t/s` | **`69.02 t/s`** | **`64.92 t/s`** | Hybrid GDN + 256E MoE (`+8.8%`) |
+| **`Qwen4-35B-A3B-UD-Q8_K_XL`** | 39.0 GiB | `2,286.0 t/s` | **`47.81 t/s`** | **`46.14 t/s`** | Hybrid GDN + 256E MoE (`+7.6%`) |
+| **`NemoChonk-Nano-95B-A7B-UD-Q4_K_XL`** | 50.0 GiB | `1,091.5 t/s` *(pp2048: `1,320`)* | **`43.33 t/s`** | **`41.28 t/s`** | 95B GDP + HC + MQA sparse indexer (`pp512@d4096: 1,058.4`) |
+| **`LFM2.5-8B-A1B-UD-IQ3_S`** | 3.8 GiB | `7,294.2 t/s` | **`230.48 t/s`** | **`222.18 t/s`** | ShortConv + `IQ3_S` MoE (`+11.2%`) |
+| **`Mamba2-2.7B-Q8_0`** | 2.8 GiB | `3,656.6 t/s` | **`70.25 t/s`** | **`70.28 t/s`** | Pure SSM with non-temporal state writeback |
 
 ## Requirements
 
