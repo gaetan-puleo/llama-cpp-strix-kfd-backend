@@ -237,28 +237,39 @@ bool launch_gdn_wmma_c64(KfdRuntime& rt, KfdRegistry* registry,
                          uint32_t kfd_slc, uint32_t fast_mode) {
     static const bool no_gdn_wmma = (std::getenv("GGML_KFD_NO_GDN_WMMA") != nullptr) ||
                                     (std::getenv("GGML_KFD_DETERMINISTIC") != nullptr);
+    static const bool use_bt16_env = []() -> bool {
+        const char* e = std::getenv("GGML_KFD_GDN_BT16");
+        return !(e && std::strcmp(e, "0") == 0);
+    }();
     const uint32_t v_valid = (fast_mode >> 8) & 0xffu;
     const uint32_t q_pad_r = (fast_mode >> 16) & 0xfu;
-    if (no_gdn_wmma || !registry || nt < 128u || nek1 == 0u || (H % nek1) != 0u ||
-        v_valid != 0u || q_pad_r > 1u) return false;
-    const size_t A_bytes = static_cast<size_t>(ns) * static_cast<size_t>(H) * static_cast<size_t>(nt) * 64u * sizeof(uint16_t);
-    void* A_buf = registry->ensure_scratch(A_bytes);
-    if (!A_buf) return false;
     const uint32_t fm = ((fast_mode & 7u) == 4u) ? (fast_mode & ~7u) : fast_mode;
+    if (no_gdn_wmma || !registry || nt < 16u || nek1 == 0u || (H % nek1) != 0u ||
+        v_valid != 0u || q_pad_r > 1u) return false;
+    const bool use_bt16 = use_bt16_env && (fm == 0u);
+    if (!use_bt16 && nt < 128u) return false;
+    void* A_buf = nullptr;
+    if (!use_bt16) {
+        const size_t A_bytes = static_cast<size_t>(ns) * static_cast<size_t>(H) * static_cast<size_t>(nt) * 64u * sizeof(uint16_t);
+        A_buf = registry->ensure_scratch(A_bytes);
+        if (!A_buf) return false;
+    }
     auto run_wmma_c64 = [&](void* cur_state_dst) -> bool {
-        ArgBuf a1;
-        a1.ptr(k->data); a1.ptr(g->data); a1.ptr(beta->data); a1.ptr(A_buf);
-        a1.u32(H); a1.u32(nt); a1.u32(ns); a1.u32(nek1); a1.u32(rk3);
-        a1.u64(k->nb[1]); a1.u64(k->nb[2]); a1.u64(k->nb[3]);
-        a1.u64(g->nb[1]); a1.u64(g->nb[2]); a1.u64(g->nb[3]);
-        a1.u64(beta->nb[1]); a1.u64(beta->nb[2]); a1.u64(beta->nb[3]);
-        a1.f32(k_eps); a1.f32(k_sc); a1.u32(fm);
-        if (!launch_args_static(rt, "k_gdn_kkt_solve_c64", (nt + 63u) / 64u, nek1, ns, 128, 1, 1, a1)) return false;
-        if (!rt.barrier()) return false;
+        if (!use_bt16) {
+            ArgBuf a1;
+            a1.ptr(k->data); a1.ptr(g->data); a1.ptr(beta->data); a1.ptr(A_buf);
+            a1.u32(H); a1.u32(nt); a1.u32(ns); a1.u32(nek1); a1.u32(rk3);
+            a1.u64(k->nb[1]); a1.u64(k->nb[2]); a1.u64(k->nb[3]);
+            a1.u64(g->nb[1]); a1.u64(g->nb[2]); a1.u64(g->nb[3]);
+            a1.u64(beta->nb[1]); a1.u64(beta->nb[2]); a1.u64(beta->nb[3]);
+            a1.f32(k_eps); a1.f32(k_sc); a1.u32(fm);
+            if (!launch_args_static(rt, "k_gdn_kkt_solve_c64", (nt + 63u) / 64u, nek1, ns, 128, 1, 1, a1)) return false;
+            if (!rt.barrier()) return false;
+        }
         ArgBuf a2;
         a2.ptr(q->data); a2.ptr(k->data); a2.ptr(v->data);
         a2.ptr(g->data); a2.ptr(beta->data); a2.ptr(state->data);
-        a2.ptr(dst); a2.ptr(cur_state_dst); a2.ptr(A_buf);
+        a2.ptr(dst); a2.ptr(cur_state_dst); a2.ptr(use_bt16 ? nullptr : A_buf);
         a2.u32(H); a2.u32(nt); a2.u32(ns); a2.u32(neq1); a2.u32(nek1); a2.u32(rq3); a2.u32(rk3);
         a2.u64(static_cast<uint64_t>(state->nb[3] / sizeof(float)));
         a2.u64(q->nb[1]); a2.u64(q->nb[2]); a2.u64(q->nb[3]);
@@ -267,11 +278,11 @@ bool launch_gdn_wmma_c64(KfdRuntime& rt, KfdRegistry* registry,
         a2.u64(g->nb[1]); a2.u64(g->nb[2]); a2.u64(g->nb[3]);
         a2.u64(beta->nb[1]); a2.u64(beta->nb[2]); a2.u64(beta->nb[3]);
         a2.f32(q_eps); a2.f32(q_sc); a2.f32(k_eps); a2.f32(k_sc);
-        a2.u32(kfd_slc); a2.u32(fm);
-        return launch_args_static(rt, "k_gdn_chunk_scan_c64", 2u, H, ns, 256, 1, 1, a2);
+        a2.u32(kfd_slc); a2.u32(use_bt16 ? (fm | (1u << 24)) : fm);
+        return launch_args_static(rt, "k_gdn_chunk_scan_c64", use_bt16 ? 1u : 2u, H, ns, 256, 1, 1, a2);
     };
 
-    const KfdTuneKey gdn_key{TUNE_GDN_PATH, 0u, nt, H, ns};
+    const KfdTuneKey gdn_key{TUNE_GDN_PATH, use_bt16 ? 1u : 0u, nt, H, ns};
     int gdn_knob = 0;
     if (KfdAutotuneCache::instance().lookup(gdn_key, gdn_knob)) {
         if (gdn_knob == 1) return false; // caller falls back to k_gated_delta_net_fast
@@ -1771,7 +1782,7 @@ bool dispatch_ssm_gdn_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_
                 const uint32_t wgs_per_head = (S == 128u) ? 8u : 4u;
                 const uint32_t fmode = (S == 128u) ? (kda ? 3u : 4u) : (kda ? 2u : 1u);
                 const uint32_t slc_u = (S == 128u && !kda && kfd_gdn_use_nt(state->data)) ? 1u : 0u;
-                if (S == 128u && !kda && nt >= 128u && nek1 > 0u && (H % nek1) == 0u &&
+                if (S == 128u && !kda && nt >= 16u && nek1 > 0u && (H % nek1) == 0u &&
                     launch_gdn_wmma_c64(runtime, registry, q, k, v, g, beta, state,
                                         node->data, nullptr, H, nt, ns, neq1, nek1, rq3, rk3,
                                         0.0f, 0.0f, 0.0f, 0.0f, slc_u, fmode)) {

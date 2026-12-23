@@ -1374,6 +1374,15 @@ def emit_wave11b_f16_kv_kernels():
 
     out.append(r"""
 /* Zero-ds_bpermute RDNA 3.5 (gfx1151) Wave32 FA helpers: DPP + v_permlanex16_b32 */
+static inline __attribute__((always_inline)) f32x8 fa_zero_f32x8_(void) {
+    float a0, a1, a2, a3, a4, a5, a6, a7;
+    __asm__ volatile(
+        "v_mov_b32 %0, 0\n\tv_mov_b32 %1, 0\n\tv_mov_b32 %2, 0\n\tv_mov_b32 %3, 0\n\t"
+        "v_mov_b32 %4, 0\n\tv_mov_b32 %5, 0\n\tv_mov_b32 %6, 0\n\tv_mov_b32 %7, 0"
+        : "=v"(a0), "=v"(a1), "=v"(a2), "=v"(a3), "=v"(a4), "=v"(a5), "=v"(a6), "=v"(a7));
+    return (f32x8){a0, a1, a2, a3, a4, a5, a6, a7};
+}
+
 static inline __attribute__((always_inline)) float fa_xor16_f32_(float v) {
     float r;
     u32 lo, hi;
@@ -2653,7 +2662,7 @@ static inline void w12_fa_v_perm_store_bk32_s_(
             const u32 nt = (col_end - ktile > 32u) ? 32u : (col_end - ktile);
 {make_w12_k256_qkv(False)}
             BARRIER();
-            f32x8 s0 = {{0,0,0,0,0,0,0,0}}, s1 = {{0,0,0,0,0,0,0,0}};
+            f32x8 s0 = fa_zero_f32x8_(), s1 = fa_zero_f32x8_();
             if (any_q_active && d_off < dk_) {{
 {qk256_bc32_qkv}
             }}
@@ -2866,7 +2875,7 @@ static inline void w12_fa_v_perm_store_bk32_s_(
             }}
 {make_w12_k256_qkv(True)}
             BARRIER();
-            f32x8 s0 = {{0,0,0,0,0,0,0,0}}, s1 = {{0,0,0,0,0,0,0,0}};
+            f32x8 s0 = fa_zero_f32x8_(), s1 = fa_zero_f32x8_();
             if (any_q_active && d_off < dk_) {{
 {qk256_bc32_qkv}
             }}
@@ -5524,7 +5533,7 @@ static inline u32x4 w13b_ld_f16_8_tail_buf_rt_fn_(__amdgpu_buffer_rsrc_t r, u32 
             const u32 nt = (col_end - ktile > 32u) ? 32u : (col_end - ktile);
 {make_w13b_k512(False)}
             BARRIER();
-            f32x8 s0 = {{0,0,0,0,0,0,0,0}}, s1 = {{0,0,0,0,0,0,0,0}};
+            f32x8 s0 = fa_zero_f32x8_(), s1 = fa_zero_f32x8_();
             if (any_q_active && d_off < dk_) {{
 {qk512_bc32}
             }}
@@ -5750,7 +5759,7 @@ static inline u32x4 w13b_ld_f16_8_tail_buf_rt_fn_(__amdgpu_buffer_rsrc_t r, u32 
             }}
 {make_w13b_k512(True)}
             BARRIER();
-            f32x8 s0 = {{0,0,0,0,0,0,0,0}}, s1 = {{0,0,0,0,0,0,0,0}};
+            f32x8 s0 = fa_zero_f32x8_(), s1 = fa_zero_f32x8_();
             if (any_q_active && d_off < dk_) {{
 {qk512_bc32}
             }}
@@ -7506,7 +7515,7 @@ static inline float w14e_alibi_slope_(u32 h, u32 n_head_log2, float max_bias) {
         BARRIER();
         for (u32 ktile = col_start; ktile < col_end; ktile += 32u) {{
             const u32 nt = (col_end - ktile > 32u) ? 32u : (col_end - ktile);
-            f32x8 s0 = {{0,0,0,0,0,0,0,0}}, s1 = {{0,0,0,0,0,0,0,0}};
+            f32x8 s0 = fa_zero_f32x8_(), s1 = fa_zero_f32x8_();
             if (any_q_active && d_off < dk_) {{
                 u32 ql_qk_ = (q_l & ~1u) | half;
                 __asm__ volatile("" : "+v"(ql_qk_));
@@ -7603,7 +7612,7 @@ static inline float w14e_alibi_slope_(u32 h, u32 n_head_log2, float max_bias) {
                 BARRIER();
             }}
             const u32 nt = (col_hi - ktile > 32u) ? 32u : (col_hi - ktile);
-            f32x8 s0 = {{0,0,0,0,0,0,0,0}}, s1 = {{0,0,0,0,0,0,0,0}};
+            f32x8 s0 = fa_zero_f32x8_(), s1 = fa_zero_f32x8_();
             if (any_q_active && d_off < dk_) {{
                 u32 ql_qk_ = (q_l & ~1u) | half;
                 __asm__ volatile("" : "+v"(ql_qk_));

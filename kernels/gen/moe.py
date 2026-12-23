@@ -2246,31 +2246,37 @@ static inline __attribute__((always_inline)) void moe_fp4_dot4_hi_(u32 q, f32x4 
     *s1 = moe_fma_mix_hi_(h23, v[3], *s1);
 }
 
-/* Zero-ds_bpermute 4-way 32-lane warp sum via DPP + v_permlanex16_b32 */
+/* Opaque 4-bit nibble mask: prevents LLVM from re-canonicalizing into v_bfe + v_cvt instead of v_cvt_f32_ubyteN */
+static inline __attribute__((always_inline)) u32 moe_nib_mask_(u32 x) {
+    u32 r;
+    __asm__("v_and_b32 %0, 0x0f0f0f0f, %1" : "=v"(r) : "v"(x));
+    return r;
+}
+
+/* 2-row-in-1-tree lane-0 wave32 sum via permlanex16 + 4x in-row DPP + readlane(16) (zero ds_bpermute) */
+static inline __attribute__((always_inline)) void moe_warp_sum2_lane0_(float * o0, float * o1, float a, float b) {
+    const bool lo = (LID_X() & 31u) < 16u;
+    float v = lo ? a : b;
+    union { float f; u32 u; } uo, ux;
+    uo.f = lo ? b : a;
+    ux.u = (u32)__builtin_amdgcn_permlanex16((int)uo.u, (int)uo.u, 0x76543210u, 0xfedcba98u, false, false);
+    v += ux.f;
+    float t;
+    __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf" : "=v"(t) : "v"(v));
+    __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf" : "=v"(v) : "v"(t));
+    __asm__("v_add_f32_dpp %0, %1, %1 row_half_mirror row_mask:0xf bank_mask:0xf" : "=v"(t) : "v"(v));
+    __asm__("v_add_f32_dpp %0, %1, %1 row_mirror row_mask:0xf bank_mask:0xf" : "=v"(v) : "v"(t));
+    *o0 = v;
+    uo.f = v;
+    ux.u = (u32)__builtin_amdgcn_readlane((int)uo.u, 16);
+    *o1 = ux.f;
+}
+
+/* Zero-ds_bpermute 4-way lane-0 32-lane warp sum (2x 2-in-1 trees = 10 DPP/perm/add ops vs 24) */
 static inline __attribute__((always_inline)) void moe_warp_sum4_dpp_(float * o0, float * o1, float * o2, float * o3,
                                        float v0, float v1, float v2, float v3) {
-    float t0, t1, t2, t3;
-    __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf" : "=v"(t0) : "v"(v0));
-    __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf" : "=v"(t1) : "v"(v1));
-    __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf" : "=v"(t2) : "v"(v2));
-    __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf" : "=v"(t3) : "v"(v3));
-    __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf" : "=v"(v0) : "v"(t0));
-    __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf" : "=v"(v1) : "v"(t1));
-    __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf" : "=v"(v2) : "v"(t2));
-    __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf" : "=v"(v3) : "v"(t3));
-    __asm__("v_add_f32_dpp %0, %1, %1 row_half_mirror row_mask:0xf bank_mask:0xf" : "=v"(t0) : "v"(v0));
-    __asm__("v_add_f32_dpp %0, %1, %1 row_half_mirror row_mask:0xf bank_mask:0xf" : "=v"(t1) : "v"(v1));
-    __asm__("v_add_f32_dpp %0, %1, %1 row_half_mirror row_mask:0xf bank_mask:0xf" : "=v"(t2) : "v"(v2));
-    __asm__("v_add_f32_dpp %0, %1, %1 row_half_mirror row_mask:0xf bank_mask:0xf" : "=v"(t3) : "v"(v3));
-    __asm__("v_add_f32_dpp %0, %1, %1 row_mirror row_mask:0xf bank_mask:0xf" : "=v"(v0) : "v"(t0));
-    __asm__("v_add_f32_dpp %0, %1, %1 row_mirror row_mask:0xf bank_mask:0xf" : "=v"(v1) : "v"(t1));
-    __asm__("v_add_f32_dpp %0, %1, %1 row_mirror row_mask:0xf bank_mask:0xf" : "=v"(v2) : "v"(t2));
-    __asm__("v_add_f32_dpp %0, %1, %1 row_mirror row_mask:0xf bank_mask:0xf" : "=v"(v3) : "v"(t3));
-    __asm__("v_permlanex16_b32 %0, %1, 0, 0" : "=v"(t0) : "v"(v0));
-    __asm__("v_permlanex16_b32 %0, %1, 0, 0" : "=v"(t1) : "v"(v1));
-    __asm__("v_permlanex16_b32 %0, %1, 0, 0" : "=v"(t2) : "v"(v2));
-    __asm__("v_permlanex16_b32 %0, %1, 0, 0" : "=v"(t3) : "v"(v3));
-    *o0 = v0 + t0; *o1 = v1 + t1; *o2 = v2 + t2; *o3 = v3 + t3;
+    moe_warp_sum2_lane0_(o0, o1, v0, v1);
+    moe_warp_sum2_lane0_(o2, o3, v2, v3);
 }
 static inline __attribute__((always_inline)) float moe_act_eval_(float x, u32 act_op) {
     if (act_op == 0u) return x;
@@ -4762,10 +4768,10 @@ static inline __attribute__((always_inline)) float moe_act_eval_(float x, u32 ac
                 }} else {{ \\
                     w12_mall_unpack_q45_scales_((H_)[1], (H_)[2], (H_)[3], chunk, sc_sh_, &sc0_, &sc1_, &m0_, &m1_); \\
                 }} \\
-                float slo_ = dot4_u8_f32x4_((Q_)[0] & 0x0f0f0f0fu, bl0_) + dot4_u8_f32x4_((Q_)[1] & 0x0f0f0f0fu, bl1_) \\
-                           + dot4_u8_f32x4_((Q_)[2] & 0x0f0f0f0fu, bl2_) + dot4_u8_f32x4_((Q_)[3] & 0x0f0f0f0fu, bl3_); \\
-                float shi_ = dot4_u8_f32x4_(((Q_)[0] >> 4) & 0x0f0f0f0fu, bh0_) + dot4_u8_f32x4_(((Q_)[1] >> 4) & 0x0f0f0f0fu, bh1_) \\
-                           + dot4_u8_f32x4_(((Q_)[2] >> 4) & 0x0f0f0f0fu, bh2_) + dot4_u8_f32x4_(((Q_)[3] >> 4) & 0x0f0f0f0fu, bh3_); \\
+                float slo_ = dot4_u8_f32x4_(moe_nib_mask_((Q_)[0]), bl0_) + dot4_u8_f32x4_(moe_nib_mask_((Q_)[1]), bl1_) \\
+                           + dot4_u8_f32x4_(moe_nib_mask_((Q_)[2]), bl2_) + dot4_u8_f32x4_(moe_nib_mask_((Q_)[3]), bl3_); \\
+                float shi_ = dot4_u8_f32x4_(moe_nib_mask_((Q_)[0] >> 4), bh0_) + dot4_u8_f32x4_(moe_nib_mask_((Q_)[1] >> 4), bh1_) \\
+                           + dot4_u8_f32x4_(moe_nib_mask_((Q_)[2] >> 4), bh2_) + dot4_u8_f32x4_(moe_nib_mask_((Q_)[3] >> 4), bh3_); \\
                 float d_ = fp16_to_f32((u16)(H_)[0]), dm_ = -fp16_to_f32((u16)((H_)[0] >> 16)); \\
                 (ACC_) += d_ * ((float)sc0_ * slo_ + (float)sc1_ * shi_) + dm_ * ((float)m0_ * blo_s_ + (float)m1_ * bhi_s_); \\
             }} while (0)
@@ -4815,10 +4821,10 @@ static inline __attribute__((always_inline)) float moe_act_eval_(float x, u32 ac
             #define W13D_Q51_ONE_(ACC_, H_, Q_) do {{ \\
                 u32 hlo_ = (H_)[1] >> qh_lo; \\
                 u32 hhi_ = (H_)[1] >> qh_hi; \\
-                float p_ = dot4_u8_f32x4_(((Q_)[0] & 0x0f0f0f0fu) | moe_q5_hb4_(hlo_), bl0_) \\
-                         + dot4_u8_f32x4_((((Q_)[0] >> 4) & 0x0f0f0f0fu) | moe_q5_hb4_(hhi_), bh0_) \\
-                         + dot4_u8_f32x4_(((Q_)[1] & 0x0f0f0f0fu) | moe_q5_hb4_(hlo_ >> 4), bl1_) \\
-                         + dot4_u8_f32x4_((((Q_)[1] >> 4) & 0x0f0f0f0fu) | moe_q5_hb4_(hhi_ >> 4), bh1_); \\
+                float p_ = dot4_u8_f32x4_(moe_nib_mask_((Q_)[0]) | moe_q5_hb4_(hlo_), bl0_) \\
+                         + dot4_u8_f32x4_(moe_nib_mask_((Q_)[0] >> 4) | moe_q5_hb4_(hhi_), bh0_) \\
+                         + dot4_u8_f32x4_(moe_nib_mask_((Q_)[1]) | moe_q5_hb4_(hlo_ >> 4), bl1_) \\
+                         + dot4_u8_f32x4_(moe_nib_mask_((Q_)[1] >> 4) | moe_q5_hb4_(hhi_ >> 4), bh1_); \\
                 (ACC_) += fp16_to_f32((u16)(H_)[0]) * p_ + fp16_to_f32((u16)((H_)[0] >> 16)) * bsum_; \\
             }} while (0)
             W13D_Q51_ONE_(acc0, h0_c, q0_c);
@@ -4896,10 +4902,10 @@ static inline __attribute__((always_inline)) float moe_act_eval_(float x, u32 ac
                                 + ((bh0_[0] + bh0_[1]) + (bh0_[2] + bh0_[3]))
                                 + ((bh1_[0] + bh1_[1]) + (bh1_[2] + bh1_[3])));
             #define W13D_Q40_ONE_(ACC_, D_, Q_) do { \\
-                float p_ = dot4_u8_f32x4_((Q_)[0] & 0x0f0f0f0fu, bl0_) \\
-                         + dot4_u8_f32x4_(((Q_)[0] >> 4) & 0x0f0f0f0fu, bh0_) \\
-                         + dot4_u8_f32x4_((Q_)[1] & 0x0f0f0f0fu, bl1_) \\
-                         + dot4_u8_f32x4_(((Q_)[1] >> 4) & 0x0f0f0f0fu, bh1_); \\
+                float p_ = dot4_u8_f32x4_(moe_nib_mask_((Q_)[0]), bl0_) \\
+                         + dot4_u8_f32x4_(moe_nib_mask_((Q_)[0] >> 4), bh0_) \\
+                         + dot4_u8_f32x4_(moe_nib_mask_((Q_)[1]), bl1_) \\
+                         + dot4_u8_f32x4_(moe_nib_mask_((Q_)[1] >> 4), bh1_); \\
                 (ACC_) += fp16_to_f32(D_) * (p_ - bsum_); \\
             } while (0)
             W13D_Q40_ONE_(acc0, d0_c, q0_c);
@@ -5290,19 +5296,19 @@ static inline __attribute__((always_inline)) float moe_act_eval_(float x, u32 ac
                 float ud_ = fp16_to_f32((u16)hu_c[0]), udm_ = -fp16_to_f32((u16)(hu_c[0] >> 16));
                 float bls_ = ((bl0_[0]+bl0_[1])+(bl0_[2]+bl0_[3])) + ((bl1_[0]+bl1_[1])+(bl1_[2]+bl1_[3]))
                            + ((bl2_[0]+bl2_[1])+(bl2_[2]+bl2_[3])) + ((bl3_[0]+bl3_[1])+(bl3_[2]+bl3_[3]));
-                float gls_ = dot4_u8_f32x4_(qg_c[0]&0x0f0f0f0fu, bl0_) + dot4_u8_f32x4_(qg_c[1]&0x0f0f0f0fu, bl1_)
-                           + dot4_u8_f32x4_(qg_c[2]&0x0f0f0f0fu, bl2_) + dot4_u8_f32x4_(qg_c[3]&0x0f0f0f0fu, bl3_);
-                float uls_ = dot4_u8_f32x4_(qu_c[0]&0x0f0f0f0fu, bl0_) + dot4_u8_f32x4_(qu_c[1]&0x0f0f0f0fu, bl1_)
-                           + dot4_u8_f32x4_(qu_c[2]&0x0f0f0f0fu, bl2_) + dot4_u8_f32x4_(qu_c[3]&0x0f0f0f0fu, bl3_);
+                float gls_ = dot4_u8_f32x4_(moe_nib_mask_(qg_c[0]), bl0_) + dot4_u8_f32x4_(moe_nib_mask_(qg_c[1]), bl1_)
+                           + dot4_u8_f32x4_(moe_nib_mask_(qg_c[2]), bl2_) + dot4_u8_f32x4_(moe_nib_mask_(qg_c[3]), bl3_);
+                float uls_ = dot4_u8_f32x4_(moe_nib_mask_(qu_c[0]), bl0_) + dot4_u8_f32x4_(moe_nib_mask_(qu_c[1]), bl1_)
+                           + dot4_u8_f32x4_(moe_nib_mask_(qu_c[2]), bl2_) + dot4_u8_f32x4_(moe_nib_mask_(qu_c[3]), bl3_);
                 g0 += (gd_ * (float)gsc0_) * gls_ + (gdm_ * (float)gm0_) * bls_;
                 u0 += (ud_ * (float)usc0_) * uls_ + (udm_ * (float)um0_) * bls_;
                 __builtin_amdgcn_sched_barrier(0);
                 float bhs_ = ((bh0_[0]+bh0_[1])+(bh0_[2]+bh0_[3])) + ((bh1_[0]+bh1_[1])+(bh1_[2]+bh1_[3]))
                            + ((bh2_[0]+bh2_[1])+(bh2_[2]+bh2_[3])) + ((bh3_[0]+bh3_[1])+(bh3_[2]+bh3_[3]));
-                float ghs_ = dot4_u8_f32x4_((qg_c[0]>>4)&0x0f0f0f0fu, bh0_) + dot4_u8_f32x4_((qg_c[1]>>4)&0x0f0f0f0fu, bh1_)
-                           + dot4_u8_f32x4_((qg_c[2]>>4)&0x0f0f0f0fu, bh2_) + dot4_u8_f32x4_((qg_c[3]>>4)&0x0f0f0f0fu, bh3_);
-                float uhs_ = dot4_u8_f32x4_((qu_c[0]>>4)&0x0f0f0f0fu, bh0_) + dot4_u8_f32x4_((qu_c[1]>>4)&0x0f0f0f0fu, bh1_)
-                           + dot4_u8_f32x4_((qu_c[2]>>4)&0x0f0f0f0fu, bh2_) + dot4_u8_f32x4_((qu_c[3]>>4)&0x0f0f0f0fu, bh3_);
+                float ghs_ = dot4_u8_f32x4_(moe_nib_mask_(qg_c[0]>>4), bh0_) + dot4_u8_f32x4_(moe_nib_mask_(qg_c[1]>>4), bh1_)
+                           + dot4_u8_f32x4_(moe_nib_mask_(qg_c[2]>>4), bh2_) + dot4_u8_f32x4_(moe_nib_mask_(qg_c[3]>>4), bh3_);
+                float uhs_ = dot4_u8_f32x4_(moe_nib_mask_(qu_c[0]>>4), bh0_) + dot4_u8_f32x4_(moe_nib_mask_(qu_c[1]>>4), bh1_)
+                           + dot4_u8_f32x4_(moe_nib_mask_(qu_c[2]>>4), bh2_) + dot4_u8_f32x4_(moe_nib_mask_(qu_c[3]>>4), bh3_);
                 g0 += (gd_ * (float)gsc1_) * ghs_ + (gdm_ * (float)gm1_) * bhs_;
                 u0 += (ud_ * (float)usc1_) * uhs_ + (udm_ * (float)um1_) * bhs_;"""
                 return f"""
@@ -5466,14 +5472,14 @@ static inline __attribute__((always_inline)) float moe_act_eval_(float x, u32 ac
                             + ((bh0_[0]+bh0_[1])+(bh0_[2]+bh0_[3])) + ((bh1_[0]+bh1_[1])+(bh1_[2]+bh1_[3]));
                 u32 ghlo_ = hg_c[1] >> qh_lo, ghhi_ = hg_c[1] >> qh_hi;
                 u32 uhlo_ = hu_c[1] >> qh_lo, uhhi_ = hu_c[1] >> qh_hi;
-                g0 += fp16_to_f32((u16)hg_c[0]) * (dot4_u8_f32x4_((qg_c[0]&0x0f0f0f0fu)|moe_q5_hb4_(ghlo_), bl0_)
-                    + dot4_u8_f32x4_(((qg_c[0]>>4)&0x0f0f0f0fu)|moe_q5_hb4_(ghhi_), bh0_)
-                    + dot4_u8_f32x4_((qg_c[1]&0x0f0f0f0fu)|moe_q5_hb4_(ghlo_>>4), bl1_)
-                    + dot4_u8_f32x4_(((qg_c[1]>>4)&0x0f0f0f0fu)|moe_q5_hb4_(ghhi_>>4), bh1_)) + fp16_to_f32((u16)(hg_c[0]>>16)) * bsum_;
-                u0 += fp16_to_f32((u16)hu_c[0]) * (dot4_u8_f32x4_((qu_c[0]&0x0f0f0f0fu)|moe_q5_hb4_(uhlo_), bl0_)
-                    + dot4_u8_f32x4_(((qu_c[0]>>4)&0x0f0f0f0fu)|moe_q5_hb4_(uhhi_), bh0_)
-                    + dot4_u8_f32x4_((qu_c[1]&0x0f0f0f0fu)|moe_q5_hb4_(uhlo_>>4), bl1_)
-                    + dot4_u8_f32x4_(((qu_c[1]>>4)&0x0f0f0f0fu)|moe_q5_hb4_(uhhi_>>4), bh1_)) + fp16_to_f32((u16)(hu_c[0]>>16)) * bsum_;"""
+                g0 += fp16_to_f32((u16)hg_c[0]) * (dot4_u8_f32x4_(moe_nib_mask_(qg_c[0])|moe_q5_hb4_(ghlo_), bl0_)
+                    + dot4_u8_f32x4_(moe_nib_mask_(qg_c[0]>>4)|moe_q5_hb4_(ghhi_), bh0_)
+                    + dot4_u8_f32x4_(moe_nib_mask_(qg_c[1])|moe_q5_hb4_(ghlo_>>4), bl1_)
+                    + dot4_u8_f32x4_(moe_nib_mask_(qg_c[1]>>4)|moe_q5_hb4_(ghhi_>>4), bh1_)) + fp16_to_f32((u16)(hg_c[0]>>16)) * bsum_;
+                u0 += fp16_to_f32((u16)hu_c[0]) * (dot4_u8_f32x4_(moe_nib_mask_(qu_c[0])|moe_q5_hb4_(uhlo_), bl0_)
+                    + dot4_u8_f32x4_(moe_nib_mask_(qu_c[0]>>4)|moe_q5_hb4_(uhhi_), bh0_)
+                    + dot4_u8_f32x4_(moe_nib_mask_(qu_c[1])|moe_q5_hb4_(uhlo_>>4), bl1_)
+                    + dot4_u8_f32x4_(moe_nib_mask_(qu_c[1]>>4)|moe_q5_hb4_(uhhi_>>4), bh1_)) + fp16_to_f32((u16)(hu_c[0]>>16)) * bsum_;"""
                 return f"""
         const u32 nblocks = k >> 5, nsteps = nblocks >> 4;
         const u32 bi_l = lane >> 1, half = lane & 1u, sub = bi_l & 1u;
@@ -5852,7 +5858,8 @@ static inline __attribute__((always_inline)) float moe_act_eval_(float x, u32 ac
     if (cnt == 1u) {{
         float g0 = 0.0f, u0 = 0.0f;
 {m4_glu_loop(tname, ld, False)}
-        float sg0 = w9a_warp_sum_dpp_(g0), su0 = w9a_warp_sum_dpp_(u0);
+        float sg0, su0;
+        moe_warp_sum2_lane0_(&sg0, &su0, g0, u0);
         if (lane == 0u) {{
             if (bg) sg0 += *(moe_cf32p_t)(bg + (u64)(u32)expert * bg_nb1 + (u64)ni * 4u);
             if (bu) su0 += *(moe_cf32p_t)(bu + (u64)(u32)expert * bu_nb1 + (u64)ni * 4u);
@@ -5863,10 +5870,9 @@ static inline __attribute__((always_inline)) float moe_act_eval_(float x, u32 ac
 {m4_glu_loop(tname, ld, True)}
         float sg0, sg1, su0, su1;
         moe_warp_sum4_dpp_(&sg0, &sg1, &su0, &su1, g0, g1, u0, u1);
-        float sg2 = (cnt > 2u) ? w9a_warp_sum_dpp_(g2) : 0.0f;
-        float su2 = (cnt > 2u) ? w9a_warp_sum_dpp_(u2) : 0.0f;
-        float sg3 = (cnt > 3u) ? w9a_warp_sum_dpp_(g3) : 0.0f;
-        float su3 = (cnt > 3u) ? w9a_warp_sum_dpp_(u3) : 0.0f;
+        float sg2 = 0.0f, su2 = 0.0f, sg3 = 0.0f, su3 = 0.0f;
+        if (cnt > 2u) moe_warp_sum2_lane0_(&sg2, &su2, g2, u2);
+        if (cnt > 3u) moe_warp_sum2_lane0_(&sg3, &su3, g3, u3);
         if (lane == 0u) {{
             float bgv = bg ? *(moe_cf32p_t)(bg + (u64)(u32)expert * bg_nb1 + (u64)ni * 4u) : 0.0f;
             float buv = bu ? *(moe_cf32p_t)(bu + (u64)(u32)expert * bu_nb1 + (u64)ni * 4u) : 0.0f;
@@ -6010,12 +6016,12 @@ static inline __attribute__((always_inline)) float moe_act_eval_(float x, u32 ac
                 float d_ = fp16_to_f32((u16)ha_c[0]), dm_ = -fp16_to_f32((u16)(ha_c[0] >> 16));
                 float bls_ = ((bl0_[0]+bl0_[1])+(bl0_[2]+bl0_[3])) + ((bl1_[0]+bl1_[1])+(bl1_[2]+bl1_[3]))
                            + ((bl2_[0]+bl2_[1])+(bl2_[2]+bl2_[3])) + ((bl3_[0]+bl3_[1])+(bl3_[2]+bl3_[3]));
-                float ls_  = dot4_u8_f32x4_(qa_c[0]&0x0f0f0f0fu, bl0_) + dot4_u8_f32x4_(qa_c[1]&0x0f0f0f0fu, bl1_)
-                           + dot4_u8_f32x4_(qa_c[2]&0x0f0f0f0fu, bl2_) + dot4_u8_f32x4_(qa_c[3]&0x0f0f0f0fu, bl3_);
+                float ls_  = dot4_u8_f32x4_(moe_nib_mask_(qa_c[0]), bl0_) + dot4_u8_f32x4_(moe_nib_mask_(qa_c[1]), bl1_)
+                           + dot4_u8_f32x4_(moe_nib_mask_(qa_c[2]), bl2_) + dot4_u8_f32x4_(moe_nib_mask_(qa_c[3]), bl3_);
                 float bhs_ = ((bh0_[0]+bh0_[1])+(bh0_[2]+bh0_[3])) + ((bh1_[0]+bh1_[1])+(bh1_[2]+bh1_[3]))
                            + ((bh2_[0]+bh2_[1])+(bh2_[2]+bh2_[3])) + ((bh3_[0]+bh3_[1])+(bh3_[2]+bh3_[3]));
-                float hs_  = dot4_u8_f32x4_((qa_c[0]>>4)&0x0f0f0f0fu, bh0_) + dot4_u8_f32x4_((qa_c[1]>>4)&0x0f0f0f0fu, bh1_)
-                           + dot4_u8_f32x4_((qa_c[2]>>4)&0x0f0f0f0fu, bh2_) + dot4_u8_f32x4_((qa_c[3]>>4)&0x0f0f0f0fu, bh3_);
+                float hs_  = dot4_u8_f32x4_(moe_nib_mask_(qa_c[0]>>4), bh0_) + dot4_u8_f32x4_(moe_nib_mask_(qa_c[1]>>4), bh1_)
+                           + dot4_u8_f32x4_(moe_nib_mask_(qa_c[2]>>4), bh2_) + dot4_u8_f32x4_(moe_nib_mask_(qa_c[3]>>4), bh3_);
                 d_0 += d_ * ((float)sc0_ * ls_ + (float)sc1_ * hs_) + dm_ * ((float)m0_ * bls_ + (float)m1_ * bhs_);"""
                 return f"""
         const u32 i_l     = sub_lane >> 3;
@@ -6143,10 +6149,10 @@ static inline __attribute__((always_inline)) float moe_act_eval_(float x, u32 ac
                 comp1 = """                float bsum_ = ((bl0_[0]+bl0_[1])+(bl0_[2]+bl0_[3])) + ((bl1_[0]+bl1_[1])+(bl1_[2]+bl1_[3]))
                             + ((bh0_[0]+bh0_[1])+(bh0_[2]+bh0_[3])) + ((bh1_[0]+bh1_[1])+(bh1_[2]+bh1_[3]));
                 u32 hlo_ = ha_c[1] >> qh_lo, hhi_ = ha_c[1] >> qh_hi;
-                d_0 += fp16_to_f32((u16)ha_c[0]) * (dot4_u8_f32x4_((qa_c[0]&0x0f0f0f0fu)|moe_q5_hb4_(hlo_), bl0_)
-                    + dot4_u8_f32x4_(((qa_c[0]>>4)&0x0f0f0f0fu)|moe_q5_hb4_(hhi_), bh0_)
-                    + dot4_u8_f32x4_((qa_c[1]&0x0f0f0f0fu)|moe_q5_hb4_(hlo_>>4), bl1_)
-                    + dot4_u8_f32x4_(((qa_c[1]>>4)&0x0f0f0f0fu)|moe_q5_hb4_(hhi_>>4), bh1_)) + fp16_to_f32((u16)(ha_c[0]>>16)) * bsum_;"""
+                d_0 += fp16_to_f32((u16)ha_c[0]) * (dot4_u8_f32x4_(moe_nib_mask_(qa_c[0])|moe_q5_hb4_(hlo_), bl0_)
+                    + dot4_u8_f32x4_(moe_nib_mask_(qa_c[0]>>4)|moe_q5_hb4_(hhi_), bh0_)
+                    + dot4_u8_f32x4_(moe_nib_mask_(qa_c[1])|moe_q5_hb4_(hlo_>>4), bl1_)
+                    + dot4_u8_f32x4_(moe_nib_mask_(qa_c[1]>>4)|moe_q5_hb4_(hhi_>>4), bh1_)) + fp16_to_f32((u16)(ha_c[0]>>16)) * bsum_;"""
                 return f"""
         const u32 bi_l = sub_lane >> 1, half = sub_lane & 1u, sub = bi_l & 1u;
         const u32 vo0     = is_soa ? ((bi_l >> 1) * 768u + 512u + my_rl * 16u + sub * 8u) : (row_voff + bi_l * 24u);

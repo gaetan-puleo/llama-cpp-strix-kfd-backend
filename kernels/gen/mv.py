@@ -186,10 +186,32 @@ static inline __attribute__((always_inline)) float mv_warp_sum_dpp_(float v) {
 }
 static inline __attribute__((always_inline)) void mv_warp_sum4_dpp_(float * o0, float * o1, float * o2, float * o3,
                                                                     float v0, float v1, float v2, float v3) {
-    *o0 = mv_warp_sum_dpp_(v0);
-    *o1 = mv_warp_sum_dpp_(v1);
-    *o2 = mv_warp_sum_dpp_(v2);
-    *o3 = mv_warp_sum_dpp_(v3);
+    const u32 lane = LID_X() & 31u;
+    const int b16 = (lane & 16u) != 0u;
+    float p0 = b16 ? v0 : v2, k0 = b16 ? v2 : v0;
+    float p1 = b16 ? v1 : v3, k1 = b16 ? v3 : v1;
+    union { float f; int i; } up0, up1, us0, us1;
+    up0.f = p0; up1.f = p1;
+    us0.i = __builtin_amdgcn_permlanex16(up0.i, up0.i, 0x76543210u, 0xfedcba98u, 0, 0);
+    us1.i = __builtin_amdgcn_permlanex16(up1.i, up1.i, 0x76543210u, 0xfedcba98u, 0, 0);
+    float a0 = k0 + us0.f, a1 = k1 + us1.f;
+    const int b8 = (lane & 8u) != 0u;
+    float p2 = b8 ? a0 : a1, k2 = b8 ? a1 : a0;
+    union { float f; int i; } up, us, ur;
+    up.f = p2;
+    us.i = __builtin_amdgcn_ds_swizzle(up.i, 0x201f);
+    float r = k2 + us.f;
+    float t;
+    __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf" : "=v"(t) : "v"(r));
+    __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf" : "=v"(r) : "v"(t));
+    __asm__("v_add_f32_dpp %0, %1, %1 row_half_mirror row_mask:0xf bank_mask:0xf" : "=v"(t) : "v"(r));
+    ur.f = t;
+    union { float f; int i; } u0, u1, u2, u3;
+    u0.i = __builtin_amdgcn_readlane(ur.i, 0);
+    u1.i = __builtin_amdgcn_readlane(ur.i, 8);
+    u2.i = __builtin_amdgcn_readlane(ur.i, 16);
+    u3.i = __builtin_amdgcn_readlane(ur.i, 24);
+    *o0 = u0.f; *o1 = u1.f; *o2 = u2.f; *o3 = u3.f;
 }
 """)
 
@@ -2555,8 +2577,13 @@ static inline void w12sp_zip4_unpack8_(
 
     def epi_r4_guarded(mmax):
         lines = ["    if (row_ok) {"]
-        for t in range(mmax):
-            lines.append(f"        acc{t} = mv_warp_sum_dpp_(acc{t});")
+        if mmax == 4:
+            lines.append("        float s0, s1, s2, s3;")
+            lines.append("        mv_warp_sum4_dpp_(&s0, &s1, &s2, &s3, acc0, acc1, acc2, acc3);")
+            lines.append("        acc0 = s0; acc1 = s1; acc2 = s2; acc3 = s3;")
+        else:
+            for t in range(mmax):
+                lines.append(f"        acc{t} = mv_warp_sum_dpp_(acc{t});")
         lines.append("        if (lane == 0u) {")
         lines.append("            const u32 m_off = uni_u32_(WG_Y() * 4u);")
         lines.append("            u8 * crow = c_b + (u64)row * c_nb0;")
@@ -4512,47 +4539,52 @@ static inline void w14d_tq1_f16x2_(u32 q, u32 p, u32 * o01, u32 * o23) {
     *o01 = a.u; *o23 = b.u;
 }
 static inline void w14d_warp_sum2_dpp_(float * o0, float * o1, float v0, float v1) {
-    float t0, t1;
-    __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf" : "=v"(t0) : "v"(v0));
-    __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf" : "=v"(t1) : "v"(v1));
-    __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf" : "=v"(v0) : "v"(t0));
-    __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf" : "=v"(v1) : "v"(t1));
-    __asm__("v_add_f32_dpp %0, %1, %1 row_half_mirror row_mask:0xf bank_mask:0xf" : "=v"(t0) : "v"(v0));
-    __asm__("v_add_f32_dpp %0, %1, %1 row_half_mirror row_mask:0xf bank_mask:0xf" : "=v"(t1) : "v"(v1));
-    __asm__("v_add_f32_dpp %0, %1, %1 row_mirror row_mask:0xf bank_mask:0xf" : "=v"(v0) : "v"(t0));
-    __asm__("v_add_f32_dpp %0, %1, %1 row_mirror row_mask:0xf bank_mask:0xf" : "=v"(v1) : "v"(t1));
-    __asm__("v_permlanex16_b32 %0, %1, 0, 0" : "=v"(t0) : "v"(v0));
-    __asm__("v_permlanex16_b32 %0, %1, 0, 0" : "=v"(t1) : "v"(v1));
-    *o0 = v0 + t0;
-    *o1 = v1 + t1;
+    const u32 lane = LID_X() & 31u;
+    const int b16 = (lane & 16u) != 0u;
+    float p0 = b16 ? v0 : v1, k0 = b16 ? v1 : v0;
+    union { float f; int i; } up0, us0;
+    up0.f = p0;
+    us0.i = __builtin_amdgcn_permlanex16(up0.i, up0.i, 0x76543210u, 0xfedcba98u, 0, 0);
+    float r = k0 + us0.f;
+    float t;
+    __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf" : "=v"(t) : "v"(r));
+    __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf" : "=v"(r) : "v"(t));
+    __asm__("v_add_f32_dpp %0, %1, %1 row_half_mirror row_mask:0xf bank_mask:0xf" : "=v"(t) : "v"(r));
+    __asm__("v_add_f32_dpp %0, %1, %1 row_mirror row_mask:0xf bank_mask:0xf" : "=v"(r) : "v"(t));
+    union { float f; int i; } ur, u0, u1;
+    ur.f = r;
+    u0.i = __builtin_amdgcn_readlane(ur.i, 0);
+    u1.i = __builtin_amdgcn_readlane(ur.i, 16);
+    *o0 = u0.f; *o1 = u1.f;
 }
 static inline void w14d_warp_sum4_dpp_(float * o0, float * o1, float * o2, float * o3,
                                        float v0, float v1, float v2, float v3) {
-    float t0, t1, t2, t3;
-    __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf" : "=v"(t0) : "v"(v0));
-    __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf" : "=v"(t1) : "v"(v1));
-    __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf" : "=v"(t2) : "v"(v2));
-    __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf" : "=v"(t3) : "v"(v3));
-    __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf" : "=v"(v0) : "v"(t0));
-    __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf" : "=v"(v1) : "v"(t1));
-    __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf" : "=v"(v2) : "v"(t2));
-    __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf" : "=v"(v3) : "v"(t3));
-    __asm__("v_add_f32_dpp %0, %1, %1 row_half_mirror row_mask:0xf bank_mask:0xf" : "=v"(t0) : "v"(v0));
-    __asm__("v_add_f32_dpp %0, %1, %1 row_half_mirror row_mask:0xf bank_mask:0xf" : "=v"(t1) : "v"(v1));
-    __asm__("v_add_f32_dpp %0, %1, %1 row_half_mirror row_mask:0xf bank_mask:0xf" : "=v"(t2) : "v"(v2));
-    __asm__("v_add_f32_dpp %0, %1, %1 row_half_mirror row_mask:0xf bank_mask:0xf" : "=v"(t3) : "v"(v3));
-    __asm__("v_add_f32_dpp %0, %1, %1 row_mirror row_mask:0xf bank_mask:0xf" : "=v"(v0) : "v"(t0));
-    __asm__("v_add_f32_dpp %0, %1, %1 row_mirror row_mask:0xf bank_mask:0xf" : "=v"(v1) : "v"(t1));
-    __asm__("v_add_f32_dpp %0, %1, %1 row_mirror row_mask:0xf bank_mask:0xf" : "=v"(v2) : "v"(t2));
-    __asm__("v_add_f32_dpp %0, %1, %1 row_mirror row_mask:0xf bank_mask:0xf" : "=v"(v3) : "v"(t3));
-    __asm__("v_permlanex16_b32 %0, %1, 0, 0" : "=v"(t0) : "v"(v0));
-    __asm__("v_permlanex16_b32 %0, %1, 0, 0" : "=v"(t1) : "v"(v1));
-    __asm__("v_permlanex16_b32 %0, %1, 0, 0" : "=v"(t2) : "v"(v2));
-    __asm__("v_permlanex16_b32 %0, %1, 0, 0" : "=v"(t3) : "v"(v3));
-    *o0 = v0 + t0;
-    *o1 = v1 + t1;
-    *o2 = v2 + t2;
-    *o3 = v3 + t3;
+    const u32 lane = LID_X() & 31u;
+    const int b16 = (lane & 16u) != 0u;
+    float p0 = b16 ? v0 : v2, k0 = b16 ? v2 : v0;
+    float p1 = b16 ? v1 : v3, k1 = b16 ? v3 : v1;
+    union { float f; int i; } up0, up1, us0, us1;
+    up0.f = p0; up1.f = p1;
+    us0.i = __builtin_amdgcn_permlanex16(up0.i, up0.i, 0x76543210u, 0xfedcba98u, 0, 0);
+    us1.i = __builtin_amdgcn_permlanex16(up1.i, up1.i, 0x76543210u, 0xfedcba98u, 0, 0);
+    float a0 = k0 + us0.f, a1 = k1 + us1.f;
+    const int b8 = (lane & 8u) != 0u;
+    float p2 = b8 ? a0 : a1, k2 = b8 ? a1 : a0;
+    union { float f; int i; } up, us, ur;
+    up.f = p2;
+    us.i = __builtin_amdgcn_ds_swizzle(up.i, 0x201f);
+    float r = k2 + us.f;
+    float t;
+    __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf" : "=v"(t) : "v"(r));
+    __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf" : "=v"(r) : "v"(t));
+    __asm__("v_add_f32_dpp %0, %1, %1 row_half_mirror row_mask:0xf bank_mask:0xf" : "=v"(t) : "v"(r));
+    ur.f = t;
+    union { float f; int i; } u0, u1, u2, u3;
+    u0.i = __builtin_amdgcn_readlane(ur.i, 0);
+    u1.i = __builtin_amdgcn_readlane(ur.i, 8);
+    u2.i = __builtin_amdgcn_readlane(ur.i, 16);
+    u3.i = __builtin_amdgcn_readlane(ur.i, 24);
+    *o0 = u0.f; *o1 = u1.f; *o2 = u2.f; *o3 = u3.f;
 }
 """)
 

@@ -148,6 +148,7 @@ struct QueueState {
     uint32_t rsrc1 = 0;
     uint32_t rsrc2 = 0;
     uint32_t rsrc3 = 0;
+    uint32_t rlimits = 0;
     uint32_t bx = 0;
     uint32_t by = 0;
     uint32_t bz = 0;
@@ -1028,6 +1029,12 @@ struct KfdRuntime::Impl {
             user_data[n_ud++] = static_cast<uint32_t>(kernel_args >> 32);
         }
 
+        static const bool simd_dest_cntl = []() {
+            const char* e = std::getenv("GGML_KFD_NO_SIMD_DEST_CNTL");
+            return !(e && e[0] && std::strcmp(e, "0") != 0);
+        }();
+        const uint32_t rlimits = (simd_dest_cntl && (bx * by * bz >= 128u)) ? (1u << 22) : 0u;
+
         uint32_t words[48];
         size_t nw = 0;
         const bool first = !state.valid;
@@ -1048,10 +1055,12 @@ struct KfdRuntime::Impl {
             words[nw++] = R_COMPUTE_PGM_RSRC3 - SH_REG_BASE;
             words[nw++] = kernel.rsrc3;
         }
-        if (__builtin_expect(first, 0)) {
+        if (first || state.rlimits != rlimits) {
             words[nw++] = pkt3(PKT3_SET_SH_REG, 1);
             words[nw++] = R_COMPUTE_RESOURCE_LIMITS - SH_REG_BASE;
-            words[nw++] = 0;
+            words[nw++] = rlimits;
+        }
+        if (__builtin_expect(first, 0)) {
             words[nw++] = pkt3(PKT3_SET_SH_REG, 3);
             words[nw++] = R_COMPUTE_RESTART_X - SH_REG_BASE;
             words[nw++] = 0;
@@ -1109,6 +1118,7 @@ struct KfdRuntime::Impl {
         state.rsrc1 = kernel.rsrc1;
         state.rsrc2 = kernel.rsrc2_eff;
         state.rsrc3 = kernel.rsrc3;
+        state.rlimits = rlimits;
         state.bx = bx;
         state.by = by;
         state.bz = bz;

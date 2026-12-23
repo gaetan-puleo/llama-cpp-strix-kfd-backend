@@ -2068,8 +2068,14 @@ def emit_training_math_kernels():
                 if (v > best || (v == best && (i32)idx < besti)) { best = v; besti = (i32)idx; }
             }
         }
+        {
+            float bf = dpp_quad_xor1_(best); i32 bi = (i32)dpp_quad_xor1_u32_((u32)besti);
+            if (bf > best || (bf == best && bi < besti)) { best = bf; besti = bi; }
+            bf = dpp_quad_xor2_(best); bi = (i32)dpp_quad_xor2_u32_((u32)besti);
+            if (bf > best || (bf == best && bi < besti)) { best = bf; besti = bi; }
+        }
         #pragma unroll
-        for (u32 mask = 16u; mask >= 1u; mask >>= 1) {
+        for (u32 mask = 16u; mask >= 4u; mask >>= 1) {
             u32 peer = (lane ^ mask) * 4u;
             union { float f; u32 u; } av, bv; av.f = best;
             bv.u = (u32)__builtin_amdgcn_ds_bpermute((int)peer, (int)av.u);
@@ -2412,18 +2418,18 @@ def emit_training_math_kernels():
         float d_by_nr = (*(const float *)p1) / (float)rows;
         float lmax = neg_inf_f();
         for (u32 i = tid; i < u0; i += 256u) { float v = sp[i]; if (v > lmax) lmax = v; }
-        { float wr_ = warp_max_(lmax, lane); if (lane == 0u) lds_a[wid] = wr_; }
+        { float wr_ = w12_23_warp_max_dpp_(lmax); if (lane == 0u) lds_a[wid] = wr_; }
         BARRIER();
-        float mx = fmaxf_(fmaxf_(fmaxf_(lds_a[0],lds_a[1]), fmaxf_(lds_a[2],lds_a[3])),
-                          fmaxf_(fmaxf_(lds_a[4],lds_a[5]), fmaxf_(lds_a[6],lds_a[7])));
+        float mx = fmax_hw_(fmax_hw_(fmax_hw_(lds_a[0],lds_a[1]), fmax_hw_(lds_a[2],lds_a[3])),
+                            fmax_hw_(fmax_hw_(lds_a[4],lds_a[5]), fmax_hw_(lds_a[6],lds_a[7])));
         float lsum = 0.0f;
         for (u32 i = tid; i < u0; i += 256u) {
             float v = sp[i];
             if (mx != neg_inf_f() && v != neg_inf_f()) lsum += fast_expf_(v - mx);
         }
-        { float wr_ = warp_sum_(lsum, lane); if (lane == 0u) lds_b[wid] = wr_; }
+        { float wr_ = w12_23_warp_sum_dpp_(lsum); if (lane == 0u) lds_b[wid] = wr_; }
         BARRIER();
-        float sum = lds_b[0]+lds_b[1]+lds_b[2]+lds_b[3]+lds_b[4]+lds_b[5]+lds_b[6]+lds_b[7];
+        float sum = w12_23_lds8_sum_(lds_b);
         float inv = (sum > 0.0f) ? fast_rcpf_(sum) : 0.0f;
         for (u32 i = tid; i < u0; i += 256u) {
             float v = sp[i];

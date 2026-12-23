@@ -8263,7 +8263,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 const float q_sc = (l2 && S == 128u && !kda) ? l2->q_sc  : 0.0f;
                 const float k_ep = (l2 && S == 128u && !kda) ? l2->k_eps : 0.0f;
                 const float k_sc = (l2 && S == 128u && !kda) ? l2->k_sc  : 0.0f;
-                if (S == 128u && !kda && nt >= 128u && nek1 > 0u && (H % nek1) == 0u) {
+                if (S == 128u && !kda && nt >= 16u && nek1 > 0u && (H % nek1) == 0u) {
                     fused_ok = launch_gdn_wmma_c64(runtime, ctx->registry, q, k, v, node->src[3], node->src[4], state,
                         node->data, fuse_out->data, H, nt, ns, neq1, nek1, rq3, rk3,
                         q_ep, q_sc, k_ep, k_sc, use_gdn_nt ? 1u : 0u, fmode);
@@ -10946,7 +10946,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             {
                 const uint32_t slc_u = kfd_gdn_use_nt(state->data) ? 1u : 0u;
                 const uint32_t fmode = 4u | l2.extra_fast_mode();
-                if (nt >= 128u && nek1 > 0u && (H % nek1) == 0u) {
+                if (nt >= 16u && nek1 > 0u && (H % nek1) == 0u) {
                     fused_ok = launch_gdn_wmma_c64(runtime, ctx->registry, q, k, v, node->src[3], node->src[4], state,
                         node->data, nullptr, H, nt, ns, neq1, nek1, rq3, rk3,
                         l2.q_eps, l2.q_sc, l2.k_eps, l2.k_sc, slc_u, fmode);
@@ -11123,7 +11123,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 } else if (fuse_kind == FK_SSM_SCAN_CPY) {
                     if (pu.fuse_out_idx >= 0 && node->src[1] && node->src[1]->ne[2] < 16) pu.can_patch = true;
                 } else if (fuse_kind == 11) {
-                    if (pu.fuse_out_idx >= 0 && node->src[2] && node->src[2]->ne[2] < 128) pu.can_patch = true;
+                    if (pu.fuse_out_idx >= 0 && node->src[2] && node->src[2]->ne[2] < 16) pu.can_patch = true;
                 } else if (fuse_kind == 20) {
                     pu.fuse_out2_idx = find_in_span(fuse_out2);
                     const int lo_s = std::max(0, i);

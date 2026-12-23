@@ -949,6 +949,39 @@ static inline float gdn_w_xor16_f32_(float v) {
     x.u = gdn_w_xor16_u32_(x.u);
     return x.f;
 }
+static inline __attribute__((always_inline)) float gdn_w_lane_(float v, u32 src) {
+    union { float f; int i; } x; x.f = v;
+    x.i = __builtin_amdgcn_readlane(x.i, (int)src);
+    return x.f;
+}
+static inline __attribute__((always_inline)) float gdn_w_opaque_(float v) {
+    __asm__("" : "+v"(v));
+    return v;
+}
+static inline __attribute__((always_inline)) f16x16 gdn_w_c_to_b_(f32x8 c, u32 hi) {
+    union { u32 w[8]; f16x16 f; } out;
+    #pragma unroll
+    for (u32 p = 0u; p < 4u; ++p) {
+        const u32 own = gdn_w_f2h2_(c[2u * p], c[2u * p + 1u]);
+        const u32 oth = gdn_w_xor16_u32_(own);
+        const u32 a = hi ? oth : own;
+        const u32 b = hi ? own : oth;
+        out.w[2u * p]      = __builtin_amdgcn_perm(b, a, 0x05040100u);
+        out.w[2u * p + 1u] = __builtin_amdgcn_perm(b, a, 0x07060302u);
+    }
+    return out.f;
+}
+typedef struct {
+    u16 k_s[16][136];    // 4,352 B
+    u16 q_s[16][136];    // 4,352 B
+    u16 kb_s[16][136];   // 4,352 B
+    u16 kdT[128][16];    // 4,096 B
+    float vb_s[16][132]; // 8,448 B
+    u16 t_s[16][16];     //   512 B
+    u16 p_s[16][16];     //   512 B
+    float g_s[16];       //    64 B
+    float bt_s[16];      //    64 B
+} gdn_b16_lds_t;         // 26,752 B (overlays 64,512 B s!)
 static inline f16x16 gdn_w_frag_lds_(const __attribute__((address_space(3))) u16 * p) {
     union { u32x4 w[2]; f16x16 f; } u;
     u.w[0] = ((const __attribute__((address_space(3))) u32x4 *)p)[0];
@@ -1330,6 +1363,193 @@ static inline void gdn_w_kkt_tile_(u32 ti, u32 * mt, u32 * nt) {
     const bool has_k_l2 = (k_sc != 0.0f);
     const float scale = 0.08838834764831845f;
     const float lgs   = -2.426015131959808f; // logf(1 / sqrt(128))
+
+    // Wave 15: Single-launch BT=16 register-resident WMMA GDN prefill (fast_mode & (1u << 24)).
+    // Grid: (1, H, ns), Block: 256 (8 waves x 16 V-cols/wave = all 128 V-cols, ZERO A_buf, ZERO S->LDS).
+    if ((fast_mode & (1u << 24)) != 0u) {
+        GDN_W_BARRIER_();
+        __attribute__((address_space(3))) gdn_b16_lds_t * const b16 =
+            (__attribute__((address_space(3))) gdn_b16_lds_t *)&s;
+        const u32 dv0 = w * 16u;
+        // Load initial FP32 state S[8] (GGML layout: state[seq, h, v, k] -> S[t][r] = state[dv0+lo, 16*t+2*r+hi])
+        f32x8 S[8];
+        #pragma unroll
+        for (u32 t = 0u; t < 8u; ++t) {
+            #pragma unroll
+            for (u32 r = 0u; r < 8u; ++r) {
+                S[t][r] = s_in_f[(u64)(dv0 + lo) * 128u + (16u * t + 2u * r + hi)];
+            }
+        }
+        const u8 * const q_base = (const u8 *)lds_meta[0] + lane * 16u;
+        const u64 q_s2 = lds_meta[1];
+        const u8 * const k_base = (const u8 *)lds_meta[2] + lane * 16u;
+        const u64 k_s2 = lds_meta[3];
+        const u8 * const v_base = (const u8 *)lds_meta[5] + lane * 16u;
+        const u64 v_s2 = lds_meta[6];
+        const u8 * const g_base = (const u8 *)lds_meta[8];
+        const u64 g_s2 = lds_meta[9];
+        const u8 * const b_base = (const u8 *)lds_meta[10];
+        const u64 b_s2 = lds_meta[11];
+        float * const out_seq = (float *)lds_meta[12];
+        const u64 out_t_stride = (u64)H * 128u;
+
+        #pragma clang loop unroll(disable)
+        for (u32 c0 = 0u; c0 < nt; c0 += 16u) {
+            const u32 nval = (c0 + 16u <= nt) ? 16u : (nt - c0);
+            // 1. Load Q, K, V (2 rows/wave, 4 floats/lane = 128 dims) + fuse L2-norm + prefix-sum g/beta
+            f32x4 qv[2], kv[2], vv[2];
+            #pragma unroll
+            for (u32 u = 0u; u < 2u; ++u) {
+                const u32 r = w + u * 8u;
+                if (r < nval) {
+                    const u32 t = c0 + r;
+                    f32x4 ql = *(const f32x4 *)(q_base + (u64)t * q_s2);
+                    if (has_q_l2) {
+                        const float qsq = ql[0]*ql[0] + ql[1]*ql[1] + ql[2]*ql[2] + ql[3]*ql[3];
+                        ql *= ssm_uni_f32_(q_sc * scale * fast_rsqrtf_(ssm_warp_sum_dpp_(qsq) * (1.0f / 128.0f) + q_eps));
+                    } else {
+                        ql *= scale;
+                    }
+                    f32x4 kl = *(const f32x4 *)(k_base + (u64)t * k_s2);
+                    if (has_k_l2) {
+                        const float ksq = kl[0]*kl[0] + kl[1]*kl[1] + kl[2]*kl[2] + kl[3]*kl[3];
+                        kl *= ssm_uni_f32_(k_sc * fast_rsqrtf_(ssm_warp_sum_dpp_(ksq) * (1.0f / 128.0f) + k_eps));
+                    }
+                    qv[u] = ql;
+                    kv[u] = kl;
+                    vv[u] = *(const f32x4 *)(v_base + (u64)t * v_s2);
+                } else {
+                    qv[u] = (f32x4){0.0f, 0.0f, 0.0f, 0.0f};
+                    kv[u] = (f32x4){0.0f, 0.0f, 0.0f, 0.0f};
+                    vv[u] = (f32x4){0.0f, 0.0f, 0.0f, 0.0f};
+                }
+            }
+            if (w == 0u && lane < 16u) {
+                float G = (lane < nval) ? *(const float *)(g_base + (u64)(c0 + lane) * g_s2) : 0.0f;
+                const float bv = (lane < nval) ? *(const float *)(b_base + (u64)(c0 + lane) * b_s2) : 0.0f;
+                #pragma unroll
+                for (u32 o = 1u; o < 16u; o <<= 1) {
+                    union { float f; u32 u; } gu, pu; gu.f = G;
+                    const u32 src_l = (lane >= o) ? (lane - o) : lane;
+                    pu.u = (u32)__builtin_amdgcn_ds_bpermute((int)(src_l * 4u), (int)gu.u);
+                    if (lane >= o) G += pu.f;
+                }
+                b16->g_s[lane]  = G;
+                b16->bt_s[lane] = bv;
+            }
+            GDN_W_BARRIER_();
+            // 2. Stage k_s, q_s, kb_s, kdT, vb_s into LDS
+            {
+                const float g_last = b16->g_s[15];
+                #pragma unroll
+                for (u32 u = 0u; u < 2u; ++u) {
+                    const u32 r = w + u * 8u;
+                    const float bv = b16->bt_s[r];
+                    const float gr = b16->g_s[r];
+                    const float eg = fast_expf_(gr);
+                    const float ed = (r < nval) ? fast_expf_(g_last - gr) : 0.0f;
+                    const float be = bv * eg;
+                    *(__attribute__((address_space(3))) u32x2 *)(&b16->k_s[r][lane * 4u]) =
+                        (u32x2){gdn_w_f2h2_(kv[u][0], kv[u][1]), gdn_w_f2h2_(kv[u][2], kv[u][3])};
+                    *(__attribute__((address_space(3))) u32x2 *)(&b16->q_s[r][lane * 4u]) =
+                        (u32x2){gdn_w_f2h2_(qv[u][0], qv[u][1]), gdn_w_f2h2_(qv[u][2], qv[u][3])};
+                    *(__attribute__((address_space(3))) u32x2 *)(&b16->kb_s[r][lane * 4u]) =
+                        (u32x2){gdn_w_f2h2_(kv[u][0] * be, kv[u][1] * be), gdn_w_f2h2_(kv[u][2] * be, kv[u][3] * be)};
+                    *(__attribute__((address_space(3))) f32x4 *)(&b16->vb_s[r][lane * 4u]) = vv[u] * bv;
+                    #pragma unroll
+                    for (u32 e = 0u; e < 4u; ++e) {
+                        b16->kdT[lane * 4u + e][r] = gdn_w_f2h_(kv[u][e] * ed);
+                    }
+                }
+            }
+            GDN_W_BARRIER_();
+            // 3. Wave 0: T = (I - L)^-1 in F32; Wave 1: P = tril(Q K^T e^{G_i - G_j})
+            if (w == 0u) {
+                f32x8 c = {0,0,0,0,0,0,0,0};
+                #pragma unroll
+                for (u32 sk = 0u; sk < 8u; ++sk) {
+                    const f16x16 kf = gdn_w_frag_lds_(&b16->k_s[lo][16u * sk]);
+                    c = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(kf, kf, c);
+                }
+                float Lr[8];
+                #pragma unroll
+                for (u32 r = 0u; r < 8u; ++r) {
+                    const u32 i = 2u * r + hi;
+                    Lr[r] = (lo < i) ? (-b16->bt_s[i] * c[r] * fast_expf_(b16->g_s[i] - b16->g_s[lo])) : 0.0f;
+                }
+                float Tc[16];
+                #pragma unroll
+                for (u32 i = 0u; i < 16u; ++i) {
+                    float acc = (i == lo) ? 1.0f : 0.0f;
+                    #pragma unroll
+                    for (u32 m = 0u; m < i; ++m) {
+                        acc = __builtin_fmaf(gdn_w_lane_(Lr[i >> 1], m + 16u * (i & 1u)), Tc[m], acc);
+                    }
+                    Tc[i] = acc;
+                    b16->t_s[i][lo] = gdn_w_f2h_(i < 15u ? gdn_w_opaque_(acc) : acc);
+                }
+            } else if (w == 1u) {
+                f32x8 c = {0,0,0,0,0,0,0,0};
+                #pragma unroll
+                for (u32 sk = 0u; sk < 8u; ++sk) {
+                    c = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+                        gdn_w_frag_lds_(&b16->q_s[lo][16u * sk]),
+                        gdn_w_frag_lds_(&b16->k_s[lo][16u * sk]), c);
+                }
+                #pragma unroll
+                for (u32 r = 0u; r < 8u; ++r) {
+                    const u32 i = 2u * r + hi;
+                    b16->p_s[i][lo] = gdn_w_f2h_((lo <= i) ? (c[r] * fast_expf_(b16->g_s[i] - b16->g_s[lo])) : 0.0f);
+                }
+            }
+            // 4. All 8 waves: Ks = kb_s @ S, Oi = q_s @ S (S stays register-resident via gdn_w_c_to_b_!)
+            f32x8 Ks = {0,0,0,0,0,0,0,0}, Oi = {0,0,0,0,0,0,0,0};
+            #pragma unroll
+            for (u32 t = 0u; t < 8u; ++t) {
+                const f16x16 sb = gdn_w_c_to_b_(S[t], hi);
+                Ks = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(gdn_w_frag_lds_(&b16->kb_s[lo][16u * t]), sb, Ks);
+                Oi = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(gdn_w_frag_lds_(&b16->q_s[lo][16u * t]),  sb, Oi);
+            }
+            f32x8 Dm;
+            #pragma unroll
+            for (u32 r = 0u; r < 8u; ++r) {
+                Dm[r] = b16->vb_s[2u * r + hi][dv0 + lo] - Ks[r];
+            }
+            GDN_W_BARRIER_();
+            // 5. Vn = T @ Dm; O = P @ Vn + exp(G) * Oi; S = exp(G[15]) * S + kdT @ Vn
+            f32x8 Vn = {0,0,0,0,0,0,0,0};
+            Vn = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+                gdn_w_frag_lds_(&b16->t_s[lo][0]), gdn_w_c_to_b_(Dm, hi), Vn);
+            const f16x16 vb = gdn_w_c_to_b_(Vn, hi);
+            f32x8 O = {0,0,0,0,0,0,0,0};
+            O = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+                gdn_w_frag_lds_(&b16->p_s[lo][0]), vb, O);
+            #pragma unroll
+            for (u32 r = 0u; r < 8u; ++r) {
+                const u32 i = 2u * r + hi;
+                if (i < nval) {
+                    out_seq[(u64)(c0 + i) * out_t_stride + dv0 + lo] = O[r] + fast_expf_(b16->g_s[i]) * Oi[r];
+                }
+            }
+            const float eGL = fast_expf_(b16->g_s[15]);
+            #pragma unroll
+            for (u32 t = 0u; t < 8u; ++t) {
+                S[t] *= eGL;
+                S[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+                    gdn_w_frag_lds_(&b16->kdT[16u * t + lo][0]), vb, S[t]);
+            }
+            if (c0 + 16u < nt) GDN_W_BARRIER_();
+        }
+        // Store final FP32 state S[8] -> s_out (GGML layout: state[seq, h, v, k])
+        #pragma unroll
+        for (u32 t = 0u; t < 8u; ++t) {
+            #pragma unroll
+            for (u32 r = 0u; r < 8u; ++r) {
+                s_out[(u64)(dv0 + lo) * 128u + (16u * t + 2u * r + hi)] = S[t][r];
+            }
+        }
+        return;
+    }
 
     // [BT=64][BV=64]: 8 waves, 2 tiles/wave (paired so waves w and w+4 balance triangular work)
     const u32 mt  = (w >> 1) ^ (w >> 2);
