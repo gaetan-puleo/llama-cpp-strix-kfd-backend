@@ -320,7 +320,7 @@ def _build_recommended_commands(
     ]
     if best_spec.get("draft_max"):
         if draft_model:
-            server_cmd.extend(["-md", draft_model])
+            server_cmd.extend(["-md", draft_model, "-ngld", str(ngl)])
         elif spec_type != "none":
             server_cmd.extend(["--spec-type", spec_type])
         server_cmd.extend(["--draft-max", str(best_spec["draft_max"])])
@@ -338,7 +338,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--spec-type",
         default="none",
-        choices=["none", "draft", "ngram-simple", "ngram-map-k", "ngram-mod", "ngram-cache"],
+        choices=["none", "draft", "draft-mtp", "ngram-simple", "ngram-map-k", "ngram-mod", "ngram-cache"],
         help="Speculative decoding strategy (default: none; auto-set to 'draft' when --draft-model is given)",
     )
     ap.add_argument("--spec-draft-depths", default="2,4,6,8,10,12", help="CSV of --draft-max values to sweep")

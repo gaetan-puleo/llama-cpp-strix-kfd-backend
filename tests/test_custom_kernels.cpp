@@ -53,7 +53,7 @@ bool check_close(const char* label,
                  const float* expected,
                  uint32_t n) {
     for (uint32_t i = 0; i < n; ++i) {
-        if (std::fabs(got[i] - expected[i]) > 1e-5f * std::max(1.0f, std::fabs(expected[i]))) {
+        if (!std::isfinite(got[i]) || std::fabs(got[i] - expected[i]) > 1e-5f * std::max(1.0f, std::fabs(expected[i]))) {
             std::cerr << label << " mismatch at " << i << ": " << got[i]
                       << " != " << expected[i] << '\n';
             return false;
@@ -197,7 +197,7 @@ int main(int argc, char** argv) {
                     sum += mav[k + ni * K] * mbv[k + m * K];
                 }
                 const float got = mcv[ni + m * N];
-                if (std::fabs(got - sum) > 1e-5f) {
+                if (!std::isfinite(got) || std::fabs(got - sum) > 1e-5f) {
                     std::cerr << "k_mm_generic mismatch [" << ni << "," << m << "]: "
                               << got << " != " << sum << '\n';
                     return 1;

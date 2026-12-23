@@ -12,6 +12,7 @@ All GPU kernels (**219 unique kernels**, down from ~2,000) are generated as free
 - **Zero-extra-RAM hybrid AoSoA layouts:** in-place iso-size `R=16` (`Panel16`) AoSoA for `Q4_K/Q5_K/Q6_K/Q5_1/Q8_0/Q4_0` (wave-uniform SGPR tile bases in `k_wmma_128x256_*`), `R=4` AoSoA for `MXFP4`, and AoS for Dense `Q8_0`.
 - **3-Tier 32 MiB MALL Infinity Cache planner:** caps total pinned working set at `26 MiB / 32 MiB` (Tier 1 GDN recurrent states, Tier 2 per-layer KV slices, Tier 3 hot weights on non-GDN models) with `slc=1` streaming bypass on large weights so they never evict hot KV/GDN/activations.
 - **Two-Stage 2-bit `lm_head` + 40-CU Parallel Exact Radix Top-K (enabled by default):** `R=4` rows/warp 2-bit screen (`k_lmhead_2bit_screen`, `211 GB/s`) → 40-CU parallel exact radix Top-512 (`k_topk_40cu_{hist,emit,finish}`) → exact `BF16/Q8_0/Q6_K/Q4_K` rescore (`k_lmhead_exact_rescore`). Verified **100% bit-for-bit `EXACT_MATCH`** across 124/124 non-greedy runs (`15,872/15,872` tokens) and opt-out via `GGML_KFD_LM_HEAD_2STAGE=0`.
+- **Multimodal Vision (`--mmproj`) & Speculative Decoding (`draft-mtp`, `draft-dflash2`):** Full GPU support for `CONV_2D`, `IM2COL`, `POOL_2D`, `UPSCALE`, `NORM`, `M-ROPE`/`VISION-ROPE`, and bidirectional FlashAttention (`--mmproj` verified on `Qwen4-35B-A3B` with single/multi-image & arbitrary aspect ratios). Batched `M = 2..16` speculative decode hits **`90.2 t/s`** (`draft-mtp` prose) and **`118.4–129.2 t/s`** (`DFlash2 Q8_0` math) on `Qwen4-35B-A3B-UD-Q4_K_XL`.
 - **RDNA 3.5 decode, prefill, attention & sparse-indexer kernels:** `v_fma_mix_f32` `MXFP4`, SWAR `IQ3_S`/`IQ2`, zero-`ds_bpermute` DPP+`v_permlanex16` warp reductions, 0-bank-conflict XOR-swizzled WMMA & FlashAttention (`GQA` shared-KV + CU-aligned split-KV), `k_mm_smallk_f32` for HyperConnections, and native `F16` `k_lightning_indexer`.
 
 ## Verified Performance (AMD Strix Halo `gfx1151`, 128 GB LPDDR5X)
@@ -27,6 +28,8 @@ Measured with `llama-bench -ngl 99 -fa 1 -r 3` using `GGML_BACKEND_PATH=build/li
 | **`NemoChonk-Nano-95B-A7B-UD-Q4_K_XL`** | 50.0 GiB | `1,091.5 t/s` *(pp2048: `1,320`)* | **`43.33 t/s`** | **`41.28 t/s`** | 95B GDP + HC + MQA sparse indexer (`pp512@d4096: 1,058.4`) |
 | **`LFM2.5-8B-A1B-UD-IQ3_S`** | 3.8 GiB | `7,294.2 t/s` | **`230.48 t/s`** | **`222.18 t/s`** | ShortConv + `IQ3_S` MoE (`+11.2%`) |
 | **`Mamba2-2.7B-Q8_0`** | 2.8 GiB | `3,656.6 t/s` | **`70.25 t/s`** | **`70.28 t/s`** | Pure SSM with non-temporal state writeback |
+
+Speculative decoding (`Qwen4-35B-A3B-UD-Q4_K_XL`, `-fa on -c 4096`): **`draft-mtp`** Prose **`90.2 t/s`** (`70.7 t/s` at 8k context), **`DFlash2 Q8_0`** Math **`118.4–129.2 t/s`**. Real-world `llama-cli` smoke: **`GPT-OSS 20B`** `91.9 t/s`, **`LFM2.5 8B`** `209.5 t/s`, and **`Qwen4-35B + mmproj-F16`** vision verified end-to-end on `KFD0`.
 
 ## Requirements
 
@@ -144,10 +147,10 @@ GGML_BACKEND_PATH="$PWD/build/libggml-kfd.so" \
   "$HOME/llama.cpp/build/bin/test-backend-ops" test -b KFD0
 ```
 
-Validation status (`71c3ca7`):
+Validation status:
 - **HSACO audit:** 219 unique kernels, 0 VGPR spills, 0 occupancy cliffs, `private_segment_fixed_size == 0`, LDS <= 64 KiB across all kernels.
-- **`test-backend-ops test -b KFD0`:** **28,666 / 28,666** Release + UBSan-trap (`-fsanitize=undefined -fsanitize-trap=undefined`, **0 UBSan traps**), including `MUL_MAT` (3,188/3,188), `MUL_MAT_ID` (1,758/1,758), `FLASH_ATTN_EXT` (6,406/6,406), `CPY`, `SET_ROWS`, `CONV_2D`, `TOP_K`/`ARGSORT`, recurrent/SSM ops, and optimizer ops.
-- **VRAM lifecycle:** `0.0 MiB` leak verified across 5 consecutive model load/unload swaps.
+- **`test-backend-ops test -b KFD0`:** **28,666 / 28,666** under `GGML_KFD_DETERMINISTIC=1` (all `104/104` `GATED_DELTA_NET` cases exact; default mode uses fast FP16-WMMA chunked `c64` GDN on `nt >= 128`), and **0 UBSan traps** across all 28,666 tests (`-fsanitize=undefined -fsanitize-trap=undefined`, `25,231` `ud2` traps), including `MUL_MAT` (3,188/3,188), `MUL_MAT_ID` (1,758/1,758), `FLASH_ATTN_EXT` (6,406/6,406), `CONV_2D` (2,077/2,077), `ROPE` (734/734), `RMS_NORM_MUL_ROPE` (448/448), `TOP_K` (534/534), `CPY`, `SET_ROWS`, `POOL_2D`, `UPSCALE`, recurrent/SSM ops, and optimizer ops.
+- **VRAM / GTT lifecycle:** `+0.0 MiB` VRAM leak across 25-request concurrent multi-turn/tool/vision soak and refcounted `std::shared_ptr<KfdRegistry>` teardown on `dlclose`/exit.
 
 ## Memory Model
 
@@ -163,7 +166,7 @@ The KFD buffer type reports `is_host = true` because GTT buffers use standard GG
 | `GGML_KFD_HSACO=<path>` | *sibling of `.so`* | Override path to `kfd_kernels.hsaco` |
 | `GGML_KFD_LM_HEAD_2STAGE=0\|off` | **enabled (`1`)** | Disable Two-Stage 2-bit `lm_head` + 40-CU Top-K (use full exact `lm_head`) |
 | `GGML_KFD_LM_HEAD_TOPK=<n>` | `512` | Candidate shortlist size for Two-Stage `lm_head` (`64`–`1536`) |
-| `GGML_KFD_DETERMINISTIC=1` | `0` | Disable atomic-fadd MoE down WMMA prefill for bit-exact `0.0` multi-request prefill determinism |
+| `GGML_KFD_DETERMINISTIC=1` | `0` | Disable atomic-fadd MoE down WMMA prefill & FP16-WMMA chunked GDN (`104/104` exact `GATED_DELTA_NET`) for bit-exact determinism |
 | `GGML_KFD_NO_PARAM_REPLAY=1` | `0` | Disable parameterized PM4 graph replay (debug/A-B) |
 | `GGML_KFD_NO_WMMA=1` | `0` | Disable WMMA GEMM / MoE / FA prefill paths (debug/A-B) |
 | `GGML_KFD_NO_NT=1` | `0` | Disable `slc=1` MALL streaming bypass hints |

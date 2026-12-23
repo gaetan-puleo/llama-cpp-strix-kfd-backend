@@ -115,17 +115,6 @@ target_include_directories(kfd-custom-test PRIVATE src)
 target_link_libraries(kfd-custom-test PRIVATE Threads::Threads)
 add_dependencies(kfd-custom-test kfd-kernels)
 
-add_executable(kfd-bench
-    tools/kfd_bench.cpp
-    src/kfd_runtime.cpp
-    src/kfd_tuning.cpp
-)
-target_compile_features(kfd-bench PRIVATE cxx_std_17)
-target_compile_definitions(kfd-bench PRIVATE KFD_HSACO_PATH="${KFD_KERNELS_HSACO}")
-target_include_directories(kfd-bench PRIVATE src)
-target_link_libraries(kfd-bench PRIVATE Threads::Threads)
-add_dependencies(kfd-bench kfd-kernels)
-
 if(GGML_LIBRARY_DIR)
     add_executable(test_ggml_kfd
         tests/test_ggml_backend.cpp

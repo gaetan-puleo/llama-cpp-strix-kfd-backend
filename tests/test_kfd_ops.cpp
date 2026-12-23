@@ -5,7 +5,6 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <dlfcn.h>
 #include <functional>
 #include <iostream>
 #include <string>
@@ -101,7 +100,6 @@ bool compare_close(const char* name,
 struct TestContext {
     ggml_backend_t kfd = nullptr;
     ggml_backend_t cpu = nullptr;
-    std::function<bool(const char*, const BuilderFn&, float)> check;
 };
 
 bool check_op(TestContext& tc, const char* name, const BuilderFn& build, float tol = 1e-4f) {
@@ -337,7 +335,8 @@ bool test_quant_matmul(TestContext& tc, ggml_type type, const char* name) {
     }
     const size_t written = ggml_quantize_chunk(type, src.data(), qdata.data(), 0, n, k, nullptr);
     if (written == 0) {
-        return true;
+        std::cerr << name << ": ggml_quantize_chunk returned 0 bytes\n";
+        return false;
     }
     const auto b = deterministic_floats(static_cast<size_t>(k * m), 0.5f, 32);
     const BuilderFn build = [&](ggml_context* ctx, AddInputFn add) -> ggml_tensor* {
@@ -367,9 +366,15 @@ int main(int argc, char** argv) {
         std::cerr << "KFD0 device not found\n";
         return 1;
     }
+    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    if (!cpu_dev) {
+        std::cerr << "CPU device not found\n";
+        ggml_backend_unload(reg);
+        return 1;
+    }
     TestContext tc;
     tc.kfd = ggml_backend_dev_init(dev, nullptr);
-    tc.cpu = ggml_backend_dev_init(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), nullptr);
+    tc.cpu = ggml_backend_dev_init(cpu_dev, nullptr);
     if (!tc.kfd || !tc.cpu) {
         std::cerr << "backend init failed\n";
         return 1;

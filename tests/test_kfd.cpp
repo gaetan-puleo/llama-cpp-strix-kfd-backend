@@ -76,7 +76,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     for (uint32_t i = 0; i < n; ++i) {
-        if (std::fabs(values[i] - init_val) > 1e-5f) {
+        if (!std::isfinite(values[i]) || std::fabs(values[i] - init_val) > 1e-5f) {
             std::cerr << "k_fill_f32 mismatch at " << i << ": " << values[i] << '\n';
             return 1;
         }
@@ -106,7 +106,7 @@ int main(int argc, char** argv) {
     }
 
     for (uint32_t i = 0; i < n; ++i) {
-        if (std::fabs(values[i] - (init_val + 10.0f)) > 1e-5f) {
+        if (!std::isfinite(values[i]) || std::fabs(values[i] - (init_val + 10.0f)) > 1e-5f) {
             std::cerr << "inc mismatch at " << i << ": " << values[i] << '\n';
             return 1;
         }

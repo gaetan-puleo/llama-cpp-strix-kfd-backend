@@ -980,7 +980,7 @@ static inline f32x4 conv_im2col_ld_v4_(
                 else res += v;
             }
         }
-        float outv = (pool_op == 0u) ? warp_max_(res, lane) : (warp_sum_(res, lane) / (float)(k0 * k1));
+        float outv = (pool_op == 0u) ? warp_max_dpp_(res) : (warp_sum_dpp_(res) / (float)(k0 * k1));
         if (lane == 0u) ((float *) dst)[idx] = outv;
         return;
     }

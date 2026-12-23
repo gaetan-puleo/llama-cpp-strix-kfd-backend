@@ -960,8 +960,7 @@ def emit_softmax_kernel():
             float ws = w12_23_warp_sum_dpp_(lsum);
             if (lane == 0u) lds_s[wid] = ws;
             BARRIER();
-            float sum = lds_s[0] + lds_s[1] + lds_s[2] + lds_s[3]
-                      + lds_s[4] + lds_s[5] + lds_s[6] + lds_s[7];
+            float sum = w12_23_lds8_sum_(lds_s);
             if (sinks && sink != neg_inf_f()) sum += exp2f_hw_(sink - mx);
             float inv = sum == 0.0f ? 0.0f : fast_rcpf_(sum);
             u32 j = 0u;
@@ -1000,8 +999,7 @@ def emit_softmax_kernel():
         float ws = w12_23_warp_sum_dpp_(adj);
         if (lane == 0u) lds_s[wid] = ws;
         BARRIER();
-        float sum = lds_s[0] + lds_s[1] + lds_s[2] + lds_s[3]
-                  + lds_s[4] + lds_s[5] + lds_s[6] + lds_s[7];
+        float sum = w12_23_lds8_sum_(lds_s);
         if (sinks && sink != neg_inf_f()) sum += exp2f_hw_(sink - mx);
         float inv = sum == 0.0f ? 0.0f : fast_rcpf_(sum);
         for (u32 idx = tid; idx < n4; idx += 256u) {
@@ -1051,8 +1049,7 @@ def emit_softmax_kernel():
         float ws = w12_23_warp_sum_dpp_(lsum);
         if (lane == 0u) lds_s[wid] = ws;
         BARRIER();
-        float sum = lds_s[0] + lds_s[1] + lds_s[2] + lds_s[3]
-                  + lds_s[4] + lds_s[5] + lds_s[6] + lds_s[7];
+        float sum = w12_23_lds8_sum_(lds_s);
         if (sinks && sink != neg_inf_f()) sum += exp2f_hw_(sink - mx);
         float inv = sum == 0.0f ? 0.0f : fast_rcpf_(sum);
         u32 j = 0u;
@@ -1095,8 +1092,7 @@ def emit_softmax_kernel():
     float ws = w12_23_warp_sum_dpp_(lsum);
     if (lane == 0u) lds_s[wid] = ws;
     BARRIER();
-    float sum = lds_s[0] + lds_s[1] + lds_s[2] + lds_s[3]
-              + lds_s[4] + lds_s[5] + lds_s[6] + lds_s[7];
+    float sum = w12_23_lds8_sum_(lds_s);
     if (sinks && sink != neg_inf_f()) sum += exp2f_hw_(sink - mx);
     float inv = sum == 0.0f ? 0.0f : fast_rcpf_(sum);
     for (u32 idx = tid; idx < ne0; idx += 256u) dp[idx] *= inv;

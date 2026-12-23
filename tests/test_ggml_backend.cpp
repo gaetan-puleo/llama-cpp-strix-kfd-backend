@@ -6,7 +6,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <cstdio>
 #include <cstring>
 #include <iostream>
 #include <vector>
@@ -38,7 +37,7 @@ bool check_f32(const char* label,
     std::vector<float> got(n);
     ggml_backend_tensor_get(tensor, got.data(), 0, n * sizeof(float));
     for (size_t i = 0; i < n; ++i) {
-        if (std::fabs(got[i] - expected[i]) > 1e-5f * std::max(1.0f, std::fabs(expected[i]))) {
+        if (!std::isfinite(got[i]) || std::fabs(got[i] - expected[i]) > 1e-5f * std::max(1.0f, std::fabs(expected[i]))) {
             std::cerr << label << " mismatch at " << i << ": " << got[i]
                       << " != " << expected[i] << '\n';
             return false;
@@ -163,7 +162,7 @@ int main(int argc, char** argv) {
     ggml_backend_tensor_set(x, xv.data(), 0, xv.size() * sizeof(float));
 
     if (!compute_and_check(backend, ctx, y)) return 1;
-    std::vector<float> yv(N * M), yexp(N * M);
+    std::vector<float> yv(N * M);
     ggml_backend_tensor_get(y, yv.data(), 0, yv.size() * sizeof(float));
     for (int64_t m = 0; m < M; ++m) {
         for (int64_t nn = 0; nn < N; ++nn) {
@@ -171,8 +170,7 @@ int main(int argc, char** argv) {
             for (int64_t k = 0; k < K; ++k) {
                 sum += wv[k + nn * K] * xv[k + m * K];
             }
-            yexp[nn + m * N] = sum;
-            if (std::fabs(yv[nn + m * N] - sum) > 1e-5f) {
+            if (!std::isfinite(yv[nn + m * N]) || std::fabs(yv[nn + m * N] - sum) > 1e-5f) {
                 std::cerr << "mul_mat mismatch [" << nn << "," << m << "]: "
                           << yv[nn + m * N] << " != " << sum << '\n';
                 return 1;
@@ -242,7 +240,7 @@ int main(int argc, char** argv) {
     std::vector<float> sgot(ns);
     ggml_backend_tensor_get(ssqrt, sgot.data(), 0, sgot.size() * sizeof(float));
     for (int64_t i = 0; i < ns; ++i) {
-        if (std::fabs(sgot[i] - sexp[i]) > 1e-5f) {
+        if (!std::isfinite(sgot[i]) || std::fabs(sgot[i] - sexp[i]) > 1e-5f) {
             std::cerr << "scheduler mismatch at " << i << ": " << sgot[i]
                       << " != " << sexp[i] << '\n';
             return 1;

@@ -56,15 +56,18 @@ static inline u32 pack_f16x2_(float a, float b) {
 typedef _Float16 f16x16 __attribute__((ext_vector_type(16)));
 typedef i16 i16x16 __attribute__((ext_vector_type(16)));
 
+static inline u16 f32_to_bf16(float x) {
+    union { u32 u; float f; } v;
+    v.f = x;
+    u32 i = v.u;
+    if ((i & 0x7fffffffu) > 0x7f800000u) return (u16)((i >> 16) | 0x0040u);
+    return (u16)((i + 0x7fffu + ((i >> 16) & 1u)) >> 16);
+}
 static inline u16 f32_to_bf16_u16_(float a) {
-    union { float f; u32 u; } v;
-    v.f = a;
-    if ((v.u & 0x7fffffffu) > 0x7f800000u) return (u16)((v.u >> 16) | 0x0040u);
-    u32 r = v.u + 0x7fffu + ((v.u >> 16) & 1u);
-    return (u16)(r >> 16);
+    return f32_to_bf16(a);
 }
 static inline u32 pack_bf16x2_(float a, float b) {
-    return (u32)f32_to_bf16_u16_(a) | ((u32)f32_to_bf16_u16_(b) << 16);
+    return (u32)f32_to_bf16(a) | ((u32)f32_to_bf16(b) << 16);
 }
 
 static inline f16x16 w14e_ld_q_f16x16_bperm_(
@@ -610,15 +613,6 @@ static inline float bf16_to_f32(u16 h) {
     union { u32 u; float f; } v;
     v.u = ((u32) h) << 16;
     return v.f;
-}
-static inline u16 f32_to_bf16(float x) {
-    union { u32 u; float f; } v;
-    v.f = x;
-    u32 i = v.u;
-    if ((i & 0x7fffffffu) > 0x7f800000u) {
-        return (u16) ((i >> 16) | 64u);
-    }
-    return (u16) ((i + (0x7fffu + ((i >> 16) & 1u))) >> 16);
 }
 
 static inline float u32_as_f32_(u32 u) {

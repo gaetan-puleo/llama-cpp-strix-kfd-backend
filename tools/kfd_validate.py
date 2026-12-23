@@ -23,15 +23,24 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-LLVM_BIN = Path("/opt/rocm/lib/llvm/bin")
-LLAMA_BENCH = Path("/home/gaetan/llama.cpp/build/bin/llama-bench")
-LLAMA_COMP = Path("/home/gaetan/llama.cpp/build/bin/llama-completion")
-TBO_BIN = Path("/home/gaetan/llama.cpp/build-kfd-tests/bin/test-backend-ops")
+def _find_llvm_tool(name: str) -> str:
+    for d in (Path("/opt/rocm/lib/llvm/bin"), Path("/opt/rocm/llvm/bin")):
+        cand = d / name
+        if cand.is_file():
+            return str(cand)
+    return shutil.which(name) or str(Path("/opt/rocm/lib/llvm/bin") / name)
+
+
+LLAMA_DIR = Path(os.environ.get("LLAMA_DIR", "/home/gaetan/llama.cpp"))
+LLAMA_BENCH = Path(os.environ.get("KFD_LLAMA_BENCH", str(LLAMA_DIR / "build/bin/llama-bench")))
+LLAMA_COMP = Path(os.environ.get("KFD_LLAMA_COMP", str(LLAMA_DIR / "build/bin/llama-completion")))
+TBO_BIN = Path(os.environ.get("KFD_TBO_BIN", str(LLAMA_DIR / "build-kfd-tests/bin/test-backend-ops")))
 
 MODELS = {
     "qwen4":   "/home/gaetan/models/Qwen4-35B-A3B-UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf",
@@ -110,13 +119,13 @@ def _cliff_bucket(v: int) -> int:
     return len(VGPR_CLIFFS)
 
 
-def audit_isa(hsaco: Path, max_kd: int = 800, diff_path: Path | None = None, save_path: Path | None = None) -> dict:
-    syms = subprocess.check_output([str(LLVM_BIN / "llvm-objdump"), "--syms", str(hsaco)], text=True)
+def audit_isa(hsaco: Path, max_kd: int = 260, diff_path: Path | None = None, save_path: Path | None = None) -> dict:
+    syms = subprocess.check_output([_find_llvm_tool("llvm-objdump"), "--syms", str(hsaco)], text=True)
     kds = [m.group(1) for m in re.finditer(r"\s([A-Za-z0-9_]+)\.kd$", syms, re.M)]
     dups = len(kds) - len(set(kds))
     kw = [k for k in kds if re.match(r"k_w\d+", k)]
 
-    notes = subprocess.check_output([str(LLVM_BIN / "llvm-readobj"), "--notes", str(hsaco)], text=True)
+    notes = subprocess.check_output([_find_llvm_tool("llvm-readobj"), "--notes", str(hsaco)], text=True)
     blocks = re.split(r"(?=^\s+-\s+\.agpr_count:|^\s+-\s+\.args:)", notes, flags=re.M)
     kernels: dict[str, dict[str, int]] = {}
     spills = []
@@ -184,8 +193,8 @@ def check_werror(repo: Path, build: Path) -> None:
     cmd = [
         cxx, "-std=c++17", "-O3", "-mavx2", "-Wall", "-Wextra", "-Werror",
         "-I", str(repo / "include"), "-I", str(repo / "src"),
-        "-I", "/home/gaetan/llama.cpp/ggml/include",
-        "-I", "/home/gaetan/llama.cpp/ggml/src",
+        "-I", str(LLAMA_DIR / "ggml/include"),
+        "-I", str(LLAMA_DIR / "ggml/src"),
         "-I", "/opt/rocm/include",
         "-fsyntax-only",
         str(repo / "src/ggml_kfd.cpp"),
@@ -278,10 +287,10 @@ def run_profile(build: Path, model_key: str, prompt_n: int, gen_n: int) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="2-Stage KFD validation & profiling harness")
-    ap.add_argument("--repo", default="/home/gaetan/dev/kfd-backend")
+    ap.add_argument("--repo", default=os.environ.get("KFD_REPO", str(Path(__file__).resolve().parent.parent)))
     ap.add_argument("--stage", choices=["isa", "fast", "full"], default="fast")
     ap.add_argument("--family", choices=sorted(FAMILY_CFG.keys()), default="fa")
-    ap.add_argument("--max-kd", type=int, default=800)
+    ap.add_argument("--max-kd", type=int, default=260)
     ap.add_argument("--save-isa", help="Save current ISA (V,S,LDS) JSON baseline")
     ap.add_argument("--diff-isa", help="Compare ISA against saved JSON baseline")
     ap.add_argument("--skip-all-ops", action="store_true")
@@ -311,6 +320,8 @@ def main() -> int:
     if args.stage == "isa":
         return 0
 
+    if (build / "CMakeCache.txt").is_file():
+        check_werror(repo, build)
     run_unit_tests(build)
 
     if not args.skip_all_ops and (build / "kfd-all-ops-bench").exists():

@@ -193,7 +193,7 @@ bool moe_dispatch_mul_mat_id(
                                 as->type == GGML_TYPE_Q5_1  || as->type == GGML_TYPE_Q8_0);
     bool moe_up_use_m4 = (n_tokens >= 2u && n_tokens <= 8u && P_tot64 <= 128ULL && avg_tok <= 4u);
     if (!out_sorted_f16 && act_op <= 5u && m4_up_type_ok && moe_std_m4_ok(as->type, k) &&
-        n_tokens >= 5u && n_tokens <= 16u && n_slots >= 1u && n_slots <= 16u && P_tot64 <= 256ULL) {
+        n_tokens >= 8u && n_tokens <= 16u && n_slots >= 1u && n_slots <= 16u && P_tot64 <= 256ULL) {
         const KfdTuneKey mkey{TUNE_MOE_PATH, static_cast<uint32_t>(as->type), n_tokens, n, k};
         int mknob = 0;
         if (KfdAutotuneCache::instance().lookup(mkey, mknob) && mknob == 1) {
