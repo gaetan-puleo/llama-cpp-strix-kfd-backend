@@ -914,7 +914,7 @@ def _gdn_fast_s128_branch():
     return """
         const u32 tid = LID_X();
         const u32 lane = tid & 31u;
-        const u32 wid = tid >> 5;
+        const u32 wid = uni_u32_(tid >> 5);
         const u32 wg = WG_X();
         const u32 wgs_per_head = 8u;
         const u32 h = (wg / wgs_per_head) % H;
@@ -937,6 +937,8 @@ def _gdn_fast_s128_branch():
         const u8 * b_seq = beta + (u64) seq * b_nb3 + (u64) h * b_nb1;
         const float scale = 0.08838834764831845f;
         const u32 c4 = lane * 4u;
+        const bool has_q_l2 = (q_sc != 0.0f);
+        const bool has_k_l2 = (k_sc != 0.0f);
         f32x4 s0, s1, s2, s3;
         if (kfd_slc) {
             const float * s_in_wg = s_in_f + (u64)((wg & 7u) * 16u) * 128u;
@@ -958,15 +960,17 @@ def _gdn_fast_s128_branch():
             f32x4 kv = *(const f32x4 *)(k_seq + (u64) t * k_nb2 + c4 * 4u);
             const f32x4 vv = *(const f32x4 *)(v_seq + (u64) t * v_nb2 + jbase * 4u);
             const float gv = *(const float *)(g_seq + (u64) t * g_nb2);
-            const float bv = *(const float *)(b_seq + (u64) t * b_nb2);
-            const float gsc = fast_expf_(gv);
-            if (q_sc != 0.0f) {
+            const float bv = ssm_uni_f32_(*(const float *)(b_seq + (u64) t * b_nb2));
+            const float gsc = ssm_uni_f32_(fast_expf_(gv));
+            if (has_q_l2) {
                 float qsq = qv[0]*qv[0] + qv[1]*qv[1] + qv[2]*qv[2] + qv[3]*qv[3];
-                qv *= q_sc * fast_rsqrtf_(warp_sum_dpp_(qsq) * (1.0f / 128.0f) + q_eps);
+                const float qm = ssm_uni_f32_(q_sc * fast_rsqrtf_(ssm_warp_sum_dpp_(qsq) * (1.0f / 128.0f) + q_eps));
+                qv *= qm;
             }
-            if (k_sc != 0.0f) {
+            if (has_k_l2) {
                 float ksq = kv[0]*kv[0] + kv[1]*kv[1] + kv[2]*kv[2] + kv[3]*kv[3];
-                kv *= k_sc * fast_rsqrtf_(warp_sum_dpp_(ksq) * (1.0f / 128.0f) + k_eps);
+                const float km = ssm_uni_f32_(k_sc * fast_rsqrtf_(ssm_warp_sum_dpp_(ksq) * (1.0f / 128.0f) + k_eps));
+                kv *= km;
             }
             s0 *= gsc; s1 *= gsc; s2 *= gsc; s3 *= gsc;
             float pk0 = s0[0]*kv[0] + s0[1]*kv[1] + s0[2]*kv[2] + s0[3]*kv[3];
@@ -974,27 +978,38 @@ def _gdn_fast_s128_branch():
             float pk2 = s2[0]*kv[0] + s2[1]*kv[1] + s2[2]*kv[2] + s2[3]*kv[3];
             float pk3 = s3[0]*kv[0] + s3[1]*kv[1] + s3[2]*kv[2] + s3[3]*kv[3];
             float sk0, sk1, sk2, sk3;
-            warp_sum4_dpp_(&sk0, &sk1, &sk2, &sk3, pk0, pk1, pk2, pk3);
-            const float d0 = (vv[0] - sk0) * bv;
-            const float d1 = (vv[1] - sk1) * bv;
-            const float d2 = (vv[2] - sk2) * bv;
-            const float d3 = (vv[3] - sk3) * bv;
+            ssm_warp_sum4_dpp_(&sk0, &sk1, &sk2, &sk3, pk0, pk1, pk2, pk3);
+            const float d0 = ssm_uni_f32_((vv[0] - sk0) * bv);
+            const float d1 = ssm_uni_f32_((vv[1] - sk1) * bv);
+            const float d2 = ssm_uni_f32_((vv[2] - sk2) * bv);
+            const float d3 = ssm_uni_f32_((vv[3] - sk3) * bv);
             s0 += kv * d0; s1 += kv * d1; s2 += kv * d2; s3 += kv * d3;
             float pq0 = s0[0]*qv[0] + s0[1]*qv[1] + s0[2]*qv[2] + s0[3]*qv[3];
             float pq1 = s1[0]*qv[0] + s1[1]*qv[1] + s1[2]*qv[2] + s1[3]*qv[3];
             float pq2 = s2[0]*qv[0] + s2[1]*qv[1] + s2[2]*qv[2] + s2[3]*qv[3];
             float pq3 = s3[0]*qv[0] + s3[1]*qv[1] + s3[2]*qv[2] + s3[3]*qv[3];
             float sq0, sq1, sq2, sq3;
-            warp_sum4_dpp_(&sq0, &sq1, &sq2, &sq3, pq0, pq1, pq2, pq3);
+            ssm_warp_sum4_dpp_(&sq0, &sq1, &sq2, &sq3, pq0, pq1, pq2, pq3);
             if (lane == 0u) {
                 float * y_t = out_p + (((u64) seq * nt + t) * H + h) * 128u + jbase;
                 *(f32x4 *) y_t = (f32x4){sq0 * scale, sq1 * scale, sq2 * scale, sq3 * scale};
             }
         }
-        *(f32x4 *)(s_out + (u64)(jbase + 0u) * 128u + c4) = s0;
-        *(f32x4 *)(s_out + (u64)(jbase + 1u) * 128u + c4) = s1;
-        *(f32x4 *)(s_out + (u64)(jbase + 2u) * 128u + c4) = s2;
-        *(f32x4 *)(s_out + (u64)(jbase + 3u) * 128u + c4) = s3;
+        if (kfd_slc) {
+            float * s_out_wg = s_out + (u64)((wg & 7u) * 16u) * 128u;
+            __amdgpu_buffer_rsrc_t rs_o = __builtin_amdgcn_make_buffer_rsrc(
+                (__attribute__((address_space(1))) void *)(u64)s_out_wg, (short)0, 8192, 0x31004000u);
+            const u32 vbase = wid * 2048u + c4 * 4u;
+            ssm_gdn_st_dlc_f32x4_(rs_o, vbase +    0u, s0);
+            ssm_gdn_st_dlc_f32x4_(rs_o, vbase +  512u, s1);
+            ssm_gdn_st_dlc_f32x4_(rs_o, vbase + 1024u, s2);
+            ssm_gdn_st_dlc_f32x4_(rs_o, vbase + 1536u, s3);
+        } else {
+            *(f32x4 *)(s_out + (u64)(jbase + 0u) * 128u + c4) = s0;
+            *(f32x4 *)(s_out + (u64)(jbase + 1u) * 128u + c4) = s1;
+            *(f32x4 *)(s_out + (u64)(jbase + 2u) * 128u + c4) = s2;
+            *(f32x4 *)(s_out + (u64)(jbase + 3u) * 128u + c4) = s3;
+        }
         return;
 """
 
@@ -1241,6 +1256,52 @@ static inline f32x4 ssm_gdn_ld_dlc_f32x4_(__amdgpu_buffer_rsrc_t rs, u32 voff) {
     union { ssm_gdn_i32x4 iv; f32x4 fv; } u;
     u.iv = __builtin_amdgcn_raw_buffer_load_b128(rs, (int)voff, 0, 4);
     return u.fv;
+}
+static inline void ssm_gdn_st_dlc_f32x4_(__amdgpu_buffer_rsrc_t rs, u32 voff, f32x4 val) {
+    union { ssm_gdn_i32x4 iv; f32x4 fv; } u;
+    u.fv = val;
+    __builtin_amdgcn_raw_buffer_store_b128(u.iv, rs, (int)voff, 0, 4);
+}
+static inline __attribute__((always_inline)) float ssm_uni_f32_(float x) {
+    union { float f; u32 u; } a;
+    a.f = x;
+    a.u = (u32)__builtin_amdgcn_readfirstlane((int)a.u);
+    return a.f;
+}
+static inline __attribute__((always_inline)) float ssm_warp_sum_dpp_(float v) {
+    float t;
+    __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf" : "=v"(t) : "v"(v));
+    __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf" : "=v"(v) : "v"(t));
+    __asm__("v_add_f32_dpp %0, %1, %1 row_half_mirror row_mask:0xf bank_mask:0xf" : "=v"(t) : "v"(v));
+    __asm__("v_add_f32_dpp %0, %1, %1 row_mirror row_mask:0xf bank_mask:0xf" : "=v"(v) : "v"(t));
+    __asm__("v_permlanex16_b32 %0, %1, 0, 0" : "=v"(t) : "v"(v));
+    return v + t;
+}
+static inline __attribute__((always_inline)) void ssm_warp_sum4_dpp_(
+    float * o0, float * o1, float * o2, float * o3,
+    float v0, float v1, float v2, float v3) {
+    float t0, t1, t2, t3;
+    __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf" : "=v"(t0) : "v"(v0));
+    __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf" : "=v"(t1) : "v"(v1));
+    __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf" : "=v"(t2) : "v"(v2));
+    __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf" : "=v"(t3) : "v"(v3));
+    __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf" : "=v"(v0) : "v"(t0));
+    __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf" : "=v"(v1) : "v"(t1));
+    __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf" : "=v"(v2) : "v"(t2));
+    __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf" : "=v"(v3) : "v"(t3));
+    __asm__("v_add_f32_dpp %0, %1, %1 row_half_mirror row_mask:0xf bank_mask:0xf" : "=v"(t0) : "v"(v0));
+    __asm__("v_add_f32_dpp %0, %1, %1 row_half_mirror row_mask:0xf bank_mask:0xf" : "=v"(t1) : "v"(v1));
+    __asm__("v_add_f32_dpp %0, %1, %1 row_half_mirror row_mask:0xf bank_mask:0xf" : "=v"(t2) : "v"(v2));
+    __asm__("v_add_f32_dpp %0, %1, %1 row_half_mirror row_mask:0xf bank_mask:0xf" : "=v"(t3) : "v"(v3));
+    __asm__("v_add_f32_dpp %0, %1, %1 row_mirror row_mask:0xf bank_mask:0xf" : "=v"(v0) : "v"(t0));
+    __asm__("v_add_f32_dpp %0, %1, %1 row_mirror row_mask:0xf bank_mask:0xf" : "=v"(v1) : "v"(t1));
+    __asm__("v_add_f32_dpp %0, %1, %1 row_mirror row_mask:0xf bank_mask:0xf" : "=v"(v2) : "v"(t2));
+    __asm__("v_add_f32_dpp %0, %1, %1 row_mirror row_mask:0xf bank_mask:0xf" : "=v"(v3) : "v"(t3));
+    __asm__("v_permlanex16_b32 %0, %1, 0, 0" : "=v"(t0) : "v"(v0));
+    __asm__("v_permlanex16_b32 %0, %1, 0, 0" : "=v"(t1) : "v"(v1));
+    __asm__("v_permlanex16_b32 %0, %1, 0, 0" : "=v"(t2) : "v"(v2));
+    __asm__("v_permlanex16_b32 %0, %1, 0, 0" : "=v"(t3) : "v"(v3));
+    *o0 = v0 + t0; *o1 = v1 + t1; *o2 = v2 + t2; *o3 = v3 + t3;
 }
 static inline f32x4 ld_glc_g_f32x4_(const __attribute__((address_space(1))) f32x4 * p) {
     f32x4 r;
@@ -1574,34 +1635,38 @@ static inline void wait_vscnt0_(void) {
 
     const f32x4 qv = *(const __attribute__((address_space(3))) f32x4 *)(lds_qk + c4);
     const f32x4 kv = *(const __attribute__((address_space(3))) f32x4 *)(lds_qk + 128u + c4);
-    const float gsc = fast_expf_(gv_s);
+    const float gsc = ssm_uni_f32_(fast_expf_(gv_s));
+    const float bv_u = ssm_uni_f32_(bv_s);
     s0 *= gsc; s1 *= gsc; s2 *= gsc; s3 *= gsc;
     float pk0 = s0[0]*kv[0] + s0[1]*kv[1] + s0[2]*kv[2] + s0[3]*kv[3];
     float pk1 = s1[0]*kv[0] + s1[1]*kv[1] + s1[2]*kv[2] + s1[3]*kv[3];
     float pk2 = s2[0]*kv[0] + s2[1]*kv[1] + s2[2]*kv[2] + s2[3]*kv[3];
     float pk3 = s3[0]*kv[0] + s3[1]*kv[1] + s3[2]*kv[2] + s3[3]*kv[3];
     float sk0, sk1, sk2, sk3;
-    warp_sum4_dpp_(&sk0, &sk1, &sk2, &sk3, pk0, pk1, pk2, pk3);
-    const float d0 = (vv[0] - sk0) * bv_s;
-    const float d1 = (vv[1] - sk1) * bv_s;
-    const float d2 = (vv[2] - sk2) * bv_s;
-    const float d3 = (vv[3] - sk3) * bv_s;
+    ssm_warp_sum4_dpp_(&sk0, &sk1, &sk2, &sk3, pk0, pk1, pk2, pk3);
+    const float d0 = ssm_uni_f32_((vv[0] - sk0) * bv_u);
+    const float d1 = ssm_uni_f32_((vv[1] - sk1) * bv_u);
+    const float d2 = ssm_uni_f32_((vv[2] - sk2) * bv_u);
+    const float d3 = ssm_uni_f32_((vv[3] - sk3) * bv_u);
     s0 += kv * d0; s1 += kv * d1; s2 += kv * d2; s3 += kv * d3;
     float pq0 = s0[0]*qv[0] + s0[1]*qv[1] + s0[2]*qv[2] + s0[3]*qv[3];
     float pq1 = s1[0]*qv[0] + s1[1]*qv[1] + s1[2]*qv[2] + s1[3]*qv[3];
     float pq2 = s2[0]*qv[0] + s2[1]*qv[1] + s2[2]*qv[2] + s2[3]*qv[3];
     float pq3 = s3[0]*qv[0] + s3[1]*qv[1] + s3[2]*qv[2] + s3[3]*qv[3];
     float sq0, sq1, sq2, sq3;
-    warp_sum4_dpp_(&sq0, &sq1, &sq2, &sq3, pq0, pq1, pq2, pq3);
+    ssm_warp_sum4_dpp_(&sq0, &sq1, &sq2, &sq3, pq0, pq1, pq2, pq3);
     if (lane == 0u) {{
         *(__attribute__((address_space(1))) f32x4 *)(out_p + (u64)h * 128u + jbase) = (f32x4){{
             sq0, sq1, sq2, sq3
         }};
     }}
-    *(__attribute__((address_space(1))) f32x4 *)(s_out + (u64)(jbase + 0u) * 128u + c4) = s0;
-    *(__attribute__((address_space(1))) f32x4 *)(s_out + (u64)(jbase + 1u) * 128u + c4) = s1;
-    *(__attribute__((address_space(1))) f32x4 *)(s_out + (u64)(jbase + 2u) * 128u + c4) = s2;
-    *(__attribute__((address_space(1))) f32x4 *)(s_out + (u64)(jbase + 3u) * 128u + c4) = s3;
+    __attribute__((address_space(1))) float * s_out_wg = s_out + (u64)(wg_local * 32u) * 128u;
+    __amdgpu_buffer_rsrc_t rs_so = __builtin_amdgcn_make_buffer_rsrc(
+        (__attribute__((address_space(1))) void *)(u64)s_out_wg, (short)0, 16384, 0x31004000u);
+    ssm_gdn_st_dlc_f32x4_(rs_so, s_vbase +    0u, s0);
+    ssm_gdn_st_dlc_f32x4_(rs_so, s_vbase +  512u, s1);
+    ssm_gdn_st_dlc_f32x4_(rs_so, s_vbase + 1024u, s2);
+    ssm_gdn_st_dlc_f32x4_(rs_so, s_vbase + 1536u, s3);
 {ep}
 """
         out.append(emit_kernel(kname, params, body, "amdgpu_flat_work_group_size(256, 256)"))
