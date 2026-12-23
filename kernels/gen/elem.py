@@ -2921,7 +2921,6 @@ static inline void w12_sort_hist_p3_add_(
 
 def emit_w12_quant_q4k_q6k_iq4xs_kernels():
     out = []
-    out.append("#pragma clang fp contract(off)\n#pragma clang fp reciprocal(off)\n")
     out.append("""
 static inline __amdgpu_buffer_rsrc_t w12_q_buf_rsrc_(const void * p, u32 nbytes) {
     return __builtin_amdgcn_make_buffer_rsrc((void *)p, (short)0, (int)nbytes, 0x31004000);
@@ -2944,7 +2943,7 @@ static inline float w12_q_fmed3_(float a, float b, float c) {
         "u32 qmode",
     ]
     # qmode: 0=q8_0, 1=q4_0, 2=q4_k, 3=q5_k, 4=q6_k (all bx=128)
-    out.append(emit_kernel("k_quant_warp", wq_params, r"""
+    out.append("#pragma clang fp contract(off)\n#pragma clang fp reciprocal(off)\n" + emit_kernel("k_quant_warp", wq_params, r"""
     union w12_qw_lds_t {
         float x[4 * 320];
         u8    out[4 * 420];
@@ -3474,8 +3473,7 @@ static inline float w12_q_fmed3_(float a, float b, float c) {
         if ((ib & 1u) == 0u) *(__attribute__((address_space(1))) u16_u *)(dp_my + 192u + ib) = sq_p2;
         if (ib == 0u) *(__attribute__((address_space(1))) u16_u *)(dp_my + 208u) = h_d;
     }
-""", attrs="amdgpu_flat_work_group_size(128, 128)"))
-    out.append("#pragma clang fp contract(fast)\n#pragma clang fp reciprocal(on)\n")
+""", attrs="amdgpu_flat_work_group_size(128, 128)") + "\n#pragma clang fp contract(fast)\n#pragma clang fp reciprocal(on)\n")
     return out
 
 
