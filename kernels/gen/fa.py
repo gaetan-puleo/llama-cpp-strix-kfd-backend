@@ -4407,8 +4407,9 @@ static inline float w9b_tq1_dot4_(u32 q4, u32 p3, f32x4 b) {
 {emit_w9b_k_stage(kvname, "d_off", ld_p)}
             WAVE_LDS_SYNC();
             __builtin_amdgcn_s_setprio(1);
+            const u32 a_r_qk = (q_l & ~1u) | half;
             for (u32 dd = 0u; dd < 128u && (d_off + dd) < dk_; dd += 16u) {{
-                f16x16 fk_ = lds_load_f16x16_bk128_(lds_w, q_l, dd);
+                f16x16 fk_ = lds_load_f16x16_bk128_(lds_w, a_r_qk, dd);
                 f16x16 fq_ = lds_load_f16x16_bk256_(lds_q, q_idx, d_off + dd);
                 s0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fk_, fq_, s0);
             }}
@@ -4598,6 +4599,18 @@ static inline __attribute__((always_inline)) float fa_xor16_f32_(float v) {
             "v_permlanex16_b32 %0, %3, %1, %2"
             : "=v"(r), "=&s"(lo), "=&s"(hi) : "v"(v));
     return r;
+}
+
+/* Radiance DOT2: exact row sum of packed f16x16 P fragment via 8x v_dot2_f32_f16 (0 cross-half shuffles) */
+static inline __attribute__((always_inline)) float fa_fdot2_sum_f16x16_(f16x16 fp) {
+    typedef f16 fa_f16x2_t __attribute__((ext_vector_type(2)));
+    union { f16x16 v; fa_f16x2_t p[8]; } u;
+    u.v = fp;
+    const fa_f16x2_t ones = {(f16)1.0f, (f16)1.0f};
+    float s = 0.0f;
+    #pragma unroll
+    for (u32 i = 0u; i < 8u; ++i) s = __builtin_amdgcn_fdot2(u.p[i], ones, s, 0);
+    return s;
 }
 
 static inline __attribute__((always_inline)) float fa_warp_sum_dpp_(float v) {
@@ -4833,22 +4846,23 @@ static inline __attribute__((always_inline)) u32 fa_warp_sum_u32_(u32 v) {
     w11_acc_decl = "\n".join(f"    f32x8 acc{i} = {{0,0,0,0,0,0,0,0}};" for i in range(8))
     w11_acc_scale = "            if (__builtin_amdgcn_ballot_w32(ms_old != 1.0f) != 0u) {\n" + "\n".join(f"                acc{i} *= ms_old;" for i in range(8)) + "\n            }"
     w11_pv_128 = "\n".join([
-        "        f16x16 fv_a = lds_load_f16x16_bk16_(lds_w, q_l);",
-        "        f16x16 fv_b = lds_load_f16x16_bk16_(lds_w, 16u + q_l);",
+        "        u32 a_r_pv = (q_l & ~1u) | half;",
+        "        f16x16 fv_a = lds_load_f16x16_bk16_(lds_w, a_r_pv);",
+        "        f16x16 fv_b = lds_load_f16x16_bk16_(lds_w, 16u + a_r_pv);",
         "        __builtin_amdgcn_s_setprio(1);",
         "        acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fv_a, fp0, acc0);",
-        "        fv_a = lds_load_f16x16_bk16_(lds_w, 32u + q_l);",
+        "        fv_a = lds_load_f16x16_bk16_(lds_w, 32u + a_r_pv);",
         "        acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fv_b, fp0, acc1);",
-        "        fv_b = lds_load_f16x16_bk16_(lds_w, 48u + q_l);",
+        "        fv_b = lds_load_f16x16_bk16_(lds_w, 48u + a_r_pv);",
         "        acc2 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fv_a, fp0, acc2);",
-        "        if (d_off + 64u < dv_) fv_a = lds_load_f16x16_bk16_(lds_w, 64u + q_l);",
+        "        if (d_off + 64u < dv_) fv_a = lds_load_f16x16_bk16_(lds_w, 64u + a_r_pv);",
         "        acc3 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fv_b, fp0, acc3);",
         "        if (d_off + 64u < dv_) {",
-        "            fv_b = lds_load_f16x16_bk16_(lds_w, 80u + q_l);",
+        "            fv_b = lds_load_f16x16_bk16_(lds_w, 80u + a_r_pv);",
         "            acc4 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fv_a, fp0, acc4);",
-        "            fv_a = lds_load_f16x16_bk16_(lds_w, 96u + q_l);",
+        "            fv_a = lds_load_f16x16_bk16_(lds_w, 96u + a_r_pv);",
         "            acc5 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fv_b, fp0, acc5);",
-        "            fv_b = lds_load_f16x16_bk16_(lds_w, 112u + q_l);",
+        "            fv_b = lds_load_f16x16_bk16_(lds_w, 112u + a_r_pv);",
         "            acc6 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fv_a, fp0, acc6);",
         "            acc7 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fv_b, fp0, acc7);",
         "        }",
@@ -5027,8 +5041,9 @@ static inline __attribute__((always_inline)) u32 fa_warp_sum_u32_(u32 v) {
         WAVE_LDS_SYNC();
         f32x8 s0 = {{0,0,0,0,0,0,0,0}};
         __builtin_amdgcn_s_setprio(1);
+        const u32 a_r_qk = (q_l & ~1u) | half;
         for (u32 dd = 0u; dd < dk_; dd += 16u) {{
-            f16x16 fk_ = lds_load_f16x16_bk128_(lds_w, q_l, dd);
+            f16x16 fk_ = lds_load_f16x16_bk128_(lds_w, a_r_qk, dd);
             f16x16 fq_ = lds_load_f16x16_bk128_(lds_q, q_l, dd);
             s0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fk_, fq_, s0);
         }}
@@ -5054,19 +5069,22 @@ static inline __attribute__((always_inline)) u32 fa_warp_sum_u32_(u32 v) {
             }}
         }}
         float tile_max = fmax_hw_(m_loc, fa_xor16_f32_(m_loc));
-        if (row_active && tile_max != neg_inf_f()) {{
-            float Mnew = fmax_hw_(M, tile_max);
-            float ms_old = (M == neg_inf_f()) ? 0.0f : exp2f_hw_(M - Mnew);
-            float sum_loc = 0.0f;
+        float ms_old = 1.0f;
+        const bool sm_live = row_active && (tile_max != neg_inf_f());
+        if (sm_live) {{
+            if (M == neg_inf_f() || tile_max > M + 8.0f) {{
+                float Mnew = fmax_hw_(M, tile_max);
+                ms_old = (M == neg_inf_f()) ? 0.0f : exp2f_hw_(M - Mnew);
+                M = Mnew;
+            }}
             #pragma unroll
-            for (u32 ii = 0u; ii < 8u; ++ii) {{ s0[ii] = exp2f_hw_(s0[ii] - Mnew); sum_loc += s0[ii]; }}
-            S = S * ms_old + sum_loc + fa_xor16_f32_(sum_loc);
-            M = Mnew;
+            for (u32 ii = 0u; ii < 8u; ++ii) s0[ii] = exp2f_hw_(s0[ii] - M);
 {w11_acc_scale}
         }} else {{
             s0 = (f32x8){{0,0,0,0,0,0,0,0}};
         }}
         f16x16 fp0 = wmma_acc_to_f16x16_(s0, lane);
+        if (sm_live) S = S * ms_old + fa_fdot2_sum_f16x16_(fp0);
         WAVE_LDS_SYNC();
 {emit_w11_f16_v_stage("0u", ld_p)}
         WAVE_LDS_SYNC();
@@ -5315,8 +5333,9 @@ static inline __attribute__((always_inline)) u32 fa_warp_sum_u32_(u32 v) {
 {emit_w11_f16_k_stage("d_off", ld_p, allow_d64=False, hoist_slc=True)}
             WAVE_LDS_SYNC();
             __builtin_amdgcn_s_setprio(1);
+            const u32 a_r_qk = (q_l & ~1u) | half;
             for (u32 dd = 0u; dd < 128u && (d_off + dd) < dk_; dd += 16u) {{
-                f16x16 fk_ = lds_load_f16x16_bk128_(lds_w, q_l, dd);
+                f16x16 fk_ = lds_load_f16x16_bk128_(lds_w, a_r_qk, dd);
                 f16x16 fq_ = lds_load_f16x16_bk256_(lds_q, q_idx, d_off + dd);
                 s0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fk_, fq_, s0);
             }}
@@ -5365,23 +5384,21 @@ static inline __attribute__((always_inline)) u32 fa_warp_sum_u32_(u32 v) {
                     }}
                 }}
                 float tile_max = fmax_hw_(m_loc, fa_xor16_f32_(m_loc));
-                if (row_active && tile_max != neg_inf_f()) {{
-                    float Mnew = fmax_hw_(M, tile_max);
-                    ms_old = (M == neg_inf_f()) ? 0.0f : exp2f_hw_(M - Mnew);
-                    float sum_loc = 0.0f;
+                const bool sm_live = row_active && (tile_max != neg_inf_f());
+                if (sm_live) {{
+                    if (M == neg_inf_f() || tile_max > M + 8.0f) {{
+                        float Mnew = fmax_hw_(M, tile_max);
+                        ms_old = (M == neg_inf_f()) ? 0.0f : exp2f_hw_(M - Mnew);
+                        M = Mnew;
+                    }}
                     #pragma unroll
-                    for (u32 ii = 0u; ii < 8u; ++ii) {{ s0[ii] = exp2f_hw_(s0[ii] - Mnew); sum_loc += s0[ii]; }}
-                    S = S * ms_old + sum_loc + fa_xor16_f32_(sum_loc);
-                    M = Mnew;
+                    for (u32 ii = 0u; ii < 8u; ++ii) s0[ii] = exp2f_hw_(s0[ii] - M);
 {w11_acc_scale}
                 }} else {{
                     s0 = (f32x8){{0,0,0,0,0,0,0,0}};
                 }}
-            }} else {{
-                s0 = (f32x8){{0,0,0,0,0,0,0,0}};
-            }}
-            if (pair_live) {{
                 fp0 = wmma_acc_to_f16x16_(s0, lane);
+                if (sm_live) S = S * ms_old + fa_fdot2_sum_f16x16_(fp0);
                 WAVE_LDS_SYNC();
                 if (half == 0u && q_l < 8u) {{
                     lds_ms[pair * 8u + q_l] = ms_old;
@@ -5391,6 +5408,8 @@ static inline __attribute__((always_inline)) u32 fa_warp_sum_u32_(u32 v) {
                     sp[0] = cv.v[0];
                     sp[1] = cv.v[1];
                 }}
+            }} else {{
+                s0 = (f32x8){{0,0,0,0,0,0,0,0}};
             }}
         }}
         if (pair_live && d_off < dv_) {{
@@ -5530,7 +5549,7 @@ static inline void w12_fa_v_perm_store_bk32_s_(
 
     # Shared snippets
     acc_decl8 = "\n".join(f"    f32x8 acc{i} = {{0,0,0,0,0,0,0,0}};" for i in range(8))
-    acc_scale8 = "\n".join(f"                acc{i} *= ms_old;" for i in range(8))
+    acc_scale8 = "                if (__builtin_amdgcn_ballot_w32(ms_old != 1.0f) != 0u) {\n" + "\n".join(f"                    acc{i} *= ms_old;" for i in range(8)) + "\n                }"
     acc_scale_sk8 = "\n".join(f"                    acc{i} *= ms;" for i in range(8))
     store_part256 = "\n".join(
         f"            #pragma unroll\n            for (u32 ii = 0u; ii < 8u; ++ii) {{ u32 d = d_off + {i * 16}u + half + ii * 2u; if (d < dv_) pp[2u + d] = acc{i}[ii]; }}"
@@ -5570,26 +5589,26 @@ static inline void w12_fa_v_perm_store_bk32_s_(
                 #pragma unroll
                 for (u32 ks = 0u; ks < 32u; ks += 16u) {
                     f16x16 fp_  = lds_load_f16x16_bk32_s_(lds_p_grp, ql_pv_, ks);
-                    f16x16 fv_a = lds_load_f16x16_bk32_s_(lds_kv, d_off +   0u + ql_pv_, ks);
-                    f16x16 fv_b = lds_load_f16x16_bk32_s_(lds_kv, d_off +  16u + ql_pv_, ks);
+                    f16x16 fv_a = lds_load_f16x16_bk32_s_(lds_kv, d_off +   0u + ar_pv_, ks);
+                    f16x16 fv_b = lds_load_f16x16_bk32_s_(lds_kv, d_off +  16u + ar_pv_, ks);
                     __builtin_amdgcn_s_setprio(1);
                     acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fv_a, fp_, acc0);
-                    fv_a = lds_load_f16x16_bk32_s_(lds_kv, d_off +  32u + ql_pv_, ks);
+                    fv_a = lds_load_f16x16_bk32_s_(lds_kv, d_off +  32u + ar_pv_, ks);
                     acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fv_b, fp_, acc1);
-                    fv_b = lds_load_f16x16_bk32_s_(lds_kv, d_off +  48u + ql_pv_, ks);
+                    fv_b = lds_load_f16x16_bk32_s_(lds_kv, d_off +  48u + ar_pv_, ks);
                     acc2 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fv_a, fp_, acc2);
-                    fv_a = lds_load_f16x16_bk32_s_(lds_kv, d_off +  64u + ql_pv_, ks);
+                    fv_a = lds_load_f16x16_bk32_s_(lds_kv, d_off +  64u + ar_pv_, ks);
                     acc3 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fv_b, fp_, acc3);
-                    fv_b = lds_load_f16x16_bk32_s_(lds_kv, d_off +  80u + ql_pv_, ks);
+                    fv_b = lds_load_f16x16_bk32_s_(lds_kv, d_off +  80u + ar_pv_, ks);
                     acc4 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fv_a, fp_, acc4);
-                    fv_a = lds_load_f16x16_bk32_s_(lds_kv, d_off +  96u + ql_pv_, ks);
+                    fv_a = lds_load_f16x16_bk32_s_(lds_kv, d_off +  96u + ar_pv_, ks);
                     acc5 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fv_b, fp_, acc5);
-                    fv_b = lds_load_f16x16_bk32_s_(lds_kv, d_off + 112u + ql_pv_, ks);
+                    fv_b = lds_load_f16x16_bk32_s_(lds_kv, d_off + 112u + ar_pv_, ks);
                     acc6 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fv_a, fp_, acc6);
                     acc7 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fv_b, fp_, acc7);
                     __builtin_amdgcn_s_setprio(0);
                 }"""
-    pv256_bc32_nolicm = "\n                u32 ql_pv_ = q_l;\n                __asm__ volatile(\"\" : \"+v\"(ql_pv_));\n" + pv256_bc32_nolicm_body
+    pv256_bc32_nolicm = "\n                u32 ql_pv_ = q_l; u32 ar_pv_ = (q_l & ~1u) | half;\n                __asm__ volatile(\"\" : \"+v\"(ql_pv_), \"+v\"(ar_pv_));\n" + pv256_bc32_nolicm_body
 
     # =========================================================================
     # 3 & 4. Quantized KV Prefill: k_fa_wmma{128,256}_{q8_0,q4_0}
@@ -5614,7 +5633,7 @@ static inline void w12_fa_v_perm_store_bk32_s_(
 
     # --- 4. k_fa_wmma256_{f16,q8_0,q4_0}: Bc=32, Br=64 Split-D, <=192 VGPR, 24,912 B LDS -> FULL 2 WGs/CU! ---
     qk256_bc32_qkv = r"""
-                u32 ql_qk_ = q_l;
+                u32 ql_qk_ = (q_l & ~1u) | half;
                 __asm__ volatile("" : "+v"(ql_qk_));
                 __builtin_amdgcn_s_setprio(1);
                 #pragma clang loop unroll(disable)
@@ -5840,21 +5859,27 @@ static inline void w12_fa_v_perm_store_bk32_s_(
                 }}
                 float m_loc = fmax_hw_(max_f32x8_(s0), max_f32x8_(s1));
                 float tile_max = fmax_hw_(m_loc, fa_xor16_f32_(m_loc));
-                float Mnew = fmax_hw_(M, tile_max);
-                float ms_old = (M == neg_inf_f()) ? 0.0f : exp2f_hw_(M - Mnew);
-                float sum_loc = 0.0f;
+                float ms_old = 1.0f;
+                if (M == neg_inf_f() || tile_max > M + 8.0f) {{
+                    float Mnew = fmax_hw_(M, tile_max);
+                    ms_old = (M == neg_inf_f()) ? 0.0f : exp2f_hw_(M - Mnew);
+                    M = Mnew;
+                }}
                 #pragma unroll
                 for (u32 ii = 0u; ii < 8u; ++ii) {{
-                    s0[ii] = exp2f_hw_(s0[ii] - Mnew); sum_loc += s0[ii];
-                    s1[ii] = exp2f_hw_(s1[ii] - Mnew); sum_loc += s1[ii];
+                    s0[ii] = exp2f_hw_(s0[ii] - M);
+                    s1[ii] = exp2f_hw_(s1[ii] - M);
                 }}
-                S = S * ms_old + sum_loc + fa_xor16_f32_(sum_loc);
-                M = Mnew;
                 WAVE_LDS_SYNC();
                 __attribute__((address_space(3))) f16 * lds_p_grp = ((__attribute__((address_space(3))) f16 *)lds_sh) + q_grp * 1024u;
-                {{ f16x16 wp_ = wmma_acc_to_f16x16_(s0, lane); if (half == 0u) lds_store_f16x16_bk32_s_(lds_p_grp, q_l,  0u, wp_); }}
-                {{ f16x16 wp_ = wmma_acc_to_f16x16_(s1, lane); if (half == 0u) lds_store_f16x16_bk32_s_(lds_p_grp, q_l, 16u, wp_); }}
-                if (half == 0u) lds_ms[q_grp * 16u + q_l] = ms_old;
+                f16x16 wp0_ = wmma_acc_to_f16x16_(s0, lane);
+                f16x16 wp1_ = wmma_acc_to_f16x16_(s1, lane);
+                S = S * ms_old + fa_fdot2_sum_f16x16_(wp0_) + fa_fdot2_sum_f16x16_(wp1_);
+                if (half == 0u) {{
+                    lds_store_f16x16_bk32_s_(lds_p_grp, q_l,  0u, wp0_);
+                    lds_store_f16x16_bk32_s_(lds_p_grp, q_l, 16u, wp1_);
+                    lds_ms[q_grp * 16u + q_l] = ms_old;
+                }}
             }} else {{
 {make_w12_v256_qkv(False)}
             }}
@@ -6037,21 +6062,23 @@ static inline void w12_fa_v_perm_store_bk32_s_(
             if (d_half == 0u) {{
 {sh_add_bc32}
                 float ms_old = 1.0f;
+                bool sm_live = false;
                 if (zero_mask) {{
                     const float sc_l2 = scale * 1.4426950408889634f;
                     s0 *= sc_l2; s1 *= sc_l2;
                     float m_loc = fmax_hw_(max_f32x8_(s0), max_f32x8_(s1));
                     float tile_max = fmax_hw_(m_loc, fa_xor16_f32_(m_loc));
-                    float Mnew = fmax_hw_(M, tile_max);
-                    ms_old = (M == neg_inf_f()) ? 0.0f : exp2f_hw_(M - Mnew);
-                    float sum_loc = 0.0f;
+                    if (M == neg_inf_f() || tile_max > M + 8.0f) {{
+                        float Mnew = fmax_hw_(M, tile_max);
+                        ms_old = (M == neg_inf_f()) ? 0.0f : exp2f_hw_(M - Mnew);
+                        M = Mnew;
+                    }}
                     #pragma unroll
                     for (u32 ii = 0u; ii < 8u; ++ii) {{
-                        s0[ii] = exp2f_hw_(s0[ii] - Mnew); sum_loc += s0[ii];
-                        s1[ii] = exp2f_hw_(s1[ii] - Mnew); sum_loc += s1[ii];
+                        s0[ii] = exp2f_hw_(s0[ii] - M);
+                        s1[ii] = exp2f_hw_(s1[ii] - M);
                     }}
-                    S = S * ms_old + sum_loc + fa_xor16_f32_(sum_loc);
-                    M = Mnew;
+                    sm_live = true;
                 }} else {{
                     float m_loc = neg_inf_f();
                     if (row_active) {{
@@ -6074,26 +6101,32 @@ static inline void w12_fa_v_perm_store_bk32_s_(
                         #undef W12_SC256Q_
                     }}
                     float tile_max = fmax_hw_(m_loc, fa_xor16_f32_(m_loc));
-                    if (row_active && tile_max != neg_inf_f()) {{
-                        float Mnew = fmax_hw_(M, tile_max);
-                        ms_old = (M == neg_inf_f()) ? 0.0f : exp2f_hw_(M - Mnew);
-                        float sum_loc = 0.0f;
+                    sm_live = row_active && (tile_max != neg_inf_f());
+                    if (sm_live) {{
+                        if (M == neg_inf_f() || tile_max > M + 8.0f) {{
+                            float Mnew = fmax_hw_(M, tile_max);
+                            ms_old = (M == neg_inf_f()) ? 0.0f : exp2f_hw_(M - Mnew);
+                            M = Mnew;
+                        }}
                         #pragma unroll
                         for (u32 ii = 0u; ii < 8u; ++ii) {{
-                            s0[ii] = (s0[ii] == neg_inf_f()) ? 0.0f : exp2f_hw_(s0[ii] - Mnew); sum_loc += s0[ii];
-                            s1[ii] = (s1[ii] == neg_inf_f()) ? 0.0f : exp2f_hw_(s1[ii] - Mnew); sum_loc += s1[ii];
+                            s0[ii] = (s0[ii] == neg_inf_f()) ? 0.0f : exp2f_hw_(s0[ii] - M);
+                            s1[ii] = (s1[ii] == neg_inf_f()) ? 0.0f : exp2f_hw_(s1[ii] - M);
                         }}
-                        S = S * ms_old + sum_loc + fa_xor16_f32_(sum_loc);
-                        M = Mnew;
                     }} else {{
                         s0 = (f32x8){{0,0,0,0,0,0,0,0}}; s1 = (f32x8){{0,0,0,0,0,0,0,0}};
                     }}
                 }}
                 WAVE_LDS_SYNC();
                 __attribute__((address_space(3))) f16 * lds_p_grp = ((__attribute__((address_space(3))) f16 *)lds_sh) + q_grp * 1024u;
-                {{ f16x16 wp_ = wmma_acc_to_f16x16_(s0, lane); if (half == 0u) lds_store_f16x16_bk32_s_(lds_p_grp, q_l,  0u, wp_); }}
-                {{ f16x16 wp_ = wmma_acc_to_f16x16_(s1, lane); if (half == 0u) lds_store_f16x16_bk32_s_(lds_p_grp, q_l, 16u, wp_); }}
-                if (half == 0u) lds_ms[q_grp * 16u + q_l] = ms_old;
+                f16x16 wp0_ = wmma_acc_to_f16x16_(s0, lane);
+                f16x16 wp1_ = wmma_acc_to_f16x16_(s1, lane);
+                if (sm_live) S = S * ms_old + fa_fdot2_sum_f16x16_(wp0_) + fa_fdot2_sum_f16x16_(wp1_);
+                if (half == 0u) {{
+                    lds_store_f16x16_bk32_s_(lds_p_grp, q_l,  0u, wp0_);
+                    lds_store_f16x16_bk32_s_(lds_p_grp, q_l, 16u, wp1_);
+                    lds_ms[q_grp * 16u + q_l] = ms_old;
+                }}
             }} else {{
 {make_w12_v256_qkv(True)}
             }}
@@ -10823,13 +10856,13 @@ static inline float w14e_alibi_slope_(u32 h, u32 n_head_log2, float max_bias) {
                 #pragma unroll
                 for (u32 ks = 0u; ks < 32u; ks += 16u) {
                     f16x16 fp_  = lds_load_f16x16_bk32_s_(lds_p_grp, ql_pv_, ks);
-                    f16x16 fv_a = lds_load_f16x16_bk32_s_(lds_v, d_off +  0u + ql_pv_, ks);
-                    f16x16 fv_b = (d_off + 16u < dv_) ? lds_load_f16x16_bk32_s_(lds_v, d_off + 16u + ql_pv_, ks) : (f16x16){0};
+                    f16x16 fv_a = lds_load_f16x16_bk32_s_(lds_v, d_off +  0u + ar_pv_, ks);
+                    f16x16 fv_b = (d_off + 16u < dv_) ? lds_load_f16x16_bk32_s_(lds_v, d_off + 16u + ar_pv_, ks) : (f16x16){0};
                     __builtin_amdgcn_s_setprio(1);
                     acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fv_a, fp_, acc0);
-                    if (d_off + 32u < dv_) fv_a = lds_load_f16x16_bk32_s_(lds_v, d_off + 32u + ql_pv_, ks);
+                    if (d_off + 32u < dv_) fv_a = lds_load_f16x16_bk32_s_(lds_v, d_off + 32u + ar_pv_, ks);
                     if (d_off + 16u < dv_) acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fv_b, fp_, acc1);
-                    if (d_off + 48u < dv_) fv_b = lds_load_f16x16_bk32_s_(lds_v, d_off + 48u + ql_pv_, ks);
+                    if (d_off + 48u < dv_) fv_b = lds_load_f16x16_bk32_s_(lds_v, d_off + 48u + ar_pv_, ks);
                     if (d_off + 32u < dv_) acc2 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fv_a, fp_, acc2);
                     if (d_off + 48u < dv_) acc3 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fv_b, fp_, acc3);
                     __builtin_amdgcn_s_setprio(0);
@@ -11066,9 +11099,11 @@ static inline float w14e_alibi_slope_(u32 h, u32 n_head_log2, float max_bias) {
             }}
             if (any_q_active && d_off < dv_) {{
                 float ms_old = lds_ms[q_grp * 16u + q_l];
-                acc0 *= ms_old; acc1 *= ms_old; acc2 *= ms_old; acc3 *= ms_old;
-                u32 ql_pv_ = q_l;
-                __asm__ volatile("" : "+v"(ql_pv_));
+                if (__builtin_amdgcn_ballot_w32(ms_old != 1.0f) != 0u) {{
+                    acc0 *= ms_old; acc1 *= ms_old; acc2 *= ms_old; acc3 *= ms_old;
+                }}
+                u32 ql_pv_ = q_l; u32 ar_pv_ = (q_l & ~1u) | half;
+                __asm__ volatile("" : "+v"(ql_pv_), "+v"(ar_pv_));
 {pv128_sd_unr}
             }}
             __builtin_amdgcn_sched_barrier(0);
@@ -11083,9 +11118,11 @@ static inline float w14e_alibi_slope_(u32 h, u32 n_head_log2, float max_bias) {
             if kvname == "f16" else f"""
             if (any_q_active && d_off < dv_) {{
                 float ms_old = lds_ms[q_grp * 16u + q_l];
-                acc0 *= ms_old; acc1 *= ms_old; acc2 *= ms_old; acc3 *= ms_old;
-                u32 ql_pv_ = q_l;
-                __asm__ volatile("" : "+v"(ql_pv_));
+                if (__builtin_amdgcn_ballot_w32(ms_old != 1.0f) != 0u) {{
+                    acc0 *= ms_old; acc1 *= ms_old; acc2 *= ms_old; acc3 *= ms_old;
+                }}
+                u32 ql_pv_ = q_l; u32 ar_pv_ = (q_l & ~1u) | half;
+                __asm__ volatile("" : "+v"(ql_pv_), "+v"(ar_pv_));
 {pv128_sd_unr}
             }}
             __builtin_amdgcn_sched_barrier(0);
@@ -11119,9 +11156,11 @@ static inline float w14e_alibi_slope_(u32 h, u32 n_head_log2, float max_bias) {
             }}
             if (any_q_active && d_off < dv_) {{
                 float ms_old = lds_ms[q_grp * 16u + q_l];
-                acc0 *= ms_old; acc1 *= ms_old; acc2 *= ms_old; acc3 *= ms_old;
-                u32 ql_pv_ = q_l;
-                __asm__ volatile("" : "+v"(ql_pv_));
+                if (__builtin_amdgcn_ballot_w32(ms_old != 1.0f) != 0u) {{
+                    acc0 *= ms_old; acc1 *= ms_old; acc2 *= ms_old; acc3 *= ms_old;
+                }}
+                u32 ql_pv_ = q_l; u32 ar_pv_ = (q_l & ~1u) | half;
+                __asm__ volatile("" : "+v"(ql_pv_), "+v"(ar_pv_));
 {pv128_sd_unr}
             }}
             __builtin_amdgcn_sched_barrier(0);
@@ -11147,9 +11186,11 @@ static inline float w14e_alibi_slope_(u32 h, u32 n_head_log2, float max_bias) {
             if kvname == "f16" else f"""
             if (any_q_active && d_off < dv_) {{
                 float ms_old = lds_ms[q_grp * 16u + q_l];
-                acc0 *= ms_old; acc1 *= ms_old; acc2 *= ms_old; acc3 *= ms_old;
-                u32 ql_pv_ = q_l;
-                __asm__ volatile("" : "+v"(ql_pv_));
+                if (__builtin_amdgcn_ballot_w32(ms_old != 1.0f) != 0u) {{
+                    acc0 *= ms_old; acc1 *= ms_old; acc2 *= ms_old; acc3 *= ms_old;
+                }}
+                u32 ql_pv_ = q_l; u32 ar_pv_ = (q_l & ~1u) | half;
+                __asm__ volatile("" : "+v"(ql_pv_), "+v"(ar_pv_));
 {pv128_sd_unr}
             }}
             __builtin_amdgcn_sched_barrier(0);
@@ -11236,7 +11277,7 @@ static inline float w14e_alibi_slope_(u32 h, u32 n_head_log2, float max_bias) {
             const u32 nt = (col_end - ktile > 32u) ? 32u : (col_end - ktile);
             f32x8 s0 = {{0,0,0,0,0,0,0,0}}, s1 = {{0,0,0,0,0,0,0,0}};
             if (any_q_active && d_off < dk_) {{
-                u32 ql_qk_ = q_l;
+                u32 ql_qk_ = (q_l & ~1u) | half;
                 __asm__ volatile("" : "+v"(ql_qk_));
 {qk128_sd_unr}
             }}
@@ -11258,21 +11299,27 @@ static inline float w14e_alibi_slope_(u32 h, u32 n_head_log2, float max_bias) {
                 }}
                 float m_loc = fmax_hw_(max_f32x8_(s0), max_f32x8_(s1));
                 float tile_max = fmax_hw_(m_loc, fa_xor16_f32_(m_loc));
-                float Mnew = fmax_hw_(M, tile_max);
-                float ms_old = (M == neg_inf_f()) ? 0.0f : exp2f_hw_(M - Mnew);
-                float sum_loc = 0.0f;
+                float ms_old = 1.0f;
+                if (M == neg_inf_f() || tile_max > M + 8.0f) {{
+                    float Mnew = fmax_hw_(M, tile_max);
+                    ms_old = (M == neg_inf_f()) ? 0.0f : exp2f_hw_(M - Mnew);
+                    M = Mnew;
+                }}
                 #pragma unroll
                 for (u32 ii = 0u; ii < 8u; ++ii) {{
-                    s0[ii] = exp2f_hw_(s0[ii] - Mnew); sum_loc += s0[ii];
-                    s1[ii] = exp2f_hw_(s1[ii] - Mnew); sum_loc += s1[ii];
+                    s0[ii] = exp2f_hw_(s0[ii] - M);
+                    s1[ii] = exp2f_hw_(s1[ii] - M);
                 }}
-                S = S * ms_old + sum_loc + fa_xor16_f32_(sum_loc);
-                M = Mnew;
                 WAVE_LDS_SYNC();
                 __attribute__((address_space(3))) f16 * lds_p_grp = ((__attribute__((address_space(3))) f16 *)lds_sh) + q_grp * 1024u;
-                {{ f16x16 wp_ = wmma_acc_to_f16x16_(s0, lane); if (half == 0u) lds_store_f16x16_bk32_s_(lds_p_grp, q_l,  0u, wp_); }}
-                {{ f16x16 wp_ = wmma_acc_to_f16x16_(s1, lane); if (half == 0u) lds_store_f16x16_bk32_s_(lds_p_grp, q_l, 16u, wp_); }}
-                if (half == 0u) lds_ms[q_grp * 16u + q_l] = ms_old;
+                f16x16 wp0_ = wmma_acc_to_f16x16_(s0, lane);
+                f16x16 wp1_ = wmma_acc_to_f16x16_(s1, lane);
+                S = S * ms_old + fa_fdot2_sum_f16x16_(wp0_) + fa_fdot2_sum_f16x16_(wp1_);
+                if (half == 0u) {{
+                    lds_store_f16x16_bk32_s_(lds_p_grp, q_l,  0u, wp0_);
+                    lds_store_f16x16_bk32_s_(lds_p_grp, q_l, 16u, wp1_);
+                    lds_ms[q_grp * 16u + q_l] = ms_old;
+                }}
             }} else {{
 {emit_w14e_v128_sd_stage(kvname, "ktile", "nt", False)}
             }}
@@ -11327,7 +11374,7 @@ static inline float w14e_alibi_slope_(u32 h, u32 n_head_log2, float max_bias) {
             const u32 nt = (col_hi - ktile > 32u) ? 32u : (col_hi - ktile);
             f32x8 s0 = {{0,0,0,0,0,0,0,0}}, s1 = {{0,0,0,0,0,0,0,0}};
             if (any_q_active && d_off < dk_) {{
-                u32 ql_qk_ = q_l;
+                u32 ql_qk_ = (q_l & ~1u) | half;
                 __asm__ volatile("" : "+v"(ql_qk_));
 {qk128_sd_unr}
             }}
@@ -11338,20 +11385,22 @@ static inline float w14e_alibi_slope_(u32 h, u32 n_head_log2, float max_bias) {
             if (d_half == 0u) {{
 {sh_add_128}
                 float ms_old = 1.0f;
+                bool sm_live = false;
                 if (zero_mask) {{
                     s0 *= sc_l2; s1 *= sc_l2;
                     float m_loc = fmax_hw_(max_f32x8_(s0), max_f32x8_(s1));
                     float tile_max = fmax_hw_(m_loc, fa_xor16_f32_(m_loc));
-                    float Mnew = fmax_hw_(M, tile_max);
-                    ms_old = (M == neg_inf_f()) ? 0.0f : exp2f_hw_(M - Mnew);
-                    float sum_loc = 0.0f;
+                    if (M == neg_inf_f() || tile_max > M + 8.0f) {{
+                        float Mnew = fmax_hw_(M, tile_max);
+                        ms_old = (M == neg_inf_f()) ? 0.0f : exp2f_hw_(M - Mnew);
+                        M = Mnew;
+                    }}
                     #pragma unroll
                     for (u32 ii = 0u; ii < 8u; ++ii) {{
-                        s0[ii] = exp2f_hw_(s0[ii] - Mnew); sum_loc += s0[ii];
-                        s1[ii] = exp2f_hw_(s1[ii] - Mnew); sum_loc += s1[ii];
+                        s0[ii] = exp2f_hw_(s0[ii] - M);
+                        s1[ii] = exp2f_hw_(s1[ii] - M);
                     }}
-                    S = S * ms_old + sum_loc + fa_xor16_f32_(sum_loc);
-                    M = Mnew;
+                    sm_live = true;
                 }} else {{
                     float m_loc = neg_inf_f();
                     if (row_active) {{
@@ -11374,26 +11423,32 @@ static inline float w14e_alibi_slope_(u32 h, u32 n_head_log2, float max_bias) {
                         #undef W14E_SC128_
                     }}
                     float tile_max = fmax_hw_(m_loc, fa_xor16_f32_(m_loc));
-                    if (row_active && tile_max != neg_inf_f()) {{
-                        float Mnew = fmax_hw_(M, tile_max);
-                        ms_old = (M == neg_inf_f()) ? 0.0f : exp2f_hw_(M - Mnew);
-                        float sum_loc = 0.0f;
+                    sm_live = row_active && (tile_max != neg_inf_f());
+                    if (sm_live) {{
+                        if (M == neg_inf_f() || tile_max > M + 8.0f) {{
+                            float Mnew = fmax_hw_(M, tile_max);
+                            ms_old = (M == neg_inf_f()) ? 0.0f : exp2f_hw_(M - Mnew);
+                            M = Mnew;
+                        }}
                         #pragma unroll
                         for (u32 ii = 0u; ii < 8u; ++ii) {{
-                            s0[ii] = (s0[ii] == neg_inf_f()) ? 0.0f : exp2f_hw_(s0[ii] - Mnew); sum_loc += s0[ii];
-                            s1[ii] = (s1[ii] == neg_inf_f()) ? 0.0f : exp2f_hw_(s1[ii] - Mnew); sum_loc += s1[ii];
+                            s0[ii] = (s0[ii] == neg_inf_f()) ? 0.0f : exp2f_hw_(s0[ii] - M);
+                            s1[ii] = (s1[ii] == neg_inf_f()) ? 0.0f : exp2f_hw_(s1[ii] - M);
                         }}
-                        S = S * ms_old + sum_loc + fa_xor16_f32_(sum_loc);
-                        M = Mnew;
                     }} else {{
                         s0 = (f32x8){{0,0,0,0,0,0,0,0}}; s1 = (f32x8){{0,0,0,0,0,0,0,0}};
                     }}
                 }}
                 WAVE_LDS_SYNC();
                 __attribute__((address_space(3))) f16 * lds_p_grp = ((__attribute__((address_space(3))) f16 *)lds_sh) + q_grp * 1024u;
-                {{ f16x16 wp_ = wmma_acc_to_f16x16_(s0, lane); if (half == 0u) lds_store_f16x16_bk32_s_(lds_p_grp, q_l,  0u, wp_); }}
-                {{ f16x16 wp_ = wmma_acc_to_f16x16_(s1, lane); if (half == 0u) lds_store_f16x16_bk32_s_(lds_p_grp, q_l, 16u, wp_); }}
-                if (half == 0u) lds_ms[q_grp * 16u + q_l] = ms_old;
+                f16x16 wp0_ = wmma_acc_to_f16x16_(s0, lane);
+                f16x16 wp1_ = wmma_acc_to_f16x16_(s1, lane);
+                if (sm_live) S = S * ms_old + fa_fdot2_sum_f16x16_(wp0_) + fa_fdot2_sum_f16x16_(wp1_);
+                if (half == 0u) {{
+                    lds_store_f16x16_bk32_s_(lds_p_grp, q_l,  0u, wp0_);
+                    lds_store_f16x16_bk32_s_(lds_p_grp, q_l, 16u, wp1_);
+                    lds_ms[q_grp * 16u + q_l] = ms_old;
+                }}
             }} else {{
 {emit_w14e_v128_sd_stage(kvname, "ktile", "nt", True)}
             }}

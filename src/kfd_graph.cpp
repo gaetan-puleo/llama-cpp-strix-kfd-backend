@@ -4397,11 +4397,13 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 }
             }
         }
-        // Fusion 16: MoE Router SOFT_MAX(n<=256) + ARGSORT(DESC) + GET_ROWS(top-k) + SUM_ROWS + CLAMP + DIV -> 1 WG!
+        // Fusion 16: MoE Router SOFT_MAX(n<=512) + ARGSORT(DESC) + GET_ROWS(top-k) + SUM_ROWS + CLAMP + DIV -> 1 WG!
+        static const bool no_router_512 = (std::getenv("GGML_KFD_NO_ROUTER_512") != nullptr);
+        const int64_t f16_max_exp = no_router_512 ? 256 : 512;
         if (fuse_kind == 0 && !no_fuse && node->op == GGML_OP_SOFT_MAX && next_node &&
             node->src[0] && !node->src[1] && !node->src[2] &&
             node->src[0]->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32 &&
-            node->ne[0] >= 8 && node->ne[0] <= 256 && node->ne[2] == 1 && node->ne[3] == 1 &&
+            node->ne[0] >= 8 && node->ne[0] <= f16_max_exp && node->ne[2] == 1 && node->ne[3] == 1 &&
             ggml_is_contiguous(node->src[0]) && ggml_is_contiguous(node) &&
             op_f32(node, 1) == 0.0f && !(node->flags & GGML_TENSOR_FLAG_OUTPUT) &&
             next_node->op == GGML_OP_ARGSORT && op_i32(next_node, 0) == GGML_SORT_ORDER_DESC &&
@@ -4466,7 +4468,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 }
             }
         }
-        // Fusion 16B: TopK-then-Softmax MoE Router [ADD(bias)] + ARGSORT(DESC, n<=256) + GET_ROWS(top-k) + SOFT_MAX -> 1 launch!
+        // Fusion 16B: TopK-then-Softmax MoE Router [ADD(bias)] + ARGSORT(DESC, n<=512) + GET_ROWS(top-k) + SOFT_MAX -> 1 launch!
         if (fuse_kind == 0 && !no_fuse && next_node &&
             (node->op == GGML_OP_ADD || node->op == GGML_OP_ARGSORT)) {
             const ggml_tensor* logits_t = nullptr;
@@ -4475,7 +4477,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             int i_as = -1;
             if (node->op == GGML_OP_ADD && node->type == GGML_TYPE_F32 &&
                 node->src[0] && node->src[1] && ggml_is_contiguous(node) &&
-                node->ne[0] >= 8 && node->ne[0] <= 256 && node->ne[2] == 1 && node->ne[3] == 1 &&
+                node->ne[0] >= 8 && node->ne[0] <= f16_max_exp && node->ne[2] == 1 && node->ne[3] == 1 &&
                 !(node->flags & GGML_TENSOR_FLAG_OUTPUT) &&
                 next_node->op == GGML_OP_ARGSORT && op_i32(next_node, 0) == GGML_SORT_ORDER_DESC &&
                 next_node->src[0] && next_node->src[0]->data == node->data &&
@@ -4493,7 +4495,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 }
             } else if (node->op == GGML_OP_ARGSORT && op_i32(node, 0) == GGML_SORT_ORDER_DESC &&
                        node->src[0] && node->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(node->src[0]) &&
-                       node->ne[0] >= 8 && node->ne[0] <= 256 && node->ne[2] == 1 && node->ne[3] == 1 &&
+                       node->ne[0] >= 8 && node->ne[0] <= f16_max_exp && node->ne[2] == 1 && node->ne[3] == 1 &&
                        ggml_is_contiguous(node)) {
                 logits_t = node->src[0]; n_as = node; i_as = i;
             }
@@ -8206,7 +8208,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             fa.u32(n_exp); fa.u32(k_top); fa.u32(n_rows);
             fa.f32(sm_sc_); fa.f32(fuse_f0); fa.f32(fuse_f1);
             fa.u64(logits_t->nb[1]); fa.u64(fuse_out2->nb[1]); fa.u64(fuse_out->nb[1]);
-            if (n_rows >= 8u) {
+            if (n_rows >= 8u && n_exp <= 256u) {
                 fused_ok = launch_args(runtime, "k_moe_router_topk_batch_f32", grid_for(n_rows, 8u), 1, 1, 256, 1, 1, fa);
             } else {
                 fused_ok = launch_args(runtime, "k_moe_router_topk_f32", n_rows, 1, 1, 32, 1, 1, fa);

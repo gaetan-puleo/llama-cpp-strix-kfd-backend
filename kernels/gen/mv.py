@@ -7163,12 +7163,12 @@ static inline __attribute__((always_inline)) u32 w14d_f32_ord_key_(float v) {
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 static inline __attribute__((always_inline)) u32 w14d_warp_scan_incl_u32_(u32 v, u32 lane) {
-    #pragma unroll
-    for (u32 off = 1u; off < 32u; off <<= 1) {
-        u32 up = (u32)__builtin_amdgcn_ds_bpermute((int)(((lane >= off) ? (lane - off) : 0u) * 4u), (int)v);
-        if (lane >= off) v += up;
-    }
-    return v;
+    v += (u32)__builtin_amdgcn_update_dpp(0, (int)v, 0x111, 0xf, 0xf, 1);
+    v += (u32)__builtin_amdgcn_update_dpp(0, (int)v, 0x112, 0xf, 0xf, 1);
+    v += (u32)__builtin_amdgcn_update_dpp(0, (int)v, 0x114, 0xf, 0xf, 1);
+    v += (u32)__builtin_amdgcn_update_dpp(0, (int)v, 0x118, 0xf, 0xf, 1);
+    u32 lo = (u32)__builtin_amdgcn_readlane((int)v, 15);
+    return (lane >= 16u) ? (v + lo) : v;
 }
 """)
 

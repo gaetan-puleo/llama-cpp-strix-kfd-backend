@@ -3949,18 +3949,13 @@ static inline u32x2 w12_moe_pack_q6k_(u32 u, f16x2 d2) {
     return (u32x2){ua.u, ub.u};
 }
 static inline u32 w12_moe_warp_scan_inc_u32_(u32 v, u32 lane) {
-    u32 t;
-    t = (u32)__builtin_amdgcn_ds_bpermute((int)((lane >= 1u ? lane - 1u : 0u) * 4u), (int)v);
-    if (lane >= 1u) v += t;
-    t = (u32)__builtin_amdgcn_ds_bpermute((int)((lane >= 2u ? lane - 2u : 0u) * 4u), (int)v);
-    if (lane >= 2u) v += t;
-    t = (u32)__builtin_amdgcn_ds_bpermute((int)((lane >= 4u ? lane - 4u : 0u) * 4u), (int)v);
-    if (lane >= 4u) v += t;
-    t = (u32)__builtin_amdgcn_ds_bpermute((int)((lane >= 8u ? lane - 8u : 0u) * 4u), (int)v);
-    if (lane >= 8u) v += t;
-    t = (u32)__builtin_amdgcn_ds_bpermute((int)((lane >= 16u ? lane - 16u : 0u) * 4u), (int)v);
-    if (lane >= 16u) v += t;
-    return v;
+    /* Zero-ds_bpermute DPP wave inclusive scan (4 VALU + 1 SALU readlane, 0 LDS) */
+    v += (u32)__builtin_amdgcn_update_dpp(0, (int)v, 0x111, 0xf, 0xf, true);  /* row_shr:1 */
+    v += (u32)__builtin_amdgcn_update_dpp(0, (int)v, 0x112, 0xf, 0xf, true);  /* row_shr:2 */
+    v += (u32)__builtin_amdgcn_update_dpp(0, (int)v, 0x114, 0xf, 0xf, true);  /* row_shr:4 */
+    v += (u32)__builtin_amdgcn_update_dpp(0, (int)v, 0x118, 0xf, 0xf, true);  /* row_shr:8 */
+    u32 lo = (u32)__builtin_amdgcn_readlane((int)v, 15);
+    return (lane >= 16u) ? (v + lo) : v;
 }
 """)
 
@@ -4126,6 +4121,7 @@ static inline u32 w12_moe_warp_scan_inc_u32_(u32 v, u32 lane) {
     u32 run_p = 0u, run_t = 0u;
     #pragma unroll
     for (u32 ch = 0u; ch < 2u; ++ch) {
+        if (ch == 1u && n_experts <= 256u) break;
         u32 e = ch * 256u + tid;
         u32 c = (e < n_experts) ? lds_tot[e] : 0u;
         u32 t = (c + tile_bn - 1u) >> bn_sh;

@@ -401,115 +401,127 @@ def emit_norm_kernels():
 
 
 def emit_fused_decode_kernels():
-    # Standalone hot 0-LDS 32-thread MoE router top-k kernel (restored from 6542d27);
+    # Standalone hot 0-LDS 32-thread MoE router top-k kernel (n_exp <= 512, Radiance P-key selection);
     # remaining decode fusions live in k_decode_fused_op (emit_w14a_kernels).
     out = []
+    out.append(r"""
+static inline __attribute__((always_inline)) u32 rt_ord_f32_(float x) {
+    union { float f; u32 u; } cv;
+    cv.f = x;
+    u32 u = cv.u;
+    const bool is_nan = ((u & 0x7f800000u) == 0x7f800000u) && ((u & 0x007fffffu) != 0u);
+    if (u == 0x80000000u) u = 0u;
+    const u32 ord = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+    return is_nan ? 0u : ord;
+}
+static inline __attribute__((always_inline)) float rt_unord_f32_(u32 ord) {
+    return u32_as_f32_((ord & 0x80000000u) ? (ord & 0x7fffffffu) : ~ord);
+}
+static inline __attribute__((always_inline)) u64 rt_warp_min_u64_dpp_(u64 v) {
+    u32 lo = (u32)v, hi = (u32)(v >> 32), olo, ohi;
+    #define RT_MIN64_STEP_(OP_) do { \
+        __asm__("v_mov_b32_dpp %0, %1 " OP_ " row_mask:0xf bank_mask:0xf" : "=v"(olo) : "v"(lo)); \
+        __asm__("v_mov_b32_dpp %0, %1 " OP_ " row_mask:0xf bank_mask:0xf" : "=v"(ohi) : "v"(hi)); \
+        const u64 ov_ = ((u64)ohi << 32) | (u64)olo; \
+        if (ov_ < v) { v = ov_; lo = olo; hi = ohi; } \
+    } while (0)
+    RT_MIN64_STEP_("quad_perm:[1,0,3,2]");
+    RT_MIN64_STEP_("quad_perm:[2,3,0,1]");
+    RT_MIN64_STEP_("row_half_mirror");
+    RT_MIN64_STEP_("row_mirror");
+    #undef RT_MIN64_STEP_
+    __asm__("v_permlanex16_b32 %0, %1, 0, 0" : "=v"(olo) : "v"(lo));
+    __asm__("v_permlanex16_b32 %0, %1, 0, 0" : "=v"(ohi) : "v"(hi));
+    const u64 ov = ((u64)ohi << 32) | (u64)olo;
+    return (ov < v) ? ov : v;
+}
+""")
     out.append(emit_kernel("k_moe_router_topk_f32",
         ["const float * logits", "const float * bias", "i32 * idx_dst", "float * probs_dst",
          "u32 n_exp", "u32 k_top", "u32 n_rows", "float sm_scale", "float clamp_min", "float clamp_max",
          "u64 l_nb1", "u64 i_nb1", "u64 p_nb1"], r"""
     const u32 lane = LID_X();
     const u32 row  = WG_X();
-    if (row >= n_rows) return;
+    if (row >= n_rows || n_exp == 0u || k_top == 0u) return;
     const float * lr = (const float *)((const u8 *)logits + (u64)row * l_nb1);
     i32 * ir = (i32 *)((u8 *)idx_dst + (u64)row * i_nb1);
     float * pr = (float *)((u8 *)probs_dst + (u64)row * p_nb1);
-    const u32 base = lane * 8u;
     const bool pre_sm = (clamp_min >= 0.0f);
-    float v0, v1, v2, v3, v4, v5, v6, v7;
-    if (base + 7u < n_exp && (((u64)lr) & 15u) == 0u) {
-        f32x4 a = *(const f32x4 *)(lr + base);
-        f32x4 b = *(const f32x4 *)(lr + base + 4u);
-        if (bias) {
-            if ((((u64)bias) & 15u) == 0u) {
-                a += *(const f32x4 *)(bias + base);
-                b += *(const f32x4 *)(bias + base + 4u);
-            } else {
-                a[0]+=bias[base+0u]; a[1]+=bias[base+1u]; a[2]+=bias[base+2u]; a[3]+=bias[base+3u];
-                b[0]+=bias[base+4u]; b[1]+=bias[base+5u]; b[2]+=bias[base+6u]; b[3]+=bias[base+7u];
-            }
-        }
-        v0 = a[0]; v1 = a[1]; v2 = a[2]; v3 = a[3];
-        v4 = b[0]; v5 = b[1]; v6 = b[2]; v7 = b[3];
-    } else {
-        v0 = (base + 0u < n_exp) ? (lr[base + 0u] + (bias ? bias[base + 0u] : 0.0f)) : neg_inf_f();
-        v1 = (base + 1u < n_exp) ? (lr[base + 1u] + (bias ? bias[base + 1u] : 0.0f)) : neg_inf_f();
-        v2 = (base + 2u < n_exp) ? (lr[base + 2u] + (bias ? bias[base + 2u] : 0.0f)) : neg_inf_f();
-        v3 = (base + 3u < n_exp) ? (lr[base + 3u] + (bias ? bias[base + 3u] : 0.0f)) : neg_inf_f();
-        v4 = (base + 4u < n_exp) ? (lr[base + 4u] + (bias ? bias[base + 4u] : 0.0f)) : neg_inf_f();
-        v5 = (base + 5u < n_exp) ? (lr[base + 5u] + (bias ? bias[base + 5u] : 0.0f)) : neg_inf_f();
-        v6 = (base + 6u < n_exp) ? (lr[base + 6u] + (bias ? bias[base + 6u] : 0.0f)) : neg_inf_f();
-        v7 = (base + 7u < n_exp) ? (lr[base + 7u] + (bias ? bias[base + 7u] : 0.0f)) : neg_inf_f();
-    }
-    if (pre_sm) {
-        if (base + 0u < n_exp) v0 *= sm_scale;
-        if (base + 1u < n_exp) v1 *= sm_scale;
-        if (base + 2u < n_exp) v2 *= sm_scale;
-        if (base + 3u < n_exp) v3 *= sm_scale;
-        if (base + 4u < n_exp) v4 *= sm_scale;
-        if (base + 5u < n_exp) v5 *= sm_scale;
-        if (base + 6u < n_exp) v6 *= sm_scale;
-        if (base + 7u < n_exp) v7 *= sm_scale;
-        float m01 = v0 > v1 ? v0 : v1, m23 = v2 > v3 ? v2 : v3;
-        float m45 = v4 > v5 ? v4 : v5, m67 = v6 > v7 ? v6 : v7;
-        float lmax = (m01 > m23 ? m01 : m23), rmax = (m45 > m67 ? m45 : m67);
-        float gmax = w12_23_warp_max_dpp_(lmax > rmax ? lmax : rmax);
-        float e0 = (base + 0u < n_exp) ? fast_expf_(v0 - gmax) : 0.0f;
-        float e1 = (base + 1u < n_exp) ? fast_expf_(v1 - gmax) : 0.0f;
-        float e2 = (base + 2u < n_exp) ? fast_expf_(v2 - gmax) : 0.0f;
-        float e3 = (base + 3u < n_exp) ? fast_expf_(v3 - gmax) : 0.0f;
-        float e4 = (base + 4u < n_exp) ? fast_expf_(v4 - gmax) : 0.0f;
-        float e5 = (base + 5u < n_exp) ? fast_expf_(v5 - gmax) : 0.0f;
-        float e6 = (base + 6u < n_exp) ? fast_expf_(v6 - gmax) : 0.0f;
-        float e7 = (base + 7u < n_exp) ? fast_expf_(v7 - gmax) : 0.0f;
-        float gsum = w12_23_warp_sum_dpp_(((e0 + e1) + (e2 + e3)) + ((e4 + e5) + (e6 + e7)));
-        float inv_g = (gsum > 0.0f) ? (1.0f / gsum) : 0.0f;
-        v0 = (base + 0u < n_exp && gsum > 0.0f) ? (e0 * inv_g) : neg_inf_f();
-        v1 = (base + 1u < n_exp && gsum > 0.0f) ? (e1 * inv_g) : neg_inf_f();
-        v2 = (base + 2u < n_exp && gsum > 0.0f) ? (e2 * inv_g) : neg_inf_f();
-        v3 = (base + 3u < n_exp && gsum > 0.0f) ? (e3 * inv_g) : neg_inf_f();
-        v4 = (base + 4u < n_exp && gsum > 0.0f) ? (e4 * inv_g) : neg_inf_f();
-        v5 = (base + 5u < n_exp && gsum > 0.0f) ? (e5 * inv_g) : neg_inf_f();
-        v6 = (base + 6u < n_exp && gsum > 0.0f) ? (e6 * inv_g) : neg_inf_f();
-        v7 = (base + 7u < n_exp && gsum > 0.0f) ? (e7 * inv_g) : neg_inf_f();
-    }
-    float lm = v0; u32 li = base;
-    if (v1 > lm) { lm = v1; li = base + 1u; }
-    if (v2 > lm) { lm = v2; li = base + 2u; }
-    if (v3 > lm) { lm = v3; li = base + 3u; }
-    if (v4 > lm) { lm = v4; li = base + 4u; }
-    if (v5 > lm) { lm = v5; li = base + 5u; }
-    if (v6 > lm) { lm = v6; li = base + 6u; }
-    if (v7 > lm) { lm = v7; li = base + 7u; }
     float out_v = 0.0f;
     u32   out_i = 0u;
-    for (u32 t = 0u; t < k_top; ++t) {
-        float gbv = w12_23_warp_max_dpp_(lm);
-        u32 mask = (u32)__builtin_amdgcn_ballot_w32(lm == gbv);
-        u32 win_lane = mask ? (u32)__builtin_ctz(mask) : 0u;
-        u32 bi = (u32)__builtin_amdgcn_readlane((int)li, (int)win_lane);
-        if (bi >= n_exp) bi = t % n_exp;
-        if (lane == t) { out_v = gbv; out_i = bi; }
-        if (lane == win_lane && base < n_exp) {
-            u32 off = bi - base;
-            if (off == 0u) v0 = neg_inf_f();
-            else if (off == 1u) v1 = neg_inf_f();
-            else if (off == 2u) v2 = neg_inf_f();
-            else if (off == 3u) v3 = neg_inf_f();
-            else if (off == 4u) v4 = neg_inf_f();
-            else if (off == 5u) v5 = neg_inf_f();
-            else if (off == 6u) v6 = neg_inf_f();
-            else v7 = neg_inf_f();
-            lm = v0; li = base;
-            if (v1 > lm) { lm = v1; li = base + 1u; }
-            if (v2 > lm) { lm = v2; li = base + 2u; }
-            if (v3 > lm) { lm = v3; li = base + 3u; }
-            if (v4 > lm) { lm = v4; li = base + 4u; }
-            if (v5 > lm) { lm = v5; li = base + 5u; }
-            if (v6 > lm) { lm = v6; li = base + 6u; }
-            if (v7 > lm) { lm = v7; li = base + 7u; }
-        }
+
+    #define RT_SELECT_BODY_(MAXOWN_) do { \
+        float v[MAXOWN_]; \
+        _Pragma("unroll") \
+        for (u32 i = 0u; i < (MAXOWN_); ++i) { \
+            const u32 e = lane + i * 32u; \
+            const u32 idx = (e < n_exp) ? e : 0u; \
+            v[i] = lr[idx]; \
+            if (bias) v[i] += bias[idx]; \
+        } \
+        if (pre_sm) { \
+            float lmax = neg_inf_f(); \
+            _Pragma("unroll") \
+            for (u32 i = 0u; i < (MAXOWN_); ++i) { \
+                const u32 e = lane + i * 32u; \
+                if (e < n_exp) { v[i] *= sm_scale; if (v[i] > lmax) lmax = v[i]; } \
+            } \
+            const float gmax = w12_23_warp_max_dpp_(lmax); \
+            float lsum = 0.0f; \
+            _Pragma("unroll") \
+            for (u32 i = 0u; i < (MAXOWN_); ++i) { \
+                const u32 e = lane + i * 32u; \
+                const float ev = (e < n_exp) ? fast_expf_(v[i] - gmax) : 0.0f; \
+                v[i] = ev; \
+                lsum += ev; \
+            } \
+            const float gsum = w12_23_warp_sum_dpp_(lsum); \
+            const float inv_g = (gsum > 0.0f) ? (1.0f / gsum) : 0.0f; \
+            _Pragma("unroll") \
+            for (u32 i = 0u; i < (MAXOWN_); ++i) { \
+                const u32 e = lane + i * 32u; \
+                v[i] = (e < n_exp && gsum > 0.0f) ? (v[i] * inv_g) : neg_inf_f(); \
+            } \
+        } \
+        u32 ord[MAXOWN_]; \
+        _Pragma("unroll") \
+        for (u32 i = 0u; i < (MAXOWN_); ++i) { \
+            const u32 e = lane + i * 32u; \
+            ord[i] = (e < n_exp) ? rt_ord_f32_(v[i]) : 0u; \
+        } \
+        u64 P = 0xffffffffffffffffull; \
+        for (u32 t = 0u; t < k_top; ++t) { \
+            u64 d = 0xffffffffffffffffull; \
+            _Pragma("unroll") \
+            for (u32 i = 0u; i < (MAXOWN_); ++i) { \
+                const u32 e = lane + i * 32u; \
+                const u64 ki = (ord[i] != 0u) ? (((u64)ord[i] << 10) | ((~e) & 0x3ffu)) : 0ull; \
+                const u64 diff = P - ki; \
+                if (diff < d) d = diff; \
+            } \
+            const u64 best = P - rt_warp_min_u64_dpp_(d); \
+            u32 bi; \
+            float bv; \
+            if (best == 0ull) { \
+                bi = t % n_exp; \
+                bv = pre_sm ? 0.0f : neg_inf_f(); \
+            } else { \
+                bi = (~(u32)best) & 0x3ffu; \
+                if (bi >= n_exp) bi = t % n_exp; \
+                bv = rt_unord_f32_((u32)(best >> 10)); \
+                P = best - 1ull; \
+            } \
+            if (lane == t) { out_v = bv; out_i = bi; } \
+        } \
+    } while (0)
+
+    if (n_exp <= 256u) {
+        RT_SELECT_BODY_(8u);
+    } else {
+        RT_SELECT_BODY_(16u);
     }
+    #undef RT_SELECT_BODY_
+
     if (pre_sm) {
         float psum = w12_23_warp_sum_dpp_(lane < k_top ? out_v : 0.0f);
         float denom = psum;
