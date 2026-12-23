@@ -692,11 +692,18 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                         add_r(w_);
                         if (rn) { add_r(rn->src[1]); add_r(rn->src[2]); }
                         if (sr) { add_r(sr->src[1]); }
-                    } else if (pu.fuse_kind == FK_SSM_SCAN_CPY) {
+                    } else if (pu.fuse_kind == FK_SSM_SCAN_CPY || pu.fuse_kind == 11) {
                         const ggml_tensor* fo = cgraph->nodes[pu.fuse_out_idx];
                         if (!fo) return false;
                         add_w(nd); add_w(fo);
                         for (int s = 0; s < GGML_MAX_SRC; ++s) add_r(nd->src[s]);
+                    } else if (pu.fuse_kind == 20) {
+                        const ggml_tensor* fo  = cgraph->nodes[pu.fuse_out_idx];
+                        const ggml_tensor* fo2 = cgraph->nodes[pu.fuse_out2_idx];
+                        const ggml_tensor* cv  = (pu.f20_conv_idx >= 0) ? cgraph->nodes[pu.f20_conv_idx] : nullptr;
+                        if (!fo || !fo2 || !cv || !cv->src[1]) return false;
+                        add_w(fo); add_w(fo2);
+                        add_r(nd->src[0]); add_r(nd->src[1]); add_r(cv->src[1]);
                     } else {
                         return false;
                     }
@@ -10342,7 +10349,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                         bool ok_m4 = true;
                         if (probs_alias) {
                             const uint32_t P = ns * nt;
-                            if (P > 256u) {
+                            if (P > 256u || probs->nb[1] != 4u || probs->nb[2] != static_cast<size_t>(ns) * 4u) {
                                 ok_m4 = false;
                             } else if (ctx->registry->moe_buf_in_use) {
                                 ok_m4 = runtime.barrier_flush_only();
@@ -10390,7 +10397,8 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                     }
                 } else if ((as->type == GGML_TYPE_Q5_K || as->type == GGML_TYPE_Q6_K) &&
                            nt >= 2u && nt <= 16u && ns * nt <= 256u &&
-                           fuse_out->nb[0] == 4u && probs->nb[1] == 4u && (probs->nb[2] & 3u) == 0u) {
+                           fuse_out->nb[0] == 4u && probs->nb[1] == 4u &&
+                           (probs->nb[2] & 3u) == 0u && probs->nb[2] < (65536u << 2)) {
                     void* tbuf = w9a_ensure_moe_tasks(runtime, ctx->registry, ids);
                     if (tbuf) {
                         const bool probs_alias = ranges_overlap(tensor_range(fuse_out), tensor_range(probs));
@@ -10399,7 +10407,9 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                         bool ok_m4 = true;
                         if (probs_alias) {
                             const uint32_t P = ns * nt;
-                            if (ctx->registry->moe_buf_in_use) {
+                            if (probs->nb[1] != 4u || probs->nb[2] != static_cast<size_t>(ns) * 4u) {
+                                ok_m4 = false;
+                            } else if (ctx->registry->moe_buf_in_use) {
                                 ok_m4 = runtime.barrier_flush_only();
                                 if (ok_m4) ctx->registry->clear_in_use();
                             }
@@ -10451,7 +10461,8 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                             ctx->registry->w9a_moe_cache.valid = false;
                             if (probs_alias) {
                                 void* p_probs = cbuf;
-                                ok_fb = launch_copy(runtime, probs->data, p_probs, P);
+                                ok_fb = (probs->nb[1] == 4u && probs->nb[2] == static_cast<size_t>(ns) * 4u) &&
+                                        launch_copy(runtime, probs->data, p_probs, P);
                                 probs_ptr = p_probs;
                                 probs_nb2 = static_cast<uint64_t>(ns) * sizeof(float);
                             }

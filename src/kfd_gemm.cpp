@@ -391,7 +391,8 @@ bool dispatch_fast_mv_mm(
         }
         return launch_w14d_mm(runtime, a, b, dst, add_ptr, add_sm, n, m, k, batch2, r2, r3, bz, m4_soa_ok);
     }
-    if (a->type == GGML_TYPE_Q8_0 && (k & 31u) == 0u && (a_al & 1u) == 0u) {
+    if (a->type == GGML_TYPE_Q8_0 && (k & 31u) == 0u && (a_al & 1u) == 0u &&
+        static_cast<uint64_t>(k >> 5) * 34ULL <= 0x7fffffffULL) {
         *handled = true;
         kfd_ensure_aos(registry, a, false);
         const uint32_t gy_m = (m + 7u) / 8u;
@@ -490,9 +491,20 @@ bool dispatch_mul_mat_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_
             if (m >= 2u && m <= 16u && !dst_opt) {
                 bool allow_m4_16 = false;
                 bool skip_m4_tune = false;
+                const bool m4_b_ok = (b->nb[0] == sizeof(float) && b->nb[1] > 0 && node->nb[0] == sizeof(float) &&
+                                      ((b_addr | b->nb[1] | b->nb[2] | b->nb[3]) & 15u) == 0u);
+                const uint64_t m4_a_al = a_addr | a->nb[1];
+                const bool m4_type_ok =
+                    (w14d_prec_ok(node) && w14d_type_ok(a->type, k, false, false)) ||
+                    (a->type == GGML_TYPE_Q8_0 && (k & 31u) == 0u && (m4_a_al & 1u) == 0u &&
+                     static_cast<uint64_t>(k >> 5) * 34ULL <= 0x7fffffffULL) ||
+                    (a->type == GGML_TYPE_MXFP4 && (k & 31u) == 0u &&
+                     static_cast<uint64_t>(k >> 5) * 17ULL <= 0x7fffffffULL) ||
+                    ((a->type == GGML_TYPE_F16 || a->type == GGML_TYPE_BF16) && (m4_a_al & 15u) == 0u);
                 const bool tune_gemm_cand = registry && m >= 5u && m <= 16u && !sa && !sb &&
                                             batch2 == 1u && batch3 == 1u && a_ne2 == 1u && a_ne3 == 1u &&
                                             n < 65536u && b->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32 &&
+                                            m4_b_ok && m4_type_ok &&
                                             (node->data != a->data) && (node->data != b->data);
                 if (tune_gemm_cand) {
                     const KfdTuneKey gkey{TUNE_GEMM_PATH, static_cast<uint32_t>(a->type), m, n, k};
@@ -584,7 +596,7 @@ bool dispatch_mul_mat_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_
             const bool wmma_sa_ok = (!sa || sa->type == GGML_TYPE_F32);
             const bool b_is_fp = (b->type == GGML_TYPE_F32 || b->type == GGML_TYPE_F16 || b->type == GGML_TYPE_BF16);
             const size_t b_esz = ggml_type_size(b->type);
-            const bool wmma_layout = !no_wmma && allow_f16_wmma && wmma_sa_ok && !sb &&
+            const bool wmma_layout = !no_wmma && registry && allow_f16_wmma && wmma_sa_ok && !sb &&
                                      b_is_fp && node->type == GGML_TYPE_F32 &&
                                      b->nb[0] == b_esz && b->nb[1] > 0 &&
                                      node->nb[0] == sizeof(float) &&
@@ -928,6 +940,7 @@ bool dispatch_mul_mat_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_
                             std::snprintf(wname, sizeof(wname), "k_wmma_%s_%s", cfg, wsfx_eff);
                         }
                         const bool wmma256_soa_ok = is_256 && !use_dbA64 && (a_ptr == a->data) &&
+                                                    a_ne2 == 1u && a_ne3 == 1u &&
                                                     KfdRegistry::soa_type_ok(a->type) &&
                                                     registry && registry->find_soa_exact(a, n, k);
                         if (!wmma256_soa_ok && registry && a_ptr == a->data && registry->has_soa_overlap(a)) {

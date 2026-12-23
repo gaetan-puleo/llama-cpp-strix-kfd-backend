@@ -2119,6 +2119,7 @@ def emit_w12_conv_2d_3d_wmma_kernels():
         return;"""
 
     wmma_body = f"""
+    if (KH > 3u || KW > 3u) return;
     __attribute__((address_space(3), aligned(16))) static f16 lds_x[6 * 34 * 32];
     __attribute__((address_space(3), aligned(16))) static f16 lds_w[2][128 * 32];
     const u32 tid = LID_X();

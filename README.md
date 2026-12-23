@@ -2,7 +2,7 @@
 
 `ggml-kfd` is a standalone, out-of-tree GGML dynamic backend (`GGML_BACKEND_API_VERSION` 3) for AMD Strix Halo (RDNA 3.5 / Radeon 8060S / `gfx1151`, 40 CUs, 32 MiB MALL Infinity Cache, 242 GB/s LPDDR5X) that submits PM4 compute packets directly through `/dev/kfd` and `/dev/dri/renderD*` with **zero HIP, ROCm, or HSA runtime dependencies**.
 
-All GPU kernels (**221 unique kernels**, down from ~2,000) are generated as freestanding C by `kernels/generate.py` and compiled at build time with `clang -target amdgcn-amd-amdhsa -mcpu=gfx1151 -nostdlib` into a single ELF64 HSACO (`build/kfd_kernels.hsaco`, ~5.1 MB) verified to have **0 VGPR spills**, **0 VGPR occupancy cliffs**, and **`private_segment_fixed_size == 0`** across every kernel.
+All GPU kernels (**219 unique kernels**, down from ~2,000) are generated as freestanding C by `kernels/generate.py` and compiled at build time with `clang -target amdgcn-amd-amdhsa -mcpu=gfx1151 -nostdlib` into a single ELF64 HSACO (`build/kfd_kernels.hsaco`, ~5.1 MB) verified to have **0 VGPR spills**, **0 VGPR occupancy cliffs**, and **`private_segment_fixed_size == 0`** across every kernel.
 
 ## Highlights
 
@@ -145,7 +145,7 @@ GGML_BACKEND_PATH="$PWD/build/libggml-kfd.so" \
 ```
 
 Validation status (`71c3ca7`):
-- **HSACO audit:** 221 unique kernels, 0 VGPR spills, 0 occupancy cliffs, `private_segment_fixed_size == 0`, LDS <= 64 KiB across all kernels.
+- **HSACO audit:** 219 unique kernels, 0 VGPR spills, 0 occupancy cliffs, `private_segment_fixed_size == 0`, LDS <= 64 KiB across all kernels.
 - **`test-backend-ops test -b KFD0`:** **28,666 / 28,666** Release + UBSan-trap (`-fsanitize=undefined -fsanitize-trap=undefined`, **0 UBSan traps**), including `MUL_MAT` (3,188/3,188), `MUL_MAT_ID` (1,758/1,758), `FLASH_ATTN_EXT` (6,406/6,406), `CPY`, `SET_ROWS`, `CONV_2D`, `TOP_K`/`ARGSORT`, recurrent/SSM ops, and optimizer ops.
 - **VRAM lifecycle:** `0.0 MiB` leak verified across 5 consecutive model load/unload swaps.
 

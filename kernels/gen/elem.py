@@ -3682,6 +3682,7 @@ static inline void w12_23_store_f16x4_(__attribute__((address_space(1))) u16 * k
         }
         const __attribute__((address_space(1))) u32x4 * sp4 = (const __attribute__((address_space(1))) u32x4 *)sp;
         const u32 av = a_ne0 >> shift_v;
+        if (av == 0u) return;
         #pragma unroll
         for (u32 k = 0u; k < 4u; ++k) {
             const u32 c = wg_base + k * 256u + tid;
@@ -3710,6 +3711,7 @@ static inline void w12_23_store_f16x4_(__attribute__((address_space(1))) u16 * k
                                        : ((u32)(*(const __attribute__((address_space(1))) u16 *)sp) | ((u32)(*(const __attribute__((address_space(1))) u16 *)sp) << 16));
                 val = (u32x4){sw_, sw_, sw_, sw_};
             } else {
+                if (av == 0u) return;
                 val = ((const __attribute__((address_space(1))) u32x4 *)sp)[(a_ne0 == ne0) ? c0 : (c0 % av)];
             }
             __attribute__((address_space(1))) u32x4 * dp = d_flat

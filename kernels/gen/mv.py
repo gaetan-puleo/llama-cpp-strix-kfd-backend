@@ -6620,35 +6620,7 @@ static inline void w14d_warp_sum4_dpp_(float * o0, float * o1, float * o2, float
         stores_256.append("        }")
     stores_256.append("    }")
 
-    def w14d_slice_64(ks_val):
-        return f"""            {{
-                f16x16 fa0 = lds_load_f16x16_bk64_(lds_a, wm * 32u + lane_rc, {ks_val}u);
-                f16x16 fa1 = lds_load_f16x16_bk64_(lds_a, wm * 32u + 16u + lane_rc, {ks_val}u);
-                f16x16 fb0 = lds_load_f16x16_bk64_(lds_b, wn * 32u + lane_rc, {ks_val}u);
-                f16x16 fb1 = lds_load_f16x16_bk64_(lds_b, wn * 32u + 16u + lane_rc, {ks_val}u);
-                __builtin_amdgcn_s_setprio(1);
-                acc_0_0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fb0, fa0, acc_0_0);
-                acc_0_1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fb0, fa1, acc_0_1);
-                acc_1_0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fb1, fa0, acc_1_0);
-                acc_1_1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fb1, fa1, acc_1_1);
-                __builtin_amdgcn_s_setprio(0);
-            }}"""
-
-    stores_64 = []
-    for tn in range(2):
-        stores_64.append(f"    {{ const u32 tok_b = n_tile * 64u + wn * 32u + {tn*16}u + lane_half;")
-        for tm in range(2):
-            stores_64.append(f"      {{ const u32 row = m_tile * 64u + wm * 32u + {tm*16}u + lane_rc;")
-            stores_64.append("        if (row < n) {")
-            stores_64.append("            #pragma unroll")
-            stores_64.append("            for (u32 ii = 0u; ii < 8u; ++ii) {")
-            stores_64.append("                u32 tok = tok_b + ii * 2u;")
-            stores_64.append(f"                if (tok < m) *(float *)(c_b + (u64)tok * c_nb1 + (u64)row * c_nb0) = acc_{tn}_{tm}[ii];")
-            stores_64.append("            }")
-            stores_64.append("        } }")
-        stores_64.append("    }")
-
-    # Keep BitNet tq2_0 (128x256 + 64) and LFM2.5 iq3_s (128x256); other rare quants route to universal k_mm_generic / WMMA generic
+    # Keep BitNet tq2_0 (128x256) and LFM2.5 iq3_s (128x256); 64x64 routes to k_wmma_64_generic
     for wt in ("tq2_0", "iq3_s"):
         # --- 4A. k_wmma_128x256_<wt> (vectorized + software-pipelined + LDS grid where <= 65536B!) ---
         g_init_256, use_lds_256 = w14d_wmma_grid_init(wt, 256, True)
@@ -6776,82 +6748,6 @@ static inline void w14d_warp_sum4_dpp_(float * o0, float * o1, float * o2, float
 {chr(10).join(stores_256)}"""
         out.append(emit_kernel(f"k_wmma_128x256_{wt}", wmma_params_256, body_w256,
                                "amdgpu_flat_work_group_size(256, 256)"))
-
-        # --- 4B. k_wmma_64_<wt> (vectorized + LDS grid for ALL 9 formats!) ---
-        g_init_64, use_lds_64 = w14d_wmma_grid_init(wt, 128, False)
-        pro64 = []
-        for p in range(4):
-            pro64.append(w14d_wmma_load8(wt, f"m_tile * 64u + sr0 + {p*16}u", "kbase0 + g8 * 8u", f"pa{p}", "(a_inb || (row < n && k0 < k))", use_lds_64))
-        for p in range(4):
-            pro64.append(f"            {{ const u32 tok = n_tile * 64u + sr0 + {p*16}u; pb{p} = (n_full || tok < m) ? *(const u32x4 *)(b_b + (u64)tok * b_nb1 + (u64)(kbase0 + g8 * 8u) * 2u) : (u32x4){{0,0,0,0}}; }}")
-        inter64 = []
-        for p in range(4):
-            inter64.append(f"            {{ const u32 tok = n_tile * 64u + sr0 + {p*16}u; pb{p} = (n_full || tok < m) ? *(const u32x4 *)(b_b + (u64)tok * b_nb1 + (u64)(kbase_nxt + g8 * 8u) * 2u) : (u32x4){{0,0,0,0}}; }}")
-            inter64.append(w14d_slice_64(p * 16))
-            inter64.append(w14d_wmma_load8(wt, f"m_tile * 64u + sr0 + {p*16}u", "kbase_nxt + g8 * 8u", f"pa{p}", "(a_inb || (row < n && k0 < k))", use_lds_64))
-        commit_a64 = "\n".join(f"            {{ u32 rl = sr0 + {p*16}u; *(__attribute__((address_space(3))) u32x4 *)(lds_a + rl * 64u + (g8 ^ ((rl >> 1) & 7u)) * 8u) = pa{p}; }}" for p in range(4))
-        commit_b64 = "\n".join(f"            {{ u32 rl = sr0 + {p*16}u; *(__attribute__((address_space(3))) u32x4 *)(lds_b + rl * 64u + (g8 ^ ((rl >> 1) & 7u)) * 8u) = pb{p}; }}" for p in range(4))
-        epi64 = "\n".join(w14d_slice_64(p * 16) for p in range(4))
-
-        body_w64 = f"""
-    __attribute__((address_space(3), aligned(16))) static f16 lds_a[64 * 64];
-    __attribute__((address_space(3), aligned(16))) static f16 lds_b[64 * 64];
-{g_init_64}
-    const u32 tid = LID_X(), wid = tid >> 5, lane = tid & 31u;
-    const u32 sr0 = tid >> 3, g8 = tid & 7u;
-    const u32 wg = WG_X();
-    const u32 m_tiles = (n + 63u) / 64u;
-    const u32 grp_wgs = 8u * n_tiles;
-    const u32 grp_id = wg / grp_wgs;
-    const u32 first_m = grp_id * 8u;
-    const u32 grp_m = (m_tiles - first_m < 8u) ? (m_tiles - first_m) : 8u;
-    const u32 in_grp = wg - grp_id * grp_wgs;
-    const u32 m_tile = first_m + (in_grp % grp_m);
-    const u32 n_tile = in_grp / grp_m;
-    const u32 bz = WG_Z();
-    const u32 b2 = (bz == 0u) ? 0u : (bz % batch2);
-    const u32 b3 = (bz == 0u) ? 0u : (bz / batch2);
-    const u8 * a_b = a + (u64)(b2 / r2) * a_nb2 + (u64)(b3 / r3) * a_nb3;
-    const u8 * b_b = b + (u64)b2 * b_nb2 + (u64)b3 * b_nb3;
-    u8 * c_b = c + (u64)b2 * c_nb2 + (u64)b3 * c_nb3;
-    const u32 wm = wid & 1u, wn = wid >> 1;
-    const u32 lane_rc = lane & 15u, lane_half = lane >> 4;
-    const bool m_full = (m_tile * 64u + 64u <= n);
-    const bool n_full = (n_tile * 64u + 64u <= m);
-    f32x8 acc_0_0 = {{0,0,0,0,0,0,0,0}}, acc_0_1 = {{0,0,0,0,0,0,0,0}};
-    f32x8 acc_1_0 = {{0,0,0,0,0,0,0,0}}, acc_1_1 = {{0,0,0,0,0,0,0,0}};
-    const u32 nk = (k + 63u) >> 6;
-    const u32 k_off = (nk > 8u) ? (nk >= 32u ? ((m_tile * 7u + n_tile * 13u) & 31u) : ((m_tile * 3u + n_tile * 5u) & 7u)) : 0u;
-    if (nk > 0u) {{
-        u32x4 pa0, pa1, pa2, pa3;
-        u32x4 pb0, pb1, pb2, pb3;
-        {{
-            const u32 kbase0 = k_off << 6;
-            const bool a_inb = m_full && (kbase0 + 64u <= k);
-{chr(10).join(pro64)}
-{commit_a64}
-{commit_b64}
-        }}
-        BARRIER();
-        for (u32 ki = 0u; ki + 1u < nk; ++ki) {{
-            u32 ks_blk = ki + 1u + k_off;
-            if (ks_blk >= nk) ks_blk -= nk;
-            const u32 kbase_nxt = ks_blk << 6;
-            const bool a_inb = m_full && (kbase_nxt + 64u <= k);
-{chr(10).join(inter64)}
-            BARRIER();
-{commit_a64}
-{commit_b64}
-            BARRIER();
-        }}
-        {{
-{epi64}
-        }}
-    }}
-{chr(10).join(stores_64)}"""
-        if wt == "tq2_0":
-            out.append(emit_kernel(f"k_wmma_64_{wt}", wmma_params, body_w64,
-                                   "amdgpu_flat_work_group_size(128, 128)"))
 
     # Universal M=1 GEMV for all rare GGML quant types via flash_type_info_ / flash_dq_type_ (0 spills, bx=128)
     body_mv1_allquant = r"""    (void)kfd_slc;

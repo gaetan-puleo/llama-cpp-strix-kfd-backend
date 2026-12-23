@@ -590,7 +590,7 @@ def emit_rope_kernels():
     const float pos_t = (float) pos[i2];
     const float pos_h = mrope_used ? (float) pos[i2 + ne2] : 0.0f;
     const float pos_w = mrope_used ? (float) pos[i2 + 2u * ne2] : 0.0f;
-    const float pos_e = (mrope_used && s3 > 0u) ? (float) pos[i2 + 3u * ne2] : 0.0f;
+    const float pos_e = mrope_used ? (float) pos[i2 + 3u * ne2] : 0.0f;
     const u32 sect_dims = s0 + s1 + s2 + s3;
     const u32 sec_w = s0 + s1;
     const float inv_corr = (ext_factor != 0.0f) ? fast_rcpf_(fmaxf_(0.001f, corr1 - corr0)) : 0.0f;
@@ -673,7 +673,7 @@ def emit_rope_kernels():
     const float pos_t = (float) pos[i2];
     const float pos_h = (float) pos[i2 + ne2];
     const float pos_w = (float) pos[i2 + 2u * ne2];
-    const float pos_e = (s3 > 0u) ? (float) pos[i2 + 3u * ne2] : 0.0f;
+    const float pos_e = (float) pos[i2 + 3u * ne2];
     const u32 sect_dims = s0 + s1 + s2 + s3;
     const u32 sec_w = s0 + s1;
     const u32 sec_e = sec_w + s2;

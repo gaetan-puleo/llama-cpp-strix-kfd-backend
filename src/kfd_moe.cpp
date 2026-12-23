@@ -412,7 +412,6 @@ bool dispatch_mul_mat_id_op(KfdRuntime& runtime, KfdRegistry* registry, const gg
             }
             static const bool no_wmma_moe = std::getenv("GGML_KFD_NO_WMMA") != nullptr;
             (void)as->ne[2];
-            const uint32_t P_tot = n_slots * n_tokens;
             const enum ggml_prec mp0 = ggml_prec_get_src(node, 0);
             const enum ggml_prec mp1 = ggml_prec_get_src(node, 1);
             const bool moe_allow_wmma = !no_wmma_moe &&
@@ -425,38 +424,6 @@ bool dispatch_mul_mat_id_op(KfdRuntime& runtime, KfdRegistry* registry, const gg
                     runtime, registry, as, b, ids, sa, node,
                     sa_mode, moe_allow_wmma, &moe_u_handled);
                 if (moe_u_handled) return moe_u_ok;
-            }
-            // WAVE-9A: Expert-deduplicated M=2..8 standalone MUL_MAT_ID (reads each unique expert ONCE!)
-            if (!sa && !node->src[4] &&
-                b->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32 &&
-                n_tokens >= 2u && n_tokens <= 8u && n_slots >= 1u && n_slots <= 16u && P_tot <= 128u &&
-                n > 0u && k > 0u && b->ne[1] > 0 &&
-                b->nb[0] == 4u && (reinterpret_cast<uintptr_t>(b->data) & 15u) == 0 &&
-                ((b->nb[1] | b->nb[2]) & 15u) == 0 && node->nb[0] == 4u) {
-                const uint64_t aa_w9 = reinterpret_cast<uintptr_t>(as->data) | as->nb[1] | as->nb[2];
-                const char* w9msfx = nullptr;
-                bool w9mok = false;
-                switch (as->type) {
-                    case GGML_TYPE_BF16: w9msfx = "bf16"; w9mok = (aa_w9 & 15u) == 0; break;
-                    case GGML_TYPE_F16:  w9msfx = "f16";  w9mok = (aa_w9 & 15u) == 0; break;
-                    default: break;
-                }
-                if (false && w9mok) {
-                    void* tbuf = w9a_ensure_moe_tasks(runtime, registry, ids);
-                    if (tbuf) {
-                        ArgBuf ma;
-                        ma.ptr(as->data); ma.ptr(b->data); ma.ptr(node->data); ma.ptr(tbuf);
-                        ma.u32(n); ma.u32(k); ma.u32(static_cast<uint32_t>(b->ne[1]));
-                        ma.u64(as->nb[1]); ma.u64(as->nb[2]);
-                        ma.u64(b->nb[1]); ma.u64(b->nb[2]);
-                        ma.u64(node->nb[0]); ma.u64(node->nb[1]); ma.u64(node->nb[2]);
-                        char kname[64];
-                        std::snprintf(kname, sizeof(kname), "k_moe_single_%s_slc", w9msfx);
-                        if (!launch_args(runtime, kname, grid_for(n, 4), P_tot, 1, 128, 1, 1, ma)) return false;
-                        registry->moe_buf_in_use = true;
-                        return true;
-                    }
-                }
             }
             if (registry && registry->has_soa_overlap(as)) {
                 const uintptr_t alo = reinterpret_cast<uintptr_t>(as->data);
