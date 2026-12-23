@@ -136,19 +136,6 @@ static inline __attribute__((always_inline)) float w9a_warp_max_dpp_(float v) {
     __asm__("v_permlanex16_b32 %0, %1, 0, 0" : "=v"(t) : "v"(v));
     return fmax_hw_(v, t);
 }
-static inline void w9a_ld_glc_f32x8_(const float * p, f32x4 * o0, f32x4 * o1) {
-    f32x4 a, b;
-    __asm__ volatile(
-        "global_load_b128 %0, %2, off glc\n\t"
-        "global_load_b128 %1, %3, off glc\n\t"
-        "s_waitcnt vmcnt(0)"
-        : "=&v"(a), "=&v"(b)
-        : "v"((const __attribute__((address_space(1))) f32x4 *)(p)),
-          "v"((const __attribute__((address_space(1))) f32x4 *)(p + 4u))
-        : "memory");
-    *o0 = a;
-    *o1 = b;
-}
 static inline void w9a_unpack_q45_scales_(u32 h1, u32 h2, u32 h3, u32 chunk, u32 sc_sh,
                                           u32 * sc0, u32 * sc1, u32 * m0, u32 * m1) {
     u32 bs = h1 >> sc_sh;
@@ -708,15 +695,15 @@ static inline u16 w12_dml_ld_slc_b16_(__amdgpu_buffer_rsrc_t r, u32 off) {
 }
 static inline float w12_dml_ld_glc_f32_(w12_dml_cf32_p p) {
     float v;
-    __asm__ volatile("global_load_b32 %0, %1, off glc\n\ts_waitcnt vmcnt(0)"
+    __asm__ volatile("global_load_b32 %0, %1, off glc dlc\n\ts_waitcnt vmcnt(0)"
                      : "=&v"(v) : "v"(p) : "memory");
     return v;
 }
 static inline void w12_dml_ld_glc_f32x8_(w12_dml_cf32_p p, f32x4 * o0, f32x4 * o1) {
     f32x4 a, b;
     __asm__ volatile(
-        "global_load_b128 %0, %2, off glc\n\t"
-        "global_load_b128 %1, %3, off glc\n\t"
+        "global_load_b128 %0, %2, off glc dlc\n\t"
+        "global_load_b128 %1, %3, off glc dlc\n\t"
         "s_waitcnt vmcnt(0)"
         : "=&v"(a), "=&v"(b)
         : "v"((w12_dml_cf32x4_p)(p)),
@@ -1045,7 +1032,7 @@ static inline float w12_dml_zip3_dot8_(
     }
     if (tid == 0u) {
         __atomic_thread_fence(__ATOMIC_RELEASE);
-        u32 old = __atomic_fetch_add(sync, 1u, __ATOMIC_RELEASE);
+        u32 old = __atomic_fetch_add(sync, 1u, __ATOMIC_ACQ_REL);
         lds_last = (old == num_wgs - 1u) ? 1u : 0u;
     }
     BARRIER();
@@ -1071,14 +1058,14 @@ static inline float w12_dml_zip3_dot8_(
     }
     float gmax = w9a_warp_max_dpp_(fmax_hw_(fmax_hw_(fmax_hw_(v0, v1), fmax_hw_(v2, v3)),
                                             fmax_hw_(fmax_hw_(v4, v5), fmax_hw_(v6, v7))));
-    float e0 = (base + 0u < n_exp) ? fast_expf_(v0 - gmax) : 0.0f;
-    float e1 = (base + 1u < n_exp) ? fast_expf_(v1 - gmax) : 0.0f;
-    float e2 = (base + 2u < n_exp) ? fast_expf_(v2 - gmax) : 0.0f;
-    float e3 = (base + 3u < n_exp) ? fast_expf_(v3 - gmax) : 0.0f;
-    float e4 = (base + 4u < n_exp) ? fast_expf_(v4 - gmax) : 0.0f;
-    float e5 = (base + 5u < n_exp) ? fast_expf_(v5 - gmax) : 0.0f;
-    float e6 = (base + 6u < n_exp) ? fast_expf_(v6 - gmax) : 0.0f;
-    float e7 = (base + 7u < n_exp) ? fast_expf_(v7 - gmax) : 0.0f;
+    float e0 = (base + 0u < n_exp && v0 > neg_inf_f()) ? fast_expf_(v0 - gmax) : 0.0f;
+    float e1 = (base + 1u < n_exp && v1 > neg_inf_f()) ? fast_expf_(v1 - gmax) : 0.0f;
+    float e2 = (base + 2u < n_exp && v2 > neg_inf_f()) ? fast_expf_(v2 - gmax) : 0.0f;
+    float e3 = (base + 3u < n_exp && v3 > neg_inf_f()) ? fast_expf_(v3 - gmax) : 0.0f;
+    float e4 = (base + 4u < n_exp && v4 > neg_inf_f()) ? fast_expf_(v4 - gmax) : 0.0f;
+    float e5 = (base + 5u < n_exp && v5 > neg_inf_f()) ? fast_expf_(v5 - gmax) : 0.0f;
+    float e6 = (base + 6u < n_exp && v6 > neg_inf_f()) ? fast_expf_(v6 - gmax) : 0.0f;
+    float e7 = (base + 7u < n_exp && v7 > neg_inf_f()) ? fast_expf_(v7 - gmax) : 0.0f;
     float gsum = w9a_warp_sum_dpp_(((e0 + e1) + (e2 + e3)) + ((e4 + e5) + (e6 + e7)));
     float inv_g = (gsum > 0.0f) ? (1.0f / gsum) : 0.0f;
     v0 = (base + 0u < n_exp && gsum > 0.0f) ? (e0 * inv_g) : neg_inf_f();
@@ -1108,8 +1095,9 @@ static inline float w12_dml_zip3_dot8_(
         u32 win_lane = mask ? (u32)__builtin_ctz(mask) : 0u;
         u32 bi = (u32)__builtin_amdgcn_readlane((int)li, (int)win_lane);
         if (bi >= n_exp) bi = kt % n_exp;
-        if (lane == kt) { out_v = gbv; out_i = bi; }
-        psum += gbv;
+        float gv = (gbv > neg_inf_f()) ? gbv : 0.0f;
+        if (lane == kt) { out_v = gv; out_i = bi; }
+        psum += gv;
         if (lane == win_lane && base < n_exp) {
             u32 off = bi - base;
             if      (off == 0u) v0 = neg_inf_f();
@@ -1273,14 +1261,14 @@ static inline u32 w12_moe_warp_scan_inc_u32_(u32 v, u32 lane) {
         float lmax = m01 > m23 ? m01 : m23;
         float rmax = m45 > m67 ? m45 : m67;
         float gmax = w9a_warp_max_dpp_(lmax > rmax ? lmax : rmax);
-        float e0 = (b_lo + 0u < n_exp) ? fast_expf_(v0 - gmax) : 0.0f;
-        float e1 = (b_lo + 1u < n_exp) ? fast_expf_(v1 - gmax) : 0.0f;
-        float e2 = (b_lo + 2u < n_exp) ? fast_expf_(v2 - gmax) : 0.0f;
-        float e3 = (b_lo + 3u < n_exp) ? fast_expf_(v3 - gmax) : 0.0f;
-        float e4 = (b_hi + 0u < n_exp) ? fast_expf_(v4 - gmax) : 0.0f;
-        float e5 = (b_hi + 1u < n_exp) ? fast_expf_(v5 - gmax) : 0.0f;
-        float e6 = (b_hi + 2u < n_exp) ? fast_expf_(v6 - gmax) : 0.0f;
-        float e7 = (b_hi + 3u < n_exp) ? fast_expf_(v7 - gmax) : 0.0f;
+        float e0 = (b_lo + 0u < n_exp && v0 > neg_inf_f()) ? fast_expf_(v0 - gmax) : 0.0f;
+        float e1 = (b_lo + 1u < n_exp && v1 > neg_inf_f()) ? fast_expf_(v1 - gmax) : 0.0f;
+        float e2 = (b_lo + 2u < n_exp && v2 > neg_inf_f()) ? fast_expf_(v2 - gmax) : 0.0f;
+        float e3 = (b_lo + 3u < n_exp && v3 > neg_inf_f()) ? fast_expf_(v3 - gmax) : 0.0f;
+        float e4 = (b_hi + 0u < n_exp && v4 > neg_inf_f()) ? fast_expf_(v4 - gmax) : 0.0f;
+        float e5 = (b_hi + 1u < n_exp && v5 > neg_inf_f()) ? fast_expf_(v5 - gmax) : 0.0f;
+        float e6 = (b_hi + 2u < n_exp && v6 > neg_inf_f()) ? fast_expf_(v6 - gmax) : 0.0f;
+        float e7 = (b_hi + 3u < n_exp && v7 > neg_inf_f()) ? fast_expf_(v7 - gmax) : 0.0f;
         float gsum = w9a_warp_sum_dpp_(((e0 + e1) + (e2 + e3)) + ((e4 + e5) + (e6 + e7)));
         float inv_g = (gsum > 0.0f) ? (1.0f / gsum) : 0.0f;
         v0 = (b_lo + 0u < n_exp && gsum > 0.0f) ? (e0 * inv_g) : neg_inf_f();
@@ -1338,19 +1326,20 @@ static inline u32 w12_moe_warp_scan_inc_u32_(u32 v, u32 lane) {
         }
     }
     if (pre_sm) {
-        float psum = w9a_warp_sum_dpp_(lane < k_top ? out_v : 0.0f);
+        float gv = (out_v > neg_inf_f()) ? out_v : 0.0f;
+        float psum = w9a_warp_sum_dpp_(lane < k_top ? gv : 0.0f);
         float denom = psum;
         if (denom < clamp_min) denom = clamp_min;
         if (denom > clamp_max) denom = clamp_max;
         float inv = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
         if (lane < k_top) {
             ir[lane] = (i32)out_i;
-            pr[lane] = out_v * inv;
+            pr[lane] = gv * inv;
         }
     } else {
         float sv = (lane < k_top) ? (out_v * sm_scale) : neg_inf_f();
         float km = w9a_warp_max_dpp_(sv);
-        float ke = (lane < k_top) ? fast_expf_(sv - km) : 0.0f;
+        float ke = (lane < k_top && sv > neg_inf_f()) ? fast_expf_(sv - km) : 0.0f;
         float ks = w9a_warp_sum_dpp_(ke);
         float kinv = (ks > 0.0f) ? (1.0f / ks) : 0.0f;
         if (lane < k_top) {

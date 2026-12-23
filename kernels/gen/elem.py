@@ -2260,7 +2260,7 @@ def emit_training_math_kernels():
         const u64 plane = (u64)u0 * (u64)u1;
         float sum = 0.0f;
         for (u64 k = tid; k < total_group; k += 256u) {
-            u32 c = (u32)(k / plane); u64 rem = k - (u64)c * plane; u32 i1 = rem / u0, i0 = rem - i1 * u0;
+            u32 c = (u32)(k / plane); u64 rem = k - (u64)c * plane; u32 i1 = (u32)(rem / u0), i0 = (u32)(rem - (u64)i1 * u0);
             sum += ((const float *)(a3 + (u64)(c0 + c) * s1 + (u64)i1 * s0))[i0];
         }
         { float wr_ = warp_sum_(sum, lane); if (lane == 0u) lds_a[wid] = wr_; }
@@ -2896,7 +2896,11 @@ static inline void w12_sort_hist_p3_add_(
     }
     if (mode == 1u) {
         u32 row = WG_X(); if (row >= n_rows) return;
-        const float * sr = (const float *)((const u8 *)src + (u64)row * s_nb1);
+        u32 i1 = (ne1 > 0u) ? (row % ne1) : row;
+        u32 t  = (ne1 > 0u) ? (row / ne1) : 0u;
+        u32 i2 = (ne2 > 0u) ? (t % ne2) : 0u;
+        u32 i3 = (ne2 > 0u) ? (t / ne2) : 0u;
+        const float * sr = (const float *)((const u8 *)src + (u64)i1 * s_nb1 + (u64)i2 * s_nb2 + (u64)i3 * s_nb3);
         u32 * arr = (u32 *)(dst + (u64)row * p0 * 4u);
         for (u32 i = LID_X(); i < p0; i += 256u) {
             u32 ip = i ^ p2;
@@ -2911,7 +2915,11 @@ static inline void w12_sort_hist_p3_add_(
     if (mode == 2u) {
         u32 row = WG_X(); if (row >= n_rows) return;
         const u32 * arr = (const u32 *)((const u8 *)src + (u64)row * p0 * 4u);
-        u8 * drow = dst + (u64)row * d_nb1;
+        u32 i1 = (ne1 > 0u) ? (row % ne1) : row;
+        u32 t  = (ne1 > 0u) ? (row / ne1) : 0u;
+        u32 i2 = (ne2 > 0u) ? (t % ne2) : 0u;
+        u32 i3 = (ne2 > 0u) ? (t / ne2) : 0u;
+        u8 * drow = dst + (u64)i1 * d_nb1 + (u64)i2 * d_nb2 + (u64)i3 * d_nb3;
         for (u32 i = LID_X(); i < out_count; i += 256u) *(i32 *)(drow + (u64)i * 4u) = (i32)arr[i];
         return;
     }

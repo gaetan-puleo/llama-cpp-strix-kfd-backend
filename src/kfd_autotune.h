@@ -234,10 +234,16 @@ inline int kfd_autotune_probe_binary(KfdRuntime& rt, KfdAllocation& ts_alloc,
                                      bool leave_valid_output = true) {
     if (!ts_alloc.va) {
         ts_alloc = rt.alloc(64u, /*uncached=*/true);
-        if (!ts_alloc.va) return 0;
+        if (!ts_alloc.va) {
+            if (leave_valid_output && !fn0()) return -1;
+            return 0;
+        }
     }
     volatile uint64_t* ts_ptr = static_cast<volatile uint64_t*>(rt.address(ts_alloc));
-    if (!ts_ptr) return 0;
+    if (!ts_ptr) {
+        if (leave_valid_output && !fn0()) return -1;
+        return 0;
+    }
     const uint64_t va0 = ts_alloc.va;
     const uint64_t va1 = ts_alloc.va + 8u;
 

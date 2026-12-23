@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Parallel sharded gfx1151 KFD kernel builder with SHA-256 incremental cache.
 
-Splits all ~800 kernels into ~36 balanced per-family .c translation units,
+Splits all 219 kernels into 38 balanced per-family .c translation units,
 precompiles the shared prelude header (kfd_prelude.pch), compiles only modified
 shards in parallel across all CPU threads, and links into kfd_kernels.hsaco.
 """

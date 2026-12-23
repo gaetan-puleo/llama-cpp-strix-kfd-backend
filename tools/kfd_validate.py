@@ -193,9 +193,9 @@ def check_werror(repo: Path, build: Path) -> None:
     cmd = [
         cxx, "-std=c++17", "-O3", "-mavx2", "-Wall", "-Wextra", "-Werror",
         "-I", str(repo / "include"), "-I", str(repo / "src"),
-        "-I", str(LLAMA_DIR / "ggml/include"),
-        "-I", str(LLAMA_DIR / "ggml/src"),
-        "-I", "/opt/rocm/include",
+        "-isystem", str(LLAMA_DIR / "ggml/include"),
+        "-isystem", str(LLAMA_DIR / "ggml/src"),
+        "-isystem", "/opt/rocm/include",
         "-fsyntax-only",
         str(repo / "src/ggml_kfd.cpp"),
         str(repo / "src/kfd_gemm.cpp"),
@@ -231,9 +231,9 @@ def _kfd_env(build: Path, extra: dict[str, str] | None = None) -> dict[str, str]
     return env
 
 
-def run_tbo(build: Path, ops: list[str] | None, fail_fast: bool = True) -> None:
+def run_tbo(build: Path, ops: list[str] | None, fail_fast: bool = True, det: bool = False) -> None:
     cmd = [str(TBO_BIN), "test", "-b", "KFD0"]
-    env = _kfd_env(build)
+    env = _kfd_env(build, {"GGML_KFD_DETERMINISTIC": "1"} if det else None)
     targets = ops if ops else [None]
     for op in targets:
         full_cmd = cmd + (["-o", op] if op else [])
@@ -343,7 +343,7 @@ def main() -> int:
             mkeys = [m.strip() for m in args.models.split(",") if m.strip()] if args.models else cfg["models"]
             run_bench(build, mkeys, cfg["bench_args"])
     else:
-        run_tbo(build, None, fail_fast=False)
+        run_tbo(build, None, fail_fast=False, det=True)
         if not args.skip_bench:
             run_bench(build, ["qwen4", "gemma4", "gptoss", "mamba2", "bitnet", "granite", "lfm25"], ["-p", "4,512", "-n", "128", "-r", "3"])
             run_bench(build, ["qwen4", "gemma4", "gptoss"], ["-p", "2048", "-n", "0", "-r", "2"])

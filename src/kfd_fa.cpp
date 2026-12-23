@@ -334,6 +334,7 @@ bool dispatch_fa_back_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_
             const uint32_t n_batch = static_cast<uint32_t>(q->ne[3]);
             const uint32_t masked = op_i32(node, 0) != 0 ? 1u : 0u;
             const uint64_t n_elem_out = static_cast<uint64_t>(ggml_nelements(node));
+            if (n_elem_out > 0xffffffffULL) return false;
             if (n_elem_out != 0) {
                 if (!launch_fill_f32(runtime, node->data, 0.0f, static_cast<uint32_t>(n_elem_out))) return false;
                 if (!runtime.barrier()) return false;
@@ -1239,20 +1240,22 @@ bool dispatch_top_k_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_te
                                       src0->nb[1], src0->nb[2], src0->nb[3],
                                       node->nb[1], node->nb[2], node->nb[3], rm, true);
             }
+            const uint32_t ne1_s = static_cast<uint32_t>(src0->ne[1]);
+            const uint32_t ne2_s = static_cast<uint32_t>(src0->ne[2]);
             const uint64_t scratch_bytes = static_cast<uint64_t>(n_rows) * P * 4u;
             void * scratch = registry->ensure_scratch(static_cast<size_t>(scratch_bytes));
             if (!scratch) return false;
-            if (!launch_argsort(nullptr, scratch, n_rows, 256u, P, 0u, 0u, 0u, 0u, 0, 0, 0, 0, 0, 0, 0u, false)) return false;
+            if (!launch_argsort(nullptr, scratch, n_rows, 256u, P, 0u, 0u, ne1_s, ne2_s, 0, 0, 0, 0, 0, 0, 0u, false)) return false;
             if (!runtime.barrier()) return false;
             for (uint32_t ksz = 2u; ksz <= P; ksz <<= 1) {
                 for (uint32_t j = ksz >> 1; j > 0u; j >>= 1) {
-                    if (!launch_argsort(src0->data, scratch, n_rows, 256u, P, ksz, j, 0u, 0u,
-                                        src0->nb[1], 0, 0, 0, 0, 0, 1u, false)) return false;
+                    if (!launch_argsort(src0->data, scratch, n_rows, 256u, P, ksz, j, ne1_s, ne2_s,
+                                        src0->nb[1], src0->nb[2], src0->nb[3], 0, 0, 0, 1u, false)) return false;
                     if (!runtime.barrier()) return false;
                 }
             }
-            return launch_argsort(scratch, node->data, n_rows, 256u, P, 0u, 0u, 0u, 0u,
-                                  0, 0, 0, node->nb[1], 0, 0, 2u, false);
+            return launch_argsort(scratch, node->data, n_rows, 256u, P, 0u, 0u, ne1_s, ne2_s,
+                                  0, 0, 0, node->nb[1], node->nb[2], node->nb[3], 2u, false);
         }
         case GGML_OP_ADD_ID: {
             const ggml_tensor* ids = node->src[2];

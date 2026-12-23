@@ -31,8 +31,10 @@ bool launch_unary_generic(KfdRuntime& runtime, const ggml_tensor* node,
 bool launch_unary_contig(KfdRuntime& runtime, const ggml_tensor* node,
                          uint32_t opcode, float p0, float p1, float p2, float p3) {
     const ggml_tensor* src0 = node->src[0];
-    const uint32_t n = static_cast<uint32_t>(ggml_nelements(node));
-    if (n == 0u) return true;
+    const uint64_t total = static_cast<uint64_t>(ggml_nelements(node));
+    if (total == 0) return true;
+    if (total > 0xffffffffULL) return launch_unary_generic(runtime, node, opcode, p0, p1, p2, p3);
+    const uint32_t n = static_cast<uint32_t>(total);
     if (src0->type == GGML_TYPE_F32 && (n & 3u) == 0u && aligned16(src0->data) && aligned16(node->data)) {
         ArgBuf args;
         args.ptr(src0->data); args.ptr(node->data);
@@ -570,6 +572,7 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
             return launch_unary_contig(runtime, node, 29u, s, b, 0.0f, 0.0f);
         }
         case GGML_OP_FILL: {
+            if (total > 0xffffffffULL) return false;
             const float value = op_f32(node, 0);
             const uint32_t n = static_cast<uint32_t>(total);
             if (src0->type == GGML_TYPE_F32) return launch_fill_f32(runtime, node->data, value, n);
@@ -1497,7 +1500,9 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
             const uint32_t k_oc = static_cast<uint32_t>(src0->ne[0]);
             const uint32_t tin = static_cast<uint32_t>(src0->ne[1]);
             const uint32_t tout = static_cast<uint32_t>(ne0);
-            const uint32_t oc = static_cast<uint32_t>(op_i32(node, 1));
+            const int32_t oc_i = op_i32(node, 1);
+            if (oc_i <= 0) return false;
+            const uint32_t oc = static_cast<uint32_t>(oc_i);
             const uint32_t K = k_oc / oc;
             ConvTransposeOpArgs ct;
             ct.p0 = src0->data; ct.dst = node->data;
@@ -1590,8 +1595,11 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
         }
         case GGML_OP_IM2COL_3D: {
             if (total == 0) return true;
-            const uint32_t IC = static_cast<uint32_t>(op_i32(node, 9));
+            const int32_t ic_i = op_i32(node, 9);
+            if (ic_i <= 0) return false;
+            const uint32_t IC = static_cast<uint32_t>(ic_i);
             const uint32_t N = static_cast<uint32_t>(src1->ne[3] / IC);
+            if (N == 0u) return false;
             const uint32_t OD = static_cast<uint32_t>(ne3 / N);
             const uint32_t KW = static_cast<uint32_t>(src0->ne[0]);
             const uint32_t KH = static_cast<uint32_t>(src0->ne[1]);

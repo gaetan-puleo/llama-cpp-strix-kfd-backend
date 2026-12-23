@@ -2781,6 +2781,7 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
         const uintptr_t lo = reinterpret_cast<uintptr_t>(t->data);
         return has_soa_overlap(lo, lo + ggml_nbytes(t));
     }
+    mutable std::recursive_mutex soa_op_mutex;
     bool ensure_soa_tensor(const ggml_tensor* t, bool finish_gpu = true) {
         if (!soa_enabled() || !t || !t->data || t->op != GGML_OP_NONE) return false;
         if (!soa_type_ok(t->type)) return false;
@@ -2800,6 +2801,7 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
         const uintptr_t hi = lo + static_cast<size_t>(n_sl) * slice_bytes;
         if ((lo & 15u) != 0u || (slice_bytes & 15u) != 0u) return false;
         if (t->type == GGML_TYPE_Q8_0 && find_hc_pack(t).has_value()) return false;
+        std::lock_guard<std::recursive_mutex> op_lk(soa_op_mutex);
         {
             std::lock_guard<std::mutex> lk(soa_mutex);
             if (non_soa_ptrs.count(lo)) return false;
@@ -2827,6 +2829,7 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
     }
     void restore_aos_range(uintptr_t lo, uintptr_t hi, bool mark_non_soa = false, bool finish_gpu = true) {
         if (lo >= hi) return;
+        std::lock_guard<std::recursive_mutex> op_lk(soa_op_mutex);
         std::vector<SoaEntry> hit;
         {
             std::lock_guard<std::mutex> lk(soa_mutex);
@@ -2855,35 +2858,53 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
     }
     void drop_soa_range(uintptr_t lo, uintptr_t hi) {
         if (lo >= hi) return;
-        std::lock_guard<std::mutex> lk(soa_mutex);
+        std::lock_guard<std::recursive_mutex> op_lk(soa_op_mutex);
+        std::vector<SoaEntry> partial_restore;
         bool dropped_any = false;
-        if (!soa_entries.empty()) {
-            auto it = std::upper_bound(soa_entries.begin(), soa_entries.end(), lo,
-                                       [](uintptr_t x, const SoaEntry& e) { return x < e.hi; });
-            while (it != soa_entries.end() && it->lo < hi) {
-                non_soa_ptrs.erase(it->lo);
-                soa_restore_cnt.erase(it->lo);
-                it = soa_entries.erase(it);
-                dropped_any = true;
+        {
+            std::lock_guard<std::mutex> lk(soa_mutex);
+            if (!soa_entries.empty()) {
+                auto it = std::upper_bound(soa_entries.begin(), soa_entries.end(), lo,
+                                           [](uintptr_t x, const SoaEntry& e) { return x < e.hi; });
+                while (it != soa_entries.end() && it->lo < hi) {
+                    if (lo <= it->lo && it->hi <= hi) {
+                        non_soa_ptrs.erase(it->lo);
+                        soa_restore_cnt.erase(it->lo);
+                    } else {
+                        partial_restore.push_back(*it);
+                        if (++soa_restore_cnt[it->lo] >= 2u) non_soa_ptrs.insert(it->lo);
+                    }
+                    it = soa_entries.erase(it);
+                    dropped_any = true;
+                }
+                if (dropped_any) update_soa_bounds_locked();
             }
-            if (dropped_any) update_soa_bounds_locked();
+            if (!non_soa_ptrs.empty()) {
+                for (auto it = non_soa_ptrs.begin(); it != non_soa_ptrs.end(); ) {
+                    if (*it >= lo && *it < hi) it = non_soa_ptrs.erase(it);
+                    else ++it;
+                }
+            }
+            if (!soa_restore_cnt.empty()) {
+                for (auto it = soa_restore_cnt.begin(); it != soa_restore_cnt.end(); ) {
+                    if (it->first >= lo && it->first < hi) it = soa_restore_cnt.erase(it);
+                    else ++it;
+                }
+            }
         }
         if (dropped_any) zip_epoch.fetch_add(1u, std::memory_order_acq_rel);
-        if (!non_soa_ptrs.empty()) {
-            for (auto it = non_soa_ptrs.begin(); it != non_soa_ptrs.end(); ) {
-                if (*it >= lo && *it < hi) it = non_soa_ptrs.erase(it);
-                else ++it;
+        if (!partial_restore.empty()) {
+            runtime.finish();
+            for (const auto& e : partial_restore) {
+                const size_t sb = static_cast<size_t>(e.ne1) * e.nb1;
+                soa_repack_inplace(e.type, reinterpret_cast<uint8_t*>(e.lo), e.ne1, e.ne0, e.ne2, sb, false);
             }
-        }
-        if (!soa_restore_cnt.empty()) {
-            for (auto it = soa_restore_cnt.begin(); it != soa_restore_cnt.end(); ) {
-                if (it->first >= lo && it->first < hi) it = soa_restore_cnt.erase(it);
-                else ++it;
-            }
+            runtime.mark_host_written();
         }
     }
     bool try_get_soa_tensor(const ggml_tensor* tensor, void* dst, size_t offset, size_t size) {
         if (!tensor || !tensor->data || size == 0) return false;
+        std::lock_guard<std::recursive_mutex> op_lk(soa_op_mutex);
         const uintptr_t lo = reinterpret_cast<uintptr_t>(tensor->data) + offset;
         const uintptr_t hi = lo + size;
         SoaEntry exact{};

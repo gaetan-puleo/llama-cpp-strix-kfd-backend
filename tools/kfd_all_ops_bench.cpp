@@ -105,6 +105,7 @@ struct GraphRunner {
         std::vector<uint8_t> mem(ctx_mem);
         ggml_init_params p{ctx_mem, mem.data(), true};
         ggml_context* ctx = ggml_init(p);
+        if (!ctx) return;
 
         std::vector<std::pair<ggml_tensor*, int>> inputs;
         ggml_tensor* out = build(ctx, inputs);
@@ -153,8 +154,14 @@ struct GraphRunner {
         ggml_backend_synchronize(backend);
 
         // Adaptive iteration count to hit >= min_sec
+        if (!std::isfinite(min_sec) || min_sec <= 0.0) min_sec = 0.20;
         auto t0 = std::chrono::steady_clock::now();
-        ggml_backend_graph_compute(backend, gf);
+        if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
+            std::printf("  [FAIL compute] %s\n", name.c_str());
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+            return;
+        }
         ggml_backend_synchronize(backend);
         auto t1 = std::chrono::steady_clock::now();
         double one_sec = std::chrono::duration<double>(t1 - t0).count();
@@ -162,7 +169,12 @@ struct GraphRunner {
 
         auto ts = std::chrono::steady_clock::now();
         for (int it = 0; it < iters; ++it) {
-            ggml_backend_graph_compute(backend, gf);
+            if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
+                std::printf("  [FAIL compute] %s\n", name.c_str());
+                ggml_backend_buffer_free(buf);
+                ggml_free(ctx);
+                return;
+            }
         }
         ggml_backend_synchronize(backend);
         auto te = std::chrono::steady_clock::now();

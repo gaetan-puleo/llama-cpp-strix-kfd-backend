@@ -18,6 +18,12 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
     static thread_local std::vector<TsRec> ts_recs;
     const bool do_ts = (kfd_ts_target >= 0) && (ts_graph_num == kfd_ts_target);
     ++ts_graph_num;
+    struct TsScopeGuard {
+        bool active;
+        ~TsScopeGuard() {
+            if (active) { g_ts_recs = nullptr; g_ts_va = 0; }
+        }
+    } ts_scope_guard{do_ts};
     if (do_ts) {
         if (!ctx->registry->hw_ts_buf.va) ctx->registry->hw_ts_buf = runtime.alloc(8192u * 8u, true);
         ts_recs.clear(); ts_recs.reserve(4096);
@@ -537,7 +543,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                     if (t->op != GGML_OP_SET_ROWS && src_ne_nb_diff) return false;
                     if (t->op == GGML_OP_SET_ROWS && (src0_diff || src2_ne0_diff)) return false;
                 } else if (pu.fuse_kind == FK_SSM_SCAN_CPY || pu.fuse_kind == 11 || pu.fuse_kind == 20) {
-                    if (ne_nb_diff || src_ne_nb_diff) return false;
+                    if (ne_nb_diff || src_ne_nb_diff || op_params_diff) return false;
                 }
                 out_exact = false;
                 any_changed = true;
@@ -673,6 +679,11 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                         add_w(nd);
                         if (nd->op == GGML_OP_SET_ROWS && nd->src[2]) add_w(nd->src[2]);
                         for (int s = 0; s < GGML_MAX_SRC; ++s) add_r(nd->src[s]);
+                        if (pu.fa_sparse_tkm_idx >= 0) {
+                            const ggml_tensor* tkm = cgraph->nodes[pu.fa_sparse_tkm_idx];
+                            if (!tkm) return false;
+                            add_r(tkm->src[0]); add_r(tkm->src[1]);
+                        }
                     } else if (pu.fuse_kind == 32) {
                         const ggml_tensor* un = cgraph->nodes[pu.f32_unary_idx];
                         const ggml_tensor* fo = cgraph->nodes[pu.fuse_out_idx];
@@ -680,6 +691,11 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                         add_w(nd); add_w(fo);
                         for (int s = 0; s < GGML_MAX_SRC; ++s) add_r(nd->src[s]);
                         add_r(un->src[0]);
+                        if (pu.fa_sparse_tkm_idx >= 0) {
+                            const ggml_tensor* tkm = cgraph->nodes[pu.fa_sparse_tkm_idx];
+                            if (!tkm) return false;
+                            add_r(tkm->src[0]); add_r(tkm->src[1]);
+                        }
                     } else if (pu.fuse_kind == 24) {
                         const ggml_tensor* fo = cgraph->nodes[pu.fuse_out_idx];
                         const ggml_tensor* rn = (pu.f24_rope_idx >= 0) ? cgraph->nodes[pu.f24_rope_idx] : nullptr;
@@ -2598,11 +2614,13 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
         u.conv_pf_idx = -1;
         u.moe_ids_valid = (un->op == GGML_OP_MUL_MAT_ID && un->src[0] && un->src[2])
             ? is_valid_moe_ids(un->src[2], static_cast<uint32_t>(un->src[0]->ne[2]), u_idx) : false;
+        const uint64_t w8b_b23_s = (un->op == GGML_OP_MUL_MAT && un->src[1])
+            ? (static_cast<uint64_t>(un->src[1]->ne[2]) * static_cast<uint64_t>(un->src[1]->ne[3])) : 0ULL;
         const bool w8b_gdn_scr_s = un->op == GGML_OP_MUL_MAT &&
-            un->src[0] && un->src[1] &&
+            un->src[0] && un->src[1] && w8b_b23_s <= 0xffffffffULL &&
             w8b_wmma_sk64_factor(un->src[0], static_cast<uint32_t>(un->src[0]->ne[1]),
                 static_cast<uint32_t>(un->src[1]->ne[1]), static_cast<uint32_t>(un->src[0]->ne[0]),
-                static_cast<uint32_t>(un->src[1]->ne[2] * un->src[1]->ne[3])) > 1u;
+                static_cast<uint32_t>(w8b_b23_s)) > 1u;
         auto ssm_uses_scratch = [](const ggml_tensor* sn) -> bool {
             if (!sn || sn->op != GGML_OP_SSM_SCAN) return false;
             if (!sn->src[0] || !sn->src[1] || !sn->src[3]) return true;
@@ -3054,6 +3072,13 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                     aligned16(x->data) && aligned16(w->data) && aligned16(next_node->data) &&
                     ((x->nb[1] | x->nb[2] | x->nb[3] | w->nb[1] | w->nb[2] | w->nb[3] |
                       next_node->nb[1] | next_node->nb[2] | next_node->nb[3]) & 15u) == 0) {
+                    const MemRange r1_d = tensor_range(next_node);
+                    const MemRange r1_x = tensor_range(x);
+                    const MemRange r1_w = tensor_range(w);
+                    const bool f1_dx_ok = !ranges_overlap(r1_d, r1_x) ||
+                        (next_node->data == x->data && next_node->nb[1] == x->nb[1] &&
+                         next_node->nb[2] == x->nb[2] && next_node->nb[3] == x->nb[3]);
+                    if (f1_dx_ok && !ranges_overlap(r1_d, r1_w)) {
                     fuse_kind = 1; fuse_end_idx = i1; fuse_out = next_node;
                     extra_srcs[0] = w; extra_cnt = 1;
                     // Upgrade f1 -> f24: RMS_NORM + MUL + ROPE (+ optional F16 SET_ROWS!)
@@ -3073,6 +3098,15 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                             op_i32(n2, 1) >= 0 &&
                             op_i32(n2, 2) != 24 && // non-vision RoPE
                             is_dead_outside(next_node, i1 + 1, i2_r)) {
+                            const MemRange r24_d = tensor_range(n2);
+                            const bool f24_dx_ok = !ranges_overlap(r24_d, r1_x) ||
+                                (n2->data == x->data && n2->nb[1] == x->nb[1] &&
+                                 n2->nb[2] == x->nb[2] && n2->nb[3] == x->nb[3]);
+                            const bool f24_r_ok = f24_dx_ok &&
+                                !ranges_overlap(r24_d, r1_w) &&
+                                !ranges_overlap(r24_d, tensor_range(n2->src[1])) &&
+                                (!n2->src[2] || !ranges_overlap(r24_d, tensor_range(n2->src[2])));
+                            if (f24_r_ok) {
                             fuse_kind = 24;
                             fuse_end_idx = i2_r;
                             fuse_out = n2;
@@ -3097,13 +3131,18 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                                     (n3->src[1]->type == GGML_TYPE_I64 || n3->src[1]->type == GGML_TYPE_I32) &&
                                     n3->src[1]->ne[0] == n2->ne[2] &&
                                     n3->src[1]->ne[1] == 1 && n3->src[1]->ne[2] == 1 &&
-                                    !ranges_overlap(tensor_range(n3->src[2]), tensor_range(x)) &&
+                                    !ranges_overlap(tensor_range(n3->src[2]), r1_x) &&
+                                    !ranges_overlap(tensor_range(n3->src[2]), r1_w) &&
+                                    !ranges_overlap(tensor_range(n3->src[2]), tensor_range(n2->src[1])) &&
+                                    (!n2->src[2] || !ranges_overlap(tensor_range(n3->src[2]), tensor_range(n2->src[2]))) &&
+                                    !ranges_overlap(tensor_range(n3->src[2]), tensor_range(n3->src[1])) &&
                                     is_dead_outside(n2, i2_r + 1, i3_sr)) {
                                     f24_set_rows = n3;
                                     fuse_end_idx = i3_sr;
                                     fuse_out = n3;
                                     extra_srcs[extra_cnt++] = n3->src[1];
                                 }
+                            }
                             }
                         } else if (n2 && n2->op == GGML_OP_SET_ROWS && next_node->ne[3] == 1 &&
                                    n2->src[0] && n2->src[1] && n2->src[2] &&
@@ -3118,7 +3157,9 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                                    (n2->src[1]->type == GGML_TYPE_I64 || n2->src[1]->type == GGML_TYPE_I32) &&
                                    n2->src[1]->ne[0] == next_node->ne[2] &&
                                    n2->src[1]->ne[1] == 1 && n2->src[1]->ne[2] == 1 &&
-                                   !ranges_overlap(tensor_range(n2->src[2]), tensor_range(x)) &&
+                                   !ranges_overlap(tensor_range(n2->src[2]), r1_x) &&
+                                   !ranges_overlap(tensor_range(n2->src[2]), r1_w) &&
+                                   !ranges_overlap(tensor_range(n2->src[2]), tensor_range(n2->src[1])) &&
                                    is_dead_outside(next_node, i1 + 1, i2_r)) {
                             // Upgrade f1 -> f24: RMS_NORM + MUL(w) + SET_ROWS(F16) (eliminates F32 round-trip!)
                             fuse_kind = 24;
@@ -3246,6 +3287,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                                 }
                             }
                         }
+                    }
                     }
                 }
             } else if (fuse_kind == 0 && node->op == GGML_OP_NORM && next_node->op == GGML_OP_MUL &&
@@ -3457,7 +3499,9 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                        node->type == GGML_TYPE_F32 && next_node->type == GGML_TYPE_F32 &&
                        node->ne[1] == 1 && ggml_are_same_shape(node, next_node) &&
                        ggml_is_contiguous(node) && ggml_is_contiguous(next_node) &&
-                       node->src[0]->nb[0] == 4u && node->src[1]->nb[0] == 4u && next_node->nb[0] == 4u) {
+                       node->src[0]->nb[0] == 4u && node->src[1]->nb[0] == 4u && next_node->nb[0] == 4u &&
+                       !ranges_overlap(tensor_range(next_node), tensor_range(node->src[0])) &&
+                       !ranges_overlap(tensor_range(next_node), tensor_range(node->src[1]))) {
                 fuse_kind = 12; fuse_end_idx = i1; fuse_out = next_node;
             } else if (fuse_kind == 0 && node->op == GGML_OP_RMS_NORM && next_node->op == GGML_OP_SCALE &&
                        next_node->src[0] == node && node->src[0] &&
@@ -3466,7 +3510,12 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                        node->src[0]->nb[0] == 4u && next_node->nb[0] == 4u && (node->ne[0] & 3u) == 0 &&
                        aligned16(node->src[0]->data) && aligned16(next_node->data) &&
                        ((node->src[0]->nb[1] | node->src[0]->nb[2] | node->src[0]->nb[3] |
-                         next_node->nb[1] | next_node->nb[2] | next_node->nb[3]) & 15u) == 0) {
+                         next_node->nb[1] | next_node->nb[2] | next_node->nb[3]) & 15u) == 0 &&
+                       (!ranges_overlap(tensor_range(next_node), tensor_range(node->src[0])) ||
+                        (next_node->data == node->src[0]->data &&
+                         next_node->nb[1] == node->src[0]->nb[1] &&
+                         next_node->nb[2] == node->src[0]->nb[2] &&
+                         next_node->nb[3] == node->src[0]->nb[3]))) {
                 fuse_kind = 13; fuse_end_idx = i1; fuse_out = next_node;
                 // Wave-13F: Upgrade f13 -> f42: RMS_NORM + SCALE(b==0) + MUL(w) [+ ADD(res)]!
                 if (op_f32(next_node, 1) == 0.0f && can_skip_producer(next_node)) {
@@ -4394,7 +4443,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                                     is_dead_outside(n_gr, i_gr + 1, i_dv) &&
                                     !(n_as->flags & GGML_TENSOR_FLAG_OUTPUT) &&
                                     !ovl34(node, n_as) && !ovl34(node, n_dv) && !ovl34(n_as, n_dv) &&
-                                    !ovl34(node, node->src[1]);
+                                    !ovl34(node, node->src[1]) && !ovl34(n_as, node->src[1]) && !ovl34(n_dv, node->src[1]);
                     if (f34_safe && n_gr->ne[1] < next_node->ne[0]) {
                         const int64_t k_written = n_gr->ne[1];
                         for (int c_ = i_dv + 1; c_ < n_nodes_g && f34_safe; ++c_) {
@@ -4490,8 +4539,8 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                                  is_dead_outside(n_gr, i_gr + 1, i_sm) &&
                                  !(n_as->flags & GGML_TENSOR_FLAG_OUTPUT) &&
                                  !ovl34b(node, n_as) && !ovl34b(node, n_sm) && !ovl34b(n_as, n_sm) &&
-                                 !ovl34b(node, node->src[1]) &&
-                                 (!bias_t || !ovl34b(node, bias_t));
+                                 !ovl34b(node, node->src[1]) && !ovl34b(n_as, node->src[1]) && !ovl34b(n_sm, node->src[1]) &&
+                                 (!bias_t || (!ovl34b(node, bias_t) && !ovl34b(n_as, bias_t) && !ovl34b(n_sm, bias_t)));
                     if (ok34b && n_gr->ne[1] < node->ne[0]) {
                         const int64_t k_written = n_gr->ne[1];
                         for (int c_ = i_sm + 1; c_ < n_nodes_g && ok34b; ++c_) {
@@ -4534,7 +4583,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             ggml_is_contiguous(node->src[0]) && ggml_is_contiguous(node) &&
             op_f32(node, 1) == 0.0f && !(node->flags & GGML_TENSOR_FLAG_OUTPUT) &&
             next_node->op == GGML_OP_ARGSORT && op_i32(next_node, 0) == GGML_SORT_ORDER_DESC &&
-            next_node->src[0] && next_node->src[0]->data == node->data &&
+            next_node->src[0] && next_node->src[0]->type == GGML_TYPE_F32 && next_node->src[0]->data == node->data &&
             next_node->ne[0] == node->ne[0] && next_node->ne[1] == node->ne[1] &&
             ggml_is_contiguous(next_node)) {
             const int i_gr = next_real_idx(i1);
@@ -4607,7 +4656,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 node->ne[0] >= 8 && node->ne[0] <= f16_max_exp && node->ne[2] == 1 && node->ne[3] == 1 &&
                 !(node->flags & GGML_TENSOR_FLAG_OUTPUT) &&
                 next_node->op == GGML_OP_ARGSORT && op_i32(next_node, 0) == GGML_SORT_ORDER_DESC &&
-                next_node->src[0] && next_node->src[0]->data == node->data &&
+                next_node->src[0] && next_node->src[0]->type == GGML_TYPE_F32 && next_node->src[0]->data == node->data &&
                 next_node->ne[0] == node->ne[0] && next_node->ne[1] == node->ne[1] &&
                 ggml_is_contiguous(next_node)) {
                 const ggml_tensor* s0 = node->src[0];
@@ -4735,7 +4784,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             node->src[0] && node->type == GGML_TYPE_F32 && node->src[0]->type == GGML_TYPE_F32 &&
             node->ne[2] == 1 && node->ne[3] == 1 &&
             ggml_is_contiguous(node->src[0]) && ggml_is_contiguous(node) &&
-            next_node->src[0] && next_node->src[0]->data == node->data &&
+            next_node->src[0] && next_node->src[0]->type == GGML_TYPE_F32 && next_node->src[0]->data == node->data &&
             next_node->type == GGML_TYPE_F32 && ggml_is_contiguous(next_node) &&
             next_node->ne[1] == node->ne[1] && next_node->ne[2] == 1 && next_node->ne[3] == 1 &&
             next_node->ne[0] > 0 && next_node->ne[0] <= node->ne[0] &&
@@ -5885,11 +5934,13 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             if (fuse_kind == 9) u.moe_slot_idx = cur_moe_swiglu_idx++;
             else if (fuse_kind == 15) u.moe_slot_idx = cur_moe_down_idx++;
             else if (fuse_kind == 34) u.moe_slot_idx = cur_mega_router_idx++;
+            const uint64_t w8b_b23 = (node->op == GGML_OP_MUL_MAT && node->src[1])
+                ? (static_cast<uint64_t>(node->src[1]->ne[2]) * static_cast<uint64_t>(node->src[1]->ne[3])) : 0ULL;
             const bool w8b_gdn_scratch = node->op == GGML_OP_MUL_MAT &&
-                node->src[0] && node->src[1] &&
+                node->src[0] && node->src[1] && w8b_b23 <= 0xffffffffULL &&
                 w8b_wmma_sk64_factor(node->src[0], static_cast<uint32_t>(node->src[0]->ne[1]),
                     static_cast<uint32_t>(node->src[1]->ne[1]), static_cast<uint32_t>(node->src[0]->ne[0]),
-                    static_cast<uint32_t>(node->src[1]->ne[2] * node->src[1]->ne[3])) > 1u;
+                    static_cast<uint32_t>(w8b_b23)) > 1u;
             const bool f37_scr = (fuse_kind == 37 && conv_pf_infos[u.conv_pf_idx].mid_gr != nullptr);
             const bool f21_scr = (fuse_kind == 21 && node->src[1] &&
                                   node->src[1]->ne[1] >= 24 && node->src[1]->ne[1] < 1024);
@@ -6175,7 +6226,8 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                     if (bn->data != gn->src[4]->data || bn->type != GGML_TYPE_F32) continue;
                     const ggml_tensor* braw = bn->src[0];
                     if (!braw || braw->type != GGML_TYPE_F32 || braw->nb[0] != 4u || !ggml_is_contiguous(braw) ||
-                        braw->ne[0] != gn->src[4]->ne[0] || ggml_nbytes(bn) != ggml_nbytes(gn->src[4])) continue;
+                        braw->ne[0] != gn->src[4]->ne[0] || braw->ne[1] != gn->src[4]->ne[1] ||
+                        braw->nb[1] != gn->src[4]->nb[1] || ggml_nbytes(bn) != ggml_nbytes(gn->src[4])) continue;
                     if ((bn->flags & GGML_TENSOR_FLAG_OUTPUT) ||
                         !is_dead_outside(bn, ub.fuse_end_idx + 1, ug.fuse_end_idx)) continue;
                     bool can_move_b = true;
@@ -8911,7 +8963,13 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                     const uint32_t g_nc = static_cast<uint32_t>(gr->src[0]->ne[0]);
                     const uint32_t g_ne10 = static_cast<uint32_t>(gr->src[1]->ne[0]);
                     const uint32_t g_ne11 = static_cast<uint32_t>(gr->src[1]->ne[1]);
-                    const uint32_t g_nr = static_cast<uint32_t>(gr->src[1]->ne[0] * gr->src[1]->ne[1] * gr->src[1]->ne[2]);
+                    const uint64_t g_nr64 = static_cast<uint64_t>(gr->src[1]->ne[0]) *
+                                            static_cast<uint64_t>(gr->src[1]->ne[1]) *
+                                            static_cast<uint64_t>(gr->src[1]->ne[2]);
+                    if (g_nr64 > 0xffffffffULL) {
+                        fused_ok = false;
+                    } else {
+                    const uint32_t g_nr = static_cast<uint32_t>(g_nr64);
                     const bool g_v4 = ((g_nc & 3u) == 0 && aligned16(gr->src[0]->data) && aligned16(tmp_gr) &&
                                        ((gr->src[0]->nb[1] | gr->src[0]->nb[2] | gr->src[0]->nb[3] |
                                          gr->nb[1] | gr->nb[2] | gr->nb[3]) & 15u) == 0);
@@ -8929,6 +8987,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                     if (fused_ok) {
                         const uint32_t ne_c = static_cast<uint32_t>(ggml_nelements(mc));
                         fused_ok = launch_copy(runtime, tmp_gr, mc->data, ne_c);
+                    }
                     }
                 }
             }
@@ -11163,7 +11222,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             pu.moe_ids_valid = unit.moe_ids_valid;
             pu.fa_sparse_tkm_idx = unit.fa_sparse_tkm_idx;
             pu.src0_ro = ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && node->src[0] && !is_tensor_written(node->src[0]));
-            if (fuse_kind == 0 && gdn_l2_idx < 0 && !unit.pack_bf16_b && !unit.pack_f16_b) {
+            if (fuse_kind == 0 && gdn_l2_idx < 0 && !unit.pack_bf16_b && !unit.pack_f16_b && !unit.mm_dst_ptr) {
                 const ggml_op op0 = node->op;
                 if (op0 == GGML_OP_FLASH_ATTN_EXT || op0 == GGML_OP_CPY || op0 == GGML_OP_CONT || op0 == GGML_OP_DUP ||
                     op0 == GGML_OP_SET_ROWS || op0 == GGML_OP_GET_ROWS || op0 == GGML_OP_ROPE ||

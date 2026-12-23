@@ -702,20 +702,26 @@ __attribute__(({attr_s})) void {name}({sig}) {{
             return f"{q_v} = *(const u32x4_u *)(({p_v}) + (u64)({o_v}) + q_add); {d_v} = *(const u16_u *)(({p_v}) + (u64)({o_v}));"
         ra_init0 = "__amdgpu_buffer_rsrc_t ra0 = mv_buf_rsrc_(a + (u64)row0 * a_nb1, 544u);" if is_dlc else "const u8 * p0 = a + (u64)row0 * a_nb1;"
         ra_init1 = "__amdgpu_buffer_rsrc_t ra1 = mv_buf_rsrc_(a + (u64)(has1 ? row1 : row0) * a_nb1, has1 ? 544u : 0u);" if is_dlc else "const u8 * p1 = a + (u64)(has1 ? row1 : row0) * a_nb1;"
-        ra_inith = "__amdgpu_buffer_rsrc_t rah = mv_buf_rsrc_(a + (u64)(row_ok ? rowh : 0u) * a_nb1, row_ok ? (nblocks * 34u) : 0u);" if is_dlc else "const u8 * ph = a + (u64)(row_ok ? rowh : 0u) * a_nb1;"
+        ra_inith0 = "__amdgpu_buffer_rsrc_t ra0 = mv_buf_rsrc_(a + (u64)row0 * a_nb1, nblocks * 34u);" if is_dlc else "const u8 * p0 = a + (u64)row0 * a_nb1;"
+        ra_inith1 = "__amdgpu_buffer_rsrc_t ra1 = mv_buf_rsrc_(a + (u64)(has1 ? row1 : row0) * a_nb1, has1 ? (nblocks * 34u) : 0u);" if is_dlc else "const u8 * p1 = a + (u64)(has1 ? row1 : row0) * a_nb1;"
         return f"""    if (__builtin_expect(uni_u32_(kfd_slc & 4u) != 0u, 0)) {{
         const float * bf = (const float *) b;
         const u32 nblocks = k >> 5;
         if (nblocks <= 8u) {{
+            const u32 row0 = uni_u32_(WG_X() * 8u + wid * 2u);
+            if (row0 >= n) return;
+            const u32 row1 = row0 + 1u;
+            const bool has1 = (row1 < n);
             const u32 half = lane >> 4;
             const u32 hl   = lane & 15u;
             const u32 bi_l = hl >> 1;
             const u32 g2   = hl & 1u;
             const u32 q_add = 2u + g2 * 16u;
-            const u32 rowh = WG_X() * 8u + wid * 2u + half;
-            const bool row_ok = (rowh < n);
+            const u32 rowh = row0 + half;
+            const bool row_ok = (half == 0u) || has1;
             const bool act = row_ok && (bi_l < nblocks);
-            {ra_inith}
+            {ra_inith0}
+            {ra_inith1}
             float acc = 0.0f;
             if (act) {{
                 const float * bp_ = bf + (u64)bi_l * 32u + g2 * 16u;
@@ -724,7 +730,8 @@ __attribute__(({attr_s})) void {name}({sig}) {{
                 __builtin_amdgcn_sched_barrier(0);
                 u16 d_ = 0u; u32x4 q_ = {{0u,0u,0u,0u}};
                 u32 _oh = bi_l * 34u;
-                {_ld1('rah', 'ph', '_oh', 'd_', 'q_')}
+                if (half == 0u) {{ {_ld1('ra0', 'p0', '_oh', 'd_', 'q_')} }}
+                else {{ {_ld1('ra1', 'p1', '_oh', 'd_', 'q_')} }}
                 __builtin_amdgcn_sched_barrier(0);
                 float vs_ = 128.0f * ((((v0_[0]+v0_[1])+(v0_[2]+v0_[3])) + ((v1_[0]+v1_[1])+(v1_[2]+v1_[3])))
                                     + (((v2_[0]+v2_[1])+(v2_[2]+v2_[3])) + ((v3_[0]+v3_[1])+(v3_[2]+v3_[3]))));
@@ -2524,8 +2531,8 @@ static inline u32 w12sp_f32_as_u32_(float f) {
 static inline void w12sp_ld_glc_f32x8_(const float * p, f32x4 * o0, f32x4 * o1) {
     f32x4 a, b;
     __asm__ volatile(
-        "global_load_b128 %0, %2, off glc\n\t"
-        "global_load_b128 %1, %3, off glc\n\t"
+        "global_load_b128 %0, %2, off glc dlc\n\t"
+        "global_load_b128 %1, %3, off glc dlc\n\t"
         "s_waitcnt vmcnt(0)"
         : "=&v"(a), "=&v"(b)
         : "v"((const __attribute__((address_space(1))) f32x4 *)(p)),
@@ -3793,7 +3800,7 @@ static inline void w12sp_zip4_unpack8_(
         }}
         __atomic_thread_fence(__ATOMIC_RELEASE);
         if (lane == 0u) {{
-            u32 old = __atomic_fetch_add((__attribute__((address_space(1))) u32 *)sync, 1u, __ATOMIC_RELEASE);
+            u32 old = __atomic_fetch_add((__attribute__((address_space(1))) u32 *)sync, 1u, __ATOMIC_ACQ_REL);
             lds_last = (old == num_wgs - 1u) ? 1u : 0u;
         }}
     }}"""

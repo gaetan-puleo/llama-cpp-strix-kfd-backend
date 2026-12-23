@@ -93,7 +93,7 @@ SHARED_HELPER_EMITTERS = {
 }
 
 # Family build plan: (family_name, n_shards, shared_header_deps, emitters_in_order)
-# ~35 balanced shards (~200-450 KB each) for optimal 32-thread Strix Halo compile speed.
+# 38 balanced shards (~200-450 KB each) for optimal 32-thread Strix Halo compile speed.
 FAMILY_SPECS = [
     (
         "elem",

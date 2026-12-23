@@ -1497,7 +1497,7 @@ void KfdRuntime::flush() {
 
 void KfdRuntime::record_timestamp(uint64_t gpu_va) {
     if (__builtin_expect(g_tl_batch_rt == this, 1)) {
-        if (!impl_) return;
+        if (!impl_ || impl_->patching) return;
         impl_->open_stream();
         const uint32_t event = 40u | (EV_INDEX_END_OF_PIPE << 8);
         const uint32_t w[8] = {pkt3(PKT3_RELEASE_MEM, 6), event, 3u << 29,
@@ -1507,7 +1507,7 @@ void KfdRuntime::record_timestamp(uint64_t gpu_va) {
         return;
     }
     std::lock_guard<std::recursive_mutex> lock(mutex_);
-    if (!impl_) return;
+    if (!impl_ || impl_->patching) return;
     impl_->open_stream();
     // EV_BOTTOM_OF_PIPE_TS (40), index=5 (EOP), data_sel=3 (64-bit GPU clock counter) -> ZERO stall!
     const uint32_t event = 40u | (EV_INDEX_END_OF_PIPE << 8);
@@ -1746,7 +1746,7 @@ bool KfdRuntime::replay_patched(const std::vector<uint32_t>& pm4_words,
             return false;
         }
     }
-    const bool delta_only = (impl_->karg_gen == expected_karg_gen && impl_->koff == 0);
+    const bool delta_only = (expected_karg_gen != 0 && impl_->karg_gen == expected_karg_gen && impl_->koff == 0);
     for (const auto& p : patches) {
         if (p.size > 0) {
             std::memcpy(karg_backup.data() + p.offset, patch_bytes.data() + p.data_off, p.size);
@@ -1802,8 +1802,8 @@ bool KfdRuntime::replay(const std::vector<uint32_t>& pm4_words,
     if (__builtin_expect(g_tl_batch_rt != this, 0)) {
         lock.lock();
     }
-    if (!impl_) {
-        last_error_ = "KFD runtime is not initialized";
+    if (!impl_ || impl_->capturing || impl_->patching) {
+        last_error_ = !impl_ ? "KFD runtime is not initialized" : "replay invalid state";
         return false;
     }
     constexpr size_t max_ring_words = (RING_BYTES / sizeof(uint32_t)) - 128u;
@@ -1817,7 +1817,7 @@ bool KfdRuntime::replay(const std::vector<uint32_t>& pm4_words,
             return false;
         }
     }
-    if (impl_->karg_gen != expected_karg_gen || impl_->koff != 0) {
+    if (expected_karg_gen == 0 || impl_->karg_gen != expected_karg_gen || impl_->koff != 0) {
         if (!karg_backup.empty()) {
             std::memcpy(reinterpret_cast<void*>(impl_->karg_va), karg_backup.data(), karg_backup.size());
         }

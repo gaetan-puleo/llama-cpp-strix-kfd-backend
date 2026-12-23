@@ -158,7 +158,7 @@ static inline void st_nt_f32x4_(f32x4 v, f32x4 * p) {
 #define LD_C_U16_U_(p)    (*(const u16_u *)(p))
 static inline float ld_glc_f32_(const float * p) {
     float v;
-    __asm__ volatile("global_load_b32 %0, %1, off glc\n\ts_waitcnt vmcnt(0)"
+    __asm__ volatile("global_load_b32 %0, %1, off glc dlc\n\ts_waitcnt vmcnt(0)"
                      : "=&v"(v) : "v"((const __attribute__((address_space(1))) float *)p) : "memory");
     return v;
 }

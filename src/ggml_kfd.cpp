@@ -167,11 +167,21 @@ bool buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor* src, ggm
     if (nbytes != ggml_nbytes(dst)) return false;
     if (nbytes != 0 && !buffer_range_valid(ctx, dst, 0, nbytes)) return false;
     if (nbytes != 0) {
+        if (src->data == dst->data) return true;
         if (!ctx->registry->runtime.finish()) return false;
-        const uintptr_t lo = reinterpret_cast<uintptr_t>(dst->data);
-        ctx->registry->invalidate_zip_range(lo, lo + nbytes);
-        ctx->registry->drop_soa_range(lo, lo + nbytes);
-        if (!ctx->registry->try_get_soa_tensor(src, dst->data, 0, nbytes)) {
+        const uintptr_t src_lo = reinterpret_cast<uintptr_t>(src->data);
+        const uintptr_t src_hi = src_lo + nbytes;
+        const uintptr_t dst_lo = reinterpret_cast<uintptr_t>(dst->data);
+        const uintptr_t dst_hi = dst_lo + nbytes;
+        const bool overlaps = (src_lo < dst_hi && dst_lo < src_hi);
+        if (overlaps) {
+            ctx->registry->restore_aos_range(src_lo, src_hi, false, false);
+        }
+        ctx->registry->invalidate_zip_range(dst_lo, dst_hi);
+        ctx->registry->drop_soa_range(dst_lo, dst_hi);
+        if (overlaps) {
+            std::memmove(dst->data, src->data, nbytes);
+        } else if (!ctx->registry->try_get_soa_tensor(src, dst->data, 0, nbytes)) {
             std::memcpy(dst->data, src->data, nbytes);
         }
         if (!ctx->registry->runtime.mark_host_written()) return false;
@@ -205,6 +215,11 @@ ggml_backend_buffer_t buft_alloc_buffer(ggml_backend_buffer_type_t buft, size_t 
     ctx->registry = registry;
     ctx->size = size;
     if (size != 0) {
+        if (size > std::numeric_limits<size_t>::max() - KFD_BUFFER_ALIGNMENT) {
+            std::fprintf(stderr, "ggml-kfd: allocation size overflow (%zu bytes)\n", size);
+            delete ctx;
+            return nullptr;
+        }
         const size_t alloc_size = ((size + KFD_BUFFER_ALIGNMENT - 1) / KFD_BUFFER_ALIGNMENT) * KFD_BUFFER_ALIGNMENT;
         ctx->allocation = registry->runtime.alloc(alloc_size);
         if (!ctx->allocation.va) {
@@ -417,7 +432,7 @@ bool supports_op(const ggml_tensor* op) {
             if (!src0 || !ggml_are_same_shape(src0, op)) return false;
             if (!same_type_float(src0, op)) return false;
             if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(op)) return false;
-            return dims_fit_u32(op);
+            return dims_fit_u32(op) && static_cast<uint64_t>(ggml_nelements(op)) <= 0xffffffffULL;
         }
         case GGML_OP_CLAMP:
         case GGML_OP_LEAKY_RELU: {
@@ -1019,7 +1034,7 @@ bool supports_op(const ggml_tensor* op) {
             return dims_fit_u32(src0) && dims_fit_u32(src1) && dims_fit_u32(op);
         }
         case GGML_OP_COL2IM_1D: {
-            if (!src0) return false;
+            if (!src0 || op->ne[1] <= 0) return false;
             if (!(src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16)) return false;
             if (op->type != src0->type) return false;
             return dims_fit_u32(src0) && dims_fit_u32(op);
@@ -1045,6 +1060,10 @@ bool supports_op(const ggml_tensor* op) {
         case GGML_OP_IM2COL_3D: {
             if (!src0 || !src1) return false;
             if (!(op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16) || src1->type != GGML_TYPE_F32) return false;
+            if (ggml_nelements(op) != 0) {
+                const int32_t ic = op_i32(op, 9);
+                if (ic <= 0 || src1->ne[3] < ic || (src1->ne[3] % ic) != 0) return false;
+            }
             return dims_fit_u32(src0) && dims_fit_u32(src1) && dims_fit_u32(op);
         }
         case GGML_OP_CONV_2D: {

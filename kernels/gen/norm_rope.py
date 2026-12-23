@@ -471,7 +471,7 @@ static inline __attribute__((always_inline)) u64 rt_warp_min_u64_dpp_(u64 v) {
             _Pragma("unroll") \
             for (u32 i = 0u; i < (MAXOWN_); ++i) { \
                 const u32 e = lane + i * 32u; \
-                const float ev = (e < n_exp) ? fast_expf_(v[i] - gmax) : 0.0f; \
+                const float ev = (e < n_exp && v[i] > neg_inf_f()) ? fast_expf_(v[i] - gmax) : 0.0f; \
                 v[i] = ev; \
                 lsum += ev; \
             } \
@@ -523,19 +523,20 @@ static inline __attribute__((always_inline)) u64 rt_warp_min_u64_dpp_(u64 v) {
     #undef RT_SELECT_BODY_
 
     if (pre_sm) {
-        float psum = w12_23_warp_sum_dpp_(lane < k_top ? out_v : 0.0f);
+        float gv = (lane < k_top && out_v > neg_inf_f()) ? out_v : 0.0f;
+        float psum = w12_23_warp_sum_dpp_(gv);
         float denom = psum;
         if (denom < clamp_min) denom = clamp_min;
         if (denom > clamp_max) denom = clamp_max;
         float inv = 1.0f / denom;
         if (lane < k_top) {
             ir[lane] = (i32) out_i;
-            pr[lane] = out_v * inv;
+            pr[lane] = gv * inv;
         }
     } else {
         float sv = (lane < k_top) ? (out_v * sm_scale) : neg_inf_f();
         float km = w12_23_warp_max_dpp_(sv);
-        float ke = (lane < k_top) ? fast_expf_(sv - km) : 0.0f;
+        float ke = (lane < k_top && sv > neg_inf_f()) ? fast_expf_(sv - km) : 0.0f;
         float ks = w12_23_warp_sum_dpp_(ke);
         float kinv = (ks > 0.0f) ? (1.0f / ks) : 0.0f;
         if (lane < k_top) {
@@ -1728,8 +1729,7 @@ def _emit_hc_down_wmma_branch(tname, bn, use_nt):
     wm_expr = "(wid & 3u)" if is_bn32 else "wid"
     wn_expr = "(wid >> 2)" if is_bn32 else "0u"
 
-    r_ld = ("""__amdgpu_buffer_rsrc_t rr_ = w12p_hc_buf_rsrc_(rrow_, row_bytes);
-                f32x4 rv_ = kfd_slc ? w12p_hc_ld_slc_f32x4_(rr_, koff_b) : *(const __attribute__((address_space(1))) f32x4 *)(rrow_ + koff_b);"""
+    r_ld = ("""f32x4 rv_ = kfd_slc ? __builtin_nontemporal_load((const __attribute__((address_space(1))) f32x4 *)(rrow_ + koff_b)) : *(const __attribute__((address_space(1))) f32x4 *)(rrow_ + koff_b);"""
             if use_nt else
             "f32x4 rv_ = *(const __attribute__((address_space(1))) f32x4 *)(rrow_ + koff_b);")
     h_st = ("if (kfd_slc) w12p_hc_st_nt_f32x4_(hv_, hp_); else *hp_ = hv_;" if use_nt else "*hp_ = hv_;")
@@ -1936,7 +1936,6 @@ def _emit_hc_down_wmma_branch(tname, bn, use_nt):
         const u32 rem_tok = (nt > t_base) ? ((nt - t_base > {bn}u) ? {bn}u : (nt - t_base)) : 0u;
         if (rem_tok == 0u) return;
         const u32 n_passes = (n_out + {rows_per_pass - 1}u) / {rows_per_pass}u;
-        {"const u32 row_bytes = n_embd * 4u;" if use_nt else ""}
         const float inv_n = 1.0f / (float)n_embd;
 
         if (tid < {4 * bn}u) {{
@@ -3572,14 +3571,14 @@ static inline u32x2 w14a_pack_f32x4_(f32x4 v, u32 pack_fmt) {
             float m45 = v4 > v5 ? v4 : v5, m67 = v6 > v7 ? v6 : v7;
             float lmax = (m01 > m23 ? m01 : m23), rmax = (m45 > m67 ? m45 : m67);
             float gmax = w12_23_warp_max_dpp_(lmax > rmax ? lmax : rmax);
-            float e0 = (base + 0u < n_exp) ? fast_expf_(v0 - gmax) : 0.0f;
-            float e1 = (base + 1u < n_exp) ? fast_expf_(v1 - gmax) : 0.0f;
-            float e2 = (base + 2u < n_exp) ? fast_expf_(v2 - gmax) : 0.0f;
-            float e3 = (base + 3u < n_exp) ? fast_expf_(v3 - gmax) : 0.0f;
-            float e4 = (base + 4u < n_exp) ? fast_expf_(v4 - gmax) : 0.0f;
-            float e5 = (base + 5u < n_exp) ? fast_expf_(v5 - gmax) : 0.0f;
-            float e6 = (base + 6u < n_exp) ? fast_expf_(v6 - gmax) : 0.0f;
-            float e7 = (base + 7u < n_exp) ? fast_expf_(v7 - gmax) : 0.0f;
+            float e0 = (base + 0u < n_exp && v0 > neg_inf_f()) ? fast_expf_(v0 - gmax) : 0.0f;
+            float e1 = (base + 1u < n_exp && v1 > neg_inf_f()) ? fast_expf_(v1 - gmax) : 0.0f;
+            float e2 = (base + 2u < n_exp && v2 > neg_inf_f()) ? fast_expf_(v2 - gmax) : 0.0f;
+            float e3 = (base + 3u < n_exp && v3 > neg_inf_f()) ? fast_expf_(v3 - gmax) : 0.0f;
+            float e4 = (base + 4u < n_exp && v4 > neg_inf_f()) ? fast_expf_(v4 - gmax) : 0.0f;
+            float e5 = (base + 5u < n_exp && v5 > neg_inf_f()) ? fast_expf_(v5 - gmax) : 0.0f;
+            float e6 = (base + 6u < n_exp && v6 > neg_inf_f()) ? fast_expf_(v6 - gmax) : 0.0f;
+            float e7 = (base + 7u < n_exp && v7 > neg_inf_f()) ? fast_expf_(v7 - gmax) : 0.0f;
             float gsum = w12_23_warp_sum_dpp_(((e0 + e1) + (e2 + e3)) + ((e4 + e5) + (e6 + e7)));
             float inv_g = (gsum > 0.0f) ? (1.0f / gsum) : 0.0f;
             v0 = (base + 0u < n_exp && gsum > 0.0f) ? (e0 * inv_g) : neg_inf_f();
@@ -3628,16 +3627,17 @@ static inline u32x2 w14a_pack_f32x4_(f32x4 v, u32 pack_fmt) {
             }}
         }}
         if (pre_sm) {{
-            float psum = w12_23_warp_sum_dpp_(lane < k_top ? out_v : 0.0f);
+            float gv = (lane < k_top && out_v > neg_inf_f()) ? out_v : 0.0f;
+            float psum = w12_23_warp_sum_dpp_(gv);
             float denom = psum;
             if (denom < f1) denom = f1;
             if (denom > f2) denom = f2;
             float inv = 1.0f / denom;
-            if (lane < k_top) {{ ir[lane] = (i32)out_i; pr[lane] = out_v * inv; }}
+            if (lane < k_top) {{ ir[lane] = (i32)out_i; pr[lane] = gv * inv; }}
         }} else {{
             float sv = (lane < k_top) ? (out_v * f0) : neg_inf_f();
             float km = w12_23_warp_max_dpp_(sv);
-            float ke = (lane < k_top) ? fast_expf_(sv - km) : 0.0f;
+            float ke = (lane < k_top && sv > neg_inf_f()) ? fast_expf_(sv - km) : 0.0f;
             float ks = w12_23_warp_sum_dpp_(ke);
             float kinv = (ks > 0.0f) ? (1.0f / ks) : 0.0f;
             if (lane < k_top) {{ ir[lane] = (i32)out_i; pr[lane] = ke * kinv; }}

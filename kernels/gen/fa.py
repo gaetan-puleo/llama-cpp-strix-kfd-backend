@@ -6794,9 +6794,9 @@ static inline u32x4 w13b_ld_f16_8_tail_buf_rt_fn_(__amdgpu_buffer_rsrc_t r, u32 
                 u32 hg = kh * rk2 + (rid % rk2);
                 if (sinks) {{
                     float sk = sinks[hg];
-                    if (M == neg_inf_f()) {{ ms_sk = 0.0f; M = sk; S = 1.0f; }}
+                    if (M == neg_inf_f()) {{ if (sk > neg_inf_f()) {{ ms_sk = 0.0f; M = sk; S = 1.0f; }} }}
                     else if (sk > M) {{ ms_sk = fast_expf_(M - sk); M = sk; S = S * ms_sk + 1.0f; }}
-                    else {{ S += fast_expf_(sk - M); }}
+                    else if (sk > neg_inf_f()) {{ S += fast_expf_(sk - M); }}
                 }}
                 invS = (S == 0.0f) ? 0.0f : (ms_sk / S);
             }}
@@ -8295,9 +8295,9 @@ static inline float w14e_alibi_slope_(u32 h, u32 n_head_log2, float max_bias) {
             float s_scale = 1.0f;
             if (sinks) {{
                 float sk = sinks[kh];
-                if (Mf_ln == neg_inf_f()) {{ s_scale = 0.0f; Sf = 1.0f; }}
+                if (Mf_ln == neg_inf_f()) {{ if (sk > neg_inf_f()) {{ s_scale = 0.0f; Sf = 1.0f; }} }}
                 else if (sk > Mf_ln) {{ s_scale = fast_expf_(Mf_ln - sk); Sf = Sf * s_scale + 1.0f; }}
-                else {{ Sf += fast_expf_(sk - Mf_ln); }}
+                else if (sk > neg_inf_f()) {{ Sf += fast_expf_(sk - Mf_ln); }}
             }}
             float invS = (Sf == 0.0f) ? 0.0f : (s_scale / Sf);
             float * drow = (float *)(dst + (u64)b * d_nb3 + (u64)kh * d_nb1);
@@ -8638,9 +8638,9 @@ static inline float w14e_alibi_slope_(u32 h, u32 n_head_log2, float max_bias) {
                 float s_scale = 1.0f;
                 if (sinks) {{
                     float sk = sinks[h];
-                    if (Mf_ln == neg_inf_f()) {{ s_scale = 0.0f; Sf = 1.0f; }}
+                    if (Mf_ln == neg_inf_f()) {{ if (sk > neg_inf_f()) {{ s_scale = 0.0f; Sf = 1.0f; }} }}
                     else if (sk > Mf_ln) {{ s_scale = fast_expf_(Mf_ln - sk); Sf = Sf * s_scale + 1.0f; }}
-                    else {{ Sf += fast_expf_(sk - Mf_ln); }}
+                    else if (sk > neg_inf_f()) {{ Sf += fast_expf_(sk - Mf_ln); }}
                 }}
                 float invS = (Sf == 0.0f) ? 0.0f : (s_scale / Sf);
                 float * drow = (float *)(dst + (u64)b * d_nb3 + (u64)t * d_nb2 + (u64)h * d_nb1);

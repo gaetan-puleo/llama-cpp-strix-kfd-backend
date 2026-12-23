@@ -12,7 +12,9 @@ set(GGML_LIBRARY_DIR "" CACHE PATH
 
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 find_package(Threads REQUIRED)
-if(EXISTS "/opt/rocm/llvm/bin/clang")
+if(EXISTS "/opt/rocm/lib/llvm/bin/clang")
+    set(GPU_CLANG "/opt/rocm/lib/llvm/bin/clang" CACHE FILEPATH "AMDGPU clang compiler")
+elseif(EXISTS "/opt/rocm/llvm/bin/clang")
     set(GPU_CLANG "/opt/rocm/llvm/bin/clang" CACHE FILEPATH "AMDGPU clang compiler")
 else()
     find_program(GPU_CLANG NAMES amdclang clang REQUIRED)

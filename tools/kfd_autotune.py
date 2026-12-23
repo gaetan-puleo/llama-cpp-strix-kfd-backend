@@ -153,7 +153,8 @@ def _run_cmd(
         )
         return proc.returncode, proc.stdout, proc.stderr
     except subprocess.TimeoutExpired as exc:
-        return 124, exc.stdout or "", f"timeout after {timeout}s"
+        out_str = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        return 124, out_str, f"timeout after {timeout}s"
 
 
 def _parse_llama_bench_output(stdout: str, default_ubatch: int) -> list[BenchPoint]:
@@ -275,7 +276,7 @@ def _parse_spec_output(stdout: str, stderr: str) -> tuple[float, float | None]:
     accept_rate: float | None = None
 
     # llama_perf_context_print: eval time = ... (  123.45 tokens per second)
-    m_eval = re.findall(r"eval time\s*=.*?([0-9.]+)\s+tokens per second", blob)
+    m_eval = re.findall(r"(?<!prompt )eval time\s*=.*?([0-9.]+)\s+tokens per second", blob)
     if m_eval:
         gen_ts = float(m_eval[-1])
     else:
@@ -319,10 +320,10 @@ def _build_recommended_commands(
         "--flash-attn", "on" if fa else "off",
     ]
     if best_spec.get("draft_max"):
+        if spec_type not in ("none", "draft"):
+            server_cmd.extend(["--spec-type", spec_type])
         if draft_model:
             server_cmd.extend(["-md", draft_model, "-ngld", str(ngl)])
-        elif spec_type != "none":
-            server_cmd.extend(["--spec-type", spec_type])
         server_cmd.extend(["--draft-max", str(best_spec["draft_max"])])
     return _format_cmd(bench_cmd, best_env), _format_cmd(server_cmd, best_env)
 
@@ -602,6 +603,7 @@ def main(argv: list[str] | None = None) -> int:
                     cmd = [
                         spec_bin,
                         "-m", str(model_path),
+                        "-dev", "KFD0",
                         "-ngl", str(args.ngl),
                         "-fa", "on" if args.fa else "off",
                         "-b", str(max(2048, best_ubatch)),
@@ -612,10 +614,12 @@ def main(argv: list[str] | None = None) -> int:
                         "--draft-max", str(dmax),
                         "-p", eff_prompt,
                     ]
-                    if args.draft_model:
-                        cmd.extend(["-md", str(args.draft_model), "-ngld", str(args.ngl)])
-                    else:
+                    if Path(spec_bin).name.startswith("llama-completion"):
+                        cmd.append("-no-cnv")
+                    if spec_type not in ("none", "draft"):
                         cmd.extend(["--spec-type", spec_type])
+                    if args.draft_model:
+                        cmd.extend(["-devd", "KFD0", "-md", str(args.draft_model), "-ngld", str(args.ngl)])
                     rc, out, err = _run_cmd(cmd, spec_env, args.timeout, args.dry_run, args.verbose)
                     if args.dry_run:
                         spec_results.append(SpecResult(draft_max=dmax, depth=d_ctx, gen_ts=0.0, ok=True))
