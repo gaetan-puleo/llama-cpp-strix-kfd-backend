@@ -3500,8 +3500,8 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             } else if (fuse_kind == 0 && node->op == GGML_OP_ADD && next_node->op == GGML_OP_UNARY &&
                        op_i32(next_node, 0) == GGML_UNARY_OP_SOFTPLUS && next_node->src[0] == node &&
                        can_skip_producer(next_node)) {
-                const int i2 = next_real_idx(i1);
-                ggml_tensor* n2 = (i2 >= 0) ? cgraph->nodes[i2] : nullptr;
+                const int i2_s = next_real_idx(i1);
+                ggml_tensor* n2 = (i2_s >= 0) ? cgraph->nodes[i2_s] : nullptr;
                 if (n2 && n2->op == GGML_OP_MUL && (n2->src[0] == next_node || n2->src[1] == next_node)) {
                     const ggml_tensor* mul_c = (n2->src[0] == next_node) ? n2->src[1] : n2->src[0];
                     const ggml_tensor* add_a = node->src[0];
@@ -3515,7 +3515,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                         add_b->ne[1] == 1 && add_b->ne[2] == 1 && add_b->ne[3] == 1 &&
                         mul_c->ne[1] == 1 && mul_c->ne[2] == 1 && mul_c->ne[3] == 1 &&
                         (ggml_nelements(n2) % add_b->ne[0]) == 0 && (ggml_nelements(n2) % mul_c->ne[0]) == 0) {
-                        fuse_kind = 14; fuse_end_idx = i2; fuse_out = n2;
+                        fuse_kind = 14; fuse_end_idx = i2_s; fuse_out = n2;
                         extra_srcs[0] = add_a; extra_srcs[1] = add_b; extra_srcs[2] = mul_c;
                         extra_cnt = 3;
                     }

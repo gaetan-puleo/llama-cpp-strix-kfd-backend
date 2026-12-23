@@ -828,13 +828,9 @@ static inline void q_iq4_xs_(const float * x, __attribute__((address_space(1))) 
     u8 * L = (u8 *) (lds_mm + 512);
     float * SC = lds_mm + 1024;
     float * FB = lds_mm + 1536;
-    float * mid = FB;
-    float * idt = FB + 32;
-    float * sqx = FB + 48;
-    float * sq2 = FB + 64;
-    for (int k = 0; k < 15; ++k) {
-        mid[k] = 0.5f * ((float) iq4nl_val((u32) k) + (float) iq4nl_val((u32) (k + 1)));
-    }
+    float * idt = FB;
+    float * sqx = FB + 16;
+    float * sq2 = FB + 32;
     float max_scale = 0.0f, amax_scale = 0.0f;
     const float v0 = (float) iq4nl_val(0u);
     for (int ib = 0; ib < 8; ++ib) {

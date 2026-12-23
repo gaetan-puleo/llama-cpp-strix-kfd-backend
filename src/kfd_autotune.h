@@ -210,8 +210,9 @@ private:
                          (++idx < total) ? "," : "");
         }
         std::fprintf(f, "  }\n}\n");
-        std::fclose(f);
-        if (::rename(tmp.c_str(), path_.c_str()) != 0) {
+        const bool write_err = (std::ferror(f) != 0);
+        const bool close_err = (std::fclose(f) != 0);
+        if (write_err || close_err || ::rename(tmp.c_str(), path_.c_str()) != 0) {
             std::remove(tmp.c_str());
         }
     }
@@ -255,7 +256,7 @@ inline int kfd_autotune_probe_binary(KfdRuntime& rt, KfdAllocation& ts_alloc,
             if (!rt.finish()) return false;
             const uint64_t t0 = ts_ptr[0];
             const uint64_t t1 = ts_ptr[1];
-            samples[r] = (t1 >= t0) ? (t1 - t0) : UINT64_MAX;
+            samples[r] = (t0 != 0ULL && t1 > t0) ? (t1 - t0) : UINT64_MAX;
         }
         std::sort(samples, samples + 3);
         med_ticks = samples[1];
@@ -270,8 +271,9 @@ inline int kfd_autotune_probe_binary(KfdRuntime& rt, KfdAllocation& ts_alloc,
         KfdAutotuneCache::instance().store(key, 0);
         return 0;
     }
-    // 2% hysteresis favoring default knob 0
-    const int winner = (med1 < med0 && (med1 * 100ULL) < (med0 * 98ULL)) ? 1 : 0;
+    // 2% hysteresis favoring default knob 0 (require valid positive timestamps on both)
+    const int winner = (med0 < UINT64_MAX && med1 < UINT64_MAX &&
+                        med1 < med0 && (med1 * 100ULL) < (med0 * 98ULL)) ? 1 : 0;
     KfdAutotuneCache::instance().store(key, winner);
     if (leave_valid_output && winner == 0) {
         if (!fn0()) return -1;
