@@ -167,6 +167,17 @@ def _parse_llama_bench_output(stdout: str, default_ubatch: int) -> list[BenchPoi
     try:
         payload = json.loads(text)
         rows = payload if isinstance(payload, list) else [payload]
+    except json.JSONDecodeError:
+        rows = []
+        for line in text.splitlines():
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                rows.append(json.loads(line))
+            except json.JSONDecodeError:
+                pass
+    if rows:
         for r in rows:
             if not isinstance(r, dict) or "avg_ts" not in r:
                 continue
@@ -190,8 +201,6 @@ def _parse_llama_bench_output(stdout: str, default_ubatch: int) -> list[BenchPoi
             ))
         if points:
             return points
-    except json.JSONDecodeError:
-        pass
 
     # Fallback path: Markdown table output (| ... | pp512 @ d0 | 1234.56 ± 1.23 |)
     row_re = re.compile(

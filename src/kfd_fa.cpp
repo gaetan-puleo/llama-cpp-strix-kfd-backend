@@ -72,7 +72,7 @@ static inline void kfd_choose_split_kv(
             if (!picked && s_lo > 1u && base_wgs * s_lo >= 40u) {
                 eval_split(s_lo, cand_ch, cand_s);
                 if (((base_wgs * cand_s) % 40u) == 0u && cand_s > 1u) {
-                    best_ch = cand_ch; best_s = cand_s; picked = true;
+                    best_ch = cand_ch; best_s = cand_s;
                 }
             }
         }

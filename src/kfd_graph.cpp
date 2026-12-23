@@ -8475,12 +8475,15 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             }
             if (static const char* zfp = std::getenv("GGML_KFD_ZIPF_DUMP"); zfp && fused_ok && n_rows == 1u) {
                 runtime.finish();
+                static std::mutex zf_mu;
+                std::lock_guard<std::mutex> zf_lock(zf_mu);
                 static FILE* zf = std::fopen(zfp, "w");
                 if (zf) {
                     const int32_t* ip = static_cast<const int32_t*>(fuse_out2->data);
                     std::fprintf(zf, "%p", (const void*)logits_t->data);
                     for (uint32_t kk = 0; kk < k_top; ++kk) std::fprintf(zf, " %d", ip[kk]);
                     std::fprintf(zf, "\n");
+                    std::fflush(zf);
                 }
             }
         } else if (fuse_kind == 34) {
@@ -11534,8 +11537,8 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
         t_last_exit = t_exit;
         std::fprintf(stderr, "[kfd-time] nodes=%4d bars=%4u(+%u flush) out=%.3fms enc=%.3fms gpu=%.3fms tot=%.3fms\n",
                      cgraph->n_nodes, stat_barriers, stat_flush_barriers, out_ms, enc_ms, gpu_ms, out_ms + enc_ms + gpu_ms);
-        static int printed_once = 0;
-        if (printed_once++ == 3) {
+        static std::atomic<int> printed_once{0};
+        if (printed_once.fetch_add(1, std::memory_order_relaxed) == 3) {
             std::fprintf(stderr, "[kfd-fuse]");
             for (int fk = 1; fk < 64; ++fk) if (stat_fuse[fk]) std::fprintf(stderr, " f%d=%u", fk, stat_fuse[fk]);
             std::fprintf(stderr, "\n[kfd-ops]");
