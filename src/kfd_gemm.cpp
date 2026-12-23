@@ -223,7 +223,7 @@ bool dispatch_fast_mv_mm(
                     if (!launch_args_static(runtime, "k_topk_40cu_emit", 80, 1, 1, 256, 1, 1, te)) return false;
                     if (!runtime.barrier()) return false;
                     ArgBuf tf;
-                    tf.ptr(cand_buf); tf.ptr(topk_ws); tf.u32(n); tf.u32(n_cand);
+                    tf.ptr(dst->data); tf.ptr(cand_buf); tf.ptr(topk_ws); tf.u32(n); tf.u32(n_cand);
                     if (!launch_args_static(runtime, "k_topk_40cu_finish", 1, 1, 1, 256, 1, 1, tf)) return false;
                     if (!runtime.barrier()) return false;
                     const bool use_soa = registry->find_soa_exact(a, n, k);

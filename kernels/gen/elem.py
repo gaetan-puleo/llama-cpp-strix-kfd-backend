@@ -819,6 +819,9 @@ def emit_get_rows_kernels():
     qidx_map = {m[0]: i for i, m in enumerate(QTYPE_META)}
     out = []
     # atype == 0xffffffffu -> raw i32 copy (absorbs k_get_rows_i32)
+    # atype != 0xffffffffu && (atype & 0x40000000u) -> u32x4 16B vectorized F16/BF16 -> F32 fast path:
+    #   col_tiles == 0u: 8 rows/WG (1 warp/row, nc <= 256, gx = grid_for(nr_total, 8))
+    #   col_tiles >  0u: 256t/tile (nc > 256, gx = nr_total * col_tiles)
     out.append(emit_kernel("k_get_rows_generic",
                            ["const u8 * a", "const i32 * idx", "u8 * dst",
                             "u32 nc", "u32 nr_total", "u32 ne10", "u32 ne11", "u32 col_tiles",
@@ -826,6 +829,44 @@ def emit_get_rows_kernels():
                             "u64 a_nb1", "u64 a_nb2", "u64 a_nb3",
                             "u64 d_nb1", "u64 d_nb2", "u64 d_nb3",
                             "u32 atype"], f"""
+    if (atype != 0xffffffffu && (atype & 0x40000000u) != 0u) {{
+        const u32 base_at = atype & 0x3fffffffu;
+        const u32 tid     = LID_X();
+        const bool w32    = (col_tiles == 0u);
+        const u32 r       = w32 ? (WG_X() * 8u + (tid >> 5)) : (WG_X() / col_tiles);
+        if (r >= nr_total) return;
+        const u32 col8    = w32 ? (tid & 31u) : ((WG_X() % col_tiles) * 256u + tid);
+        if (col8 >= (nc >> 3)) return;
+        u32 i10 = r, i11 = 0u, i12 = 0u;
+        if (ne11 > 1u || nr_total > ne10) {{
+            const u32 ne101 = ne10 * ne11;
+            i12 = r / ne101;
+            const u32 rem = r - i12 * ne101;
+            i11 = rem / ne10;
+            i10 = rem - i11 * ne10;
+        }}
+        const u64 idx_off = (u64) i10 * idx_nb0 + (u64) i11 * idx_nb1 + (u64) i12 * idx_nb2;
+        const i32 row = *(const i32 *) ((const u8 *) idx + idx_off);
+        if (row < 0) return;
+        const u32x4 * s4 = (const u32x4 *) (a + (u64) (u32) row * a_nb1 + (u64) i11 * a_nb2 + (u64) i12 * a_nb3);
+        f32x4 * d4       = (f32x4 *) (dst + (u64) i10 * d_nb1 + (u64) i11 * d_nb2 + (u64) i12 * d_nb3);
+        const u32x4 v = s4[col8];
+        f32x4 o0, o1;
+        if (base_at == {qidx_map["bf16"]}u) {{
+            o0 = (f32x4){{ u32_as_f32_(v[0] << 16), u32_as_f32_(v[0] & 0xffff0000u),
+                           u32_as_f32_(v[1] << 16), u32_as_f32_(v[1] & 0xffff0000u) }};
+            o1 = (f32x4){{ u32_as_f32_(v[2] << 16), u32_as_f32_(v[2] & 0xffff0000u),
+                           u32_as_f32_(v[3] << 16), u32_as_f32_(v[3] & 0xffff0000u) }};
+        }} else {{
+            o0 = (f32x4){{ fp16_to_f32((u16)(v[0] & 0xffffu)), fp16_to_f32((u16)(v[0] >> 16)),
+                           fp16_to_f32((u16)(v[1] & 0xffffu)), fp16_to_f32((u16)(v[1] >> 16)) }};
+            o1 = (f32x4){{ fp16_to_f32((u16)(v[2] & 0xffffu)), fp16_to_f32((u16)(v[2] >> 16)),
+                           fp16_to_f32((u16)(v[3] & 0xffffu)), fp16_to_f32((u16)(v[3] >> 16)) }};
+        }}
+        d4[col8 * 2u + 0u] = o0;
+        d4[col8 * 2u + 1u] = o1;
+        return;
+    }}
     const u32 col_tile = WG_X() % col_tiles;
     const u32 r = WG_X() / col_tiles;
     if (r >= nr_total) return;

@@ -905,6 +905,24 @@ bool dispatch_top_k_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_te
             const uint32_t asc = node->op == GGML_OP_TOP_K ? 0u :
                                  (op_i32(node, 0) == GGML_SORT_ORDER_ASC ? 1u : 0u);
             if (node->op == GGML_OP_TOP_K && n >= 256u && out_count > 0u && out_count < n) {
+                if (n_rows == 1u && n >= 16384u && out_count <= 2048u &&
+                    src0->type == GGML_TYPE_F32 && node->type == GGML_TYPE_I32 &&
+                    src0->nb[0] == 4u && node->nb[0] == 4u &&
+                    src0->data != node->data && registry) {
+                    if (void* topk_ws = registry->ensure_lmhead_topk_ws()) {
+                        ArgBuf th;
+                        th.ptr(src0->data); th.ptr(topk_ws); th.u32(n);
+                        if (!launch_args_static(runtime, "k_topk_40cu_hist", 80, 1, 1, 256, 1, 1, th)) return false;
+                        if (!runtime.barrier()) return false;
+                        ArgBuf te;
+                        te.ptr(src0->data); te.ptr(node->data); te.ptr(topk_ws); te.u32(n); te.u32(out_count);
+                        if (!launch_args_static(runtime, "k_topk_40cu_emit", 80, 1, 1, 256, 1, 1, te)) return false;
+                        if (!runtime.barrier()) return false;
+                        ArgBuf tf;
+                        tf.ptr(src0->data); tf.ptr(node->data); tf.ptr(topk_ws); tf.u32(n); tf.u32(out_count);
+                        return launch_args_static(runtime, "k_topk_40cu_finish", 1, 1, 1, 256, 1, 1, tf);
+                    }
+                }
                 TopkOpArgs tk;
                 tk.p[0] = src0->data; tk.dst = node->data;
                 tk.a[0] = n; tk.a[1] = out_count;

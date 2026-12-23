@@ -7222,6 +7222,7 @@ static inline __attribute__((always_inline)) u32 w14d_warp_scan_incl_u32_(u32 v,
     }
     BARRIER();
     const u32 thr_bin = s_thr;
+    if (WG_X() == 0u && tid == 0u) ws[4098u] = thr_bin;
     const u32 chunk = (n + 79u) / 80u;
     const u32 start = WG_X() * chunk;
     const u32 end   = (start + chunk < n) ? (start + chunk) : n;
@@ -7230,10 +7231,13 @@ static inline __attribute__((always_inline)) u32 w14d_warp_scan_incl_u32_(u32 v,
         u32 bin = ok >> 20;
         if (bin > thr_bin) {
             u32 pos = __atomic_fetch_add(&ws[4096u], 1u, __ATOMIC_RELAXED);
-            if (pos < n_cand) cand_out[pos] = (i32)i;
+            if (pos < n_cand) {
+                cand_out[pos] = (i32)i;
+                if (pos < 2048u) ws[36868u + pos] = ok;
+            }
         } else if (bin == thr_bin) {
             u32 tpos = __atomic_fetch_add(&ws[4097u], 1u, __ATOMIC_RELAXED);
-            if (tpos < 16384u) {
+            if (tpos < 2048u) {
                 ws[4100u + tpos]  = ok;
                 ws[20484u + tpos] = i;
             }
@@ -7248,118 +7252,209 @@ static inline __attribute__((always_inline)) u32 w14d_warp_scan_incl_u32_(u32 v,
     body_topk_40cu_finish = r"""    __attribute__((address_space(3), aligned(16))) static u32 lhist[1024];
     __attribute__((address_space(3), aligned(16))) static u32 wsum[8];
     __attribute__((address_space(3), aligned(16))) static u32 s_meta[4];
-    __attribute__((address_space(3), aligned(16))) static u32 ltie2_k[1024];
-    __attribute__((address_space(3), aligned(16))) static u32 ltie2_i[1024];
+    __attribute__((address_space(3), aligned(16))) static u32 lsort_k[2048];
+    __attribute__((address_space(3), aligned(16))) static u32 lsort_i[2048];
     const u32 tid  = LID_X();
     const u32 lane = tid & 31u;
     const u32 wid  = uni_u32_(tid >> 5);
     const u32 cnt_gt = ws[4096u];
-    const u32 cnt_eq = (ws[4097u] < 16384u) ? ws[4097u] : 16384u;
-    if (tid == 0u) {
-        s_meta[0] = 0u;
-        s_meta[1] = (cnt_gt < n_cand) ? cnt_gt : n_cand;
-        s_meta[2] = 0u;
-        s_meta[3] = 0u;
-    }
-    BARRIER();
-    if (cnt_gt < n_cand && cnt_eq > 0u) {
-        const u32 rem1 = n_cand - cnt_gt;
-        for (u32 b = tid; b < 1024u; b += 256u) lhist[b] = 0u;
-        BARRIER();
-        for (u32 t = tid; t < cnt_eq; t += 256u) {
-            u32 b1 = (ws[4100u + t] >> 10) & 1023u;
-            __atomic_fetch_add(&lhist[b1], 1u, __ATOMIC_RELAXED);
-        }
-        BARRIER();
-        const u32 bin_lo = (255u - tid) * 4u;
-        u32 my_sum = (lhist[bin_lo] + lhist[bin_lo + 1u]) + (lhist[bin_lo + 2u] + lhist[bin_lo + 3u]);
-        u32 v = w14d_warp_scan_incl_u32_(my_sum, lane);
-        if (lane == 31u) wsum[wid] = v;
-        BARRIER();
-        u32 wbase = 0u;
-        for (u32 w = 0u; w < wid; ++w) wbase += wsum[w];
-        u32 t_incl = wbase + v;
-        u32 t_excl = t_incl - my_sum;
-        if (t_excl < rem1 && t_incl >= rem1) {
-            u32 acc = t_excl;
-            for (i32 j = 3; j >= 0; --j) {
-                u32 b = bin_lo + (u32)j;
-                u32 c = lhist[b];
-                if (acc < rem1 && acc + c >= rem1) { s_meta[0] = b; break; }
-                acc += c;
-            }
-        }
-        BARRIER();
-        const u32 thr1 = s_meta[0];
-        for (u32 t = tid; t < cnt_eq; t += 256u) {
-            u32 ok = ws[4100u + t];
-            u32 b1 = (ok >> 10) & 1023u;
-            if (b1 > thr1) {
-                u32 pos = __atomic_fetch_add(&s_meta[1], 1u, __ATOMIC_RELAXED);
-                if (pos < n_cand) cand_out[pos] = (i32)ws[20484u + t];
-            } else if (b1 == thr1) {
-                u32 p2 = __atomic_fetch_add(&s_meta[2], 1u, __ATOMIC_RELAXED);
-                if (p2 < 1024u) {
-                    ltie2_k[p2] = ok;
-                    ltie2_i[p2] = ws[20484u + t];
+    const u32 cnt_eq_raw = ws[4097u];
+    u32 filled = (cnt_gt < n_cand) ? cnt_gt : n_cand;
+    if (filled < n_cand && cnt_eq_raw > 0u) {
+        if (__builtin_expect(cnt_eq_raw <= 2048u, 1)) {
+            const u32 cnt_eq = cnt_eq_raw;
+            u32 p2 = 2u;
+            while (p2 < cnt_eq) p2 <<= 1;
+            for (u32 p = tid; p < p2; p += 256u) {
+                if (p < cnt_eq) {
+                    lsort_k[p] = ws[4100u + p];
+                    lsort_i[p] = ws[20484u + p];
+                } else {
+                    lsort_k[p] = 0u;
+                    lsort_i[p] = 0xffffffffu;
                 }
             }
-        }
-        BARRIER();
-        if (s_meta[1] < n_cand && s_meta[2] > 0u) {
-            const u32 rem2 = n_cand - s_meta[1];
-            const u32 cnt2 = (s_meta[2] < 1024u) ? s_meta[2] : 1024u;
+            BARRIER();
+            const u32 half_p2 = p2 >> 1;
+            for (u32 sz = 2u; sz <= p2; sz <<= 1) {
+                for (u32 st = sz >> 1; st > 0u; st >>= 1) {
+                    for (u32 pair = tid; pair < half_p2; pair += 256u) {
+                        u32 lo = pair & (st - 1u);
+                        u32 i  = ((pair - lo) << 1) | lo;
+                        u32 j  = i | st;
+                        u32 ka = lsort_k[i], ia = lsort_i[i];
+                        u32 kb = lsort_k[j], ib = lsort_i[j];
+                        bool desc = ((i & sz) == 0u);
+                        bool a_gt = (ka > kb) || (ka == kb && ia < ib);
+                        if (desc ? !a_gt : a_gt) {
+                            lsort_k[i] = kb; lsort_i[i] = ib;
+                            lsort_k[j] = ka; lsort_i[j] = ia;
+                        }
+                    }
+                    BARRIER();
+                }
+            }
+            const u32 take = ((n_cand - filled) < cnt_eq) ? (n_cand - filled) : cnt_eq;
+            for (u32 p = tid; p < take; p += 256u) {
+                u32 pos = filled + p;
+                cand_out[pos] = (i32)lsort_i[p];
+                if (pos < 2048u) ws[36868u + pos] = lsort_k[p];
+            }
+            filled += take;
+            BARRIER();
+        } else {
+            const u32 thr_bin = ws[4098u];
+            if (tid == 0u) { s_meta[0] = 0u; s_meta[1] = filled; s_meta[2] = 0u; }
             for (u32 b = tid; b < 1024u; b += 256u) lhist[b] = 0u;
             BARRIER();
-            for (u32 t = tid; t < cnt2; t += 256u) {
-                u32 b2 = ltie2_k[t] & 1023u;
-                __atomic_fetch_add(&lhist[b2], 1u, __ATOMIC_RELAXED);
+            const u32 rem1 = n_cand - filled;
+            for (u32 i = tid; i < n; i += 256u) {
+                u32 ok = w14d_f32_ord_key_(src[i]);
+                if ((ok >> 20) == thr_bin) {
+                    __atomic_fetch_add(&lhist[(ok >> 10) & 1023u], 1u, __ATOMIC_RELAXED);
+                }
             }
             BARRIER();
-            u32 my_s2 = (lhist[bin_lo] + lhist[bin_lo + 1u]) + (lhist[bin_lo + 2u] + lhist[bin_lo + 3u]);
-            u32 v2 = w14d_warp_scan_incl_u32_(my_s2, lane);
-            if (lane == 31u) wsum[wid] = v2;
+            const u32 b1_lo = (255u - tid) * 4u;
+            u32 s1 = (lhist[b1_lo] + lhist[b1_lo + 1u]) + (lhist[b1_lo + 2u] + lhist[b1_lo + 3u]);
+            u32 v1 = w14d_warp_scan_incl_u32_(s1, lane);
+            if (lane == 31u) wsum[wid] = v1;
             BARRIER();
-            u32 wb2 = 0u;
-            for (u32 w = 0u; w < wid; ++w) wb2 += wsum[w];
-            u32 t2_incl = wb2 + v2;
-            u32 t2_excl = t2_incl - my_s2;
-            if (t2_excl < rem2 && t2_incl >= rem2) {
-                u32 acc = t2_excl;
+            u32 wb1 = 0u;
+            for (u32 w = 0u; w < wid; ++w) wb1 += wsum[w];
+            u32 t1_in = wb1 + v1, t1_ex = t1_in - s1;
+            if (t1_ex < rem1 && t1_in >= rem1) {
+                u32 acc = t1_ex;
                 for (i32 j = 3; j >= 0; --j) {
-                    u32 b = bin_lo + (u32)j;
-                    u32 c = lhist[b];
-                    if (acc < rem2 && acc + c >= rem2) { s_meta[3] = b; break; }
+                    u32 b = b1_lo + (u32)j, c = lhist[b];
+                    if (acc < rem1 && acc + c >= rem1) { s_meta[0] = b; break; }
                     acc += c;
                 }
             }
             BARRIER();
-            const u32 thr2 = s_meta[3];
-            for (u32 t = tid; t < cnt2; t += 256u) {
-                if ((ltie2_k[t] & 1023u) > thr2) {
+            const u32 thr1 = s_meta[0];
+            for (u32 i = tid; i < n; i += 256u) {
+                u32 ok = w14d_f32_ord_key_(src[i]);
+                if ((ok >> 20) == thr_bin && ((ok >> 10) & 1023u) > thr1) {
                     u32 pos = __atomic_fetch_add(&s_meta[1], 1u, __ATOMIC_RELAXED);
-                    if (pos < n_cand) cand_out[pos] = (i32)ltie2_i[t];
+                    if (pos < n_cand) {
+                        cand_out[pos] = (i32)i;
+                        if (pos < 2048u) ws[36868u + pos] = ok;
+                    }
                 }
             }
             BARRIER();
-            for (u32 t = tid; t < cnt2; t += 256u) {
-                if ((ltie2_k[t] & 1023u) == thr2) {
-                    u32 pos = __atomic_fetch_add(&s_meta[1], 1u, __ATOMIC_RELAXED);
-                    if (pos < n_cand) cand_out[pos] = (i32)ltie2_i[t];
+            if (s_meta[1] < n_cand) {
+                const u32 rem2 = n_cand - s_meta[1];
+                for (u32 b = tid; b < 1024u; b += 256u) lhist[b] = 0u;
+                BARRIER();
+                for (u32 i = tid; i < n; i += 256u) {
+                    u32 ok = w14d_f32_ord_key_(src[i]);
+                    if ((ok >> 20) == thr_bin && ((ok >> 10) & 1023u) == thr1) {
+                        __atomic_fetch_add(&lhist[ok & 1023u], 1u, __ATOMIC_RELAXED);
+                    }
+                }
+                BARRIER();
+                u32 s2 = (lhist[b1_lo] + lhist[b1_lo + 1u]) + (lhist[b1_lo + 2u] + lhist[b1_lo + 3u]);
+                u32 v2 = w14d_warp_scan_incl_u32_(s2, lane);
+                if (lane == 31u) wsum[wid] = v2;
+                BARRIER();
+                u32 wb2 = 0u;
+                for (u32 w = 0u; w < wid; ++w) wb2 += wsum[w];
+                u32 t2_in = wb2 + v2, t2_ex = t2_in - s2;
+                if (t2_ex < rem2 && t2_in >= rem2) {
+                    u32 acc = t2_ex;
+                    for (i32 j = 3; j >= 0; --j) {
+                        u32 b = b1_lo + (u32)j, c = lhist[b];
+                        if (acc < rem2 && acc + c >= rem2) { s_meta[2] = b; break; }
+                        acc += c;
+                    }
+                }
+                BARRIER();
+                const u32 thr2 = s_meta[2];
+                const u32 thr_key = (thr_bin << 20) | (thr1 << 10) | thr2;
+                for (u32 i = tid; i < n; i += 256u) {
+                    u32 ok = w14d_f32_ord_key_(src[i]);
+                    if ((ok >> 10) == ((thr_bin << 10) | thr1) && (ok & 1023u) > thr2) {
+                        u32 pos = __atomic_fetch_add(&s_meta[1], 1u, __ATOMIC_RELAXED);
+                        if (pos < n_cand) {
+                            cand_out[pos] = (i32)i;
+                            if (pos < 2048u) ws[36868u + pos] = ok;
+                        }
+                    }
+                }
+                BARRIER();
+                for (u32 base = 0u; base < n && s_meta[1] < n_cand; base += 256u) {
+                    u32 i = base + tid;
+                    u32 hit = (i < n && w14d_f32_ord_key_(src[i]) == thr_key) ? 1u : 0u;
+                    u32 wv = w14d_warp_scan_incl_u32_(hit, lane);
+                    if (lane == 31u) wsum[wid] = wv;
+                    BARRIER();
+                    u32 wb = 0u;
+                    for (u32 w = 0u; w < wid; ++w) wb += wsum[w];
+                    u32 my_pos = s_meta[1] + wb + wv - hit;
+                    if (hit != 0u && my_pos < n_cand) {
+                        cand_out[my_pos] = (i32)i;
+                        if (my_pos < 2048u) ws[36868u + my_pos] = thr_key;
+                    }
+                    BARRIER();
+                    if (tid == 0u) {
+                        u32 tot = 0u;
+                        for (u32 w = 0u; w < 8u; ++w) tot += wsum[w];
+                        s_meta[1] += tot;
+                    }
+                    BARRIER();
                 }
             }
-            BARRIER();
+            filled = (s_meta[1] < n_cand) ? s_meta[1] : n_cand;
         }
     }
-    const u32 filled = s_meta[1];
     for (u32 p = filled + tid; p < n_cand; p += 256u) {
         cand_out[p] = (i32)((p < n) ? p : 0u);
+        if (p < 2048u) ws[36868u + p] = 0u;
     }
     BARRIER();
+    if (n_cand > 1u && n_cand <= 2048u) {
+        u32 p2 = 2u;
+        while (p2 < n_cand) p2 <<= 1;
+        for (u32 p = tid; p < p2; p += 256u) {
+            if (p < n_cand) {
+                lsort_k[p] = ws[36868u + p];
+                lsort_i[p] = (u32)cand_out[p];
+            } else {
+                lsort_k[p] = 0u;
+                lsort_i[p] = 0xffffffffu;
+            }
+        }
+        BARRIER();
+        const u32 half_p2 = p2 >> 1;
+        for (u32 sz = 2u; sz <= p2; sz <<= 1) {
+            for (u32 st = sz >> 1; st > 0u; st >>= 1) {
+                for (u32 pair = tid; pair < half_p2; pair += 256u) {
+                    u32 lo = pair & (st - 1u);
+                    u32 i  = ((pair - lo) << 1) | lo;
+                    u32 j  = i | st;
+                    u32 ka = lsort_k[i], ia = lsort_i[i];
+                    u32 kb = lsort_k[j], ib = lsort_i[j];
+                    bool desc = ((i & sz) == 0u);
+                    bool a_gt = (ka > kb) || (ka == kb && ia < ib);
+                    if (desc ? !a_gt : a_gt) {
+                        lsort_k[i] = kb; lsort_i[i] = ib;
+                        lsort_k[j] = ka; lsort_i[j] = ia;
+                    }
+                }
+                BARRIER();
+            }
+        }
+        for (u32 p = tid; p < n_cand; p += 256u) {
+            cand_out[p] = (i32)lsort_i[p];
+        }
+        BARRIER();
+    }
     for (u32 z = tid; z < 4100u; z += 256u) ws[z] = 0u;"""
     out.append(emit_kernel(
         "k_topk_40cu_finish",
-        ["i32 * cand_out", "u32 * ws", "u32 n", "u32 n_cand"],
+        ["const float * src", "i32 * cand_out", "u32 * ws", "u32 n", "u32 n_cand"],
         body_topk_40cu_finish,
         "amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(8, 16)"))
 

@@ -691,9 +691,21 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                                  aligned16(src0->data) && aligned16(node->data) &&
                                  ((src0->nb[1] | src0->nb[2] | src0->nb[3] |
                                    node->nb[1] | node->nb[2] | node->nb[3]) & 15u) == 0);
+            const bool f16_bf16_v8 = (!f32_v4 &&
+                                      (src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16) &&
+                                      node->type == GGML_TYPE_F32 &&
+                                      src0->nb[0] == 2u && node->nb[0] == 4u &&
+                                      (nc & 7u) == 0 &&
+                                      aligned16(src0->data) && aligned16(node->data) &&
+                                      ((src0->nb[1] | src0->nb[2] | src0->nb[3] |
+                                        node->nb[1] | node->nb[2] | node->nb[3]) & 15u) == 0);
             const bool is_i32 = (src0->type == GGML_TYPE_I32);
             const char* kname = f32_v4 ? "k_get_rows_f32_v4" : "k_get_rows_generic";
-            const uint32_t col_tiles = f32_v4 ? (((nc >> 2) + 255u) / 256u) : ((nc + 255u) / 256u);
+            const bool v8_w32 = f16_bf16_v8 && nc <= 256u;
+            const uint32_t col_tiles = f32_v4 ? (((nc >> 2) + 255u) / 256u)
+                                              : (v8_w32 ? 0u
+                                                        : (f16_bf16_v8 ? (((nc >> 3) + 255u) / 256u)
+                                                                       : ((nc + 255u) / 256u)));
             ArgBuf args;
             args.ptr(src0->data); args.ptr(src1->data); args.ptr(node->data);
             args.u32(nc); args.u32(nr_total); args.u32(ne10); args.u32(ne11); args.u32(col_tiles);
@@ -705,11 +717,12 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                 if (!is_i32) {
                     const int at = kv_type_id(src0->type);
                     if (at < 0) return false;
-                    at_u = static_cast<uint32_t>(at);
+                    at_u = static_cast<uint32_t>(at) | (f16_bf16_v8 ? 0x40000000u : 0u);
                 }
                 args.u32(at_u);
             }
-            const uint64_t total_wgs = static_cast<uint64_t>(nr_total) * col_tiles;
+            const uint64_t total_wgs = v8_w32 ? static_cast<uint64_t>(grid_for(nr_total, 8u))
+                                              : (static_cast<uint64_t>(nr_total) * col_tiles);
             if (total_wgs > 0xffffffffULL) return false;
             return launch_args(runtime, kname, static_cast<uint32_t>(total_wgs), 1, 1, 256, 1, 1, args);
         }

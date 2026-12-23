@@ -1362,6 +1362,15 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 }
             }
         }
+        for (int idx_r : real_nodes) {
+            const ggml_tensor* t = cgraph->nodes[idx_r];
+            if (t && t->op == GGML_OP_TOP_K && t->src[0] &&
+                t->src[0]->ne[0] >= 16384 && t->src[0]->ne[1] == 1 && t->src[0]->ne[2] == 1 && t->src[0]->ne[3] == 1 &&
+                t->ne[0] >= 1 && t->ne[0] <= 2048) {
+                ctx->registry->ensure_lmhead_topk_ws();
+                break;
+            }
+        }
         bool zip_created = false;
         if (kfd_lmhead_2stage_enabled()) for (int idx_r : real_nodes) {
             const ggml_tensor* t = cgraph->nodes[idx_r];
