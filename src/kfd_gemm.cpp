@@ -334,6 +334,7 @@ bool dispatch_fast_mv_mm(
         if (mv_kernel_has_rt_slc(a->type, use_sk)) fargs.u32((use_nt ? 1u : 0u) | (use_soa ? 2u : 0u));
         if (a->type == GGML_TYPE_F16 || a->type == GGML_TYPE_BF16) {
             fargs.u32(a->type == GGML_TYPE_BF16 ? 1u : 0u);
+            fargs.u32(1u); fargs.u64(0u); fargs.u64(0u); fargs.u32(0u);
         }
         return launch_args_static(runtime, kname, use_sk ? n : ((n + 3u) / 4u), 1, 1, 128, 1, 1, fargs);
     }
@@ -423,6 +424,19 @@ bool dispatch_fast_mv_mm(
         w12m4.u32(add_sm);
         w12m4.u32((slc_m4 ? 1u : 0u) | (mxfp4_soa ? 2u : 0u));
         return launch_args_static(runtime, "k_mall_mm_r4_mxfp4_m4", grid_for(n, 16), (m + 3u) / 4u, bz, 128, 1, 1, w12m4);
+    }
+    if ((a->type == GGML_TYPE_F16 || a->type == GGML_TYPE_BF16) &&
+        bz == 1u && a_ne2 == 1u && a_ne3 == 1u && (a_al & 15u) == 0u) {
+        *handled = true;
+        const bool slc_fp16 = kfd_use_slc_m4(static_cast<size_t>(n) * a->nb[1], a->data);
+        ArgBuf fp;
+        fp.ptr(a->data); fp.ptr(b->data); fp.ptr(dst->data); fp.ptr(add_ptr);
+        fp.u32(n); fp.u32(k); fp.u64(a->nb[1]); fp.u64(dst->nb[0]);
+        fp.u32(slc_fp16 ? 1u : 0u);
+        fp.u32(a->type == GGML_TYPE_BF16 ? 1u : 0u);
+        fp.u32(m); fp.u64(b->nb[1]); fp.u64(dst->nb[1]); fp.u32(add_sm);
+        return launch_args_static(runtime, "k_mv_sk_fp16",
+                                  (n + 3u) / 4u, (m + 7u) / 8u, 1, 128, 1, 1, fp);
     }
     return true;
 }
