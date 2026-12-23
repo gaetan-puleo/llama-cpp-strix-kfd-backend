@@ -1372,6 +1372,9 @@ bool dispatch_ssm_gdn_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_
                         fargs.u32(nc); fargs.u32(nr); fargs.u32(nt); fargs.u32(ns);
                         fargs.u64(src0->nb[1]); fargs.u64(src0->nb[2]); fargs.u64(src1->nb[1]);
                         fargs.u64(node->nb[1]); fargs.u64(node->nb[2]);
+                        fargs.u32(0u);
+                        fargs.ptr(nullptr); fargs.u64(0u); fargs.u64(0u);
+                        fargs.ptr(nullptr); fargs.u64(0u); fargs.u64(0u);
                         return launch_args(runtime, "k_mall_ssm_conv_f32_64x64",
                                            (nr + 63u) / 64u, (nt + 63u) / 64u, ns, 256, 1, 1, fargs);
                     }
