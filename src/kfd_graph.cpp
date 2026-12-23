@@ -2498,7 +2498,10 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             const int64_t nt = sn->src[1]->ne[2];
             return sn->src[3]->ne[0] == 1 && nr >= 8 && ((nc > 128 && nt >= 16) || (nc <= 128 && nt >= 64));
         };
-        u.uses_scratch = (w8b_gdn_scr_s || un->op == GGML_OP_FLASH_ATTN_EXT || un->op == GGML_OP_FLASH_ATTN_BACK ||
+        const bool gdn_wmma_scr_s = un->op == GGML_OP_GATED_DELTA_NET &&
+            un->src[2] && un->src[3] && un->src[2]->ne[0] == 128 &&
+            un->src[3]->ne[0] != 128 && un->src[2]->ne[2] >= 128;
+        u.uses_scratch = (w8b_gdn_scr_s || gdn_wmma_scr_s || un->op == GGML_OP_FLASH_ATTN_EXT || un->op == GGML_OP_FLASH_ATTN_BACK ||
                           ssm_uses_scratch(un) ||
                           ((un->op == GGML_OP_ARGSORT || un->op == GGML_OP_TOP_K) && un->src[0] && un->src[0]->ne[0] > 8192) ||
                           un->op == GGML_OP_CONV_2D || un->op == GGML_OP_CONV_3D ||
@@ -5735,7 +5738,10 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             const bool f37_scr = (fuse_kind == 37 && conv_pf_infos[u.conv_pf_idx].mid_gr != nullptr);
             const bool f21_scr = (fuse_kind == 21 && node->src[1] &&
                                   node->src[1]->ne[1] >= 24 && node->src[1]->ne[1] < 1024);
-            u.uses_scratch = uses_scratch || node->op == GGML_OP_FLASH_ATTN_BACK || w8b_gdn_scratch || f37_scr || f21_scr ||
+            const bool gdn_wmma_scr = (node->op == GGML_OP_GATED_DELTA_NET && (fuse_kind == 0 || fuse_kind == 11) &&
+                                       node->src[2] && node->src[3] && node->src[2]->ne[0] == 128 &&
+                                       node->src[3]->ne[0] != 128 && node->src[2]->ne[2] >= 128);
+            u.uses_scratch = uses_scratch || gdn_wmma_scr || node->op == GGML_OP_FLASH_ATTN_BACK || w8b_gdn_scratch || f37_scr || f21_scr ||
                              fuse_kind == 30 || fuse_kind == 31 || fuse_kind == 32;
             u.uses_moe_buf = uses_moe_buf_base || fuse_kind == 29 || fuse_kind == 46 ||
                              ((fuse_kind == FK_MOE_GLU || fuse_kind == FK_MOE_DOWN) && moe_use_wmma_) ||
@@ -7995,15 +8001,22 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                             if (c_start > 0u) fused_ok = runtime.barrier();
                             if (!fused_ok) break;
                             ArgBuf s0_args;
-                            s0_args.ptr(B->data); s0_args.ptr(C->data); s0_args.ptr(scr_CB);
-                            s0_args.u32(nc); s0_args.u32(ng); s0_args.u32(nt); s0_args.u32(ns);
-                            s0_args.u32(cur_M); s0_args.u32(seg_t0);
+                            s0_args.ptr(x->data); s0_args.ptr(dt->data); s0_args.ptr(A->data);
+                            s0_args.ptr(B->data); s0_args.ptr(C->data);
+                            s0_args.ptr(scr_CB); s0_args.ptr(nullptr);
+                            s0_args.u32(nc); s0_args.u32(nc_pad); s0_args.u32(nr); s0_args.u32(nh);
+                            s0_args.u32(ng); s0_args.u32(nt); s0_args.u32(ns);
+                            s0_args.u32(cur_M); s0_args.u32(seg_t0); s0_args.u32(r_blks);
+                            s0_args.u64(x->nb[2]); s0_args.u64(x->nb[3]);
+                            s0_args.u64(dt->nb[1]); s0_args.u64(dt->nb[2]);
                             s0_args.u64(B->nb[2]); s0_args.u64(B->nb[3]);
                             s0_args.u64(C->nb[2]); s0_args.u64(C->nb[3]);
-                            fused_ok = launch_args(runtime, "k_ssm_chunk_cb_f32", 10u, ng * ns, cur_M, 128, 1, 1, s0_args);
+                            s0_args.u32(0u);
+                            fused_ok = launch_args(runtime, "k_ssm_chunk_prep_f32", 10u, ng * ns, cur_M, 128, 1, 1, s0_args);
                             if (!fused_ok) break;
                             ArgBuf s1_args;
-                            s1_args.ptr(x->data); s1_args.ptr(dt->data); s1_args.ptr(A->data); s1_args.ptr(B->data);
+                            s1_args.ptr(x->data); s1_args.ptr(dt->data); s1_args.ptr(A->data);
+                            s1_args.ptr(B->data); s1_args.ptr(C->data);
                             s1_args.ptr(scr_H32); s1_args.ptr(scr_G);
                             s1_args.u32(nc); s1_args.u32(nc_pad); s1_args.u32(nr); s1_args.u32(nh);
                             s1_args.u32(ng); s1_args.u32(nt); s1_args.u32(ns);
@@ -8011,29 +8024,38 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                             s1_args.u64(x->nb[2]); s1_args.u64(x->nb[3]);
                             s1_args.u64(dt->nb[1]); s1_args.u64(dt->nb[2]);
                             s1_args.u64(B->nb[2]); s1_args.u64(B->nb[3]);
-                            fused_ok = launch_args(runtime, "k_ssm_chunk_state_f32", r_blks * c_tiles, nh * ns, cur_M, 128, 1, 1, s1_args) &&
+                            s1_args.u64(C->nb[2]); s1_args.u64(C->nb[3]);
+                            s1_args.u32(1u);
+                            fused_ok = launch_args(runtime, "k_ssm_chunk_prep_f32", r_blks * c_tiles, nh * ns, cur_M, 128, 1, 1, s1_args) &&
                                        runtime.barrier();
                             if (!fused_ok) break;
                             ArgBuf s2_args;
-                            s2_args.ptr(s_in->data); s2_args.ptr(ids->data); s2_args.ptr(node->data); s2_args.ptr(state_dst);
+                            s2_args.ptr(s_in->data); s2_args.ptr(ids->data); s2_args.ptr(A->data); s2_args.ptr(C->data);
                             s2_args.ptr(scr_H32); s2_args.ptr(scr_H16); s2_args.ptr(scr_G); s2_args.ptr(scr_sc);
+                            s2_args.ptr(node->data); s2_args.ptr(state_dst);
                             s2_args.u32(nc); s2_args.u32(nc_pad); s2_args.u32(nr); s2_args.u32(nh);
-                            s2_args.u32(ns); s2_args.u32(cur_M); s2_args.u32(r_tiles); s2_args.u32(c_tiles);
+                            s2_args.u32(ng); s2_args.u32(nt); s2_args.u32(ns);
+                            s2_args.u32(cur_M); s2_args.u32(seg_t0); s2_args.u32(r_tiles); s2_args.u32(c_tiles);
                             s2_args.u32(use_ids);
                             s2_args.u64(s_off); s2_args.u64(s_in->nb[2]); s2_args.u64(s_in->nb[3]);
-                            fused_ok = launch_args(runtime, "k_ssm_chunk_scan_f32", r_tiles, c_tiles, nh * ns, 256, 1, 1, s2_args) &&
+                            s2_args.u64(0u); s2_args.u64(0u); s2_args.u64(0u);
+                            s2_args.u32(0u);
+                            fused_ok = launch_args(runtime, "k_ssm_chunk_post_f32", r_tiles, c_tiles, nh * ns, 256, 1, 1, s2_args) &&
                                        runtime.barrier();
                             if (!fused_ok) break;
                             ArgBuf s3_args;
                             s3_args.ptr(x->data); s3_args.ptr(dt->data); s3_args.ptr(A->data); s3_args.ptr(C->data);
-                            s3_args.ptr(scr_H16); s3_args.ptr(scr_sc); s3_args.ptr(scr_CB); s3_args.ptr(node->data);
+                            s3_args.ptr(scr_H32); s3_args.ptr(scr_H16); s3_args.ptr(scr_CB); s3_args.ptr(scr_sc);
+                            s3_args.ptr(node->data); s3_args.ptr(nullptr);
                             s3_args.u32(nc); s3_args.u32(nc_pad); s3_args.u32(nr); s3_args.u32(nh);
                             s3_args.u32(ng); s3_args.u32(nt); s3_args.u32(ns);
                             s3_args.u32(cur_M); s3_args.u32(seg_t0); s3_args.u32(r_tiles); s3_args.u32(c_tiles);
+                            s3_args.u32(0u);
                             s3_args.u64(x->nb[2]); s3_args.u64(x->nb[3]);
                             s3_args.u64(dt->nb[1]); s3_args.u64(dt->nb[2]);
                             s3_args.u64(C->nb[2]); s3_args.u64(C->nb[3]);
-                            fused_ok = launch_args(runtime, "k_ssm_chunk_out_f32", r_blks, nh * ns, cur_M, 128, 1, 1, s3_args);
+                            s3_args.u32(1u);
+                            fused_ok = launch_args(runtime, "k_ssm_chunk_post_f32", r_blks, nh * ns, cur_M, 128, 1, 1, s3_args);
                         }
                         chunk_done = true;
                     }
@@ -8109,15 +8131,21 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 const uint32_t fmode = (S == 128u)
                     ? (kda ? 3u : (4u | (l2 ? l2->extra_fast_mode() : 0u)))
                     : (kda ? 2u : 1u);
-                fused_ok = launch_gdn_unified(runtime, ns * H * wgs_per_head, 128,
-                    q, k, v, node->src[3], node->src[4], state, nullptr, nullptr, nullptr, nullptr,
-                    node->data, fuse_out->data, 0u, S, H, nt, ns, 1u, kda, neq1, nek1, rq3, rk3,
-                    0, 0u, 0u,
-                    (l2 && S == 128u && !kda) ? l2->q_eps : 0.0f,
-                    (l2 && S == 128u && !kda) ? l2->q_sc  : 0.0f,
-                    (l2 && S == 128u && !kda) ? l2->k_eps : 0.0f,
-                    (l2 && S == 128u && !kda) ? l2->k_sc  : 0.0f,
-                    use_gdn_nt ? 1u : 0u, fmode);
+                const float q_ep = (l2 && S == 128u && !kda) ? l2->q_eps : 0.0f;
+                const float q_sc = (l2 && S == 128u && !kda) ? l2->q_sc  : 0.0f;
+                const float k_ep = (l2 && S == 128u && !kda) ? l2->k_eps : 0.0f;
+                const float k_sc = (l2 && S == 128u && !kda) ? l2->k_sc  : 0.0f;
+                if (S == 128u && !kda && nt >= 128u && nek1 > 0u && (H % nek1) == 0u) {
+                    fused_ok = launch_gdn_wmma_c64(runtime, ctx->registry, q, k, v, node->src[3], node->src[4], state,
+                        node->data, fuse_out->data, H, nt, ns, neq1, nek1, rq3, rk3,
+                        q_ep, q_sc, k_ep, k_sc, use_gdn_nt ? 1u : 0u, fmode);
+                }
+                if (!fused_ok) {
+                    fused_ok = launch_gdn_unified(runtime, ns * H * wgs_per_head, 128,
+                        q, k, v, node->src[3], node->src[4], state, nullptr, nullptr, nullptr, nullptr,
+                        node->data, fuse_out->data, 0u, S, H, nt, ns, 1u, kda, neq1, nek1, rq3, rk3,
+                        0, 0u, 0u, q_ep, q_sc, k_ep, k_sc, use_gdn_nt ? 1u : 0u, fmode);
+                }
             }
         } else if (fuse_kind == 12) {
             const uint32_t nc = static_cast<uint32_t>(node->src[1]->ne[0]);
@@ -10722,11 +10750,19 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             const uint32_t rq3 = static_cast<uint32_t>(q->ne[3] > 0 ? v->ne[3] / q->ne[3] : 1);
             const uint32_t rk3 = static_cast<uint32_t>(k->ne[3] > 0 ? v->ne[3] / k->ne[3] : 1);
             {
-                fused_ok = launch_gdn_unified(runtime, ns * H * 8u, 128,
-                    q, k, v, node->src[3], node->src[4], state, nullptr, nullptr, nullptr, nullptr,
-                    node->data, nullptr, 0u, 128u, H, nt, ns, 1u, 0u, neq1, nek1, rq3, rk3,
-                    0, 0u, 0u, l2.q_eps, l2.q_sc, l2.k_eps, l2.k_sc,
-                    kfd_gdn_use_nt(state->data) ? 1u : 0u, 4u | l2.extra_fast_mode());
+                const uint32_t slc_u = kfd_gdn_use_nt(state->data) ? 1u : 0u;
+                const uint32_t fmode = 4u | l2.extra_fast_mode();
+                if (nt >= 128u && nek1 > 0u && (H % nek1) == 0u) {
+                    fused_ok = launch_gdn_wmma_c64(runtime, ctx->registry, q, k, v, node->src[3], node->src[4], state,
+                        node->data, nullptr, H, nt, ns, neq1, nek1, rq3, rk3,
+                        l2.q_eps, l2.q_sc, l2.k_eps, l2.k_sc, slc_u, fmode);
+                }
+                if (!fused_ok) {
+                    fused_ok = launch_gdn_unified(runtime, ns * H * 8u, 128,
+                        q, k, v, node->src[3], node->src[4], state, nullptr, nullptr, nullptr, nullptr,
+                        node->data, nullptr, 0u, 128u, H, nt, ns, 1u, 0u, neq1, nek1, rq3, rk3,
+                        0, 0u, 0u, l2.q_eps, l2.q_sc, l2.k_eps, l2.k_sc, slc_u, fmode);
+                }
             }
             if (!fused_ok) {
                 if (do_capture) runtime.abort_capture();

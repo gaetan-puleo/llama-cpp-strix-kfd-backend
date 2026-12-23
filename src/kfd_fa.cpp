@@ -228,6 +228,48 @@ bool launch_gdn_unified(KfdRuntime& rt, uint32_t gx, uint32_t bx,
     return launch_args_static(rt, "k_gated_delta_net", gx, 1, 1, bx, 1, 1, a);
 }
 
+bool launch_gdn_wmma_c64(KfdRuntime& rt, KfdRegistry* registry,
+                         const ggml_tensor* q, const ggml_tensor* k, const ggml_tensor* v,
+                         const ggml_tensor* g, const ggml_tensor* beta, const ggml_tensor* state,
+                         void* dst, void* state_dst,
+                         uint32_t H, uint32_t nt, uint32_t ns, uint32_t neq1, uint32_t nek1, uint32_t rq3, uint32_t rk3,
+                         float q_eps, float q_sc, float k_eps, float k_sc,
+                         uint32_t kfd_slc, uint32_t fast_mode) {
+    static const bool no_gdn_wmma = (std::getenv("GGML_KFD_NO_GDN_WMMA") != nullptr) ||
+                                    (std::getenv("GGML_KFD_DETERMINISTIC") != nullptr);
+    const uint32_t v_valid = (fast_mode >> 8) & 0xffu;
+    const uint32_t q_pad_r = (fast_mode >> 16) & 0xfu;
+    if (no_gdn_wmma || !registry || nt < 128u || nek1 == 0u || (H % nek1) != 0u ||
+        v_valid != 0u || q_pad_r > 1u) return false;
+    const size_t A_bytes = static_cast<size_t>(ns) * static_cast<size_t>(H) * static_cast<size_t>(nt) * 64u * sizeof(uint16_t);
+    void* A_buf = registry->ensure_scratch(A_bytes);
+    if (!A_buf) return false;
+    const uint32_t fm = ((fast_mode & 7u) == 4u) ? (fast_mode & ~7u) : fast_mode;
+    ArgBuf a1;
+    a1.ptr(k->data); a1.ptr(g->data); a1.ptr(beta->data); a1.ptr(A_buf);
+    a1.u32(H); a1.u32(nt); a1.u32(ns); a1.u32(nek1); a1.u32(rk3);
+    a1.u64(k->nb[1]); a1.u64(k->nb[2]); a1.u64(k->nb[3]);
+    a1.u64(g->nb[1]); a1.u64(g->nb[2]); a1.u64(g->nb[3]);
+    a1.u64(beta->nb[1]); a1.u64(beta->nb[2]); a1.u64(beta->nb[3]);
+    a1.f32(k_eps); a1.f32(k_sc); a1.u32(fm);
+    if (!launch_args_static(rt, "k_gdn_kkt_solve_c64", (nt + 63u) / 64u, nek1, ns, 128, 1, 1, a1)) return false;
+    if (!rt.barrier()) return false;
+    ArgBuf a2;
+    a2.ptr(q->data); a2.ptr(k->data); a2.ptr(v->data);
+    a2.ptr(g->data); a2.ptr(beta->data); a2.ptr(state->data);
+    a2.ptr(dst); a2.ptr(state_dst); a2.ptr(A_buf);
+    a2.u32(H); a2.u32(nt); a2.u32(ns); a2.u32(neq1); a2.u32(nek1); a2.u32(rq3); a2.u32(rk3);
+    a2.u64(static_cast<uint64_t>(state->nb[3] / sizeof(float)));
+    a2.u64(q->nb[1]); a2.u64(q->nb[2]); a2.u64(q->nb[3]);
+    a2.u64(k->nb[1]); a2.u64(k->nb[2]); a2.u64(k->nb[3]);
+    a2.u64(v->nb[1]); a2.u64(v->nb[2]); a2.u64(v->nb[3]);
+    a2.u64(g->nb[1]); a2.u64(g->nb[2]); a2.u64(g->nb[3]);
+    a2.u64(beta->nb[1]); a2.u64(beta->nb[2]); a2.u64(beta->nb[3]);
+    a2.f32(q_eps); a2.f32(q_sc); a2.f32(k_eps); a2.f32(k_sc);
+    a2.u32(kfd_slc); a2.u32(fm);
+    return launch_args_static(rt, "k_gdn_chunk_scan_c64", 2u, H, ns, 256, 1, 1, a2);
+}
+
 
 bool dispatch_fa_back_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* node) {
     const ggml_tensor* src0 = node->src[0];
@@ -1470,16 +1512,23 @@ bool dispatch_ssm_gdn_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_
                                 }
 
                                 ArgBuf s0_args;
-                                s0_args.ptr(B->data); s0_args.ptr(C->data); s0_args.ptr(scr_CB);
-                                s0_args.u32(nc); s0_args.u32(ng); s0_args.u32(nt); s0_args.u32(ns);
-                                s0_args.u32(cur_M); s0_args.u32(seg_t0);
+                                s0_args.ptr(x->data); s0_args.ptr(dt->data); s0_args.ptr(A->data);
+                                s0_args.ptr(B->data); s0_args.ptr(C->data);
+                                s0_args.ptr(scr_CB); s0_args.ptr(nullptr);
+                                s0_args.u32(nc); s0_args.u32(nc_pad); s0_args.u32(nr); s0_args.u32(nh);
+                                s0_args.u32(ng); s0_args.u32(nt); s0_args.u32(ns);
+                                s0_args.u32(cur_M); s0_args.u32(seg_t0); s0_args.u32(r_blks);
+                                s0_args.u64(x->nb[2]); s0_args.u64(x->nb[3]);
+                                s0_args.u64(dt->nb[1]); s0_args.u64(dt->nb[2]);
                                 s0_args.u64(B->nb[2]); s0_args.u64(B->nb[3]);
                                 s0_args.u64(C->nb[2]); s0_args.u64(C->nb[3]);
-                                if (!launch_args(runtime, "k_ssm_chunk_cb_f32",
+                                s0_args.u32(0u);
+                                if (!launch_args(runtime, "k_ssm_chunk_prep_f32",
                                                  10u, ng * ns, cur_M, 128, 1, 1, s0_args)) return false;
 
                                 ArgBuf s1_args;
-                                s1_args.ptr(x->data); s1_args.ptr(dt->data); s1_args.ptr(A->data); s1_args.ptr(B->data);
+                                s1_args.ptr(x->data); s1_args.ptr(dt->data); s1_args.ptr(A->data);
+                                s1_args.ptr(B->data); s1_args.ptr(C->data);
                                 s1_args.ptr(scr_H32); s1_args.ptr(scr_G);
                                 s1_args.u32(nc); s1_args.u32(nc_pad); s1_args.u32(nr); s1_args.u32(nh);
                                 s1_args.u32(ng); s1_args.u32(nt); s1_args.u32(ns);
@@ -1487,31 +1536,40 @@ bool dispatch_ssm_gdn_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_
                                 s1_args.u64(x->nb[2]); s1_args.u64(x->nb[3]);
                                 s1_args.u64(dt->nb[1]); s1_args.u64(dt->nb[2]);
                                 s1_args.u64(B->nb[2]); s1_args.u64(B->nb[3]);
-                                if (!launch_args(runtime, "k_ssm_chunk_state_f32",
+                                s1_args.u64(C->nb[2]); s1_args.u64(C->nb[3]);
+                                s1_args.u32(1u);
+                                if (!launch_args(runtime, "k_ssm_chunk_prep_f32",
                                                  r_blks * c_tiles, nh * ns, cur_M, 128, 1, 1, s1_args)) return false;
                                 if (!runtime.barrier()) return false;
 
                                 ArgBuf s2_args;
-                                s2_args.ptr(s_in->data); s2_args.ptr(ids->data); s2_args.ptr(node->data); s2_args.ptr(nullptr);
+                                s2_args.ptr(s_in->data); s2_args.ptr(ids->data); s2_args.ptr(A->data); s2_args.ptr(C->data);
                                 s2_args.ptr(scr_H32); s2_args.ptr(scr_H16); s2_args.ptr(scr_G); s2_args.ptr(scr_sc);
+                                s2_args.ptr(node->data); s2_args.ptr(nullptr);
                                 s2_args.u32(nc); s2_args.u32(nc_pad); s2_args.u32(nr); s2_args.u32(nh);
-                                s2_args.u32(ns); s2_args.u32(cur_M); s2_args.u32(r_tiles); s2_args.u32(c_tiles);
+                                s2_args.u32(ng); s2_args.u32(nt); s2_args.u32(ns);
+                                s2_args.u32(cur_M); s2_args.u32(seg_t0); s2_args.u32(r_tiles); s2_args.u32(c_tiles);
                                 s2_args.u32(use_ids);
                                 s2_args.u64(s_off); s2_args.u64(s_in->nb[2]); s2_args.u64(s_in->nb[3]);
-                                if (!launch_args(runtime, "k_ssm_chunk_scan_f32",
+                                s2_args.u64(0u); s2_args.u64(0u); s2_args.u64(0u);
+                                s2_args.u32(0u);
+                                if (!launch_args(runtime, "k_ssm_chunk_post_f32",
                                                  r_tiles, c_tiles, nh * ns, 256, 1, 1, s2_args)) return false;
                                 if (!runtime.barrier()) return false;
 
                                 ArgBuf s3_args;
                                 s3_args.ptr(x->data); s3_args.ptr(dt->data); s3_args.ptr(A->data); s3_args.ptr(C->data);
-                                s3_args.ptr(scr_H16); s3_args.ptr(scr_sc); s3_args.ptr(scr_CB); s3_args.ptr(node->data);
+                                s3_args.ptr(scr_H32); s3_args.ptr(scr_H16); s3_args.ptr(scr_CB); s3_args.ptr(scr_sc);
+                                s3_args.ptr(node->data); s3_args.ptr(nullptr);
                                 s3_args.u32(nc); s3_args.u32(nc_pad); s3_args.u32(nr); s3_args.u32(nh);
                                 s3_args.u32(ng); s3_args.u32(nt); s3_args.u32(ns);
                                 s3_args.u32(cur_M); s3_args.u32(seg_t0); s3_args.u32(r_tiles); s3_args.u32(c_tiles);
+                                s3_args.u32(0u);
                                 s3_args.u64(x->nb[2]); s3_args.u64(x->nb[3]);
                                 s3_args.u64(dt->nb[1]); s3_args.u64(dt->nb[2]);
                                 s3_args.u64(C->nb[2]); s3_args.u64(C->nb[3]);
-                                if (!launch_args(runtime, "k_ssm_chunk_out_f32",
+                                s3_args.u32(1u);
+                                if (!launch_args(runtime, "k_ssm_chunk_post_f32",
                                                  r_blks, nh * ns, cur_M, 128, 1, 1, s3_args)) return false;
                             }
                             return true;
@@ -1674,6 +1732,12 @@ bool dispatch_ssm_gdn_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_
                 const uint32_t wgs_per_head = (S == 128u) ? 8u : 4u;
                 const uint32_t fmode = (S == 128u) ? (kda ? 3u : 4u) : (kda ? 2u : 1u);
                 const uint32_t slc_u = (S == 128u && !kda && kfd_gdn_use_nt(state->data)) ? 1u : 0u;
+                if (S == 128u && !kda && nt >= 128u && nek1 > 0u && (H % nek1) == 0u &&
+                    launch_gdn_wmma_c64(runtime, registry, q, k, v, g, beta, state,
+                                        node->data, nullptr, H, nt, ns, neq1, nek1, rq3, rk3,
+                                        0.0f, 0.0f, 0.0f, 0.0f, slc_u, fmode)) {
+                    return true;
+                }
                 return launch_gdn_unified(runtime, ns * H * wgs_per_head, 128,
                     q, k, v, g, beta, state, nullptr, nullptr, nullptr, nullptr,
                     node->data, nullptr, qkv_type, S, H, nt, ns, K, kda, neq1, nek1, rq3, rk3,
