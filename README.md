@@ -1,5 +1,7 @@
 # ggml-kfd — Direct `/dev/kfd` GGML Backend for AMD Strix Halo (`gfx1151`)
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
 `ggml-kfd` is a standalone, out-of-tree GGML dynamic backend (`GGML_BACKEND_API_VERSION` 3) for AMD Strix Halo (RDNA 3.5 / Radeon 8060S / `gfx1151`, 40 CUs, 32 MiB MALL Infinity Cache, 242 GB/s LPDDR5X) that submits PM4 compute packets directly through `/dev/kfd` and `/dev/dri/renderD*` with **zero HIP, ROCm, or HSA runtime dependencies**.
 
 All GPU kernels (**219 unique kernels**, down from ~2,000) are generated as freestanding C by `kernels/generate.py` and compiled at build time with `clang -target amdgcn-amd-amdhsa -mcpu=gfx1151 -nostdlib` into a single ELF64 HSACO (`build/kfd_kernels.hsaco`, ~5.1 MB) verified to have **0 VGPR spills**, **0 VGPR occupancy cliffs**, and **`private_segment_fixed_size == 0`** across every kernel.
@@ -198,3 +200,7 @@ Set `GGML_KFD_AUTOTUNE=0` or `GGML_KFD_DETERMINISTIC=1` to bypass the cache and 
 
 - `GGML_OP_MAP_CUSTOM1/2/3` and `GGML_OP_CUSTOM` with arbitrary host function pointers cannot run on the GPU and are rejected by `supports_op`.
 - No host-pinned buffer type, host-pointer import, or cross-stream events/async copies.
+
+## License
+
+This project is licensed under the **MIT + NO CLAUDE License (`MITNC-1.0`, `LicenseRef-MITNC-1.0`)** — see [LICENSE](LICENSE) for full terms.
