@@ -2508,7 +2508,9 @@ static inline __attribute__((always_inline)) void w12_mall_zip3_unpack8_(
     #      flags & 2u: fused CONCAT(state_in[3,nr,ns], src) -> SSM_CONV
     #      flags & 4u: when (flags & 2u), 0 = src is channel-major [nr,nt,ns] (transposed CONCAT src1),
     #                                     1 = src is time-contiguous [nt,nr,ns] (non-transposed CONCAT src1)
-    #      state_out != NULL: last time-tile writes last 3 concatenated tokens [nt..nt+2] to state_out[3,nr,ns]
+    #      flags & 8u: in-place sequential-time mode (gy=1, gx=ceil(nr/64), gz=ns): loops t0=0,64,... in LDS
+    #                  so dst == src is 100% race-free with zero extra VRAM!
+    #      state_out != NULL: writes last 3 concatenated tokens [nt..nt+2] to state_out[3,nr,ns]
     # =========================================================================
     ssm_params = [
         "const u8 * src", "const u8 * coef", "u8 * dst",
@@ -2521,7 +2523,190 @@ static inline __attribute__((always_inline)) void w12_mall_zip3_unpack8_(
     ]
     body_ssm_64 = r"""    typedef f32x4 f32x4_a4_ __attribute__((aligned(4)));
     __attribute__((address_space(3), aligned(16))) static float tile[68 * 64];
+    __attribute__((address_space(3), aligned(16))) static float halo[3 * 64];
     const u32 tid   = LID_X();
+    const u32 flg   = uni_u32_(flags);
+    const u32 i3    = WG_Z();
+    if (i3 >= ns) return;
+    const u8 * sb = src + (u64)i3 * s_nb2;
+    u8 * db       = dst + (u64)i3 * d_nb2;
+
+    if ((flg & 8u) != 0u) {
+        // In-place sequential-time mode: gy = 1, gx = ceil(nr/64), 1 WG owns 64 channels across all t0 = 0, 64, ...
+        const u32 r0 = WG_X() * 64u;
+        if (r0 >= nr) return;
+        const u8 * st_b = state_in + (u64)i3 * st_nb2;
+        const bool do_silu = ((flg & 1u) != 0u);
+        const bool x_tcontig = ((flg & 4u) != 0u);
+        if (tid < 64u) {
+            const u32 rr = r0 + tid;
+            if (rr < nr) {
+                const float * stf = (const float *)(st_b + (u64)rr * st_nb1);
+                halo[0u * 64u + tid] = stf[0];
+                halo[1u * 64u + tid] = stf[1];
+                halo[2u * 64u + tid] = stf[2];
+            } else {
+                halo[0u * 64u + tid] = 0.0f;
+                halo[1u * 64u + tid] = 0.0f;
+                halo[2u * 64u + tid] = 0.0f;
+            }
+        }
+        const u32 r4  = tid & 15u;
+        const u32 tg  = tid >> 4;
+        const u32 rr0 = r0 + r4 * 4u;
+        const u32 tl0 = tg * 4u;
+        const bool vec4_ok = (rr0 + 3u < nr);
+        f32x4 c0 = {0.0f, 0.0f, 0.0f, 0.0f}, c1 = c0, c2 = c0, c3 = c0;
+        if (vec4_ok) {
+            const float * cp0 = (const float *)(coef + (u64)(rr0 + 0u) * c_nb1);
+            const float * cp1 = (const float *)(coef + (u64)(rr0 + 1u) * c_nb1);
+            const float * cp2 = (const float *)(coef + (u64)(rr0 + 2u) * c_nb1);
+            const float * cp3 = (const float *)(coef + (u64)(rr0 + 3u) * c_nb1);
+            c0 = (f32x4){cp0[0], cp1[0], cp2[0], cp3[0]};
+            c1 = (f32x4){cp0[1], cp1[1], cp2[1], cp3[1]};
+            c2 = (f32x4){cp0[2], cp1[2], cp2[2], cp3[2]};
+            c3 = (f32x4){cp0[3], cp1[3], cp2[3], cp3[3]};
+        }
+        const u32 col_a = (r4 ^ tg) << 2;
+        const u32 col_b = (r4 ^ (tg + 1u)) << 2;
+        __attribute__((address_space(3))) f32x4 * lds4_w = (__attribute__((address_space(3))) f32x4 *)tile;
+        const __attribute__((address_space(3))) f32x4 * lds4 = (const __attribute__((address_space(3))) f32x4 *)tile;
+        BARRIER();
+        for (u32 t0 = 0u; t0 < nt; t0 += 64u) {
+            const u32 tn = (t0 + 64u <= nt) ? 64u : (nt - t0);
+            if (tid < 64u) {
+                const u32 hr4 = tid >> 2;
+                const u32 hch = tid & 3u;
+                const u32 hcol = (hr4 << 2) + hch;
+                tile[0u * 64u + hcol] = halo[0u * 64u + tid];
+                tile[1u * 64u + hcol] = halo[1u * 64u + tid];
+                tile[2u * 64u + hcol] = halo[2u * 64u + tid];
+            }
+            if (!x_tcontig) {
+                if (vec4_ok) {
+                    #pragma unroll
+                    for (u32 dt = 0u; dt < 4u; ++dt) {
+                        const u32 xtl = tl0 + dt;
+                        const u32 tl  = xtl + 3u;
+                        const u32 col_t = (r4 ^ (tl >> 2)) << 2;
+                        f32x4 sv = {0.0f, 0.0f, 0.0f, 0.0f};
+                        if (xtl < tn) {
+                            sv = *(const f32x4_a4_ *)(sb + (u64)(t0 + xtl) * s_nb1 + (u64)rr0 * 4u);
+                        }
+                        lds4_w[(tl * 64u + col_t) >> 2] = sv;
+                    }
+                } else if (rr0 < nr) {
+                    for (u32 dt = 0u; dt < 4u; ++dt) {
+                        const u32 xtl = tl0 + dt;
+                        const u32 tl  = xtl + 3u;
+                        const u32 col_t = (r4 ^ (tl >> 2)) << 2;
+                        for (u32 c = 0u; c < 4u; ++c) {
+                            float v = 0.0f;
+                            if (rr0 + c < nr && xtl < tn) {
+                                v = *(const float *)(sb + (u64)(t0 + xtl) * s_nb1 + (u64)(rr0 + c) * 4u);
+                            }
+                            tile[tl * 64u + col_t + c] = v;
+                        }
+                    }
+                }
+            } else {
+                const u32 ch_s = tid & 3u;
+                const u32 t_q  = (tid >> 2) & 3u;
+                const u32 grp  = tid >> 4;
+                const u32 r4_b = grp & 3u;
+                const u32 t4_b = (grp >> 2) * 4u;
+                const u32 t4   = t4_b + t_q;
+                const u32 xtl0 = t4 * 4u;
+                const bool fvec = (xtl0 + 3u < tn);
+                #pragma unroll
+                for (u32 p = 0u; p < 4u; ++p) {
+                    u32 pr4 = p * 4u + r4_b;
+                    u32 rr  = r0 + pr4 * 4u + ch_s;
+                    if (rr < nr) {
+                        const u8 * srow = sb + (u64)rr * s_nb1;
+                        f32x4 sv = {0.0f, 0.0f, 0.0f, 0.0f};
+                        if (fvec) {
+                            sv = *(const f32x4_a4_ *)(srow + (u64)(t0 + xtl0) * 4u);
+                        } else {
+                            const float * sf = (const float *)srow;
+                            if (xtl0 + 0u < tn) sv[0] = sf[t0 + xtl0 + 0u];
+                            if (xtl0 + 1u < tn) sv[1] = sf[t0 + xtl0 + 1u];
+                            if (xtl0 + 2u < tn) sv[2] = sf[t0 + xtl0 + 2u];
+                            if (xtl0 + 3u < tn) sv[3] = sf[t0 + xtl0 + 3u];
+                        }
+                        #pragma unroll
+                        for (u32 k = 0u; k < 4u; ++k) {
+                            u32 tl = xtl0 + k + 3u;
+                            tile[tl * 64u + (((pr4 ^ (tl >> 2)) << 2) + ch_s)] = sv[k];
+                        }
+                    }
+                }
+            }
+            BARRIER();
+            if (tid < 64u) {
+                const u32 hr4 = tid >> 2;
+                const u32 hch = tid & 3u;
+                halo[0u * 64u + tid] = tile[(tn + 0u) * 64u + (((hr4 ^ ((tn + 0u) >> 2)) << 2) + hch)];
+                halo[1u * 64u + tid] = tile[(tn + 1u) * 64u + (((hr4 ^ ((tn + 1u) >> 2)) << 2) + hch)];
+                halo[2u * 64u + tid] = tile[(tn + 2u) * 64u + (((hr4 ^ ((tn + 2u) >> 2)) << 2) + hch)];
+            }
+            if (vec4_ok) {
+                f32x4 x0 = lds4[((tl0 + 0u) * 64u + col_a) >> 2];
+                f32x4 x1 = lds4[((tl0 + 1u) * 64u + col_a) >> 2];
+                f32x4 x2 = lds4[((tl0 + 2u) * 64u + col_a) >> 2];
+                f32x4 x3 = lds4[((tl0 + 3u) * 64u + col_a) >> 2];
+                f32x4 x4 = lds4[((tl0 + 4u) * 64u + col_b) >> 2];
+                f32x4 x5 = lds4[((tl0 + 5u) * 64u + col_b) >> 2];
+                f32x4 x6 = lds4[((tl0 + 6u) * 64u + col_b) >> 2];
+                f32x4 y0 = x0 * c0 + x1 * c1 + x2 * c2 + x3 * c3;
+                f32x4 y1 = x1 * c0 + x2 * c1 + x3 * c2 + x4 * c3;
+                f32x4 y2 = x2 * c0 + x3 * c1 + x4 * c2 + x5 * c3;
+                f32x4 y3 = x3 * c0 + x4 * c1 + x5 * c2 + x6 * c3;
+                if (do_silu) {
+                    #define SSM_SEQ_SILU4_(V_) do { \
+                        (V_)[0] = (V_)[0] * fast_rcpf_(1.0f + fast_expf_(-(V_)[0])); \
+                        (V_)[1] = (V_)[1] * fast_rcpf_(1.0f + fast_expf_(-(V_)[1])); \
+                        (V_)[2] = (V_)[2] * fast_rcpf_(1.0f + fast_expf_(-(V_)[2])); \
+                        (V_)[3] = (V_)[3] * fast_rcpf_(1.0f + fast_expf_(-(V_)[3])); \
+                    } while (0)
+                    SSM_SEQ_SILU4_(y0); SSM_SEQ_SILU4_(y1); SSM_SEQ_SILU4_(y2); SSM_SEQ_SILU4_(y3);
+                    #undef SSM_SEQ_SILU4_
+                }
+                const u32 tt0 = t0 + tl0;
+                if (tt0 + 0u < nt) *(f32x4 *)(db + (u64)(tt0 + 0u) * d_nb1 + (u64)rr0 * 4u) = y0;
+                if (tt0 + 1u < nt) *(f32x4 *)(db + (u64)(tt0 + 1u) * d_nb1 + (u64)rr0 * 4u) = y1;
+                if (tt0 + 2u < nt) *(f32x4 *)(db + (u64)(tt0 + 2u) * d_nb1 + (u64)rr0 * 4u) = y2;
+                if (tt0 + 3u < nt) *(f32x4 *)(db + (u64)(tt0 + 3u) * d_nb1 + (u64)rr0 * 4u) = y3;
+            } else if (rr0 < nr) {
+                for (u32 c = 0u; c < 4u && (rr0 + c) < nr; ++c) {
+                    const float * cp = (const float *)(coef + (u64)(rr0 + c) * c_nb1);
+                    float k0 = cp[0], k1 = cp[1], k2 = cp[2], k3 = cp[3];
+                    for (u32 dt = 0u; dt < 4u && (t0 + tl0 + dt) < nt; ++dt) {
+                        u32 tl = tl0 + dt;
+                        float s = 0.0f;
+                        s += tile[(tl + 0u) * 64u + (((r4 ^ ((tl + 0u) >> 2)) << 2) + c)] * k0;
+                        s += tile[(tl + 1u) * 64u + (((r4 ^ ((tl + 1u) >> 2)) << 2) + c)] * k1;
+                        s += tile[(tl + 2u) * 64u + (((r4 ^ ((tl + 2u) >> 2)) << 2) + c)] * k2;
+                        s += tile[(tl + 3u) * 64u + (((r4 ^ ((tl + 3u) >> 2)) << 2) + c)] * k3;
+                        if (do_silu) s = s * fast_rcpf_(1.0f + fast_expf_(-s));
+                        ((float *)(db + (u64)(t0 + tl) * d_nb1))[rr0 + c] = s;
+                    }
+                }
+            }
+            BARRIER();
+        }
+        if (state_out != (u8 *)0 && tid < 64u) {
+            const u32 rr = r0 + tid;
+            if (rr < nr) {
+                float * so_r = (float *)(state_out + (u64)i3 * so_nb2 + (u64)rr * so_nb1);
+                so_r[0] = halo[0u * 64u + tid];
+                so_r[1] = halo[1u * 64u + tid];
+                so_r[2] = halo[2u * 64u + tid];
+            }
+        }
+        return;
+    }
+
     const u32 nr_blks = (nr + 63u) >> 6;
     const u32 ty    = WG_Y();
     u32 rx = WG_X() + ty;
@@ -2529,12 +2714,8 @@ static inline __attribute__((always_inline)) void w12_mall_zip3_unpack8_(
     else rx %= nr_blks;
     const u32 r0 = rx * 64u;
     const u32 t0 = ty * 64u;
-    const u32 i3 = WG_Z();
-    if (r0 >= nr || t0 >= nt || i3 >= ns) return;
-    const u8 * sb = src + (u64)i3 * s_nb2;
-    u8 * db       = dst + (u64)i3 * d_nb2;
+    if (r0 >= nr || t0 >= nt) return;
     const u32 t_limit = nt + 3u;
-    const u32 flg = uni_u32_(flags);
 
     if ((flg & 2u) != 0u && (flg & 4u) == 0u) {
         // Fused CONCAT with channel-major x [nr, nt, ns]: coalesced b128 along channel, 0 transpose!

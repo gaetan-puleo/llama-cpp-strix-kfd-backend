@@ -475,6 +475,10 @@ bool dispatch_mul_mat_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_
                     skargs.u64(a->nb[1]); skargs.u64(a->nb[2]); skargs.u64(a->nb[3]);
                     skargs.u64(b->nb[1]); skargs.u64(b->nb[2]); skargs.u64(b->nb[3]);
                     skargs.u64(node->nb[1]); skargs.u64(node->nb[2]); skargs.u64(node->nb[3]);
+                    skargs.ptr(nullptr); skargs.u64(0u); skargs.u64(0u); skargs.u64(0u);
+                    skargs.ptr(nullptr); skargs.ptr(nullptr); skargs.u32(0u);
+                    skargs.u64(0u); skargs.u64(0u); skargs.u64(0u);
+                    skargs.u64(0u); skargs.u64(0u); skargs.u64(0u);
                     return launch_args_static(runtime, "k_mm_smallk_f32",
                                               grid_for(m, 256u), static_cast<uint32_t>(gy), 1, 256, 1, 1, skargs);
                 }

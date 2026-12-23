@@ -7654,7 +7654,7 @@ static inline __attribute__((always_inline)) u32 w14d_warp_scan_incl_u32_(u32 v,
         "amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(8, 16)"))
 
     # 5C) k_mm_smallk_f32 (bx=256, gx=(m+255)/256, gy=batch2*batch3, gz=1):
-    #     Fast small-K, small-N F32 x F32 MUL_MAT (e.g. Hyper-Connections k=3, n=1..3, large m).
+    #     Fast small-K, small-N F32 x F32 MUL_MAT with optional residual ADD (add_p) and dual-output sharing b (a2/dst2).
     body_mm_smallk_f32 = r"""    const u32 mi = WG_X() * 256u + LID_X();
     if (mi >= m) return;
     const u32 bz  = uni_u32_(WG_Y());
@@ -7667,22 +7667,52 @@ static inline __attribute__((always_inline)) u32 w14d_warp_scan_incl_u32_(u32 v,
     float * dp       = (float *)(dst + (u64)i2 * d_nb2 + (u64)i3 * d_nb3 + (u64)mi * d_nb1);
     const u32 ku = uni_u32_(k);
     const u32 nu = uni_u32_(n);
-    if (ku == 3u) {
-        const float b0 = bp[0], b1 = bp[1], b2 = bp[2];
-        if (nu == 1u) {
-            const float * a0 = (const float *)ap;
-            dp[0] = (a0[0] * b0 + a0[1] * b1) + a0[2] * b2;
-        } else if (nu == 3u) {
-            const float * a0 = (const float *)ap;
-            const float * a1 = (const float *)(ap + a_nb1);
-            const float * a2 = (const float *)(ap + 2u * a_nb1);
-            dp[0] = (a0[0] * b0 + a0[1] * b1) + a0[2] * b2;
-            dp[1] = (a1[0] * b0 + a1[1] * b1) + a1[2] * b2;
-            dp[2] = (a2[0] * b0 + a2[1] * b1) + a2[2] * b2;
+    const bool has_add  = (add_p != (const u8 *)0);
+    const bool has_dst2 = (dst2  != (u8 *)0);
+    if (!has_add && !has_dst2) {
+        if (ku == 3u) {
+            const float b0 = bp[0], b1 = bp[1], b2 = bp[2];
+            if (nu == 1u) {
+                const float * a0 = (const float *)ap;
+                dp[0] = (a0[0] * b0 + a0[1] * b1) + a0[2] * b2;
+            } else if (nu == 3u) {
+                const float * a0 = (const float *)ap;
+                const float * a1 = (const float *)(ap + a_nb1);
+                const float * a2r = (const float *)(ap + 2u * a_nb1);
+                dp[0] = (a0[0] * b0 + a0[1] * b1) + a0[2] * b2;
+                dp[1] = (a1[0] * b0 + a1[1] * b1) + a1[2] * b2;
+                dp[2] = (a2r[0] * b0 + a2r[1] * b1) + a2r[2] * b2;
+            } else {
+                for (u32 ni = 0u; ni < nu; ++ni) {
+                    const float * ar = (const float *)(ap + (u64)ni * a_nb1);
+                    dp[ni] = (ar[0] * b0 + ar[1] * b1) + ar[2] * b2;
+                }
+            }
         } else {
             for (u32 ni = 0u; ni < nu; ++ni) {
                 const float * ar = (const float *)(ap + (u64)ni * a_nb1);
-                dp[ni] = (ar[0] * b0 + ar[1] * b1) + ar[2] * b2;
+                float acc = 0.0f;
+                for (u32 ki = 0u; ki < ku; ++ki) acc += ar[ki] * bp[ki];
+                dp[ni] = acc;
+            }
+        }
+        return;
+    }
+    const float * rp = has_add ? (const float *)(add_p + (u64)i2 * add_nb2 + (u64)i3 * add_nb3 + (u64)mi * add_nb1) : (const float *)0;
+    if (ku == 3u) {
+        const float b0 = bp[0], b1 = bp[1], b2 = bp[2];
+        for (u32 ni = 0u; ni < nu; ++ni) {
+            const float * ar = (const float *)(ap + (u64)ni * a_nb1);
+            float acc = (ar[0] * b0 + ar[1] * b1) + ar[2] * b2;
+            dp[ni] = has_add ? (acc + rp[ni]) : acc;
+        }
+        if (has_dst2) {
+            const u8 * ap2 = a2 + (u64)ia2 * a2_nb2 + (u64)ia3 * a2_nb3;
+            float * dp2    = (float *)(dst2 + (u64)i2 * d2_nb2 + (u64)i3 * d2_nb3 + (u64)mi * d2_nb1);
+            const u32 n2u  = uni_u32_(n2);
+            for (u32 ni = 0u; ni < n2u; ++ni) {
+                const float * ar = (const float *)(ap2 + (u64)ni * a2_nb1);
+                dp2[ni] = (ar[0] * b0 + ar[1] * b1) + ar[2] * b2;
             }
         }
     } else {
@@ -7690,7 +7720,18 @@ static inline __attribute__((always_inline)) u32 w14d_warp_scan_incl_u32_(u32 v,
             const float * ar = (const float *)(ap + (u64)ni * a_nb1);
             float acc = 0.0f;
             for (u32 ki = 0u; ki < ku; ++ki) acc += ar[ki] * bp[ki];
-            dp[ni] = acc;
+            dp[ni] = has_add ? (acc + rp[ni]) : acc;
+        }
+        if (has_dst2) {
+            const u8 * ap2 = a2 + (u64)ia2 * a2_nb2 + (u64)ia3 * a2_nb3;
+            float * dp2    = (float *)(dst2 + (u64)i2 * d2_nb2 + (u64)i3 * d2_nb3 + (u64)mi * d2_nb1);
+            const u32 n2u  = uni_u32_(n2);
+            for (u32 ni = 0u; ni < n2u; ++ni) {
+                const float * ar = (const float *)(ap2 + (u64)ni * a2_nb1);
+                float acc = 0.0f;
+                for (u32 ki = 0u; ki < ku; ++ki) acc += ar[ki] * bp[ki];
+                dp2[ni] = acc;
+            }
         }
     }"""
     out.append(emit_kernel(
@@ -7699,7 +7740,11 @@ static inline __attribute__((always_inline)) u32 w14d_warp_scan_incl_u32_(u32 v,
          "u32 n", "u32 m", "u32 k", "u32 batch2", "u32 r2", "u32 r3",
          "u64 a_nb1", "u64 a_nb2", "u64 a_nb3",
          "u64 b_nb1", "u64 b_nb2", "u64 b_nb3",
-         "u64 d_nb1", "u64 d_nb2", "u64 d_nb3"],
+         "u64 d_nb1", "u64 d_nb2", "u64 d_nb3",
+         "const u8 * add_p", "u64 add_nb1", "u64 add_nb2", "u64 add_nb3",
+         "const u8 * a2", "u8 * dst2", "u32 n2",
+         "u64 a2_nb1", "u64 a2_nb2", "u64 a2_nb3",
+         "u64 d2_nb1", "u64 d2_nb2", "u64 d2_nb3"],
         body_mm_smallk_f32,
         "amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(8, 16)"))
 
