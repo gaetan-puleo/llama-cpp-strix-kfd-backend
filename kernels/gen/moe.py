@@ -7063,6 +7063,21 @@ static inline __attribute__((always_inline)) void moe_warp_sum4_dpp_(float * o0,
     __asm__("v_permlanex16_b32 %0, %1, 0, 0" : "=v"(t3) : "v"(v3));
     *o0 = v0 + t0; *o1 = v1 + t1; *o2 = v2 + t2; *o3 = v3 + t3;
 }
+static inline __attribute__((always_inline)) float moe_act_eval_(float x, u32 act_op) {
+    if (act_op == 0u) return x;
+    if (act_op == 1u) { float r = (x > 0.0f) ? x : 0.0f; return r * r; }
+    if (act_op == 2u) return x * fast_rcpf_(1.0f + fast_expf_(-x));
+    if (act_op == 3u) {
+        float u = -1.5957691216057308f * x * (1.0f + 0.044715f * x * x);
+        return x * fast_rcpf_(1.0f + fast_expf_(u));
+    }
+    if (act_op == 4u) return (x > 0.0f) ? x : 0.0f;
+    /* act_op == 5u: softcap-16 ReLU^2 matching elem.py w13f_tanh_fast_ */
+    if (x <= 0.0f) return 0.0f;
+    float e = fast_expf_(-0.125f * x);
+    float t = 16.0f * ((1.0f - e) * fast_rcpf_(1.0f + e));
+    return t * t;
+}
 """)
 
     MOE_BLK32_CORE = ("q4_1", "q5_0", "iq4_nl")
@@ -12262,12 +12277,20 @@ static inline __attribute__((always_inline)) void moe_warp_sum4_dpp_(float * o0,
                 if (has3) MOE_DN_AT_(48u, acc_3);
                 #undef MOE_DN_AT_
             } else {
+                const u32 act_op = uni_u32_((flags >> 8) & 7u);
+                const bool out_sorted_f16 = (uni_u32_(flags & 64u) != 0u);
+                __attribute__((address_space(1))) f16 * cf16 = (__attribute__((address_space(1))) f16 *)c;
                 #define MOE_DN_ST_(BASE_, ACC_) do { \\
                     _Pragma("unroll") \\
                     for (u32 ii = 0u; ii < 8u; ++ii) { \\
                         u32 tok = (BASE_) + lane_half + ii * 2u; \\
                         if (tok < m) { \\
-                            *(moe_f32p_t)(c + roff + (u64)lds_sl[tok] * p_nb1 + (u64)lds_tk[tok] * p_nb2) = (ACC_)[ii] * sa_v + bd_v; \\
+                            float val_ = moe_act_eval_((ACC_)[ii] * sa_v + bd_v, act_op); \\
+                            if (out_sorted_f16) { \\
+                                cf16[(u64)(t_start + tok) * n + row] = (f16)val_; \\
+                            } else { \\
+                                *(moe_f32p_t)(c + roff + (u64)lds_sl[tok] * p_nb1 + (u64)lds_tk[tok] * p_nb2) = val_; \\
+                            } \\
                         } \\
                     } \\
                 } while (0)
@@ -12416,12 +12439,21 @@ static inline __attribute__((always_inline)) void moe_warp_sum4_dpp_(float * o0,
     const u32 tid     = LID_X();
     const u32 m0      = uni_u32_(m_tile * {bm}u);
     if (!probs && exp_id == 0xffffffffu) {{
+        const bool out_sorted_f16 = (uni_u32_(flags & 64u) != 0u);
+        __attribute__((address_space(1))) f16 * cf16 = (__attribute__((address_space(1))) f16 *)c;
         for (u32 tok = tid >> 4; tok < m; tok += {bx // 16}u) {{
-            u32 pair = sorted_pairs[t_start + tok];
-            u64 poff = (u64)(pair & 0xffffu) * p_nb1 + (u64)(pair >> 16) * p_nb2;
-            for (u32 r = (tid & 15u); r < {bm}u; r += 16u) {{
-                u32 row = m0 + r;
-                if (row < n) *(moe_f32p_t)(c + (u64)row * c_nb0 + poff) = 0.0f;
+            if (out_sorted_f16) {{
+                for (u32 r = (tid & 15u); r < {bm}u; r += 16u) {{
+                    u32 row = m0 + r;
+                    if (row < n) cf16[(u64)(t_start + tok) * n + row] = (f16)0.0f;
+                }}
+            }} else {{
+                u32 pair = sorted_pairs[t_start + tok];
+                u64 poff = (u64)(pair & 0xffffu) * p_nb1 + (u64)(pair >> 16) * p_nb2;
+                for (u32 r = (tid & 15u); r < {bm}u; r += 16u) {{
+                    u32 row = m0 + r;
+                    if (row < n) *(moe_f32p_t)(c + (u64)row * c_nb0 + poff) = 0.0f;
+                }}
             }}
         }}
         return;
@@ -12462,19 +12494,21 @@ static inline __attribute__((always_inline)) void moe_warp_sum4_dpp_(float * o0,
     const u32 lb_o0 = sr4 * 32u + (g4 ^ ((sr4 >> 1) & 3u)) * 8u;
 {acc_i}
 {kloop}
-    BARRIER();
     {{
         __attribute__((address_space(3))) u32   * lds_tk = (__attribute__((address_space(3))) u32 *)lds_b[0];
         __attribute__((address_space(3))) float * lds_pr = (__attribute__((address_space(3))) float *)(lds_tk + {bn});
         __attribute__((address_space(3))) u32   * lds_sl = (__attribute__((address_space(3))) u32 *)(lds_tk + {bn});
-        if (tid < m) {{
-            u32 pair = sorted_pairs[t_start + tid];
-            u32 sl = pair & 0xffffu, tk = pair >> 16;
-            lds_tk[tid] = tk;
-            if (probs) lds_pr[tid] = *(moe_cf32p_t)(probs + (u64)sl * p_nb1 + (u64)tk * p_nb2);
-            else lds_sl[tid] = sl;
+        if (probs || (uni_u32_(flags & 64u) == 0u)) {{
+            BARRIER();
+            if (tid < m) {{
+                u32 pair = sorted_pairs[t_start + tid];
+                u32 sl = pair & 0xffffu, tk = pair >> 16;
+                lds_tk[tid] = tk;
+                if (probs) lds_pr[tid] = *(moe_cf32p_t)(probs + (u64)sl * p_nb1 + (u64)tk * p_nb2);
+                else lds_sl[tid] = sl;
+            }}
+            BARRIER();
         }}
-        BARRIER();
 {epi_body}
     }}
 """
@@ -12500,12 +12534,21 @@ static inline __attribute__((always_inline)) void moe_warp_sum4_dpp_(float * o0,
     const u32 tid     = LID_X();
     const u32 m0      = uni_u32_(m_tile * 128u);
     if (!probs && exp_id == 0xffffffffu) {
+        const bool out_sorted_f16 = (uni_u32_(flags & 64u) != 0u);
+        __attribute__((address_space(1))) f16 * cf16 = (__attribute__((address_space(1))) f16 *)c;
         for (u32 tok = tid >> 4; tok < m; tok += 16u) {
-            u32 pair = sorted_pairs[t_start + tok];
-            u64 poff = (u64)(pair & 0xffffu) * p_nb1 + (u64)(pair >> 16) * p_nb2;
-            for (u32 r = (tid & 15u); r < 128u; r += 16u) {
-                u32 row = m0 + r;
-                if (row < n) *(moe_f32p_t)(c + (u64)row * c_nb0 + poff) = 0.0f;
+            if (out_sorted_f16) {
+                for (u32 r = (tid & 15u); r < 128u; r += 16u) {
+                    u32 row = m0 + r;
+                    if (row < n) cf16[(u64)(t_start + tok) * n + row] = (f16)0.0f;
+                }
+            } else {
+                u32 pair = sorted_pairs[t_start + tok];
+                u64 poff = (u64)(pair & 0xffffu) * p_nb1 + (u64)(pair >> 16) * p_nb2;
+                for (u32 r = (tid & 15u); r < 128u; r += 16u) {
+                    u32 row = m0 + r;
+                    if (row < n) *(moe_f32p_t)(c + (u64)row * c_nb0 + poff) = 0.0f;
+                }
             }
         }
         return;
@@ -12606,14 +12649,16 @@ static inline __attribute__((always_inline)) void moe_warp_sum4_dpp_(float * o0,
         __attribute__((address_space(3))) u32   * lds_tk = (__attribute__((address_space(3))) u32 *)lds_b;
         __attribute__((address_space(3))) float * lds_pr = (__attribute__((address_space(3))) float *)(lds_tk + 64);
         __attribute__((address_space(3))) u32   * lds_sl = (__attribute__((address_space(3))) u32 *)(lds_tk + 64);
-        if (tid < m) {
-            u32 pair = sorted_pairs[t_start + tid];
-            u32 sl = pair & 0xffffu, tk = pair >> 16;
-            lds_tk[tid] = tk;
-            if (probs) lds_pr[tid] = *(moe_cf32p_t)(probs + (u64)sl * p_nb1 + (u64)tk * p_nb2);
-            else lds_sl[tid] = sl;
+        if (probs || (uni_u32_(flags & 64u) == 0u)) {
+            if (tid < m) {
+                u32 pair = sorted_pairs[t_start + tid];
+                u32 sl = pair & 0xffffu, tk = pair >> 16;
+                lds_tk[tid] = tk;
+                if (probs) lds_pr[tid] = *(moe_cf32p_t)(probs + (u64)sl * p_nb1 + (u64)tk * p_nb2);
+                else lds_sl[tid] = sl;
+            }
+            BARRIER();
         }
-        BARRIER();
         const u32 row = m0 + wid * 16u + lane_rc;
         if (row < n) {
             const u64 roff = (u64)row * c_nb0;
@@ -12637,12 +12682,20 @@ static inline __attribute__((always_inline)) void moe_warp_sum4_dpp_(float * o0,
                 if (has3) MOE_DN_AT_(48u, acc_3);
                 #undef MOE_DN_AT_
             } else {
+                const u32 act_op = uni_u32_((flags >> 8) & 7u);
+                const bool out_sorted_f16 = (uni_u32_(flags & 64u) != 0u);
+                __attribute__((address_space(1))) f16 * cf16 = (__attribute__((address_space(1))) f16 *)c;
                 #define MOE_DN_ST_(BASE_, ACC_) do { \\
                     _Pragma("unroll") \\
                     for (u32 ii = 0u; ii < 8u; ++ii) { \\
                         u32 tok = (BASE_) + lane_half + ii * 2u; \\
                         if (tok < m) { \\
-                            *(moe_f32p_t)(c + roff + (u64)lds_sl[tok] * p_nb1 + (u64)lds_tk[tok] * p_nb2) = (ACC_)[ii] * sa_v + bd_v; \\
+                            float val_ = moe_act_eval_((ACC_)[ii] * sa_v + bd_v, act_op); \\
+                            if (out_sorted_f16) { \\
+                                cf16[(u64)(t_start + tok) * n + row] = (f16)val_; \\
+                            } else { \\
+                                *(moe_f32p_t)(c + roff + (u64)lds_sl[tok] * p_nb1 + (u64)lds_tk[tok] * p_nb2) = val_; \\
+                            } \\
                         } \\
                     } \\
                 } while (0)

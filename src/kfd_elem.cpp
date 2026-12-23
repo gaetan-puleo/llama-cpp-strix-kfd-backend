@@ -2227,10 +2227,9 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                                        src1->nb[1] | src1->nb[2] | src1->nb[3] |
                                        node->nb[1] | node->nb[2] | node->nb[3];
                 if (es == 4u && rows > 0 && rows <= 0xffffffffULL &&
-                    (d_ne0_units & 3u) == 0u && (dim != 0 || (split_at & 3u) == 0u) &&
-                    ((p0 | p1 | pd) & 15u) == 0u && (nb_or & 15u) == 0u) {
+                    ((p0 | p1 | pd) & 3u) == 0u && (nb_or & 3u) == 0u) {
                     cmode = 5u;
-                    cgx = grid_for(d_ne0_units >> 2, 256u); cgy = static_cast<uint32_t>(rows); cgz = 1u;
+                    cgx = grid_for((d_ne0_units + 3u) >> 2, 256u); cgy = static_cast<uint32_t>(rows); cgz = 1u;
                 } else if (((p0 | p1 | pd) & (es - 1u)) == 0 && rows > 0 && rows <= 0xffffffffULL &&
                     (nb_or & (es - 1u)) == 0) {
                     cmode = (es == 4u) ? 1u : 2u;

@@ -401,7 +401,7 @@ static inline void elem_cvt4_f32_16_(const u8 * sp, u8 * dp, u32 stype, u32 dtyp
     else for (u32 b = 0u; b < unit_bytes; ++b) dp[b] = sp[b];
 """))
 
-    # mode: 0=raw, 1=contig0_u32, 2=contig0_u16, 3=dim0_small_u32, 4=dim0_trans_u32, 5=contig0_u32x4
+    # mode: 0=raw, 1=contig0_u32, 2=contig0_u16, 3=dim0_small_u32, 4=dim0_trans_u32, 5=contig0_u32x4_a4
     out.append(emit_kernel("k_concat_generic",
         ["const u8 * s0", "const u8 * s1", "u8 * dst",
          "u32 dim", "u32 split_at", "u32 d_ne0", "u32 ne1", "u32 ne2", "u32 ne3",
@@ -410,6 +410,7 @@ static inline void elem_cvt4_f32_16_(const u8 * sp, u8 * dp, u32 stype, u32 dtyp
          "u64 s1_nb0", "u64 s1_nb1", "u64 s1_nb2", "u64 s1_nb3",
          "u64 d_nb0", "u64 d_nb1", "u64 d_nb2", "u64 d_nb3",
          "u32 mode"], r"""
+    typedef u32x4 u32x4_a4 __attribute__((aligned(4)));
     __attribute__((address_space(3), aligned(16))) static u32 tile[32 * 33];
     if (mode == 4u) {
         const u32 tid = LID_X();
@@ -427,31 +428,20 @@ static inline void elem_cvt4_f32_16_(const u8 * sp, u8 * dp, u32 stype, u32 dtyp
         const u8 * s1b = s1 + (u64)i2 * s1_nb2 + (u64)i3 * s1_nb3;
         u8 * db = dst + (u64)i2 * d_nb2 + (u64)i3 * d_nb3;
         if (i0_base >= split_at) {
-            if (i1_base + 32u <= ne1 && i0_base + 32u <= d_ne0 &&
-                ((((u64)s1b) | s1_nb0) & 15u) == 0u) {
+            if (i1_base + 32u <= ne1 && i0_base + 32u <= d_ne0) {
                 const u32 sr0 = ((tid >> 3) + tx * 3u + ty * 5u) & 31u;
                 const u32 g8  = tid & 7u;
-                u32x4 v = *(const u32x4 *)(s1b + (u64)(i0_base + sr0 - split_at) * s1_nb0 + (u64)(i1_base + g8 * 4u) * 4u);
+                u32x4 v = *(const u32x4_a4 *)(s1b + (u64)(i0_base + sr0 - split_at) * s1_nb0 + (u64)(i1_base + g8 * 4u) * 4u);
                 tile[sr0 * 33u + g8 * 4u + 0u] = v[0];
                 tile[sr0 * 33u + g8 * 4u + 1u] = v[1];
                 tile[sr0 * 33u + g8 * 4u + 2u] = v[2];
                 tile[sr0 * 33u + g8 * 4u + 3u] = v[3];
                 BARRIER();
-                if (((((u64)db) | d_nb1) & 15u) == 0u) {
-                    const u32 r1 = ((tid >> 3) + ty * 3u) & 31u;
-                    const u32 c4 = g8 * 4u;
-                    u32x4 wv = {tile[(c4 + 0u) * 33u + r1], tile[(c4 + 1u) * 33u + r1],
-                                tile[(c4 + 2u) * 33u + r1], tile[(c4 + 3u) * 33u + r1]};
-                    *(u32x4 *)(db + (u64)(i1_base + r1) * d_nb1 + (u64)(i0_base + c4) * 4u) = wv;
-                } else {
-                    const u32 i0_w = i0_base + lx;
-                    #pragma unroll
-                    for (u32 p0 = 0u; p0 < 4u; ++p0) {
-                        u32 p = (p0 + ty) & 3u;
-                        u32 r1 = ly + p * 8u;
-                        *(u32 *)(db + (u64)(i1_base + r1) * d_nb1 + (u64)i0_w * 4u) = tile[lx * 33u + r1];
-                    }
-                }
+                const u32 r1 = ((tid >> 3) + ty * 3u) & 31u;
+                const u32 c4 = g8 * 4u;
+                u32x4 wv = {tile[(c4 + 0u) * 33u + r1], tile[(c4 + 1u) * 33u + r1],
+                            tile[(c4 + 2u) * 33u + r1], tile[(c4 + 3u) * 33u + r1]};
+                *(u32x4_a4 *)(db + (u64)(i1_base + r1) * d_nb1 + (u64)(i0_base + c4) * 4u) = wv;
                 return;
             }
             const u32 i1_r = i1_base + lx;
@@ -527,9 +517,8 @@ static inline void elem_cvt4_f32_16_(const u8 * sp, u8 * dp, u32 stype, u32 dtyp
         return;
     }
     if (mode == 5u) {
-        const u32 i0_4 = WG_X() * 256u + LID_X();
-        const u32 d_ne0_4 = d_ne0 >> 2;
-        if (i0_4 >= d_ne0_4) return;
+        const u32 i0 = (WG_X() * 256u + LID_X()) * 4u;
+        if (i0 >= d_ne0) return;
         const u32 row = WG_Y();
         u32 i1 = row, i2 = 0u, i3 = 0u;
         if (ne2 > 1u || ne3 > 1u) {
@@ -542,18 +531,24 @@ static inline void elem_cvt4_f32_16_(const u8 * sp, u8 * dp, u32 stype, u32 dtyp
             return;
         }
         u8 * dp = dst + (u64)i1 * d_nb1 + (u64)i2 * d_nb2 + (u64)i3 * d_nb3;
-        const u8 * sp;
-        u32 si0_4 = i0_4;
         if (dim == 0u) {
-            const u32 sp4 = split_at >> 2;
-            if (i0_4 < sp4) {
-                sp = s0 + (u64)i1 * s0_nb1 + (u64)i2 * s0_nb2 + (u64)i3 * s0_nb3;
+            if (i0 + 4u <= split_at) {
+                const u8 * sp = s0 + (u64)i1 * s0_nb1 + (u64)i2 * s0_nb2 + (u64)i3 * s0_nb3;
+                *(u32x4_a4 *)(dp + (u64)i0 * 4u) = *(const u32x4_a4 *)(sp + (u64)i0 * 4u);
+            } else if (i0 >= split_at && i0 + 4u <= d_ne0) {
+                const u8 * sp = s1 + (u64)i1 * s1_nb1 + (u64)i2 * s1_nb2 + (u64)i3 * s1_nb3;
+                *(u32x4_a4 *)(dp + (u64)i0 * 4u) = *(const u32x4_a4 *)(sp + (u64)(i0 - split_at) * 4u);
             } else {
-                sp = s1 + (u64)i1 * s1_nb1 + (u64)i2 * s1_nb2 + (u64)i3 * s1_nb3;
-                si0_4 = i0_4 - sp4;
+                const u8 * sp0 = s0 + (u64)i1 * s0_nb1 + (u64)i2 * s0_nb2 + (u64)i3 * s0_nb3;
+                const u8 * sp1 = s1 + (u64)i1 * s1_nb1 + (u64)i2 * s1_nb2 + (u64)i3 * s1_nb3;
+                const u32 end = (i0 + 4u < d_ne0) ? (i0 + 4u) : d_ne0;
+                for (u32 k = i0; k < end; ++k) {
+                    ((u32 *)dp)[k] = (k < split_at) ? ((const u32 *)sp0)[k] : ((const u32 *)sp1)[k - split_at];
+                }
             }
         } else {
-            u32 coord = (dim == 1u) ? i1 : (dim == 2u) ? i2 : i3;
+            const u32 coord = (dim == 1u) ? i1 : (dim == 2u) ? i2 : i3;
+            const u8 * sp;
             if (coord < split_at) {
                 sp = s0 + (u64)i1 * s0_nb1 + (u64)i2 * s0_nb2 + (u64)i3 * s0_nb3;
             } else {
@@ -562,8 +557,12 @@ static inline void elem_cvt4_f32_16_(const u8 * sp, u8 * dp, u32 stype, u32 dtyp
                 u32 j3 = i3 - (dim == 3u ? split_at : 0u);
                 sp = s1 + (u64)j1 * s1_nb1 + (u64)j2 * s1_nb2 + (u64)j3 * s1_nb3;
             }
+            if (i0 + 4u <= d_ne0) {
+                *(u32x4_a4 *)(dp + (u64)i0 * 4u) = *(const u32x4_a4 *)(sp + (u64)i0 * 4u);
+            } else {
+                for (u32 k = i0; k < d_ne0; ++k) ((u32 *)dp)[k] = ((const u32 *)sp)[k];
+            }
         }
-        ((u32x4 *)dp)[i0_4] = ((const u32x4 *)sp)[si0_4];
         return;
     }
     if (mode == 1u || mode == 2u) {

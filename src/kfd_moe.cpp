@@ -143,7 +143,8 @@ bool moe_dispatch_mul_mat_id(
     KfdRuntime& runtime, KfdRegistry* registry,
     const ggml_tensor* as, const ggml_tensor* b, const ggml_tensor* ids,
     const ggml_tensor* sa, const ggml_tensor* out,
-    uint32_t sa_mode, bool moe_allow_wmma, bool* handled) {
+    uint32_t sa_mode, bool moe_allow_wmma, bool* handled,
+    uint32_t act_op, bool out_sorted_f16) {
     *handled = false;
     if (!as || !b || !ids || !out) return true;
     const uint32_t n         = static_cast<uint32_t>(as->ne[1]);
@@ -175,7 +176,7 @@ bool moe_dispatch_mul_mat_id(
     auto moe_m14_soa_ok = [](ggml_type tp) -> bool {
         return moe_has_ded_dn_m1_wmma(tp) && KfdRegistry::soa_type_ok(tp);
     };
-    if (n_tokens == 1u && moe_std_m1_ok(as->type, k) && f32_b_al16 && n_slots <= 65535u) {
+    if (!out_sorted_f16 && act_op == 0u && n_tokens == 1u && moe_std_m1_ok(as->type, k) && f32_b_al16 && n_slots <= 65535u) {
         const bool slc = kfd_use_nt_for(static_cast<size_t>(n) * as->nb[1] * n_slots, as->data);
         const bool as_soa = moe_m14_soa_ok(as->type) && registry && registry->find_soa_exact(as, n, k);
         if (!as_soa && registry && registry->has_soa_overlap(as)) {
@@ -204,7 +205,7 @@ bool moe_dispatch_mul_mat_id(
     // 2. Small-Batch M=2..8 standalone (un-fused): per-token k_moe_down_wsum_m1_* with probs=nullptr
     const bool prefer_wmma_m8 = (n_tokens == 8u && moe_allow_wmma && moe_std_m1_ok(as->type, k) &&
                                  n >= 16u && k >= 32u && n_experts <= 512u && avg_tok >= 8u);
-    if (n_tokens >= 2u && n_tokens <= 8u && !prefer_wmma_m8 && moe_std_m4_ok(as->type, k) &&
+    if (!out_sorted_f16 && act_op == 0u && n_tokens >= 2u && n_tokens <= 8u && !prefer_wmma_m8 && moe_std_m4_ok(as->type, k) &&
         f32_b_al16 && n_slots <= 65535u) {
         const bool slc = kfd_use_nt_for(static_cast<size_t>(n) * as->nb[1] * n_slots, as->data);
         const bool as_soa = moe_m14_soa_ok(as->type) && registry && registry->find_soa_exact(as, n, k);
@@ -243,6 +244,7 @@ bool moe_dispatch_mul_mat_id(
         n_experts <= 512u && n >= 16u && k >= 32u &&
         b->type == GGML_TYPE_F32 && b->nb[0] == 4u) {
         const uint32_t P_tot    = static_cast<uint32_t>(P_tot64);
+        const bool ded_wmma     = moe_has_ded_dn_m1_wmma(as->type);
         const uint32_t tile_bn  = 64u;
         const uint32_t T_max    = (P_tot / tile_bn) + std::min(P_tot, n_experts + 1u);
         const uint32_t n_groups = (P_tot >= 1024u) ? std::min<uint32_t>(32u, (P_tot + 1023u) / 1024u) : 1u;
@@ -313,11 +315,13 @@ bool moe_dispatch_mul_mat_id(
                 const uint64_t wbytes_a = static_cast<uint64_t>(n_experts) * exp_bytes_a;
                 const bool multi_tile_a = ((avg_tok * 4u >= tile_bn * 3u) && (exp_bytes_a <= (12ULL << 20))) ||
                                           ((avg_tok >= 24u) && (exp_bytes_a <= (4ULL << 20)));
-                const bool as_soa = moe_has_ded_dn_m1_wmma(as->type) && KfdRegistry::soa_type_ok(as->type) &&
+                const bool as_soa = ded_wmma && KfdRegistry::soa_type_ok(as->type) &&
                                     registry && registry->find_soa_exact(as, n, k);
                 if (!as_soa) kfd_ensure_aos(registry, as, false);
                 const uint32_t fl_w = ((kfd_nt_enabled() && !multi_tile_a && wbytes_a > (16ULL << 20) && !kfd_is_mall_pinned(as->data)) ? 1u : 0u)
-                                    | (as_soa ? 16u : 0u);
+                                    | (as_soa ? 16u : 0u)
+                                    | (out_sorted_f16 ? 64u : 0u)
+                                    | ((act_op & 7u) << 8u);
                 ArgBuf wargs;
                 wargs.ptr(as->data); wargs.ptr(b->data); wargs.ptr(nullptr); wargs.ptr(out->data);
                 wargs.ptr(p_meta); wargs.ptr(p_pairs); wargs.ptr(p_desc);

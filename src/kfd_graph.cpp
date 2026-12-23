@@ -1750,6 +1750,8 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
         uint32_t moe_glu_op = 0;
         bool moe_use_wmma = false;
         bool moe_f16_bridge = false;
+        uint32_t moe_up_act_op = 0u;
+        ggml_tensor* moe_up_out = nullptr;
         // Wave-13F elementwise chain (f51) fields (up to 6 ops!)
         uint64_t f41_ops = 0;
         uint32_t f41_n   = 0;
@@ -6267,6 +6269,133 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 if (ud.r_min < gr.hi && gr.lo < ud.r_max) break;
             }
         }
+        // Sorted-Order Direct F16 Bridge for Non-Gated MoE: MUL_MAT_ID(up) -> act (ReLU²/SiLU/GELU/ReLU) -> FK_MOE_DOWN(WMMA)
+        // Fuses activation into up_proj epilogue (flags & 64u + act_op), elides standalone activation kernel, and passes sorted F16 to down_proj!
+        static const bool no_moe_up_fuse = (std::getenv("GGML_KFD_NO_MOE_UP_FUSE") != nullptr);
+        if (!no_moe_up_fuse) {
+            bool any_act_elided = false;
+            for (size_t ui = 0; ui < op_units.size(); ++ui) {
+                OpUnit& uu = op_units[ui];
+                if (uu.mega_dead || uu.fuse_kind != 0 || uu.moe_f16_bridge) continue;
+                ggml_tensor* unode = cgraph->nodes[uu.node_idx];
+                if (!unode || unode->op != GGML_OP_MUL_MAT_ID ||
+                    !unode->src[0] || !unode->src[1] || !unode->src[2] || unode->src[3]) continue;
+                const ggml_tensor* u_as = unode->src[0];
+                const ggml_tensor* u_b  = unode->src[1];
+                const ggml_tensor* u_ids = unode->src[2];
+                const uint32_t u_k  = static_cast<uint32_t>(u_as->ne[0]);
+                const uint32_t u_n  = static_cast<uint32_t>(unode->ne[0]);
+                const uint32_t u_ne = static_cast<uint32_t>(u_as->ne[2]);
+                const uint32_t u_ns = static_cast<uint32_t>(u_ids->ne[0]);
+                const uint32_t u_nt = static_cast<uint32_t>(u_ids->ne[1]);
+                if (!moe_std_m1_ok(u_as->type, u_k) || u_nt < 8u || u_nt >= 65536u || u_ns >= 65536u ||
+                    u_ne == 0u || u_ne > 512u || u_n < 16u || (u_n & 31u) != 0u || u_k < 32u ||
+                    u_b->type != GGML_TYPE_F32 || u_b->nb[0] != 4u ||
+                    unode->type != GGML_TYPE_F32 || unode->nb[0] != 4u ||
+                    (unode->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+                    unode->view_src != nullptr || get_use_cnt(unode) != 1u) continue;
+                const MemRange ur = tensor_range(unode);
+                // 1. Find activation unit consuming unode
+                size_t ui_a = op_units.size();
+                uint32_t act_op = 0u;
+                ggml_tensor* act_out = nullptr;
+                for (size_t ja = ui + 1u; ja < op_units.size(); ++ja) {
+                    const OpUnit& ua = op_units[ja];
+                    if (ua.mega_dead) continue;
+                    ggml_tensor* anode = cgraph->nodes[ua.node_idx];
+                    if (!anode) continue;
+                    if (ua.fuse_kind == 51 && anode->src[0] == unode && ua.fuse_out) {
+                        if (ua.f41_n == 2u && ua.f41_ops == 0x0305ULL) {
+                            ui_a = ja; act_op = 1u; act_out = ua.fuse_out; break;
+                        }
+                        if (ua.f41_n == 5u &&
+                            ((ua.f41_ops == 0x0305010801ULL &&
+                              ua.f41_p0[0] == 0.0625f && ua.f41_p1[0] == 0.0f &&
+                              ua.f41_p0[2] == 16.0f && ua.f41_p1[2] == 0.0f) ||
+                             (ua.f41_ops == 0x0301080105ULL &&
+                              ua.f41_p0[1] == 0.0625f && ua.f41_p1[1] == 0.0f &&
+                              ua.f41_p0[3] == 16.0f && ua.f41_p1[3] == 0.0f))) {
+                            ui_a = ja; act_op = 5u; act_out = ua.fuse_out; break;
+                        }
+                    }
+                    if (ua.fuse_kind == 0 && anode->op == GGML_OP_UNARY && anode->src[0] == unode) {
+                        const int uop = op_i32(anode, 0);
+                        if (uop == GGML_UNARY_OP_SILU)      { ui_a = ja; act_op = 2u; act_out = anode; break; }
+                        else if (uop == GGML_UNARY_OP_GELU) { ui_a = ja; act_op = 3u; act_out = anode; break; }
+                        else if (uop == GGML_UNARY_OP_RELU) { ui_a = ja; act_op = 4u; act_out = anode; break; }
+                    }
+                    if (ua.uses_moe_buf || ua.fuse_kind == FK_MOE_GLU || ua.fuse_kind == FK_MOE_DOWN ||
+                        ua.fuse_kind == 29 || ua.fuse_kind == 10 || anode->op == GGML_OP_MUL_MAT_ID) break;
+                    if (ua.w_min < ur.hi && ur.lo < ua.w_max) break;
+                    if (ua.r_min < ur.hi && ur.lo < ua.r_max) break;
+                }
+                if (ui_a >= op_units.size() || !act_out || act_op == 0u) continue;
+                if (act_out->type != GGML_TYPE_F32 || act_out->nb[0] != 4u ||
+                    !ggml_is_contiguous(act_out) || !aligned16(act_out->data) ||
+                    (act_out->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+                    act_out->view_src != nullptr || get_use_cnt(act_out) != 1u ||
+                    ggml_nelements(act_out) != ggml_nelements(unode)) continue;
+                const MemRange ar = tensor_range(act_out);
+                // Ensure act_out doesn't alias up_proj's inputs or any unit between ui and ui_a
+                if (ranges_overlap(ar, tensor_range(u_as)) ||
+                    ranges_overlap(ar, tensor_range(u_b)) ||
+                    ranges_overlap(ar, tensor_range(u_ids))) continue;
+                bool mid_a_bad = false;
+                for (size_t m_ = ui + 1u; m_ < ui_a; ++m_) {
+                    const OpUnit& um = op_units[m_];
+                    if (um.mega_dead) continue;
+                    if ((um.w_min < ar.hi && ar.lo < um.w_max) || (um.r_min < ar.hi && ar.lo < um.r_max)) {
+                        mid_a_bad = true; break;
+                    }
+                }
+                if (mid_a_bad) continue;
+                // 2. Find FK_MOE_DOWN consuming act_out with same ids
+                for (size_t jd = ui_a + 1u; jd < op_units.size(); ++jd) {
+                    OpUnit& ud = op_units[jd];
+                    if (ud.mega_dead) continue;
+                    const ggml_tensor* dnode = cgraph->nodes[ud.node_idx];
+                    if (!dnode) continue;
+                    if (ud.fuse_kind == FK_MOE_DOWN && ud.moe_use_wmma && ud.fuse_out &&
+                        dnode->src[1] == act_out && dnode->src[2] == u_ids && dnode->src[0] &&
+                        static_cast<uint32_t>(dnode->src[0]->ne[0]) == u_n &&
+                        static_cast<uint32_t>(dnode->src[0]->ne[2]) == u_ne) {
+                        const ggml_tensor* d_as = dnode->src[0];
+                        const ggml_tensor* d_probs = ud.extra_srcs[0];
+                        const ggml_tensor* d_out = ud.fuse_out;
+                        if (!d_probs || !d_out) break;
+                        const MemRange dor = tensor_range(d_out);
+                        if (ranges_overlap(ar, dor) || ranges_overlap(ar, tensor_range(d_as)) ||
+                            ranges_overlap(ar, tensor_range(d_probs)) ||
+                            ranges_overlap(tensor_range(d_probs), dor) ||
+                            ranges_overlap(tensor_range(u_ids), dor)) break;
+                        // Fuse: up_proj writes act_op(up) as sorted F16 into act_out; elide ua; down_proj reads sorted F16!
+                        uu.moe_up_act_op = act_op;
+                        uu.moe_up_out = act_out;
+                        uu.moe_f16_bridge = true;
+                        ud.moe_f16_bridge = true;
+                        op_units[ui_a].mega_dead = true;
+                        any_act_elided = true;
+                        // Redirect uu's write range from unode -> act_out for barrier/scheduler tracking
+                        const uint32_t new_wo = static_cast<uint32_t>(unit_writes.size());
+                        unit_writes.push_back(ar);
+                        uu.write_off = new_wo;
+                        uu.write_cnt = 1u;
+                        uu.w_min = ar.lo;
+                        uu.w_max = ar.hi;
+                        break;
+                    }
+                    if (ud.uses_moe_buf || ud.fuse_kind == FK_MOE_GLU || ud.fuse_kind == FK_MOE_DOWN ||
+                        ud.fuse_kind == 29 || ud.fuse_kind == 10 || dnode->op == GGML_OP_MUL_MAT_ID) break;
+                    if (ud.w_min < ar.hi && ar.lo < ud.w_max) break;
+                    if (ud.r_min < ar.hi && ar.lo < ud.r_max) break;
+                }
+            }
+            if (any_act_elided) {
+                op_units.erase(std::remove_if(op_units.begin(), op_units.end(),
+                                              [](const OpUnit& u_) { return u_.mega_dead; }),
+                               op_units.end());
+            }
+        }
     }
 
     // Phase 2: Universal Dependency-Preserving Wave-Level Local List Scheduler (DAG Barrier Coalescing!)
@@ -9067,6 +9196,8 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 }
             } else {
                 const uint32_t P_tot    = ns * nt;
+                const uint32_t avg_t_dn = (n_experts > 0u) ? ((P_tot + n_experts - 1u) / n_experts) : 0u;
+                const bool dn_wmma_ded  = moe_has_ded_dn_m1_wmma(as->type);
                 const uint32_t tile_bn  = 64u;
                 const uint32_t b_ne1_u  = static_cast<uint32_t>(b->ne[1]);
                 const bool probs_alias  = ranges_overlap(tensor_range(fuse_out), tensor_range(probs));
@@ -9153,15 +9284,13 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                         if (ok_p) ctx->registry->clear_in_use();
                     }
                     if (ok_p) {
-                        const uint32_t bm = (tile_bn == 64u) ? 128u : 64u;
-                        const uint32_t bx = (tile_bn == 64u) ? 256u : 128u;
+                        const uint32_t bm = 128u;
+                        const uint32_t bx = 256u;
                         const uint32_t m_tiles = (n + bm - 1u) / bm;
                         const uint64_t exp_bytes_dn = static_cast<uint64_t>(n) * as->nb[1];
                         const uint64_t wbytes_dn = static_cast<uint64_t>(n_experts) * exp_bytes_dn;
-                        const uint32_t avg_t_dn = (n_experts > 0u) ? ((P_tot + n_experts - 1u) / n_experts) : 0u;
                         const bool multi_tile_dn = ((avg_t_dn * 4u >= tile_bn * 3u) && (exp_bytes_dn <= (12ULL << 20))) ||
                                                    ((avg_t_dn >= 24u) && (exp_bytes_dn <= (4ULL << 20)));
-                        const bool dn_wmma_ded = moe_has_ded_dn_m1_wmma(as->type);
                         const bool as_soa = dn_wmma_ded && KfdRegistry::soa_type_ok(as->type) && ctx->registry->find_soa_exact(as, n, k);
                         if (!as_soa && ctx->registry->has_soa_overlap(as)) {
                             const uintptr_t alo = reinterpret_cast<uintptr_t>(as->data);
@@ -9169,7 +9298,8 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                         }
                         const uint32_t fl =
                             ((kfd_nt_enabled() && !multi_tile_dn && wbytes_dn > (16ULL << 20) && !kfd_is_mall_pinned(as->data)) ? 1u : 0u)
-                            | (as_soa ? 16u : 0u) | ((unit.moe_f16_bridge && ids_hit) ? 32u : 0u);
+                            | (as_soa ? 16u : 0u)
+                            | ((unit.moe_f16_bridge && ids_hit) ? 32u : 0u);
                         ArgBuf wargs;
                         wargs.ptr(as->data); wargs.ptr(b->data); wargs.ptr(probs_ptr); wargs.ptr(fuse_out->data);
                         wargs.ptr(p_meta); wargs.ptr(p_pairs); wargs.ptr(p_desc);
@@ -9539,9 +9669,18 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                     }
                 }
             }
-            FaSparseOpt fa_sp{unit.fa_sparse_top_k, unit.fa_sparse_base_mask};
-            const FaSparseOpt* fa_sp_ptr = (fa_sp.top_k && fa_sp.base_mask) ? &fa_sp : nullptr;
-            if (!dispatch_op(runtime, ctx->registry, node, src0_ro, nullptr, dual_pack_b, unit.moe_ids_valid, fa_sp_ptr)) {
+            bool op_ok = false;
+            if (node->op == GGML_OP_MUL_MAT_ID && unit.moe_f16_bridge && unit.moe_up_out) {
+                bool handled = false;
+                op_ok = moe_dispatch_mul_mat_id(runtime, ctx->registry, node->src[0], node->src[1], node->src[2],
+                                                nullptr, unit.moe_up_out, 0u, true, &handled,
+                                                unit.moe_up_act_op, true) && handled;
+            } else {
+                FaSparseOpt fa_sp{unit.fa_sparse_top_k, unit.fa_sparse_base_mask};
+                const FaSparseOpt* fa_sp_ptr = (fa_sp.top_k && fa_sp.base_mask) ? &fa_sp : nullptr;
+                op_ok = dispatch_op(runtime, ctx->registry, node, src0_ro, nullptr, dual_pack_b, unit.moe_ids_valid, fa_sp_ptr);
+            }
+            if (!op_ok) {
                 if (do_capture) runtime.abort_capture();
                 std::fprintf(stderr, "ggml-kfd: launch failed for op %d (%s): %s\n",
                              static_cast<int>(node->op), ggml_op_name(node->op),
