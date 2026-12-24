@@ -6539,7 +6539,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             }
         }
         // Opt-in GGML_KFD_HC_BF16=1 (default OFF): keep all HC math in F32 regs, store interior hc=4 residual stream
-        // in BF16 in the first half of ggml's existing h_dst->data (0 extra VRAM, 0 ABI changes; kernel uses nb >> 1).
+        // in BF16 in the first half of each F32 stream slot (0 extra VRAM, 0 ABI changes; full F32 nb1/nb2 strides).
         static const int hc_bf16_lvl = []() {
             const char* e = std::getenv("GGML_KFD_HC_BF16");
             return e ? std::atoi(e) : 0;
@@ -6633,6 +6633,12 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 const int end_k = std::min(n_nodes_g - 1, std::max(uu_.node_idx, uu_.fuse_end_idx));
                 for (int k_ = uu_.node_idx; k_ <= end_k; ++k_) {
                     hc_owner_unit[k_] = static_cast<int>(ui_);
+                }
+            }
+            for (size_t ui_ = 0; ui_ < op_units.size(); ++ui_) {
+                const auto& uu_ = op_units[ui_];
+                if (!uu_.mega_dead && uu_.node_idx >= 0 && uu_.node_idx < n_nodes_g) {
+                    hc_owner_unit[uu_.node_idx] = static_cast<int>(ui_);
                 }
             }
             static thread_local std::vector<int> hc_res_prod_ui;
@@ -8051,7 +8057,20 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                     fused_ok = launch_hc_post_op(runtime, nt_p, 1, 256, h, false);
                 }
             }
-            if (!fused_ok) {
+            if (!fused_ok && (unit.hc_res_bf16 || unit.hc_dst_bf16)) {
+                HcPostOpArgs h;
+                h.x = x->data; h.residual = res->data; h.post_in = pin->data; h.rms_w = rw->data;
+                h.h_dst = fuse_out2->data; h.norm_dst = fuse_out->data;
+                h.mode = 3u; h.n_embd = n_embd; h.nt = nt_p;
+                h.kfd_slc = (unit.hc_res_bf16 ? 2u : 0u) | (unit.hc_dst_bf16 ? 4u : 0u);
+                h.p_sc = fuse_f0; h.p_bias = fuse_f1; h.eps = eps_;
+                h.x_nb1 = x->nb[1]; h.r_nb1 = res->nb[1]; h.r_nb2 = res->nb[2];
+                h.p_nb0 = pin->nb[0]; h.p_nb1 = pin->nb[1];
+                h.d_nb1 = fuse_out2->nb[1]; h.d_nb2 = fuse_out2->nb[2];
+                h.w_nb1 = rw->nb[1]; h.n_nb1 = fuse_out->nb[1]; h.n_nb2 = fuse_out->nb[2];
+                fused_ok = launch_hc_post_op(runtime, nt_p, 1, 256, h, false);
+            }
+            if (!fused_ok && !unit.hc_res_bf16 && !unit.hc_dst_bf16) {
                 HcPostOpArgs h;
                 h.x = x->data; h.residual = res->data; h.post_in = pin->data; h.rms_w = rw->data;
                 h.h_dst = fuse_out2->data; h.norm_dst = fuse_out->data;
@@ -8479,7 +8498,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 h.op = 1u;
                 fused_ok = launch_dsv4_hc_op(runtime, grid_for(n_embd >> 2, 256u), nt, 1, 256u, h);
             }
-            if (!fused_ok) {
+            if (!fused_ok && !unit.hc_res_bf16) {
                 fused_ok = dispatch_op(runtime, ctx->registry, node, false, nullptr, false, false, nullptr, nullptr);
             }
         } else if (fuse_kind == 0 && node->op == GGML_OP_DSV4_HC_POST &&

@@ -1976,7 +1976,7 @@ def _emit_hc_down_wmma_branch(tname, bn, use_nt):
             {"float sq1 = 0.0f;" if is_bn32 else ""}
             w12p_cptr_t w_s = rms_w + (u64)s * w_nb1;
             const u32 k_s_base = s * n_embd;
-            {"const u64 res_span_ = (u64)rem_tok * r_nb2; const bool res_srd_ok_ = (kfd_slc != 0u) && (res_span_ <= 0x7fffffffu); __amdgpu_buffer_rsrc_t r_res_s_ = w12p_hc_buf_rsrc_(residual + (u64)t_base * r_nb2 + (u64)s * r_nb1, res_srd_ok_ ? (u32)res_span_ : 0u);" if use_nt else ""}
+            {"const u64 res_span_ = (u64)rem_tok * r_nb2; const bool res_srd_ok_ = (kfd_slc != 0u) && (r_nb2 >= (u64)n_embd * 4u) && (res_span_ <= 0x7fffffffu); __amdgpu_buffer_rsrc_t r_res_s_ = w12p_hc_buf_rsrc_(residual + (u64)t_base * r_nb2 + (u64)s * r_nb1, res_srd_ok_ ? (u32)res_span_ : 0u);" if use_nt else ""}
 
             #pragma clang loop unroll(disable)
             for (u32 kb = 0u; kb < n_embd; kb += 64u) {{
