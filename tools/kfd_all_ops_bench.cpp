@@ -182,8 +182,9 @@ struct GraphRunner {
 
         results.push_back({group, name, us, flops, bytes, compute_bound});
 
-        const double gbps = (bytes / (us * 1e-6)) / 1e9;
-        const double tflops = (flops / (us * 1e-6)) / 1e12;
+        const double sec = std::max(us, 1e-9) * 1e-6;
+        const double gbps = (bytes / sec) / 1e9;
+        const double tflops = (flops / sec) / 1e12;
         const char* tag = "OK";
         if (compute_bound) {
             if (tflops >= 45.0) tag = "PEAK>=45T";

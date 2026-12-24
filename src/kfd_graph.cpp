@@ -3052,12 +3052,22 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                                     aligned16(z->data) && aligned16(n3->data) &&
                                     ((z->nb[1] | z->nb[2] | z->nb[3] | n3->nb[1] | n3->nb[2] | n3->nb[3]) & 15u) == 0 &&
                                     is_dead_outside(next_node, i1 + 1, i3_m)) {
-                                    fuse_kind = 28;
-                                    fuse_umode = (op_i32(n2, 0) == GGML_UNARY_OP_SIGMOID) ? 0 : 1;
-                                    fuse_end_idx = i3_m;
-                                    fuse_out = n3;
-                                    extra_srcs[1] = z;
-                                    extra_cnt = 2;
+                                    const MemRange r28_d = tensor_range(n3);
+                                    const MemRange r28_x = tensor_range(x);
+                                    const MemRange r28_w = tensor_range(w);
+                                    const MemRange r28_z = tensor_range(z);
+                                    const bool d28_x_ok = !ranges_overlap(r28_d, r28_x) ||
+                                        (n3->data == x->data && n3->nb[1] == x->nb[1] && n3->nb[2] == x->nb[2] && n3->nb[3] == x->nb[3]);
+                                    const bool d28_z_ok = !ranges_overlap(r28_d, r28_z) ||
+                                        (n3->data == z->data && n3->nb[1] == z->nb[1] && n3->nb[2] == z->nb[2] && n3->nb[3] == z->nb[3]);
+                                    if (d28_x_ok && d28_z_ok && !ranges_overlap(r28_d, r28_w)) {
+                                        fuse_kind = 28;
+                                        fuse_umode = (op_i32(n2, 0) == GGML_UNARY_OP_SIGMOID) ? 0 : 1;
+                                        fuse_end_idx = i3_m;
+                                        fuse_out = n3;
+                                        extra_srcs[1] = z;
+                                        extra_cnt = 2;
+                                    }
                                 }
                             }
                         } else if (n2 && n2->op != GGML_OP_FLASH_ATTN_EXT && n2->op != GGML_OP_FLASH_ATTN_BACK &&
@@ -3104,13 +3114,21 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                                             if (ranges_overlap(sr, rn_w0) || ranges_overlap(sr, rn_w1)) disjoint = false;
                                         }
                                         if (disjoint) {
-                                            hoisted_pre_idx = i2_r;
-                                            fuse_kind = 28;
-                                            fuse_umode = (op_i32(n3, 0) == GGML_UNARY_OP_SIGMOID) ? 0 : 1;
-                                            fuse_end_idx = i4_m;
-                                            fuse_out = n4;
-                                            extra_srcs[1] = z;
-                                            extra_cnt = 2;
+                                            const MemRange r28_d = tensor_range(n4);
+                                            const MemRange r28_z = tensor_range(z);
+                                            const bool d28_x_ok = !ranges_overlap(r28_d, rn_r0) ||
+                                                (n4->data == x->data && n4->nb[1] == x->nb[1] && n4->nb[2] == x->nb[2] && n4->nb[3] == x->nb[3]);
+                                            const bool d28_z_ok = !ranges_overlap(r28_d, r28_z) ||
+                                                (n4->data == z->data && n4->nb[1] == z->nb[1] && n4->nb[2] == z->nb[2] && n4->nb[3] == z->nb[3]);
+                                            if (d28_x_ok && d28_z_ok && !ranges_overlap(r28_d, rn_rw)) {
+                                                hoisted_pre_idx = i2_r;
+                                                fuse_kind = 28;
+                                                fuse_umode = (op_i32(n3, 0) == GGML_UNARY_OP_SIGMOID) ? 0 : 1;
+                                                fuse_end_idx = i4_m;
+                                                fuse_out = n4;
+                                                extra_srcs[1] = z;
+                                                extra_cnt = 2;
+                                            }
                                         }
                                     }
                                 }
@@ -3228,9 +3246,16 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                     (x_ok_contig || x_ok_strided) && ggml_is_contiguous(y) && ggml_is_contiguous(next_node) &&
                     (tot & 3u) == 0 && tot <= 0xffffffffULL &&
                     aligned16(x->data) && aligned16(y->data) && aligned16(next_node->data)) {
-                    fuse_kind = (op_i32(node, 0) == GGML_UNARY_OP_SILU) ? 2 : 4;
-                    fuse_end_idx = i1; fuse_out = next_node;
-                    extra_srcs[0] = y; extra_cnt = 1;
+                    const MemRange r2_d = tensor_range(next_node);
+                    const MemRange r2_x = tensor_range(x);
+                    const MemRange r2_y = tensor_range(y);
+                    const bool d2_x_ok = !ranges_overlap(r2_d, r2_x) || (x_ok_contig && next_node->data == x->data);
+                    const bool d2_y_ok = !ranges_overlap(r2_d, r2_y) || (next_node->data == y->data);
+                    if (d2_x_ok && d2_y_ok) {
+                        fuse_kind = (op_i32(node, 0) == GGML_UNARY_OP_SILU) ? 2 : 4;
+                        fuse_end_idx = i1; fuse_out = next_node;
+                        extra_srcs[0] = y; extra_cnt = 1;
+                    }
                 }
             }
             // Wave-13F: Universal 2..4 Op F32 Elementwise Chain (SCALE/CLAMP/SQR/SQRT/LEAKY_RELU/UNARY)
@@ -3389,12 +3414,20 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                         ggml_is_contiguous(add_a) && ggml_is_contiguous(add_b) &&
                         ggml_is_contiguous(mul_c) && ggml_is_contiguous(n2) &&
                         ggml_are_same_shape(add_a, n2) &&
-                        add_b->ne[1] == 1 && add_b->ne[2] == 1 && add_b->ne[3] == 1 &&
-                        mul_c->ne[1] == 1 && mul_c->ne[2] == 1 && mul_c->ne[3] == 1 &&
+                        add_b->ne[0] > 0 && add_b->ne[1] == 1 && add_b->ne[2] == 1 && add_b->ne[3] == 1 &&
+                        mul_c->ne[0] > 0 && mul_c->ne[1] == 1 && mul_c->ne[2] == 1 && mul_c->ne[3] == 1 &&
+                        static_cast<uint64_t>(ggml_nelements(n2)) <= 0xffffffffULL &&
                         (ggml_nelements(n2) % add_b->ne[0]) == 0 && (ggml_nelements(n2) % mul_c->ne[0]) == 0) {
-                        fuse_kind = 14; fuse_end_idx = i2_s; fuse_out = n2;
-                        extra_srcs[0] = add_a; extra_srcs[1] = add_b; extra_srcs[2] = mul_c;
-                        extra_cnt = 3;
+                        const MemRange r14_d = tensor_range(n2);
+                        const MemRange r14_a = tensor_range(add_a);
+                        const MemRange r14_b = tensor_range(add_b);
+                        const MemRange r14_c = tensor_range(mul_c);
+                        const bool d14_a_ok = !ranges_overlap(r14_d, r14_a) || (n2->data == add_a->data);
+                        if (d14_a_ok && !ranges_overlap(r14_d, r14_b) && !ranges_overlap(r14_d, r14_c)) {
+                            fuse_kind = 14; fuse_end_idx = i2_s; fuse_out = n2;
+                            extra_srcs[0] = add_a; extra_srcs[1] = add_b; extra_srcs[2] = mul_c;
+                            extra_cnt = 3;
+                        }
                     }
                 }
             }
@@ -4678,8 +4711,8 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                                 ggml_is_contiguous(n3) && ggml_is_contiguous(n4) &&
                                 ggml_nelements(n3) == static_cast<int64_t>(nh) * m_ba &&
                                 ggml_nelements(n4) == static_cast<int64_t>(nh) * m_ba &&
-                                dt_b->ne[1] == 1 && dt_b->ne[2] == 1 && dt_b->ne[3] == 1 &&
-                                alog->ne[1] == 1 && alog->ne[2] == 1 && alog->ne[3] == 1 &&
+                                dt_b->ne[0] > 0 && dt_b->ne[1] == 1 && dt_b->ne[2] == 1 && dt_b->ne[3] == 1 &&
+                                alog->ne[0] > 0 && alog->ne[1] == 1 && alog->ne[2] == 1 && alog->ne[3] == 1 &&
                                 (nh % dt_b->ne[0]) == 0 && (nh % alog->ne[0]) == 0 &&
                                 is_dead_outside(node, i + 1, i4_) &&
                                 !ranges_overlap(tensor_range(n3), tensor_range(n4)) &&
@@ -4739,8 +4772,8 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                         ggml_is_contiguous(n2) && ggml_is_contiguous(n3) &&
                         ggml_nelements(n2) == static_cast<int64_t>(nh) * m_ba &&
                         ggml_nelements(n3) == static_cast<int64_t>(nh) * m_ba &&
-                        dt_b->ne[1] == 1 && dt_b->ne[2] == 1 && dt_b->ne[3] == 1 &&
-                        alog->ne[1] == 1 && alog->ne[2] == 1 && alog->ne[3] == 1 &&
+                        dt_b->ne[0] > 0 && dt_b->ne[1] == 1 && dt_b->ne[2] == 1 && dt_b->ne[3] == 1 &&
+                        alog->ne[0] > 0 && alog->ne[1] == 1 && alog->ne[2] == 1 && alog->ne[3] == 1 &&
                         (nh % dt_b->ne[0]) == 0 && (nh % alog->ne[0]) == 0 &&
                         !ranges_overlap(tensor_range(n2), tensor_range(ba_src)) &&
                         !ranges_overlap(tensor_range(n3), tensor_range(ba_src)) &&
@@ -7786,7 +7819,13 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 runtime.finish();
                 static std::mutex zf_mu;
                 std::lock_guard<std::mutex> zf_lock(zf_mu);
-                static FILE* zf = std::fopen(zfp, "w");
+                struct ZipfFileGuard {
+                    FILE* f = nullptr;
+                    explicit ZipfFileGuard(const char* p) : f(std::fopen(p, "w")) {}
+                    ~ZipfFileGuard() { if (f) std::fclose(f); }
+                };
+                static ZipfFileGuard zfg(zfp);
+                FILE* zf = zfg.f;
                 if (zf) {
                     const int32_t* ip = static_cast<const int32_t*>(fuse_out2->data);
                     std::fprintf(zf, "%p", (const void*)logits_t->data);

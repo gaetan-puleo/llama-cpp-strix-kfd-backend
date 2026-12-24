@@ -803,7 +803,8 @@ bool dispatch_mul_mat_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_
                             const bool has_ded_256 =
                                 a->type == GGML_TYPE_F16 || a->type == GGML_TYPE_BF16 ||
                                 a->type == GGML_TYPE_Q8_0 || a->type == GGML_TYPE_Q4_K ||
-                                a->type == GGML_TYPE_Q5_K || a->type == GGML_TYPE_Q6_K;
+                                a->type == GGML_TYPE_Q5_K || a->type == GGML_TYPE_Q6_K ||
+                                a->type == GGML_TYPE_TQ2_0 || a->type == GGML_TYPE_IQ3_S;
                             const bool is_pack_a_q = (!has_ded_256 && a->type != GGML_TYPE_F32) ||
                                 a->type == GGML_TYPE_Q4_K || a->type == GGML_TYPE_Q5_K || a->type == GGML_TYPE_Q6_K;
                             const bool can_dbA64 = pow2_fp_alias && (k & 63u) == 0u && k >= 128u && !(n >= 4096u && k >= 4096u && m >= 4096u);

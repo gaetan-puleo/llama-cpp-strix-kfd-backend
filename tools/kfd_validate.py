@@ -39,6 +39,7 @@ def _find_llvm_tool(name: str) -> str:
 
 _HOME = Path.home()
 _MODELS_ROOT = Path(os.environ.get("KFD_MODELS_DIR", str(_HOME / "models")))
+_BENCH_ROOT = Path(os.environ.get("KFD_BENCH_MODELS_DIR", "/mnt/offload" if Path("/mnt/offload").is_dir() else str(_MODELS_ROOT)))
 LLAMA_DIR = Path(os.environ.get("LLAMA_DIR", str(_HOME / "llama.cpp")))
 LLAMA_BENCH = Path(os.environ.get("KFD_LLAMA_BENCH", str(LLAMA_DIR / "build/bin/llama-bench")))
 LLAMA_COMP = Path(os.environ.get("KFD_LLAMA_COMP", str(LLAMA_DIR / "build/bin/llama-completion")))
@@ -46,12 +47,12 @@ TBO_BIN = Path(os.environ.get("KFD_TBO_BIN", str(LLAMA_DIR / "build-kfd-tests/bi
 
 MODELS = {
     "qwen4":   str(_MODELS_ROOT / "Qwen4-35B-A3B-UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf"),
-    "gemma4":  "/mnt/offload/bench-models/gemma4-26b-a4b/medgemma-2-26B-A4B-it-UD-Q4_K_XL.gguf",
-    "gptoss":  "/mnt/offload/bench-models/gpt-oss/gpt-oss-20b-MXFP4.gguf",
-    "mamba2":  "/mnt/offload/bench-small-2/mamba2-2.7b-q8_0.gguf",
-    "bitnet":  "/mnt/offload/bench-small-2/bitnet-b1.58-2B-4T-TQ2_0.gguf",
-    "granite": "/mnt/offload/bench-small-2/granite-3.1-1b-a400m-instruct.i1-IQ1_M.gguf",
-    "lfm25":   "/mnt/offload/bench-small-2/LFM2.5-8B-A1B-UD-IQ3_S.gguf",
+    "gemma4":  str(_BENCH_ROOT / "bench-models/gemma4-26b-a4b/medgemma-2-26B-A4B-it-UD-Q4_K_XL.gguf"),
+    "gptoss":  str(_BENCH_ROOT / "bench-models/gpt-oss/gpt-oss-20b-MXFP4.gguf"),
+    "mamba2":  str(_BENCH_ROOT / "bench-small-2/mamba2-2.7b-q8_0.gguf"),
+    "bitnet":  str(_BENCH_ROOT / "bench-small-2/bitnet-b1.58-2B-4T-TQ2_0.gguf"),
+    "granite": str(_BENCH_ROOT / "bench-small-2/granite-3.1-1b-a400m-instruct.i1-IQ1_M.gguf"),
+    "lfm25":   str(_BENCH_ROOT / "bench-small-2/LFM2.5-8B-A1B-UD-IQ3_S.gguf"),
 }
 
 FAMILY_CFG = {

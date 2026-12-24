@@ -3272,7 +3272,7 @@ static inline float w12r_dot16_i8_reg_(u32x4 q, f32x4 b0, f32x4 b1, f32x4 b2, f3
             if (r < n_out) {{
                 const float val = ((lds_norm[tid] + lds_norm[4u + tid]) + (lds_norm[8u + tid] + lds_norm[12u + tid])) * d_sc + d_bias;
                 ((__attribute__((address_space(1))) float *)aux_dst)[r] = val;
-                if (r < silu_n) ((__attribute__((address_space(1))) float *)silu_dst)[r] = val * fast_rcpf_(1.0f + fast_expf_(-val));
+                if (silu_dst && r < silu_n) ((__attribute__((address_space(1))) float *)silu_dst)[r] = val * fast_rcpf_(1.0f + fast_expf_(-val));
             }}
         }}
         return;
