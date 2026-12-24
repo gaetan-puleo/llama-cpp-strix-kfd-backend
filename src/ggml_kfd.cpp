@@ -898,7 +898,7 @@ bool supports_op(const ggml_tensor* op) {
             const char* suffix = type_suffix(src0->type);
             if (!suffix) return false;
             if (src1->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) return false;
-            if (src0->ne[0] <= 0 || src0->ne[1] <= 0 || src1->ne[0] <= 0) return false;
+            if (src0->ne[0] <= 0 || src0->ne[1] <= 0 || src0->ne[2] <= 0 || src0->ne[3] <= 0 || src1->ne[0] <= 0) return false;
             if (src0->ne[1] != src1->ne[1]) return false;
             if (src1->ne[2] % src0->ne[2] != 0 || src1->ne[3] % src0->ne[3] != 0) return false;
             if (src0->type != GGML_TYPE_F32 && (src0->ne[2] != src1->ne[2] || src0->ne[3] != src1->ne[3])) return false;

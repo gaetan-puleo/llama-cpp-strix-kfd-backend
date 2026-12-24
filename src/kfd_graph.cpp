@@ -6567,6 +6567,8 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 } else if (pu.fuse_kind == 0 && pn->op == GGML_OP_DSV4_HC_POST &&
                            pn->src[0] && pn->src[1] && pn->src[2] && !pn->src[3] &&
                            pn->src[0]->type == GGML_TYPE_F32 && pn->src[1]->type == GGML_TYPE_F32 &&
+                           pn->src[2]->type == GGML_TYPE_F32 &&
+                           pn->src[0]->ne[0] == pn->ne[0] && pn->src[0]->ne[1] == pn->ne[2] &&
                            pn->src[0]->nb[0] == 4u && pn->src[1]->nb[0] == 4u && pn->nb[0] == 4u &&
                            aligned16(pn->src[0]->data) && aligned16(pn->src[1]->data) && aligned16(pn->data) &&
                            ((pn->src[0]->nb[1] | pn->src[1]->nb[1] | pn->src[1]->nb[2] | pn->nb[1] | pn->nb[2]) & 15u) == 0) {
@@ -6586,7 +6588,8 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 if (cu.mega_dead || !cn) return false;
                 if (cu.fuse_kind == 0 && cn->op == GGML_OP_DSV4_HC_PRE && cn->src[0] && cn->src[1]) {
                     const bool gated_c = (op_i32(cn, 1) != 0);
-                    return hc_same_buf(cn->src[0], hd) && cn->type == GGML_TYPE_F32 && cn->nb[0] == 4u &&
+                    return hc_same_buf(cn->src[0], hd) && cn->src[1]->type == GGML_TYPE_F32 &&
+                           cn->type == GGML_TYPE_F32 && cn->nb[0] == 4u &&
                            (cn->ne[0] & 3) == 0 && aligned16(cn->data) && (cn->nb[1] & 15u) == 0 &&
                            (!gated_c || (cn->src[1]->nb[0] == 4u && aligned16(cn->src[1]->data) &&
                                          ((cn->src[1]->nb[1] | cn->src[1]->nb[2]) & 15u) == 0)) &&
@@ -6615,7 +6618,9 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 if (cu.fuse_kind == 0 && cn->op == GGML_OP_DSV4_HC_POST &&
                     cn->src[0] && cn->src[1] && cn->src[2] && !cn->src[3] &&
                     cn->ne[1] == 4 && cn->ne[2] >= 24 && (cn->ne[0] & 3) == 0 &&
-                    cn->src[0]->type == GGML_TYPE_F32 && cn->type == GGML_TYPE_F32 &&
+                    cn->src[0]->ne[0] == cn->ne[0] && cn->src[0]->ne[1] == cn->ne[2] &&
+                    cn->src[0]->type == GGML_TYPE_F32 && cn->src[2]->type == GGML_TYPE_F32 &&
+                    cn->type == GGML_TYPE_F32 &&
                     cn->src[0]->nb[0] == 4u && cn->nb[0] == 4u &&
                     aligned16(cn->src[0]->data) && aligned16(cn->data) &&
                     ((cn->src[0]->nb[1] | cn->nb[1] | cn->nb[2]) & 15u) == 0) {

@@ -1776,6 +1776,9 @@ bool KfdRuntime::replay_patched(const std::vector<uint32_t>& pm4_words,
             const uint32_t inv_w[8] = {pkt3(PKT3_ACQUIRE_MEM, 6), 0, 0xffffffff, 0xffffff,
                                        0, 0, 0, AM_READ_INV | AM_GL2_INV};
             if (!impl_->emit_raw(inv_w, 8)) {
+                impl_->koff = 0;
+                impl_->stream_is_open = false;
+                impl_->karg_gen = 0;
                 last_error_ = impl_->error;
                 return false;
             }
@@ -1834,6 +1837,9 @@ bool KfdRuntime::replay(const std::vector<uint32_t>& pm4_words,
             const uint32_t inv_w[8] = {pkt3(PKT3_ACQUIRE_MEM, 6), 0, 0xffffffff, 0xffffff,
                                        0, 0, 0, AM_READ_INV | AM_GL2_INV};
             if (!impl_->emit_raw(inv_w, 8)) {
+                impl_->koff = 0;
+                impl_->stream_is_open = false;
+                impl_->karg_gen = 0;
                 last_error_ = impl_->error;
                 return false;
             }

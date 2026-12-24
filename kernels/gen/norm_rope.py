@@ -528,7 +528,7 @@ static inline __attribute__((always_inline)) u64 rt_warp_min_u64_dpp_(u64 v) {
         float denom = psum;
         if (denom < clamp_min) denom = clamp_min;
         if (denom > clamp_max) denom = clamp_max;
-        float inv = 1.0f / denom;
+        float inv = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
         if (lane < k_top) {
             ir[lane] = (i32) out_i;
             pr[lane] = gv * inv;
@@ -3771,7 +3771,7 @@ static inline u32x2 w14a_pack_f32x4_(f32x4 v, u32 pack_fmt) {
             float denom = psum;
             if (denom < f1) denom = f1;
             if (denom > f2) denom = f2;
-            float inv = 1.0f / denom;
+            float inv = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
             if (lane < k_top) {{ ir[lane] = (i32)out_i; pr[lane] = gv * inv; }}
         }} else {{
             float sv = (lane < k_top) ? (out_v * f0) : neg_inf_f();

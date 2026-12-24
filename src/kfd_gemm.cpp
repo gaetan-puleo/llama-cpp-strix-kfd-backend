@@ -803,8 +803,7 @@ bool dispatch_mul_mat_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_
                             const bool has_ded_256 =
                                 a->type == GGML_TYPE_F16 || a->type == GGML_TYPE_BF16 ||
                                 a->type == GGML_TYPE_Q8_0 || a->type == GGML_TYPE_Q4_K ||
-                                a->type == GGML_TYPE_Q5_K || a->type == GGML_TYPE_Q6_K ||
-                                a->type == GGML_TYPE_TQ2_0 || a->type == GGML_TYPE_IQ3_S;
+                                a->type == GGML_TYPE_Q5_K || a->type == GGML_TYPE_Q6_K;
                             const bool is_pack_a_q = (!has_ded_256 && a->type != GGML_TYPE_F32) ||
                                 a->type == GGML_TYPE_Q4_K || a->type == GGML_TYPE_Q5_K || a->type == GGML_TYPE_Q6_K;
                             const bool can_dbA64 = pow2_fp_alias && (k & 63u) == 0u && k >= 128u && !(n >= 4096u && k >= 4096u && m >= 4096u);
@@ -858,12 +857,28 @@ bool dispatch_mul_mat_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_
                                                 pok = launch_args_static(runtime, "k_pack_a_generic_to_f16_pad",
                                                                          grid_for(k_pad / 8u, 32), grid_for(n, 8), 1, 256, 1, 1, pargs);
                                             } else {
-                                                pok = launch_w12_pack_b_pad(
-                                                    runtime, a->data, a->type, a_pad,
-                                                    (a->type != GGML_TYPE_F32) && need_bf16,
-                                                    n, k, k_pad, 1u, 1u,
-                                                    a->nb[1], a->nb[2], a->nb[3],
-                                                    d_nb1, a_pbytes, a_pbytes, a_pbytes, 1u);
+                                                const bool a_dst_bf16 = (a->type != GGML_TYPE_F32) && need_bf16;
+                                                const uint32_t cpr_a = (k_pad + 255u) >> 8;
+                                                const uint64_t tw_a = static_cast<uint64_t>(n) * cpr_a;
+                                                const bool a_al16 = ((reinterpret_cast<uintptr_t>(a->data) |
+                                                                      (n > 1u ? a->nb[1] : 0ULL)) & 15u) == 0ULL;
+                                                if (a_al16 && tw_a > 0 && tw_a <= 0xffffffffULL) {
+                                                    pok = launch_w12_pack_b_pad(
+                                                        runtime, a->data, a->type, a_pad, a_dst_bf16,
+                                                        n, k, k_pad, 1u, 1u,
+                                                        a->nb[1], a->nb[2], a->nb[3],
+                                                        d_nb1, a_pbytes, a_pbytes, a_pbytes, 1u);
+                                                } else {
+                                                    ArgBuf pargs;
+                                                    pargs.ptr(a->data); pargs.ptr(a_pad);
+                                                    pargs.u32(static_cast<uint32_t>(type_code(a->type)));
+                                                    pargs.u32(n); pargs.u32(k); pargs.u32(k_pad); pargs.u32(1u); pargs.u32(1u);
+                                                    pargs.u64(a->nb[1]); pargs.u64(a->nb[2]); pargs.u64(a->nb[3]);
+                                                    pargs.u64(d_nb1); pargs.u64(a_pbytes); pargs.u64(a_pbytes);
+                                                    pargs.u32((a_dst_bf16 ? 4u : 0u) | 8u);
+                                                    pok = launch_args(runtime, "k_pack_b_pad",
+                                                                      grid_for(k_pad / 8u, 32), grid_for(n, 8), 1, 256, 1, 1, pargs);
+                                                }
                                             }
                                             if (!pok) return false;
                                             need_pack_barrier = true;

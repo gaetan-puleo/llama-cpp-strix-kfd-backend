@@ -279,7 +279,7 @@ inline int kfd_autotune_probe_binary(KfdRuntime& rt, KfdAllocation& ts_alloc,
     }
     // 2% hysteresis favoring default knob 0 (require valid positive timestamps on both)
     const int winner = (med0 < UINT64_MAX && med1 < UINT64_MAX &&
-                        med1 < med0 && (med1 * 100ULL) < (med0 * 98ULL)) ? 1 : 0;
+                        med1 < med0 - (med0 / 50ULL)) ? 1 : 0;
     KfdAutotuneCache::instance().store(key, winner);
     if (leave_valid_output && winner == 0) {
         if (!fn0()) return -1;

@@ -1032,7 +1032,7 @@ bool dispatch_fa_ext_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_t
                 }
                 const uint64_t w13b_k_span = static_cast<uint64_t>(k->ne[1]) * k->nb[1];
                 const uint64_t w13b_v_span = static_cast<uint64_t>(v->ne[1]) * v->nb[1];
-                if (k->type == GGML_TYPE_F16 && w13b_k_span <= 0x70000000ULL && w13b_v_span <= 0x70000000ULL) {
+                if (w13b_nb_u32 && k->type == GGML_TYPE_F16 && w13b_k_span <= 0x70000000ULL && w13b_v_span <= 0x70000000ULL) {
                     const uint32_t br_dec = 16u;
                     const uint32_t bx_dec = 256u;
                     const uint32_t row_tiles_dec = (rows_group + br_dec - 1u) / br_dec;
@@ -1874,9 +1874,11 @@ bool dispatch_ssm_gdn_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_
             }
             const int ktype = kv_type_id(k->type);
             if (ktype < 0) return false;
+            const uint64_t li_grid = static_cast<uint64_t>(n_kv) * nb_tokens * n_streams;
+            if (li_grid == 0 || li_grid > 0xffffffffULL) return li_grid == 0;
             args.u32(static_cast<uint32_t>(ktype)); args.u32(0u);
             return launch_args_static(runtime, "k_lightning_indexer",
-                                      static_cast<uint32_t>(static_cast<uint64_t>(n_kv) * nb_tokens * n_streams),
+                                      static_cast<uint32_t>(li_grid),
                                       1, 1, 32, 1, 1, args);
         }
         default: return false;
