@@ -1,6 +1,6 @@
 # ggml-kfd
 
-[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 Direct `/dev/kfd` GGML backend for **AMD Strix Halo (`gfx1151`)** — zero HIP, ROCm, or HSA runtime dependencies.
 
@@ -75,4 +75,4 @@ GGML_BACKEND_PATH="$PWD/build/libggml-kfd.so" \
 
 ## License
 
-Licensed under the **MIT + NO CLAUDE License (`MITNC-1.0`, `LicenseRef-MITNC-1.0`)** — see [LICENSE](LICENSE).
+Licensed under the **MIT License** (`SPDX: MIT`) — see [LICENSE](LICENSE).
