@@ -6987,24 +6987,37 @@ static inline __attribute__((always_inline)) u32 w14d_warp_scan_incl_u32_(u32 v,
         #pragma clang loop unroll(disable)
         for (u32 bi = wid; bi < nblocks; bi += 8u) {
             const u8 * hdr_p, * qs_p;
+            u32x4 shdr = {0u, 0u, 0u, 0u};
             if (is_soa) {
                 const u8 * tb = a_base + (u64)bi * 2304u;
                 qs_p  = tb + rl * 128u;
                 hdr_p = tb + 2048u + rl * 16u;
+                shdr  = *(const u32x4 *)hdr_p;
             } else {
                 const u8 * bp = a_base + (u64)bi * 144u;
                 hdr_p = bp;
                 qs_p  = bp + 16u;
             }
-            const float df   = fp16_to_f32(*(const u16_u *)(hdr_p));
-            const float dmin = fp16_to_f32(*(const u16_u *)(hdr_p + 2u));
+            const float df   = fp16_to_f32(is_soa ? (u16)shdr[0] : *(const u16_u *)(hdr_p));
+            const float dmin = fp16_to_f32(is_soa ? (u16)(shdr[0] >> 16) : *(const u16_u *)(hdr_p + 2u));
             const u8 * sc_p  = hdr_p + 4u;
             const u32 kbase  = bi << 8;
             #pragma unroll
             for (u32 c_ = 0u; c_ < 4u; ++c_) {
                 u32 sc0, m0, sc1, m1;
-                get_scale_min_k4((i32)(c_ * 2u), sc_p, &sc0, &m0);
-                get_scale_min_k4((i32)(c_ * 2u + 1u), sc_p, &sc1, &m1);
+                if (is_soa) {
+                    u32 pk = (c_ == 0u) ? shdr[1]
+                           : ((c_ == 1u) ? __builtin_amdgcn_alignbit(shdr[2], shdr[1], 24u)
+                           : ((c_ == 2u) ? __builtin_amdgcn_alignbit(shdr[3], shdr[2], 16u)
+                                         : (shdr[3] >> 8u)));
+                    sc0 = pk & 63u;
+                    m0  = (pk >> 6u) & 63u;
+                    sc1 = (pk >> 12u) & 63u;
+                    m1  = (pk >> 18u) & 63u;
+                } else {
+                    get_scale_min_k4((i32)(c_ * 2u), sc_p, &sc0, &m0);
+                    get_scale_min_k4((i32)(c_ * 2u + 1u), sc_p, &sc1, &m1);
+                }
                 u8 qb = qs_p[c_ * 32u + lane];
                 float w_lo = df * (float)sc0 * (float)(qb & 15u) - dmin * (float)m0;
                 float w_hi = df * (float)sc1 * (float)(qb >> 4)  - dmin * (float)m1;
