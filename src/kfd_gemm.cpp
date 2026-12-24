@@ -475,6 +475,7 @@ bool dispatch_mul_mat_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_
                 const uint32_t ne13 = static_cast<uint32_t>(b->ne[3]);
                 const uint64_t rows = static_cast<uint64_t>(ne11) * ne12 * ne13;
                 if (n == 0 || rows == 0) return true;
+                if (rows > 0xffffffffULL) return false;
                 TboMathOpArgs m;
                 m.p0 = node->data; m.p1 = b->data;
                 m.u[0] = n; m.u[1] = ne11; m.u[2] = ne12; m.u[3] = ne13;

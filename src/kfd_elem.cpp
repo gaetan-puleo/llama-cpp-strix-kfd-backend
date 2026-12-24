@@ -1035,7 +1035,7 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
             const uint32_t k = static_cast<uint32_t>(src0->ne[1]);
             const uint64_t ototal = static_cast<uint64_t>(m) * n * ne2 * ne3;
             const int atype = kv_type_id(src0->type);
-            if (atype < 0) return false;
+            if (atype < 0 || src0->ne[2] <= 0 || src0->ne[3] <= 0) return false;
             TboLayoutOpArgs o;
             o.p0 = src0->data; o.p1 = src1->data; o.dst = node->data;
             o.a[0] = m; o.a[1] = n; o.a[2] = k; o.a[3] = ne2; o.a[4] = ne3;
@@ -1769,8 +1769,11 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
         }
         case GGML_OP_CONV_3D: {
             static const bool no_wmma_c3d = std::getenv("GGML_KFD_NO_WMMA") != nullptr;
-            const uint32_t IC = static_cast<uint32_t>(op_i32(node, 9));
-            const uint32_t OC = static_cast<uint32_t>(op_i32(node, 11));
+            const int32_t ic_i = op_i32(node, 9);
+            const int32_t oc_i = op_i32(node, 11);
+            if (ic_i <= 0 || oc_i <= 0) return false;
+            const uint32_t IC = static_cast<uint32_t>(ic_i);
+            const uint32_t OC = static_cast<uint32_t>(oc_i);
             const uint32_t KW = static_cast<uint32_t>(src0->ne[0]);
             const uint32_t KH = static_cast<uint32_t>(src0->ne[1]);
             const uint32_t KD = static_cast<uint32_t>(src0->ne[2]);
@@ -2080,6 +2083,7 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                 else if (node->type == GGML_TYPE_F16) dtype = 1;
                 if (n_group <= 1) {
                     const uint64_t grid = static_cast<uint64_t>(ne1) * ne2 * ne3;
+                    if (grid > 0xffffffffULL) return false;
                     TopkOpArgs tk;
                     tk.p[0] = top_k->data; tk.p[1] = score ? score->data : dummy;
                     tk.p[2] = blocks ? blocks->data : dummy; tk.p[3] = extra ? extra->data : dummy; tk.dst = node->data;
@@ -2100,7 +2104,11 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                 } else {
                     const uint64_t n_grp1 = (top_k->ne[1] + n_group - 1) / n_group;
                     const uint64_t grid = n_grp1 * ne2 * ne3;
-                    if (n_group <= 32) {
+                    if (n_group <= 32 && grid <= 0xffffffffULL &&
+                        top_k->nb[1] <= 0xffffffffULL && node->nb[1] <= 0xffffffffULL &&
+                        (!score || score->nb[1] <= 0xffffffffULL) &&
+                        (!blocks || blocks->nb[1] <= 0xffffffffULL) &&
+                        (!extra || extra->nb[1] <= 0xffffffffULL)) {
                         const uint32_t tkr_flags = (static_cast<uint32_t>(type_code(node->type)) & 15u)
                             | ((score ? 1u : 0u) << 4) | ((blocks ? 1u : 0u) << 5)
                             | ((extra ? 1u : 0u) << 6) | ((is_list & 1u) << 7)

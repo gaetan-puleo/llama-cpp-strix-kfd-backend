@@ -1659,18 +1659,6 @@ static inline f32x4 w12p_hc_ld_slc_f32x4_(__amdgpu_buffer_rsrc_t r, u32 off) {
     v.u = (u32x4)__builtin_amdgcn_raw_buffer_load_b128(r, (int)off, 0, 4);
     return v.f;
 }
-static inline u32x2 w12p_hc_ld_slc_u32x2_(__amdgpu_buffer_rsrc_t r, u32 off) {
-    return (u32x2)__builtin_amdgcn_raw_buffer_load_b64(r, (int)off, 0, 4);
-}
-static inline f32x4 w12p_hc_bf16x4_to_f32x4_(u32x2 pk) {
-    union { u32x4 u; f32x4 f; } v;
-    v.u = (u32x4){ (pk[0] & 0xffffu) << 16, pk[0] & 0xffff0000u,
-                   (pk[1] & 0xffffu) << 16, pk[1] & 0xffff0000u };
-    return v.f;
-}
-static inline u32x2 w12p_hc_f32x4_to_bf16x4_(f32x4 v) {
-    return (u32x2){ pack_bf16x2_(v[0], v[1]), pack_bf16x2_(v[2], v[3]) };
-}
 static inline u16 w12p_hc_ld_slc_b16_(__amdgpu_buffer_rsrc_t r, u32 off) {
     return (u16)__builtin_amdgcn_raw_buffer_load_b16(r, (int)off, 0, 4);
 }
@@ -2719,97 +2707,68 @@ static inline float w12r_dot16_i8_reg_(u32x4 q, f32x4 b0, f32x4 b1, f32x4 b2, f3
     }}
 
     if (mode == 2u) {{
-        // k_dsv4_hc_post_hc4_f32 (bx=256, kfd_slc: bit0=nt, bit1=res_bf16, bit2=dst_bf16)
+        // k_dsv4_hc_post_hc4_f32 (bx=256, kfd_slc)
         const u32 n4  = n_embd >> 2;
         const u32 i0a = WG_X() * 512u + tid;
         const u32 i0b = i0a + 256u;
         const u32 it  = WG_Y();
         if (it >= nt || i0a >= n4) return;
-        const bool use_nt   = (kfd_slc & 1u) != 0u;
-        const bool res_bf16 = (kfd_slc & 2u) != 0u;
-        const bool dst_bf16 = (kfd_slc & 4u) != 0u;
         w12p_cptr_t pt = post_in + (u64)it * p_nb1;
         float p0 = *(const __attribute__((address_space(1))) float *)(pt + 0u * p_nb0);
         float p1 = *(const __attribute__((address_space(1))) float *)(pt + 1u * p_nb0);
         float p2 = *(const __attribute__((address_space(1))) float *)(pt + 2u * p_nb0);
         float p3 = *(const __attribute__((address_space(1))) float *)(pt + 3u * p_nb0);
-        const __attribute__((address_space(1))) f32x4 * xp = (const __attribute__((address_space(1))) f32x4 *)(x + (u64)it * x_nb1);
+        const __attribute__((address_space(1))) f32x4 * xp  = (const __attribute__((address_space(1))) f32x4 *)(x + (u64)it * x_nb1);
         w12p_cptr_t rt = residual + (u64)it * r_nb2;
         w12p_ptr_t  dt = h_dst + (u64)it * d_nb2;
-        w12p_cptr_t r0p = rt + 0u * r_nb1, r1p = rt + 1u * r_nb1;
-        w12p_cptr_t r2p = rt + 2u * r_nb1, r3p = rt + 3u * r_nb1;
-        w12p_ptr_t  d0p = dt + 0u * d_nb1, d1p = dt + 1u * d_nb1;
-        w12p_ptr_t  d2p = dt + 2u * d_nb1, d3p = dt + 3u * d_nb1;
-        const u32 nb_x = use_nt ? (n4 * 16u) : 0u;
-        const u32 nb_r = use_nt ? (n4 * (res_bf16 ? 8u : 16u)) : 0u;
-        __amdgpu_buffer_rsrc_t r_x  = w12p_hc_buf_rsrc_((w12p_cptr_t)xp, nb_x);
-        __amdgpu_buffer_rsrc_t r_r0 = w12p_hc_buf_rsrc_(r0p, nb_r);
-        __amdgpu_buffer_rsrc_t r_r1 = w12p_hc_buf_rsrc_(r1p, nb_r);
-        __amdgpu_buffer_rsrc_t r_r2 = w12p_hc_buf_rsrc_(r2p, nb_r);
-        __amdgpu_buffer_rsrc_t r_r3 = w12p_hc_buf_rsrc_(r3p, nb_r);
-        #define HC_LDX_(IDX_) (use_nt ? w12p_hc_ld_slc_f32x4_(r_x, (IDX_) * 16u) : xp[(IDX_)])
-        #define HC_LDR_(R_, P_, IDX_) (res_bf16 \
-            ? w12p_hc_bf16x4_to_f32x4_(use_nt ? w12p_hc_ld_slc_u32x2_((R_), (IDX_) * 8u) : ((const __attribute__((address_space(1))) u32x2 *)(P_))[(IDX_)]) \
-            : (use_nt ? w12p_hc_ld_slc_f32x4_((R_), (IDX_) * 16u) : ((const __attribute__((address_space(1))) f32x4 *)(P_))[(IDX_)]))
-        #define HC_ST4_(V_, P_, IDX_) do {{ \
-            if (dst_bf16) {{ \
-                u32x2 _pk = w12p_hc_f32x4_to_bf16x4_((V_)); \
-                __attribute__((address_space(1))) u32x2 * _dp2 = (__attribute__((address_space(1))) u32x2 *)(P_) + (IDX_); \
-                if (use_nt) w12p_hc_st_nt_u32x2_(_pk, _dp2); else *_dp2 = _pk; \
-            }} else {{ \
-                __attribute__((address_space(1))) f32x4 * _dp4 = (__attribute__((address_space(1))) f32x4 *)(P_) + (IDX_); \
-                if (use_nt) w12p_hc_st_nt_f32x4_((V_), _dp4); else *_dp4 = (V_); \
-            }} \
-        }} while (0)
+        const __attribute__((address_space(1))) f32x4 * r0p = (const __attribute__((address_space(1))) f32x4 *)(rt + 0u * r_nb1);
+        const __attribute__((address_space(1))) f32x4 * r1p = (const __attribute__((address_space(1))) f32x4 *)(rt + 1u * r_nb1);
+        const __attribute__((address_space(1))) f32x4 * r2p = (const __attribute__((address_space(1))) f32x4 *)(rt + 2u * r_nb1);
+        const __attribute__((address_space(1))) f32x4 * r3p = (const __attribute__((address_space(1))) f32x4 *)(rt + 3u * r_nb1);
+        __attribute__((address_space(1))) f32x4 * d0p = (__attribute__((address_space(1))) f32x4 *)(dt + 0u * d_nb1);
+        __attribute__((address_space(1))) f32x4 * d1p = (__attribute__((address_space(1))) f32x4 *)(dt + 1u * d_nb1);
+        __attribute__((address_space(1))) f32x4 * d2p = (__attribute__((address_space(1))) f32x4 *)(dt + 2u * d_nb1);
+        __attribute__((address_space(1))) f32x4 * d3p = (__attribute__((address_space(1))) f32x4 *)(dt + 3u * d_nb1);
+        const u32 nb_row = kfd_slc ? (n4 * 16u) : 0u;
+        __amdgpu_buffer_rsrc_t r_x  = w12p_hc_buf_rsrc_((w12p_cptr_t)xp,  nb_row);
+        __amdgpu_buffer_rsrc_t r_r0 = w12p_hc_buf_rsrc_((w12p_cptr_t)r0p, nb_row);
+        __amdgpu_buffer_rsrc_t r_r1 = w12p_hc_buf_rsrc_((w12p_cptr_t)r1p, nb_row);
+        __amdgpu_buffer_rsrc_t r_r2 = w12p_hc_buf_rsrc_((w12p_cptr_t)r2p, nb_row);
+        __amdgpu_buffer_rsrc_t r_r3 = w12p_hc_buf_rsrc_((w12p_cptr_t)r3p, nb_row);
+        #define HC_LD4_(R_, P_, IDX_) (kfd_slc ? w12p_hc_ld_slc_f32x4_((R_), (IDX_) * 16u) : (P_)[(IDX_)])
+        #define HC_ST4_(V_, P_) do {{ if (kfd_slc) w12p_hc_st_nt_f32x4_((V_), (P_)); else *(P_) = (V_); }} while (0)
         if (i0b < n4) {{
-            f32x4 xa = HC_LDX_(i0a), xb = HC_LDX_(i0b);
-            f32x4 r0a = HC_LDR_(r_r0, r0p, i0a), r1a = HC_LDR_(r_r1, r1p, i0a), r2a = HC_LDR_(r_r2, r2p, i0a), r3a = HC_LDR_(r_r3, r3p, i0a);
-            f32x4 r0b = HC_LDR_(r_r0, r0p, i0b), r1b = HC_LDR_(r_r1, r1p, i0b), r2b = HC_LDR_(r_r2, r2p, i0b), r3b = HC_LDR_(r_r3, r3p, i0b);
-            HC_ST4_(xa * p0 + r0a, d0p, i0a); HC_ST4_(xa * p1 + r1a, d1p, i0a);
-            HC_ST4_(xa * p2 + r2a, d2p, i0a); HC_ST4_(xa * p3 + r3a, d3p, i0a);
-            HC_ST4_(xb * p0 + r0b, d0p, i0b); HC_ST4_(xb * p1 + r1b, d1p, i0b);
-            HC_ST4_(xb * p2 + r2b, d2p, i0b); HC_ST4_(xb * p3 + r3b, d3p, i0b);
+            f32x4 xa = HC_LD4_(r_x, xp, i0a), xb = HC_LD4_(r_x, xp, i0b);
+            f32x4 r0a = HC_LD4_(r_r0, r0p, i0a), r1a = HC_LD4_(r_r1, r1p, i0a), r2a = HC_LD4_(r_r2, r2p, i0a), r3a = HC_LD4_(r_r3, r3p, i0a);
+            f32x4 r0b = HC_LD4_(r_r0, r0p, i0b), r1b = HC_LD4_(r_r1, r1p, i0b), r2b = HC_LD4_(r_r2, r2p, i0b), r3b = HC_LD4_(r_r3, r3p, i0b);
+            HC_ST4_(xa * p0 + r0a, d0p + i0a); HC_ST4_(xa * p1 + r1a, d1p + i0a);
+            HC_ST4_(xa * p2 + r2a, d2p + i0a); HC_ST4_(xa * p3 + r3a, d3p + i0a);
+            HC_ST4_(xb * p0 + r0b, d0p + i0b); HC_ST4_(xb * p1 + r1b, d1p + i0b);
+            HC_ST4_(xb * p2 + r2b, d2p + i0b); HC_ST4_(xb * p3 + r3b, d3p + i0b);
         }} else {{
-            f32x4 xa = HC_LDX_(i0a);
-            HC_ST4_(xa * p0 + HC_LDR_(r_r0, r0p, i0a), d0p, i0a); HC_ST4_(xa * p1 + HC_LDR_(r_r1, r1p, i0a), d1p, i0a);
-            HC_ST4_(xa * p2 + HC_LDR_(r_r2, r2p, i0a), d2p, i0a); HC_ST4_(xa * p3 + HC_LDR_(r_r3, r3p, i0a), d3p, i0a);
+            f32x4 xa = HC_LD4_(r_x, xp, i0a);
+            HC_ST4_(xa * p0 + HC_LD4_(r_r0, r0p, i0a), d0p + i0a); HC_ST4_(xa * p1 + HC_LD4_(r_r1, r1p, i0a), d1p + i0a);
+            HC_ST4_(xa * p2 + HC_LD4_(r_r2, r2p, i0a), d2p + i0a); HC_ST4_(xa * p3 + HC_LD4_(r_r3, r3p, i0a), d3p + i0a);
         }}
-        #undef HC_LDX_
-        #undef HC_LDR_
+        #undef HC_LD4_
         #undef HC_ST4_
         return;
     }}
 
     if (mode == 3u) {{
-        // k_hc_post_sig_rms_pack_f16 (gx=nt, bx=256; kfd_slc: bit1=res_bf16, bit2=dst_bf16)
+        // k_hc_post_sig_rms_pack_f16 (gx=nt, bx=256)
         __attribute__((address_space(3))) float * lds_sq = (__attribute__((address_space(3))) float *)lds_raw;
         const u32 it = WG_X();
         if (it >= nt) return;
         const u32 n4   = n_embd >> 2;
         const u32 tid2 = tid + 256u;
         const bool ok1 = tid < n4, ok2 = tid2 < n4;
-        const bool use_nt     = ((u64)n_embd * (u64)nt >= 1572864ull);
+        const bool use_nt = ((u64)n_embd * (u64)nt >= 1572864ull);
         const bool use_nt_pad = ((u64)n_embd * (u64)nt >= 2097152ull);
-        const bool res_bf16   = (kfd_slc & 2u) != 0u;
-        const bool dst_bf16   = (kfd_slc & 4u) != 0u;
         const float inv_n = fast_rcpf_((float)n_embd);
-        const u32 nb_row  = use_nt ? (n4 * 16u) : 0u;
-        const u32 nb_rrow = use_nt ? (n4 * (res_bf16 ? 8u : 16u)) : 0u;
+        const u32 nb_row = use_nt ? (n4 * 16u) : 0u;
         #define HC3_LD_(R_, P_, IDX_) (use_nt ? w12p_hc_ld_slc_f32x4_((R_), (IDX_) * 16u) : (P_)[(IDX_)])
-        #define HC3_LDR_(R_, P_, IDX_) (res_bf16 \
-            ? w12p_hc_bf16x4_to_f32x4_(use_nt ? w12p_hc_ld_slc_u32x2_((R_), (IDX_) * 8u) : ((const __attribute__((address_space(1))) u32x2 *)(P_))[(IDX_)]) \
-            : (use_nt ? w12p_hc_ld_slc_f32x4_((R_), (IDX_) * 16u) : ((const __attribute__((address_space(1))) f32x4 *)(P_))[(IDX_)]))
         #define HC3_ST_(V_, P_) do {{ if (use_nt) w12p_hc_st_nt_f32x4_((V_), (P_)); else *(P_) = (V_); }} while (0)
-        #define HC3_STH_(V_, P_, IDX_) do {{ \
-            if (dst_bf16) {{ \
-                u32x2 _pk = w12p_hc_f32x4_to_bf16x4_((V_)); \
-                __attribute__((address_space(1))) u32x2 * _dp2 = (__attribute__((address_space(1))) u32x2 *)(P_) + (IDX_); \
-                if (use_nt) w12p_hc_st_nt_u32x2_(_pk, _dp2); else *_dp2 = _pk; \
-            }} else {{ \
-                __attribute__((address_space(1))) f32x4 * _dp4 = (__attribute__((address_space(1))) f32x4 *)(P_) + (IDX_); \
-                if (use_nt) w12p_hc_st_nt_f32x4_((V_), _dp4); else *_dp4 = (V_); \
-            }} \
-        }} while (0)
         #define HC3_STP_(V_, P_) do {{ if (use_nt_pad) w12p_hc_st_nt_u32x2_((V_), (P_)); else *(P_) = (V_); }} while (0)
         const __attribute__((address_space(1))) f32x4 * x4 = (const __attribute__((address_space(1))) f32x4 *)(x + (u64)it * x_nb1);
         __amdgpu_buffer_rsrc_t r_x4 = w12p_hc_buf_rsrc_((w12p_cptr_t)x4, nb_row);
@@ -2817,10 +2776,10 @@ static inline float w12r_dot16_i8_reg_(u32x4 q, f32x4 b0, f32x4 b1, f32x4 b2, f3
         const f32x4 xb = ok2 ? HC3_LD_(r_x4, x4, tid2) : (f32x4){{0,0,0,0}};
         w12p_cptr_t p_row = post_in + (u64)it * p_nb1;
         w12p_ptr_t  pad_row = aux_dst ? (aux_dst + (u64)it * aux_nb1) : (w12p_ptr_t)0;
-        w12p_cptr_t r4_0 = residual + (u64)it * r_nb2;
-        __amdgpu_buffer_rsrc_t r_r0 = w12p_hc_buf_rsrc_(r4_0, nb_rrow);
-        f32x4 ra = ok1 ? HC3_LDR_(r_r0, r4_0, tid)  : (f32x4){{0,0,0,0}};
-        f32x4 rb = ok2 ? HC3_LDR_(r_r0, r4_0, tid2) : (f32x4){{0,0,0,0}};
+        const __attribute__((address_space(1))) f32x4 * r4_0 = (const __attribute__((address_space(1))) f32x4 *)(residual + (u64)it * r_nb2);
+        __amdgpu_buffer_rsrc_t r_r0 = w12p_hc_buf_rsrc_((w12p_cptr_t)r4_0, nb_row);
+        f32x4 ra = ok1 ? HC3_LD_(r_r0, r4_0, tid)  : (f32x4){{0,0,0,0}};
+        f32x4 rb = ok2 ? HC3_LD_(r_r0, r4_0, tid2) : (f32x4){{0,0,0,0}};
         float raw = *(const __attribute__((address_space(1))) float *)p_row;
 
         #pragma clang loop unroll(disable)
@@ -2829,21 +2788,21 @@ static inline float w12r_dot16_i8_reg_(u32x4 q, f32x4 b0, f32x4 b1, f32x4 b2, f3
             f32x4 wa = ok1 ? w4[tid]  : (f32x4){{0,0,0,0}};
             f32x4 wb = ok2 ? w4[tid2] : (f32x4){{0,0,0,0}};
             float pv  = fast_rcpf_(1.0f + fast_expf_(-raw)) * p_sc + p_bias;
-            w12p_ptr_t h4 = h_dst + (u64)it * d_nb2 + (u64)s * d_nb1;
+            __attribute__((address_space(1))) f32x4 * h4 = (__attribute__((address_space(1))) f32x4 *)(h_dst + (u64)it * d_nb2 + (u64)s * d_nb1);
             f32x4 ca = xa * pv + ra;
             f32x4 cb = xb * pv + rb;
             float sq = 0.0f;
-            if (ok1) {{ HC3_STH_(ca, h4, tid);  sq += ca[0]*ca[0] + ca[1]*ca[1] + ca[2]*ca[2] + ca[3]*ca[3]; }}
-            if (ok2) {{ HC3_STH_(cb, h4, tid2); sq += cb[0]*cb[0] + cb[1]*cb[1] + cb[2]*cb[2] + cb[3]*cb[3]; }}
+            if (ok1) {{ HC3_ST_(ca, h4 + tid);  sq += ca[0]*ca[0] + ca[1]*ca[1] + ca[2]*ca[2] + ca[3]*ca[3]; }}
+            if (ok2) {{ HC3_ST_(cb, h4 + tid2); sq += cb[0]*cb[0] + cb[1]*cb[1] + cb[2]*cb[2] + cb[3]*cb[3]; }}
             float ws = w12_23_warp_sum_dpp_(sq);
             if (lane == 0u) lds_sq[s * 8u + wid] = ws;
             f32x4 ra_n = {{0,0,0,0}}, rb_n = {{0,0,0,0}};
             float raw_n = 0.0f;
             if (s + 1u < 4u) {{
-                w12p_cptr_t r4_n = residual + (u64)it * r_nb2 + (u64)(s + 1u) * r_nb1;
-                __amdgpu_buffer_rsrc_t r_rn = w12p_hc_buf_rsrc_(r4_n, nb_rrow);
-                if (ok1) ra_n = HC3_LDR_(r_rn, r4_n, tid);
-                if (ok2) rb_n = HC3_LDR_(r_rn, r4_n, tid2);
+                const __attribute__((address_space(1))) f32x4 * r4_n = (const __attribute__((address_space(1))) f32x4 *)(residual + (u64)it * r_nb2 + (u64)(s + 1u) * r_nb1);
+                __amdgpu_buffer_rsrc_t r_rn = w12p_hc_buf_rsrc_((w12p_cptr_t)r4_n, nb_row);
+                if (ok1) ra_n = HC3_LD_(r_rn, r4_n, tid);
+                if (ok2) rb_n = HC3_LD_(r_rn, r4_n, tid2);
                 raw_n = *(const __attribute__((address_space(1))) float *)(p_row + (u64)(s + 1u) * p_nb0);
             }}
             BARRIER();
@@ -2868,8 +2827,6 @@ static inline float w12r_dot16_i8_reg_(u32x4 q, f32x4 b0, f32x4 b1, f32x4 b2, f3
             if (k0 < n_out) HC3_STP_(((u32x2){{0u, 0u}}), (__attribute__((address_space(1))) u32x2 *)(pad_row + (u64)k0 * 2u));
         }}
         #undef HC3_STP_
-        #undef HC3_STH_
-        #undef HC3_LDR_
         #undef HC3_LD_
         #undef HC3_ST_
         return;
@@ -2966,7 +2923,7 @@ static inline float w12r_dot16_i8_reg_(u32x4 q, f32x4 b0, f32x4 b1, f32x4 b2, f3
     }}
 
     if (mode == 6u) {{
-        // k_shexp_hc_post_sig_rms[_pack_f16] (gx=nt, bx=256; x=gw, aux_dst=b_pad optional; kfd_slc: bit1=res_bf16, bit2=dst_bf16)
+        // k_shexp_hc_post_sig_rms[_pack_f16] (gx=nt, bx=256; x=gw, aux_dst=b_pad optional)
         __attribute__((address_space(3))) float * lds_dot = (__attribute__((address_space(3))) float *)(lds_raw + 0u);
         __attribute__((address_space(3))) float * lds_sq  = (__attribute__((address_space(3))) float *)(lds_raw + 32u);
         const u32 it = WG_X();
@@ -2974,27 +2931,11 @@ static inline float w12r_dot16_i8_reg_(u32x4 q, f32x4 b0, f32x4 b1, f32x4 b2, f3
         const u32 n4   = n_embd >> 2;
         const u32 tid2 = tid + 256u;
         const bool ok1 = tid < n4, ok2 = tid2 < n4;
-        const bool use_nt     = ((u64)n_embd * (u64)nt >= 1572864ull);
+        const bool use_nt = ((u64)n_embd * (u64)nt >= 1572864ull);
         const bool use_nt_pad = ((u64)n_embd * (u64)nt >= 2097152ull);
-        const bool res_bf16   = (kfd_slc & 2u) != 0u;
-        const bool dst_bf16   = (kfd_slc & 4u) != 0u;
-        const u32 nb_row  = use_nt ? (n4 * 16u) : 0u;
-        const u32 nb_rrow = use_nt ? (n4 * (res_bf16 ? 8u : 16u)) : 0u;
+        const u32 nb_row = use_nt ? (n4 * 16u) : 0u;
         #define HC6_LD_(R_, P_, IDX_) (use_nt ? w12p_hc_ld_slc_f32x4_((R_), (IDX_) * 16u) : (P_)[(IDX_)])
-        #define HC6_LDR_(R_, P_, IDX_) (res_bf16 \
-            ? w12p_hc_bf16x4_to_f32x4_(use_nt ? w12p_hc_ld_slc_u32x2_((R_), (IDX_) * 8u) : ((const __attribute__((address_space(1))) u32x2 *)(P_))[(IDX_)]) \
-            : (use_nt ? w12p_hc_ld_slc_f32x4_((R_), (IDX_) * 16u) : ((const __attribute__((address_space(1))) f32x4 *)(P_))[(IDX_)]))
         #define HC6_ST_(V_, P_) do {{ if (use_nt) w12p_hc_st_nt_f32x4_((V_), (P_)); else *(P_) = (V_); }} while (0)
-        #define HC6_STH_(V_, P_, IDX_) do {{ \
-            if (dst_bf16) {{ \
-                u32x2 _pk = w12p_hc_f32x4_to_bf16x4_((V_)); \
-                __attribute__((address_space(1))) u32x2 * _dp2 = (__attribute__((address_space(1))) u32x2 *)(P_) + (IDX_); \
-                if (use_nt) w12p_hc_st_nt_u32x2_(_pk, _dp2); else *_dp2 = _pk; \
-            }} else {{ \
-                __attribute__((address_space(1))) f32x4 * _dp4 = (__attribute__((address_space(1))) f32x4 *)(P_) + (IDX_); \
-                if (use_nt) w12p_hc_st_nt_f32x4_((V_), _dp4); else *_dp4 = (V_); \
-            }} \
-        }} while (0)
         #define HC6_STP_(V_, P_) do {{ if (use_nt_pad) w12p_hc_st_nt_u32x2_((V_), (P_)); else *(P_) = (V_); }} while (0)
         const __attribute__((address_space(1))) f32x4 * gw4 = (const __attribute__((address_space(1))) f32x4 *)x;
         const __attribute__((address_space(1))) f32x4 * gx4 = (const __attribute__((address_space(1))) f32x4 *)(gx + (u64)it * x_nb1);
@@ -3017,10 +2958,10 @@ static inline float w12r_dot16_i8_reg_(u32x4 q, f32x4 b0, f32x4 b1, f32x4 b2, f3
         f32x4 mob = ok2 ? HC6_LD_(r_mo, mo4, tid2) : (f32x4){{0,0,0,0}};
         w12p_cptr_t p_row   = post_in + (u64)it * p_nb1;
         w12p_ptr_t  pad_row = aux_dst ? (aux_dst + (u64)it * aux_nb1) : (w12p_ptr_t)0;
-        w12p_cptr_t r4_0 = residual + (u64)it * r_nb2;
-        __amdgpu_buffer_rsrc_t r_r0 = w12p_hc_buf_rsrc_(r4_0, nb_rrow);
-        f32x4 ra = ok1 ? HC6_LDR_(r_r0, r4_0, tid)  : (f32x4){{0,0,0,0}};
-        f32x4 rb = ok2 ? HC6_LDR_(r_r0, r4_0, tid2) : (f32x4){{0,0,0,0}};
+        const __attribute__((address_space(1))) f32x4 * r4_0 = (const __attribute__((address_space(1))) f32x4 *)(residual + (u64)it * r_nb2);
+        __amdgpu_buffer_rsrc_t r_r0 = w12p_hc_buf_rsrc_((w12p_cptr_t)r4_0, nb_row);
+        f32x4 ra = ok1 ? HC6_LD_(r_r0, r4_0, tid)  : (f32x4){{0,0,0,0}};
+        f32x4 rb = ok2 ? HC6_LD_(r_r0, r4_0, tid2) : (f32x4){{0,0,0,0}};
         float raw = *(const __attribute__((address_space(1))) float *)p_row;
         BARRIER();
         const float inv_n = fast_rcpf_((float)n_embd);
@@ -3035,21 +2976,21 @@ static inline float w12r_dot16_i8_reg_(u32x4 q, f32x4 b0, f32x4 b1, f32x4 b2, f3
             f32x4 wa = ok1 ? w4[tid]  : (f32x4){{0,0,0,0}};
             f32x4 wb = ok2 ? w4[tid2] : (f32x4){{0,0,0,0}};
             float pv  = fast_rcpf_(1.0f + fast_expf_(-raw)) * p_sc + p_bias;
-            w12p_ptr_t h4 = h_dst + (u64)it * d_nb2 + (u64)s * d_nb1;
+            __attribute__((address_space(1))) f32x4 * h4 = (__attribute__((address_space(1))) f32x4 *)(h_dst + (u64)it * d_nb2 + (u64)s * d_nb1);
             f32x4 ca = xa * pv + ra;
             f32x4 cb = xb * pv + rb;
             float sq = 0.0f;
-            if (ok1) {{ HC6_STH_(ca, h4, tid);  sq += ca[0]*ca[0] + ca[1]*ca[1] + ca[2]*ca[2] + ca[3]*ca[3]; }}
-            if (ok2) {{ HC6_STH_(cb, h4, tid2); sq += cb[0]*cb[0] + cb[1]*cb[1] + cb[2]*cb[2] + cb[3]*cb[3]; }}
+            if (ok1) {{ HC6_ST_(ca, h4 + tid);  sq += ca[0]*ca[0] + ca[1]*ca[1] + ca[2]*ca[2] + ca[3]*ca[3]; }}
+            if (ok2) {{ HC6_ST_(cb, h4 + tid2); sq += cb[0]*cb[0] + cb[1]*cb[1] + cb[2]*cb[2] + cb[3]*cb[3]; }}
             float sws = w12_23_warp_sum_dpp_(sq);
             if (lane == 0u) lds_sq[s * 8u + wid] = sws;
             f32x4 ra_n = {{0,0,0,0}}, rb_n = {{0,0,0,0}};
             float raw_n = 0.0f;
             if (s + 1u < 4u) {{
-                w12p_cptr_t r4_n = residual + (u64)it * r_nb2 + (u64)(s + 1u) * r_nb1;
-                __amdgpu_buffer_rsrc_t r_rn = w12p_hc_buf_rsrc_(r4_n, nb_rrow);
-                if (ok1) ra_n = HC6_LDR_(r_rn, r4_n, tid);
-                if (ok2) rb_n = HC6_LDR_(r_rn, r4_n, tid2);
+                const __attribute__((address_space(1))) f32x4 * r4_n = (const __attribute__((address_space(1))) f32x4 *)(residual + (u64)it * r_nb2 + (u64)(s + 1u) * r_nb1);
+                __amdgpu_buffer_rsrc_t r_rn = w12p_hc_buf_rsrc_((w12p_cptr_t)r4_n, nb_row);
+                if (ok1) ra_n = HC6_LD_(r_rn, r4_n, tid);
+                if (ok2) rb_n = HC6_LD_(r_rn, r4_n, tid2);
                 raw_n = *(const __attribute__((address_space(1))) float *)(p_row + (u64)(s + 1u) * p_nb0);
             }}
             BARRIER();
@@ -3074,8 +3015,6 @@ static inline float w12r_dot16_i8_reg_(u32x4 q, f32x4 b0, f32x4 b1, f32x4 b2, f3
             if (k0 < n_out) HC6_STP_(((u32x2){{0u, 0u}}), (__attribute__((address_space(1))) u32x2 *)(pad_row + (u64)k0 * 2u));
         }}
         #undef HC6_STP_
-        #undef HC6_STH_
-        #undef HC6_LDR_
         #undef HC6_LD_
         #undef HC6_ST_
         return;

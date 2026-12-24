@@ -155,7 +155,7 @@ bool moe_dispatch_mul_mat_id(
                              (reinterpret_cast<uintptr_t>(b->data) & 15u) == 0u &&
                              ((b->nb[1] | b->nb[2]) & 15u) == 0u);
     const uint64_t P_tot64 = static_cast<uint64_t>(n_slots) * n_tokens;
-    const uint32_t avg_tok = static_cast<uint32_t>((P_tot64 + n_experts - 1ULL) / n_experts);
+    const uint64_t avg_tok = (P_tot64 + n_experts - 1ULL) / n_experts;
 
     // 1. Decode M=1: unified k_moe_down_wsum_m1_* with probs=nullptr (direct per-slot store, bd_nb1=out->nb[1])
     auto moe_m14_soa_ok = [](ggml_type tp) -> bool {
@@ -368,8 +368,10 @@ bool moe_dispatch_mul_mat_id(
                     wargs.u32(static_cast<uint32_t>(kv_type_id(as->type)));
                     std::snprintf(kn, sizeof(kn), "k_moe_wmma_64_down_wsum_rare");
                 }
+                const uint64_t gx_wmma = static_cast<uint64_t>(m_tiles) * T_max;
+                if (gx_wmma == 0u || gx_wmma > 0xffffffffULL) return true;
                 *handled = true;
-                if (!launch_args(runtime, kn, m_tiles * T_max, 1, 1, 256, 1, 1, wargs)) return false;
+                if (!launch_args(runtime, kn, static_cast<uint32_t>(gx_wmma), 1, 1, 256, 1, 1, wargs)) return false;
                 registry->moe_buf_in_use = true;
                 return true;
             }

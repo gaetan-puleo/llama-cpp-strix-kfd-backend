@@ -472,10 +472,8 @@ def emit_attn_misc_kernels():
     if (op == 1u) {
         const u8 * x = p0, * w = p1;
         const float scale = f0;
-        const u32 gated = flag & 1u;
-        const bool x_bf16 = (flag & 2u) != 0u;
-        const u64 x_nb1 = nb0, x_nb2 = nb1;
-        const u64 w_nb0 = nb2, w_nb1 = nb3, w_nb2 = nb4, d_nb1 = nb5;
+        const u32 gated = flag;
+        const u64 x_nb1 = nb0, x_nb2 = nb1, w_nb0 = nb2, w_nb1 = nb3, w_nb2 = nb4, d_nb1 = nb5;
         const u32 n4 = n_embd >> 2;
         const u32 i0 = WG_X() * bx + LID_X();
         const u32 it = WG_Y();
@@ -484,12 +482,8 @@ def emit_attn_misc_kernels():
         const bool use_buf = use_nt && ((u64)hc * x_nb1 <= 0x70000000ull);
         #define HC_LD4_(P_) (*(const f32x4 *)(P_))
         typedef int hc_i32x4_ __attribute__((ext_vector_type(4)));
-        typedef int hc_i32x2_ __attribute__((ext_vector_type(2)));
-        #define HC_UNPACK_BF16X4_(P2_) ({ u32x2 _p = (P2_); union { u32x4 u; f32x4 f; } _v; _v.u = (u32x4){ _p[0] << 16, _p[0] & 0xffff0000u, _p[1] << 16, _p[1] & 0xffff0000u }; _v.f; })
-        #define HC_LD_BF16_(P_) HC_UNPACK_BF16X4_(*(const u32x2 *)(P_))
         #define HC_MK_RSRC_(PTR_) __builtin_amdgcn_make_buffer_rsrc((__attribute__((address_space(1))) void *)(u64)(PTR_), 0, 0x7fffffff, 0x31004000u)
         #define HC_BLD_DLC_(R_, VO_, SO_) ({ union { hc_i32x4_ i; f32x4 f; } _u; _u.i = __builtin_amdgcn_raw_buffer_load_b128((R_), (VO_), (SO_), 4); _u.f; })
-        #define HC_BLD_BF16_DLC_(R_, VO_, SO_) ({ union { hc_i32x2_ i; u32x2 u; } _u; _u.i = __builtin_amdgcn_raw_buffer_load_b64((R_), (VO_), (SO_), 4); HC_UNPACK_BF16X4_(_u.u); })
         f32x4 sum = {0.0f, 0.0f, 0.0f, 0.0f};
         const u8 * xt = x + (u64)it * x_nb2;
         if (gated && hc == 4u) {
@@ -504,35 +498,20 @@ def emit_attn_misc_kernels():
                 g1 = HC_BLD_DLC_(rw, voff, ws);
                 g2 = HC_BLD_DLC_(rw, voff, ws * 2u);
                 g3 = HC_BLD_DLC_(rw, voff, ws * 3u);
-                if (x_bf16) {
-                    const u32 voff_x = i0 << 3;
-                    x0 = HC_BLD_BF16_DLC_(rx, voff_x, 0u);
-                    x1 = HC_BLD_BF16_DLC_(rx, voff_x, xs);
-                    x2 = HC_BLD_BF16_DLC_(rx, voff_x, xs * 2u);
-                    x3 = HC_BLD_BF16_DLC_(rx, voff_x, xs * 3u);
-                } else {
-                    x0 = HC_BLD_DLC_(rx, voff, 0u);
-                    x1 = HC_BLD_DLC_(rx, voff, xs);
-                    x2 = HC_BLD_DLC_(rx, voff, xs * 2u);
-                    x3 = HC_BLD_DLC_(rx, voff, xs * 3u);
-                }
+                x0 = HC_BLD_DLC_(rx, voff, 0u);
+                x1 = HC_BLD_DLC_(rx, voff, xs);
+                x2 = HC_BLD_DLC_(rx, voff, xs * 2u);
+                x3 = HC_BLD_DLC_(rx, voff, xs * 3u);
             } else {
                 g0 = HC_LD4_(((const f32x4 *)(wt + 0u * w_nb1)) + i0);
                 g1 = HC_LD4_(((const f32x4 *)(wt + 1u * w_nb1)) + i0);
                 g2 = HC_LD4_(((const f32x4 *)(wt + 2u * w_nb1)) + i0);
                 g3 = HC_LD4_(((const f32x4 *)(wt + 3u * w_nb1)) + i0);
                 __builtin_amdgcn_sched_barrier(0);
-                if (x_bf16) {
-                    x0 = HC_LD_BF16_(((const u32x2 *)(xt + 0u * x_nb1)) + i0);
-                    x1 = HC_LD_BF16_(((const u32x2 *)(xt + 1u * x_nb1)) + i0);
-                    x2 = HC_LD_BF16_(((const u32x2 *)(xt + 2u * x_nb1)) + i0);
-                    x3 = HC_LD_BF16_(((const u32x2 *)(xt + 3u * x_nb1)) + i0);
-                } else {
-                    x0 = HC_LD4_(((const f32x4 *)(xt + 0u * x_nb1)) + i0);
-                    x1 = HC_LD4_(((const f32x4 *)(xt + 1u * x_nb1)) + i0);
-                    x2 = HC_LD4_(((const f32x4 *)(xt + 2u * x_nb1)) + i0);
-                    x3 = HC_LD4_(((const f32x4 *)(xt + 3u * x_nb1)) + i0);
-                }
+                x0 = HC_LD4_(((const f32x4 *)(xt + 0u * x_nb1)) + i0);
+                x1 = HC_LD4_(((const f32x4 *)(xt + 1u * x_nb1)) + i0);
+                x2 = HC_LD4_(((const f32x4 *)(xt + 2u * x_nb1)) + i0);
+                x3 = HC_LD4_(((const f32x4 *)(xt + 3u * x_nb1)) + i0);
             }
             __builtin_amdgcn_sched_barrier(0);
             #define SIG4_(G_) ((f32x4){fast_rcpf_(1.0f+fast_expf_(-(G_)[0])), fast_rcpf_(1.0f+fast_expf_(-(G_)[1])), fast_rcpf_(1.0f+fast_expf_(-(G_)[2])), fast_rcpf_(1.0f+fast_expf_(-(G_)[3]))})
@@ -543,8 +522,7 @@ def emit_attn_misc_kernels():
         } else if (gated) {
             const u8 * wt = w + (u64)it * w_nb2;
             for (u32 ih = 0u; ih < hc; ++ih) {
-                f32x4 xv = x_bf16 ? HC_LD_BF16_(((const u32x2 *)(xt + (u64)ih * x_nb1)) + i0)
-                                  : HC_LD4_(((const f32x4 *)(xt + (u64)ih * x_nb1)) + i0);
+                f32x4 xv = HC_LD4_(((const f32x4 *)(xt + (u64)ih * x_nb1)) + i0);
                 f32x4 gv = HC_LD4_(((const f32x4 *)(wt + (u64)ih * w_nb1)) + i0);
                 f32x4 wv = {fast_rcpf_(1.0f+fast_expf_(-gv[0])), fast_rcpf_(1.0f+fast_expf_(-gv[1])),
                             fast_rcpf_(1.0f+fast_expf_(-gv[2])), fast_rcpf_(1.0f+fast_expf_(-gv[3]))};
@@ -554,26 +532,13 @@ def emit_attn_misc_kernels():
             const u8 * wt = w + (u64)it * w_nb1;
             f32x4 x0, x1, x2, x3;
             if (use_buf) {
+                const u32 voff = i0 << 4;
                 const u32 xs = (u32)x_nb1;
                 __amdgpu_buffer_rsrc_t rx = HC_MK_RSRC_(xt);
-                if (x_bf16) {
-                    const u32 voff_x = i0 << 3;
-                    x0 = HC_BLD_BF16_DLC_(rx, voff_x, 0u);
-                    x1 = HC_BLD_BF16_DLC_(rx, voff_x, xs);
-                    x2 = HC_BLD_BF16_DLC_(rx, voff_x, xs * 2u);
-                    x3 = HC_BLD_BF16_DLC_(rx, voff_x, xs * 3u);
-                } else {
-                    const u32 voff = i0 << 4;
-                    x0 = HC_BLD_DLC_(rx, voff, 0u);
-                    x1 = HC_BLD_DLC_(rx, voff, xs);
-                    x2 = HC_BLD_DLC_(rx, voff, xs * 2u);
-                    x3 = HC_BLD_DLC_(rx, voff, xs * 3u);
-                }
-            } else if (x_bf16) {
-                x0 = HC_LD_BF16_(((const u32x2 *)(xt + 0u * x_nb1)) + i0);
-                x1 = HC_LD_BF16_(((const u32x2 *)(xt + 1u * x_nb1)) + i0);
-                x2 = HC_LD_BF16_(((const u32x2 *)(xt + 2u * x_nb1)) + i0);
-                x3 = HC_LD_BF16_(((const u32x2 *)(xt + 3u * x_nb1)) + i0);
+                x0 = HC_BLD_DLC_(rx, voff, 0u);
+                x1 = HC_BLD_DLC_(rx, voff, xs);
+                x2 = HC_BLD_DLC_(rx, voff, xs * 2u);
+                x3 = HC_BLD_DLC_(rx, voff, xs * 3u);
             } else {
                 x0 = HC_LD4_(((const f32x4 *)(xt + 0u * x_nb1)) + i0);
                 x1 = HC_LD4_(((const f32x4 *)(xt + 1u * x_nb1)) + i0);
@@ -588,16 +553,12 @@ def emit_attn_misc_kernels():
         } else {
             const u8 * wt = w + (u64)it * w_nb1;
             for (u32 ih = 0u; ih < hc; ++ih) {
-                f32x4 xv = x_bf16 ? HC_LD_BF16_(((const u32x2 *)(xt + (u64)ih * x_nb1)) + i0)
-                                  : HC_LD4_(((const f32x4 *)(xt + (u64)ih * x_nb1)) + i0);
+                f32x4 xv = HC_LD4_(((const f32x4 *)(xt + (u64)ih * x_nb1)) + i0);
                 float wv = *(const float *)(wt + (u64)ih * w_nb0);
                 sum += xv * wv;
             }
         }
         #undef HC_LD4_
-        #undef HC_UNPACK_BF16X4_
-        #undef HC_LD_BF16_
-        #undef HC_BLD_BF16_DLC_
         const f32x4 res = sum * scale;
         if (dst) {
             f32x4 * dp = ((f32x4 *)(dst + (u64)it * d_nb1)) + i0;
@@ -622,13 +583,9 @@ def emit_attn_misc_kernels():
     }
     if (op == 2u) {
         const u8 * x = p0, * residual = p1, * post = p2, * comb = p3;
-        const u32 has_comb = flag & 1u;
-        const bool res_bf16 = (flag & 2u) != 0u;
-        const bool dst_bf16 = (flag & 4u) != 0u;
-        const u64 x_nb1 = nb0, r_nb1 = nb1, r_nb2 = nb2;
-        const u64 p_nb0 = nb3, p_nb1 = nb4;
-        const u64 c_nb0 = nb5, c_nb1 = nb6, c_nb2 = nb7;
-        const u64 d_nb1 = nb8, d_nb2 = nb9;
+        const u32 has_comb = flag;
+        const u64 x_nb1 = nb0, r_nb1 = nb1, r_nb2 = nb2, p_nb0 = nb3, p_nb1 = nb4;
+        const u64 c_nb0 = nb5, c_nb1 = nb6, c_nb2 = nb7, d_nb1 = nb8, d_nb2 = nb9;
         const u32 n4 = n_embd >> 2;
         const u32 i0 = WG_X() * bx + LID_X();
         const u32 it = WG_Y();
@@ -636,21 +593,11 @@ def emit_attn_misc_kernels():
         const bool use_nt = ((u64)n_embd * (u64)hc * (u64)n_tokens >= 6291456ull);
         const bool use_buf = use_nt && ((u64)hc * r_nb1 <= 0x70000000ull) && ((u64)hc * d_nb1 <= 0x70000000ull);
         typedef int hc2_i32x4_ __attribute__((ext_vector_type(4)));
-        typedef int hc2_i32x2_ __attribute__((ext_vector_type(2)));
-        #define HC2_UNPACK_BF16_(P2_) ({ u32x2 _p = (P2_); union { u32x4 u; f32x4 f; } _v; _v.u = (u32x4){ _p[0] << 16, _p[0] & 0xffff0000u, _p[1] << 16, _p[1] & 0xffff0000u }; _v.f; })
-        #define HC2_PACK_BF16_(V_) ((u32x2){ pack_bf16x2_((V_)[0], (V_)[1]), pack_bf16x2_((V_)[2], (V_)[3]) })
         #define HC2_MK_RSRC_(PTR_) __builtin_amdgcn_make_buffer_rsrc((__attribute__((address_space(1))) void *)(u64)(PTR_), 0, 0x7fffffff, 0x31004000u)
         #define HC2_BLD_DLC_(R_, VO_, SO_) ({ union { hc2_i32x4_ i; f32x4 f; } _u; _u.i = __builtin_amdgcn_raw_buffer_load_b128((R_), (VO_), (SO_), 4); _u.f; })
-        #define HC2_BLD_BF16_DLC_(R_, VO_, SO_) ({ union { hc2_i32x2_ i; u32x2 u; } _u; _u.i = __builtin_amdgcn_raw_buffer_load_b64((R_), (VO_), (SO_), 4); HC2_UNPACK_BF16_(_u.u); })
         #define HC2_BST_SLC_(V_, R_, VO_, SO_) do { union { f32x4 f; hc2_i32x4_ i; } _u; _u.f = (V_); __builtin_amdgcn_raw_buffer_store_b128(_u.i, (R_), (VO_), (SO_), 2); } while (0)
-        #define HC2_BST_BF16_SLC_(V_, R_, VO_, SO_) do { union { u32x2 u; hc2_i32x2_ i; } _u; _u.u = HC2_PACK_BF16_(V_); __builtin_amdgcn_raw_buffer_store_b64(_u.i, (R_), (VO_), (SO_), 2); } while (0)
-        #define HC_LD4_(BASE_, IDX_) (res_bf16 ? HC2_UNPACK_BF16_(((const u32x2 *)(BASE_))[(IDX_)]) : ((const f32x4 *)(BASE_))[(IDX_)])
-        #define HC_ST4_(BASE_, IDX_, V_) do { \
-            if (dst_bf16) { u32x2 _pk = HC2_PACK_BF16_(V_); u32x2 * _p = ((u32x2 *)(BASE_)) + (IDX_); \
-                if (use_nt) __asm__ volatile("global_store_b64 %0, %1, off slc" :: "v"((__attribute__((address_space(1))) u32x2 *)_p), "v"(_pk) : "memory"); else *_p = _pk; } \
-            else { f32x4 * _p = ((f32x4 *)(BASE_)) + (IDX_); \
-                if (use_nt) __asm__ volatile("global_store_b128 %0, %1, off slc" :: "v"((__attribute__((address_space(1))) f32x4 *)_p), "v"(V_) : "memory"); else *_p = (V_); } \
-        } while (0)
+        #define HC_LD4_(P_) (*(const f32x4 *)(P_))
+        #define HC_ST4_(P_, V_) do { if (use_nt) __asm__ volatile("global_store_b128 %0, %1, off slc" :: "v"((__attribute__((address_space(1))) f32x4 *)(P_)), "v"(V_) : "memory"); else *(f32x4 *)(P_) = (V_); } while (0)
         const f32x4 xv = *(((const f32x4 *)(x + (u64)it * x_nb1)) + i0);
         const u8 * rt = residual + (u64)it * r_nb2;
         u8 * dt = dst + (u64)it * d_nb2;
@@ -661,64 +608,50 @@ def emit_attn_misc_kernels():
             float p2_ = *(const float *)(pt + 2u * p_nb0);
             float p3_ = *(const float *)(pt + 3u * p_nb0);
             if (use_buf) {
+                const u32 voff = i0 << 4;
                 const u32 rs = (u32)r_nb1, ds = (u32)d_nb1;
                 __amdgpu_buffer_rsrc_t rr = HC2_MK_RSRC_(rt);
                 __amdgpu_buffer_rsrc_t rd = HC2_MK_RSRC_(dt);
-                f32x4 r0, r1, r2, r3;
-                if (res_bf16) {
-                    const u32 vo = i0 << 3;
-                    r0 = HC2_BLD_BF16_DLC_(rr, vo, 0u); r1 = HC2_BLD_BF16_DLC_(rr, vo, rs);
-                    r2 = HC2_BLD_BF16_DLC_(rr, vo, rs * 2u); r3 = HC2_BLD_BF16_DLC_(rr, vo, rs * 3u);
-                } else {
-                    const u32 vo = i0 << 4;
-                    r0 = HC2_BLD_DLC_(rr, vo, 0u); r1 = HC2_BLD_DLC_(rr, vo, rs);
-                    r2 = HC2_BLD_DLC_(rr, vo, rs * 2u); r3 = HC2_BLD_DLC_(rr, vo, rs * 3u);
-                }
-                if (dst_bf16) {
-                    const u32 vo = i0 << 3;
-                    HC2_BST_BF16_SLC_(xv * p0_ + r0, rd, vo, 0u); HC2_BST_BF16_SLC_(xv * p1_ + r1, rd, vo, ds);
-                    HC2_BST_BF16_SLC_(xv * p2_ + r2, rd, vo, ds * 2u); HC2_BST_BF16_SLC_(xv * p3_ + r3, rd, vo, ds * 3u);
-                } else {
-                    const u32 vo = i0 << 4;
-                    HC2_BST_SLC_(xv * p0_ + r0, rd, vo, 0u); HC2_BST_SLC_(xv * p1_ + r1, rd, vo, ds);
-                    HC2_BST_SLC_(xv * p2_ + r2, rd, vo, ds * 2u); HC2_BST_SLC_(xv * p3_ + r3, rd, vo, ds * 3u);
-                }
+                f32x4 r0 = HC2_BLD_DLC_(rr, voff, 0u);
+                f32x4 r1 = HC2_BLD_DLC_(rr, voff, rs);
+                f32x4 r2 = HC2_BLD_DLC_(rr, voff, rs * 2u);
+                f32x4 r3 = HC2_BLD_DLC_(rr, voff, rs * 3u);
+                HC2_BST_SLC_(xv * p0_ + r0, rd, voff, 0u);
+                HC2_BST_SLC_(xv * p1_ + r1, rd, voff, ds);
+                HC2_BST_SLC_(xv * p2_ + r2, rd, voff, ds * 2u);
+                HC2_BST_SLC_(xv * p3_ + r3, rd, voff, ds * 3u);
             } else {
-                f32x4 r0 = HC_LD4_(rt + 0u * r_nb1, i0);
-                f32x4 r1 = HC_LD4_(rt + 1u * r_nb1, i0);
-                f32x4 r2 = HC_LD4_(rt + 2u * r_nb1, i0);
-                f32x4 r3 = HC_LD4_(rt + 3u * r_nb1, i0);
-                HC_ST4_(dt + 0u * d_nb1, i0, xv * p0_ + r0);
-                HC_ST4_(dt + 1u * d_nb1, i0, xv * p1_ + r1);
-                HC_ST4_(dt + 2u * d_nb1, i0, xv * p2_ + r2);
-                HC_ST4_(dt + 3u * d_nb1, i0, xv * p3_ + r3);
+                f32x4 r0 = HC_LD4_(((const f32x4 *)(rt + 0u * r_nb1)) + i0);
+                f32x4 r1 = HC_LD4_(((const f32x4 *)(rt + 1u * r_nb1)) + i0);
+                f32x4 r2 = HC_LD4_(((const f32x4 *)(rt + 2u * r_nb1)) + i0);
+                f32x4 r3 = HC_LD4_(((const f32x4 *)(rt + 3u * r_nb1)) + i0);
+                HC_ST4_(((f32x4 *)(dt + 0u * d_nb1)) + i0, xv * p0_ + r0);
+                HC_ST4_(((f32x4 *)(dt + 1u * d_nb1)) + i0, xv * p1_ + r1);
+                HC_ST4_(((f32x4 *)(dt + 2u * d_nb1)) + i0, xv * p2_ + r2);
+                HC_ST4_(((f32x4 *)(dt + 3u * d_nb1)) + i0, xv * p3_ + r3);
             }
         } else if (!has_comb) {
             for (u32 idst = 0u; idst < hc; ++idst) {
                 float pv = *(const float *)(pt + (u64)idst * p_nb0);
-                f32x4 rv = HC_LD4_(rt + (u64)idst * r_nb1, i0);
-                HC_ST4_(dt + (u64)idst * d_nb1, i0, xv * pv + rv);
+                f32x4 rv = HC_LD4_(((const f32x4 *)(rt + (u64)idst * r_nb1)) + i0);
+                HC_ST4_(((f32x4 *)(dt + (u64)idst * d_nb1)) + i0, xv * pv + rv);
             }
         } else if (hc == 4u) {
             const u8 * ct = comb + (u64)it * c_nb2;
             f32x4 r0, r1, r2, r3;
             if (use_buf) {
+                const u32 voff = i0 << 4;
                 const u32 rs = (u32)r_nb1;
                 __amdgpu_buffer_rsrc_t rr = HC2_MK_RSRC_(rt);
-                if (res_bf16) {
-                    const u32 vo = i0 << 3;
-                    r0 = HC2_BLD_BF16_DLC_(rr, vo, 0u); r1 = HC2_BLD_BF16_DLC_(rr, vo, rs);
-                    r2 = HC2_BLD_BF16_DLC_(rr, vo, rs * 2u); r3 = HC2_BLD_BF16_DLC_(rr, vo, rs * 3u);
-                } else {
-                    const u32 vo = i0 << 4;
-                    r0 = HC2_BLD_DLC_(rr, vo, 0u); r1 = HC2_BLD_DLC_(rr, vo, rs);
-                    r2 = HC2_BLD_DLC_(rr, vo, rs * 2u); r3 = HC2_BLD_DLC_(rr, vo, rs * 3u);
-                }
+                r0 = HC2_BLD_DLC_(rr, voff, 0u);
+                r1 = HC2_BLD_DLC_(rr, voff, rs);
+                r2 = HC2_BLD_DLC_(rr, voff, rs * 2u);
+                r3 = HC2_BLD_DLC_(rr, voff, rs * 3u);
             } else {
-                r0 = HC_LD4_(rt + 0u * r_nb1, i0);
-                r1 = HC_LD4_(rt + 1u * r_nb1, i0);
-                r2 = HC_LD4_(rt + 2u * r_nb1, i0);
-                r3 = HC_LD4_(rt + 3u * r_nb1, i0);
+                r0 = HC_LD4_(((const f32x4 *)(rt + 0u * r_nb1)) + i0);
+                r1 = HC_LD4_(((const f32x4 *)(rt + 1u * r_nb1)) + i0);
+                r2 = HC_LD4_(((const f32x4 *)(rt + 2u * r_nb1)) + i0);
+                r3 = HC_LD4_(((const f32x4 *)(rt + 3u * r_nb1)) + i0);
             }
             #pragma unroll
             for (u32 idst = 0u; idst < 4u; ++idst) {
@@ -729,7 +662,7 @@ def emit_attn_misc_kernels():
                         + r1 * (*(const float *)(cr + 1u * c_nb1))
                         + r2 * (*(const float *)(cr + 2u * c_nb1))
                         + r3 * (*(const float *)(cr + 3u * c_nb1));
-                HC_ST4_(dt + (u64)idst * d_nb1, i0, s);
+                HC_ST4_(((f32x4 *)(dt + (u64)idst * d_nb1)) + i0, s);
             }
         } else {
             const u8 * ct = comb + (u64)it * c_nb2;
@@ -738,19 +671,15 @@ def emit_attn_misc_kernels():
                 f32x4 s = xv * pv;
                 const u8 * cr = ct + (u64)idst * c_nb0;
                 for (u32 isrc = 0u; isrc < hc; ++isrc) {
-                    f32x4 rv = HC_LD4_(rt + (u64)isrc * r_nb1, i0);
+                    f32x4 rv = HC_LD4_(((const f32x4 *)(rt + (u64)isrc * r_nb1)) + i0);
                     s += rv * (*(const float *)(cr + (u64)isrc * c_nb1));
                 }
-                HC_ST4_(dt + (u64)idst * d_nb1, i0, s);
+                HC_ST4_(((f32x4 *)(dt + (u64)idst * d_nb1)) + i0, s);
             }
         }
-        #undef HC2_UNPACK_BF16_
-        #undef HC2_PACK_BF16_
         #undef HC2_MK_RSRC_
         #undef HC2_BLD_DLC_
-        #undef HC2_BLD_BF16_DLC_
         #undef HC2_BST_SLC_
-        #undef HC2_BST_BF16_SLC_
         #undef HC_LD4_
         #undef HC_ST4_
         return;
@@ -815,11 +744,7 @@ def emit_attn_misc_kernels():
     if (op == 5u) {
         const u8 * x = p0, * residual = p1, * post_in = p2;
         const float p_sc = f0, p_bias = f1;
-        const bool res_bf16 = (flag & 2u) != 0u;
-        const bool dst_bf16 = (flag & 4u) != 0u;
-        const u64 x_nb1 = nb0, r_nb1 = nb1, r_nb2 = nb2;
-        const u64 p_nb0 = nb3, p_nb1 = nb4;
-        const u64 d_nb1 = nb5, d_nb2 = nb6;
+        const u64 x_nb1 = nb0, r_nb1 = nb1, r_nb2 = nb2, p_nb0 = nb3, p_nb1 = nb4, d_nb1 = nb5, d_nb2 = nb6;
         const u32 n4 = n_embd >> 2;
         const u32 i0 = WG_X() * 256u + LID_X();
         const u32 it = WG_Y();
@@ -829,8 +754,6 @@ def emit_attn_misc_kernels():
         const u8 * rt = residual + (u64)it * r_nb2;
         u8 * dt = dst + (u64)it * d_nb2;
         const u8 * pt = post_in + (u64)it * p_nb1;
-        #define HC5_UNPACK_BF16_(P2_) ({ u32x2 _p = (P2_); union { u32x4 u; f32x4 f; } _v; _v.u = (u32x4){ _p[0] << 16, _p[0] & 0xffff0000u, _p[1] << 16, _p[1] & 0xffff0000u }; _v.f; })
-        #define HC5_PACK_BF16_(V_) ((u32x2){ pack_bf16x2_((V_)[0], (V_)[1]), pack_bf16x2_((V_)[2], (V_)[3]) })
         if (hc == 4u) {
             float raw0 = *(const float *)(pt + 0u * p_nb0);
             float raw1 = *(const float *)(pt + 1u * p_nb0);
@@ -839,33 +762,16 @@ def emit_attn_misc_kernels():
             f32x4 r0, r1, r2, r3;
             const bool use_buf = use_nt && ((u64)4u * r_nb1 <= 0x70000000ull) && ((u64)4u * d_nb1 <= 0x70000000ull);
             typedef int hc5_i32x4_ __attribute__((ext_vector_type(4)));
-            typedef int hc5_i32x2_ __attribute__((ext_vector_type(2)));
             if (use_buf) {
+                const u32 voff = i0 << 4;
                 const u32 rs = (u32)r_nb1;
                 __amdgpu_buffer_rsrc_t rr = __builtin_amdgcn_make_buffer_rsrc((__attribute__((address_space(1))) void *)(u64)rt, 0, 0x7fffffff, 0x31004000u);
-                if (res_bf16) {
-                    const u32 vo = i0 << 3;
-                    union { hc5_i32x2_ i; u32x2 u; } u0, u1, u2, u3;
-                    u0.i = __builtin_amdgcn_raw_buffer_load_b64(rr, vo, 0u, 4);
-                    u1.i = __builtin_amdgcn_raw_buffer_load_b64(rr, vo, rs, 4);
-                    u2.i = __builtin_amdgcn_raw_buffer_load_b64(rr, vo, rs * 2u, 4);
-                    u3.i = __builtin_amdgcn_raw_buffer_load_b64(rr, vo, rs * 3u, 4);
-                    r0 = HC5_UNPACK_BF16_(u0.u); r1 = HC5_UNPACK_BF16_(u1.u);
-                    r2 = HC5_UNPACK_BF16_(u2.u); r3 = HC5_UNPACK_BF16_(u3.u);
-                } else {
-                    const u32 vo = i0 << 4;
-                    union { hc5_i32x4_ i; f32x4 f; } u0, u1, u2, u3;
-                    u0.i = __builtin_amdgcn_raw_buffer_load_b128(rr, vo, 0u, 4);
-                    u1.i = __builtin_amdgcn_raw_buffer_load_b128(rr, vo, rs, 4);
-                    u2.i = __builtin_amdgcn_raw_buffer_load_b128(rr, vo, rs * 2u, 4);
-                    u3.i = __builtin_amdgcn_raw_buffer_load_b128(rr, vo, rs * 3u, 4);
-                    r0 = u0.f; r1 = u1.f; r2 = u2.f; r3 = u3.f;
-                }
-            } else if (res_bf16) {
-                r0 = HC5_UNPACK_BF16_(((const u32x2 *)(rt + 0u * r_nb1))[i0]);
-                r1 = HC5_UNPACK_BF16_(((const u32x2 *)(rt + 1u * r_nb1))[i0]);
-                r2 = HC5_UNPACK_BF16_(((const u32x2 *)(rt + 2u * r_nb1))[i0]);
-                r3 = HC5_UNPACK_BF16_(((const u32x2 *)(rt + 3u * r_nb1))[i0]);
+                union { hc5_i32x4_ i; f32x4 f; } u0, u1, u2, u3;
+                u0.i = __builtin_amdgcn_raw_buffer_load_b128(rr, voff, 0u, 4);
+                u1.i = __builtin_amdgcn_raw_buffer_load_b128(rr, voff, rs, 4);
+                u2.i = __builtin_amdgcn_raw_buffer_load_b128(rr, voff, rs * 2u, 4);
+                u3.i = __builtin_amdgcn_raw_buffer_load_b128(rr, voff, rs * 3u, 4);
+                r0 = u0.f; r1 = u1.f; r2 = u2.f; r3 = u3.f;
             } else {
                 r0 = *(((const f32x4 *)(rt + 0u * r_nb1)) + i0);
                 r1 = *(((const f32x4 *)(rt + 1u * r_nb1)) + i0);
@@ -879,31 +785,15 @@ def emit_attn_misc_kernels():
             float pv3 = fast_rcpf_(1.0f + fast_expf_(-raw3)) * p_sc + p_bias;
             __builtin_amdgcn_sched_barrier(0);
             if (use_buf) {
+                const u32 voff = i0 << 4;
                 const u32 ds = (u32)d_nb1;
                 __amdgpu_buffer_rsrc_t rd = __builtin_amdgcn_make_buffer_rsrc((__attribute__((address_space(1))) void *)(u64)dt, 0, 0x7fffffff, 0x31004000u);
-                if (dst_bf16) {
-                    const u32 vo = i0 << 3;
-                    union { u32x2 u; hc5_i32x2_ i; } s0, s1, s2, s3;
-                    s0.u = HC5_PACK_BF16_(xv * pv0 + r0); s1.u = HC5_PACK_BF16_(xv * pv1 + r1);
-                    s2.u = HC5_PACK_BF16_(xv * pv2 + r2); s3.u = HC5_PACK_BF16_(xv * pv3 + r3);
-                    __builtin_amdgcn_raw_buffer_store_b64(s0.i, rd, vo, 0u, 2);
-                    __builtin_amdgcn_raw_buffer_store_b64(s1.i, rd, vo, ds, 2);
-                    __builtin_amdgcn_raw_buffer_store_b64(s2.i, rd, vo, ds * 2u, 2);
-                    __builtin_amdgcn_raw_buffer_store_b64(s3.i, rd, vo, ds * 3u, 2);
-                } else {
-                    const u32 vo = i0 << 4;
-                    union { f32x4 f; hc5_i32x4_ i; } s0, s1, s2, s3;
-                    s0.f = xv * pv0 + r0; s1.f = xv * pv1 + r1; s2.f = xv * pv2 + r2; s3.f = xv * pv3 + r3;
-                    __builtin_amdgcn_raw_buffer_store_b128(s0.i, rd, vo, 0u, 2);
-                    __builtin_amdgcn_raw_buffer_store_b128(s1.i, rd, vo, ds, 2);
-                    __builtin_amdgcn_raw_buffer_store_b128(s2.i, rd, vo, ds * 2u, 2);
-                    __builtin_amdgcn_raw_buffer_store_b128(s3.i, rd, vo, ds * 3u, 2);
-                }
-            } else if (dst_bf16) {
-                ((u32x2 *)(dt + 0u * d_nb1))[i0] = HC5_PACK_BF16_(xv * pv0 + r0);
-                ((u32x2 *)(dt + 1u * d_nb1))[i0] = HC5_PACK_BF16_(xv * pv1 + r1);
-                ((u32x2 *)(dt + 2u * d_nb1))[i0] = HC5_PACK_BF16_(xv * pv2 + r2);
-                ((u32x2 *)(dt + 3u * d_nb1))[i0] = HC5_PACK_BF16_(xv * pv3 + r3);
+                union { f32x4 f; hc5_i32x4_ i; } s0, s1, s2, s3;
+                s0.f = xv * pv0 + r0; s1.f = xv * pv1 + r1; s2.f = xv * pv2 + r2; s3.f = xv * pv3 + r3;
+                __builtin_amdgcn_raw_buffer_store_b128(s0.i, rd, voff, 0u, 2);
+                __builtin_amdgcn_raw_buffer_store_b128(s1.i, rd, voff, ds, 2);
+                __builtin_amdgcn_raw_buffer_store_b128(s2.i, rd, voff, ds * 2u, 2);
+                __builtin_amdgcn_raw_buffer_store_b128(s3.i, rd, voff, ds * 3u, 2);
             } else {
                 *(((f32x4 *)(dt + 0u * d_nb1)) + i0) = xv * pv0 + r0;
                 *(((f32x4 *)(dt + 1u * d_nb1)) + i0) = xv * pv1 + r1;
@@ -914,23 +804,14 @@ def emit_attn_misc_kernels():
             for (u32 idst = 0u; idst < hc; ++idst) {
                 float raw = *(const float *)(pt + (u64)idst * p_nb0);
                 float pv = fast_rcpf_(1.0f + fast_expf_(-raw)) * p_sc + p_bias;
-                f32x4 rv = res_bf16 ? HC5_UNPACK_BF16_(((const u32x2 *)(rt + (u64)idst * r_nb1))[i0])
-                                    : *(((const f32x4 *)(rt + (u64)idst * r_nb1)) + i0);
+                const f32x4 * rp = ((const f32x4 *)(rt + (u64)idst * r_nb1)) + i0;
+                f32x4 * dp = ((f32x4 *)(dt + (u64)idst * d_nb1)) + i0;
+                f32x4 rv = *rp;
                 f32x4 outv = xv * pv + rv;
-                if (dst_bf16) {
-                    u32x2 pk = HC5_PACK_BF16_(outv);
-                    u32x2 * dp = ((u32x2 *)(dt + (u64)idst * d_nb1)) + i0;
-                    if (use_nt) __asm__ volatile("global_store_b64 %0, %1, off slc" :: "v"((__attribute__((address_space(1))) u32x2 *)dp), "v"(pk) : "memory");
-                    else *dp = pk;
-                } else {
-                    f32x4 * dp = ((f32x4 *)(dt + (u64)idst * d_nb1)) + i0;
-                    if (use_nt) __asm__ volatile("global_store_b128 %0, %1, off slc" :: "v"((__attribute__((address_space(1))) f32x4 *)dp), "v"(outv) : "memory");
-                    else *dp = outv;
-                }
+                if (use_nt) __asm__ volatile("global_store_b128 %0, %1, off slc" :: "v"((__attribute__((address_space(1))) f32x4 *)dp), "v"(outv) : "memory");
+                else *dp = outv;
             }
         }
-        #undef HC5_UNPACK_BF16_
-        #undef HC5_PACK_BF16_
         return;
     }
 """, attrs="amdgpu_flat_work_group_size(32, 256)")]

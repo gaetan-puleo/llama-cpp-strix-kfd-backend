@@ -1134,6 +1134,7 @@ bool dispatch_fa_ext_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_t
             args.u32(static_cast<uint32_t>(vt_id));
             const uint64_t total_work = static_cast<uint64_t>(n_q) * n_h * n_batch;
             if (total_work == 0) return true;
+            if (total_work > 0xffffffffULL) return false;
             return launch_args(runtime, "k_flash_attn_generic", static_cast<uint32_t>(total_work),
                                1, 1, 32, 1, 1, args);
         }
@@ -1156,7 +1157,10 @@ bool dispatch_top_k_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_te
         case GGML_OP_TOP_K: {
             const uint32_t n = static_cast<uint32_t>(src0->ne[0]);
             const uint32_t out_count = node->op == GGML_OP_ARGSORT ? n : static_cast<uint32_t>(node->ne[0]);
-            const uint32_t n_rows = static_cast<uint32_t>(src0->ne[1] * src0->ne[2] * src0->ne[3]);
+            const uint64_t n_rows64 = static_cast<uint64_t>(src0->ne[1]) * src0->ne[2] * src0->ne[3];
+            if (n_rows64 == 0u || out_count == 0u) return true;
+            if (n_rows64 > 0xffffffffULL || n > 0x80000000u) return false;
+            const uint32_t n_rows = static_cast<uint32_t>(n_rows64);
             uint32_t P = 1;
             while (P < n) P <<= 1;
             const uint32_t asc = node->op == GGML_OP_TOP_K ? 0u :
@@ -1240,6 +1244,7 @@ bool dispatch_top_k_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_te
                                       src0->nb[1], src0->nb[2], src0->nb[3],
                                       node->nb[1], node->nb[2], node->nb[3], rm, true);
             }
+            if (!registry) return false;
             const uint32_t ne1_s = static_cast<uint32_t>(src0->ne[1]);
             const uint32_t ne2_s = static_cast<uint32_t>(src0->ne[2]);
             const uint64_t scratch_bytes = static_cast<uint64_t>(n_rows) * P * 4u;
@@ -1407,6 +1412,7 @@ bool dispatch_top_k_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_te
                             : launch_args(runtime, "k_repeat_generic", rgx, rgy, 1, 256, 1, 1, args);
         }
         case GGML_OP_REPEAT_BACK: {
+            if (node->ne[0] <= 0 || node->ne[1] <= 0 || node->ne[2] <= 0 || node->ne[3] <= 0) return false;
             TboMathOpArgs m;
             m.p0 = node->data; m.p1 = src0->data;
             m.u[0] = ne0; m.u[1] = ne1; m.u[2] = ne2; m.u[3] = ne3;
@@ -1767,7 +1773,7 @@ bool dispatch_ssm_gdn_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_
                 ((q->nb[1] | q->nb[2] | q->nb[3] | k->nb[1] | k->nb[2] | k->nb[3] | v->nb[1] | v->nb[2] | v->nb[3]) & 15u) == 0u;
             if (!has_replay && keep == 0u && K == 1u && (S == 64u || (S == 128u && (kda || gdn_al16))) && qkv_type == 0u &&
                 q->nb[0] == 4u && k->nb[0] == 4u && v->nb[0] == 4u) {
-                if (S == 128u && !kda && gdn_al16 && nt <= 31u && !kfd_gdn_use_nt(state->data)) {
+                if (S == 128u && !kda && gdn_al16 && nt <= 31u && neq1 > 0u && nek1 > 0u && !kfd_gdn_use_nt(state->data)) {
                     ArgBuf fa;
                     fa.ptr(q->data); fa.ptr(k->data); fa.ptr(v->data);
                     fa.ptr(g->data); fa.ptr(beta->data); fa.ptr(state->data);
