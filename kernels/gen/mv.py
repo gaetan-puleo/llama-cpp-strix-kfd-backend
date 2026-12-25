@@ -2827,6 +2827,110 @@ static inline void w12sp_zip4_unpack8_(
 """
         out.append(emit_kernel(f"k_sp_mm_r4_q8_0_m{mmax}_slc", mm_params, body_q8_r4, occ16_128))
 
+        # 3B2) k_sp_mm_r8_q8_0_m8_slc (bx=128, gx=(n+7)/8, gy=(m+7)/8; k % 512 == 0): as above with 2 rows per wave,
+        #      so each LDS read of the inputs serves two rows.
+        q8_r8_fma = "\n".join(
+            (f"                    if (m_rem > {t}u) " if t else "                    ")
+            + f"{{ const f32x4 bt_ = lds_b[{t}u][w_ * 32u + (lane ^ (w_ * 2u))]; "
+            + " ".join(f"acc{r}_{t} += f{r}0_*bt_[0] + f{r}1_*bt_[1] + f{r}2_*bt_[2] + f{r}3_*bt_[3];" for r in range(2)) + " }"
+            for t in range(8))
+        def q8_r8_put(cond, slot, src):
+            return (f"{cond} {{ lds_b[{slot}][w_sw + 0u  + b_sw] = {src[0]}; lds_b[{slot}][w_sw + 8u  + b_sw] = {src[1]}; "
+                    f"lds_b[{slot}][w_sw + 16u + b_sw] = {src[2]}; lds_b[{slot}][w_sw + 24u + b_sw] = {src[3]}; }}")
+        q8_r8_b = [[f"my_bv{q}[{'sbn + ' if n_ else ''}{i * 32}u + lane]" for i in range(4)] for n_ in (0, 1) for q in (0, 1)]
+        body_q8_r8 = f"""    __attribute__((address_space(3), aligned(16))) static f32x4 lds_b[8][128];
+    const u32 lane = LID_X() & 31u;
+    const u32 wid  = uni_u32_(LID_X() >> 5);
+    const u32 row  = uni_u32_(WG_X() * 8u + wid * 2u);
+    const bool row_ok = (row < n), row1_ok = (row + 1u < n);
+{batch_setup}
+    const u32 nblocks = k >> 5;
+    const u32 nsteps  = nblocks >> 4;
+    const u32 m_u = uni_u32_(m);
+    const u32 m_off = uni_u32_(WG_Y() * 8u);
+    if (m_off >= m_u || nsteps == 0u) return;
+    const u32 m_rem = uni_u32_(m_u - m_off);
+    const u8 * arow = a + (u64)ia2 * a_nb2 + (u64)ia3 * a_nb3 + (u64)(row_ok ? row : 0u) * a_nb1;
+    const u32 ro1 = uni_u32_(row1_ok ? (u32)a_nb1 : 0u);
+    __amdgpu_buffer_rsrc_t r_a = w12sp_buf_rsrc_(arow, row_ok ? (nblocks * 34u + ro1) : 0u);
+    const u32 bi_l = lane >> 1;
+    const u32 g2   = lane & 1u;
+    const u32 q_add = 2u + g2 * 16u;
+    const u32 w_sw = (lane & 3u) * 32u;
+    const u32 b_sw = (lane >> 2) ^ ((lane & 3u) * 2u);
+    const u8 * b_m = b_b + (u64)m_off * b_nb1;
+    const bool t0_ok = wid < m_rem, t1_ok = wid + 4u < m_rem;
+    const f32x4 * my_bv0 = (const f32x4 *)(b_m + (u64)uni_u32_(t0_ok ? wid : 0u) * b_nb1);
+    const f32x4 * my_bv1 = (const f32x4 *)(b_m + (u64)uni_u32_(t1_ok ? (wid + 4u) : 0u) * b_nb1);
+    {" ".join(f"float acc{r}_{t} = 0.0f;" for r in range(2) for t in range(8))}
+    u32x4 q0_c = {{0,0,0,0}}, q1_c = {{0,0,0,0}};
+    u32 d0_c = 0u, d1_c = 0u;
+    if (row_ok) {{
+        const u32 off_c = bi_l * 34u;
+        q0_c = w12sp_ld_slc_b128_(r_a, off_c + q_add); q1_c = w12sp_ld_slc_b128_(r_a, off_c + q_add + ro1);
+        if (g2 == 0u) {{ d0_c = (u32)w12sp_ld_slc_b16_(r_a, off_c); d1_c = (u32)w12sp_ld_slc_b16_(r_a, off_c + ro1); }}
+    }}
+    {q8_r8_put("if (t0_ok)", "wid", q8_r8_b[0])}
+    {q8_r8_put("if (t1_ok)", "wid + 4u", q8_r8_b[1])}
+    BARRIER();
+    #pragma clang loop unroll(disable)
+    for (u32 s = 0u; s < nsteps; ++s) {{
+        const bool has_n = (s + 1u < nsteps);
+        u32x4 q0_n = {{0,0,0,0}}, q1_n = {{0,0,0,0}};
+        u32 d0_n = 0u, d1_n = 0u;
+        f32x4 n0 = {{0,0,0,0}}, n1 = {{0,0,0,0}}, n2 = {{0,0,0,0}}, n3 = {{0,0,0,0}};
+        f32x4 n4 = {{0,0,0,0}}, n5 = {{0,0,0,0}}, n6 = {{0,0,0,0}}, n7 = {{0,0,0,0}};
+        if (has_n) {{
+            const u32 sbn = (s + 1u) * 128u;
+            if (row_ok) {{
+                const u32 off_n = ((s + 1u) * 16u + bi_l) * 34u;
+                q0_n = w12sp_ld_slc_b128_(r_a, off_n + q_add); q1_n = w12sp_ld_slc_b128_(r_a, off_n + q_add + ro1);
+                if (g2 == 0u) {{ d0_n = (u32)w12sp_ld_slc_b16_(r_a, off_n); d1_n = (u32)w12sp_ld_slc_b16_(r_a, off_n + ro1); }}
+            }}
+            if (t0_ok) {{ {" ".join(f"n{i} = {q8_r8_b[2][i]};" for i in range(4))} }}
+            if (t1_ok) {{ {" ".join(f"n{i + 4} = {q8_r8_b[3][i]};" for i in range(4))} }}
+        }}
+        __builtin_amdgcn_sched_barrier(0);
+        if (row_ok) {{
+            const float df0_ = fp16_to_f32((u16)w12sp_dpp_even_u32_(d0_c)), df1_ = fp16_to_f32((u16)w12sp_dpp_even_u32_(d1_c));
+            const float n0_ = -128.0f * df0_, n1_ = -128.0f * df1_;
+            _Pragma("unroll")
+            for (u32 w_ = 0u; w_ < 4u; ++w_) {{
+                float f00_, f01_, f02_, f03_, f10_, f11_, f12_, f13_;
+                w12sp_u8x4_f32_(q0_c[w_] ^ 0x80808080u, df0_, n0_, &f00_, &f01_, &f02_, &f03_);
+                w12sp_u8x4_f32_(q1_c[w_] ^ 0x80808080u, df1_, n1_, &f10_, &f11_, &f12_, &f13_);
+{q8_r8_fma}
+                __builtin_amdgcn_sched_barrier(0);
+            }}
+        }}
+        if (has_n) {{
+            BARRIER();
+            {q8_r8_put("if (t0_ok)", "wid", ["n0", "n1", "n2", "n3"])}
+            {q8_r8_put("if (t1_ok)", "wid + 4u", ["n4", "n5", "n6", "n7"])}
+            BARRIER();
+            q0_c = q0_n; q1_c = q1_n; d0_c = d0_n; d1_c = d1_n;
+        }}
+    }}
+    if (row_ok) {{
+        {" ".join(f"float s{r}{t};" for r in range(2) for t in range(8))}
+        mv_warp_sum4_dpp_(&s00, &s01, &s02, &s03, acc0_0, acc0_1, acc0_2, acc0_3);
+        mv_warp_sum4_dpp_(&s10, &s11, &s12, &s13, acc1_0, acc1_1, acc1_2, acc1_3);
+        if (m_rem > 4u) {{
+            mv_warp_sum4_dpp_(&s04, &s05, &s06, &s07, acc0_4, acc0_5, acc0_6, acc0_7);
+            mv_warp_sum4_dpp_(&s14, &s15, &s16, &s17, acc1_4, acc1_5, acc1_6, acc1_7);
+        }}
+        if (lane == 0u) {{
+            u8 * cr_ = c_b + (u64)row * c_nb0 + (u64)m_off * c_nb1;
+            const float * add_b = add_p ? (add_p + (u64)row + (u64)m_off * (u64)add_stride_m) : (const float *)0;
+{chr(10).join(f'''            if ({t}u < m_rem) {{
+                *(float *)(cr_ + c_nb1 * {t}u) = add_b ? (s0{t} + add_b[(u64)add_stride_m * {t}u]) : s0{t};
+                if (row1_ok) *(float *)(cr_ + c_nb0 + c_nb1 * {t}u) = add_b ? (s1{t} + add_b[1u + (u64)add_stride_m * {t}u]) : s1{t};
+            }}''' for t in range(8))}
+        }}
+    }}
+"""
+        out.append(emit_kernel("k_sp_mm_r8_q8_0_m8_slc", mm_params, body_q8_r8, occ16_128))
+
         # 3C) Q8_0 sk8 (bx=256) with b128-before-half-lane-b16 + DPP 0xa0! (sk4 removed)
         for nwarps, sfx, occ_attr in ((8, "sk8", occ8_256),):
             red_expr = (

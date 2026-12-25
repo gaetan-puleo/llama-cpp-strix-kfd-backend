@@ -3257,6 +3257,15 @@ static inline bool kfd_lmhead_2stage_enabled() {
     }();
     return enabled;
 }
+// Dense Q8_0: GGML_KFD_Q8_M8 is the smallest batch that uses k_sp_mm_r8_q8_0_m8_slc (0: never)
+static inline uint32_t kfd_q8_m8_from() {
+    static const uint32_t from = []() -> uint32_t {
+        const char* e = std::getenv("GGML_KFD_Q8_M8");
+        const int v = (e && e[0]) ? std::atoi(e) : 5;
+        return v > 0 ? static_cast<uint32_t>(v) : UINT32_MAX;
+    }();
+    return from;
+}
 static inline uint32_t kfd_lmhead_topk() {
     static const uint32_t k = []() -> uint32_t {
         const char* e = std::getenv("GGML_KFD_LM_HEAD_TOPK");
