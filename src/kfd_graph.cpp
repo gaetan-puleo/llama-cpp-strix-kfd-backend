@@ -8542,7 +8542,8 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             const void* bu_ptr = bu ? (static_cast<const uint8_t*>(bu->data) + unit.moe_bu_off) : nullptr;
             const bool is_ext15 = moe_is_ext15_type(sw_ag->type);
             if (!unit.moe_use_wmma) {
-                const bool glu_ded_m1 = moe_has_ded_glu_m1_wmma(sw_ag->type);
+                const bool glu_ded_m1 = moe_has_ded_glu_m1_wmma(sw_ag->type) ||
+                                        (sw_ag->type == GGML_TYPE_IQ4_XS && kfd_iq4_glu_m1());
                 const bool glu_ded_m4 = moe_has_ded_glu_m4(sw_ag->type);
                 const bool moe_m14_soa_tp = glu_ded_m1 && KfdRegistry::soa_type_ok(sw_ag->type);
                 const uint32_t p_rows_g = KfdRegistry::soa_panel_rows(sw_ag->type);

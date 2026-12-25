@@ -2311,7 +2311,7 @@ static inline __attribute__((always_inline)) float moe_act_eval_(float x, u32 ac
                         "iq2_xxs", "iq2_xs", "iq2_s", "iq3_xxs", "iq3_s",
                         "q5_k", "q6_k")
     MOE_CORE5 = ("q4_k", "q5_1", "q8_0", "q4_0", "mxfp4")
-    MOE_GLU_EXT = ("q5_k", "q6_k", "iq2_s", "iq3_s")
+    MOE_GLU_EXT = ("q5_k", "q6_k", "iq2_s", "iq3_s", "iq4_xs")
     MOE_DN_EXT  = ("q5_k", "q6_k", "iq4_xs")
     MOE_WMMA_GLU = ("q4_k", "q5_1", "q8_0", "mxfp4", "q5_k", "q6_k", "iq2_s", "iq3_s")
     MOE_WMMA_DN  = ("q4_k", "q5_1", "q8_0", "mxfp4", "q5_k", "q6_k", "iq4_xs")
