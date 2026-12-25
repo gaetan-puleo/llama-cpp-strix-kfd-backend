@@ -282,7 +282,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
         return launch_args(runtime, "k_ssm_scan_f32", nr, nh, ns, 128, 1, 1, wargs);
     };
 
-    // PM4 Ring-Image Graph Replay Cache (32-slot LRU, exact + parameterized karg patching!)
+    // PM4 Ring-Image Graph Replay Cache (LRU, exact + parameterized karg patching!)
     static const bool no_replay = std::getenv("GGML_KFD_NO_REPLAY") != nullptr;
     static const bool no_param_replay = std::getenv("GGML_KFD_NO_PARAM_REPLAY") != nullptr;
     static const bool has_zipf_dump = std::getenv("GGML_KFD_ZIPF_DUMP") != nullptr;
@@ -389,8 +389,12 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
         std::vector<uint32_t> ep_unit_off;
         std::vector<uint32_t> ep_unit_idx;
     };
-    static constexpr int kReplayMaxSlots = 32;
-    const int n_replay_slots = kReplayMaxSlots;
+    // One slot per batch size and per 256 tokens of context (llama.cpp rebuilds its graphs every 256 tokens).
+    static constexpr int kReplayMaxSlots = 256;
+    static const int n_replay_slots = []() {
+        const char* e = std::getenv("GGML_KFD_REPLAY_SLOTS");
+        return std::clamp((e && e[0]) ? std::atoi(e) : 128, 1, kReplayMaxSlots);
+    }();
     static thread_local CachedGraph replay_cache[kReplayMaxSlots];
     static thread_local uint64_t replay_lru = 0;
     const void* cg_first_data = (cgraph->n_nodes > 0 && cgraph->nodes[0]) ? cgraph->nodes[0]->data : nullptr;
