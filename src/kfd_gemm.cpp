@@ -420,6 +420,9 @@ bool dispatch_fast_mv_mm(
         w9a.u64(b->nb[1]); w9a.u64(b->nb[2]); w9a.u64(b->nb[3]);
         w9a.u64(dst->nb[0]); w9a.u64(dst->nb[1]); w9a.u64(dst->nb[2]); w9a.u64(dst->nb[3]);
         w9a.u32(add_sm);
+        if (m >= kfd_q8_m8_from() && k % 512u == 0u && a->nb[1] <= 0x3fffffffULL) {
+            return launch_args_static(runtime, "k_sp_mm_r8_q8_0_m8_slc", (n + 7u) / 8u, gy_m, bz, 128, 1, 1, w9a);
+        }
         return launch_args_static(runtime, "k_sp_mm_r4_q8_0_m4_slc",
                                   (n + 3u) / 4u, gy_m, bz, 128, 1, 1, w9a);
     }

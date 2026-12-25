@@ -50,7 +50,7 @@ Or copy both `build/libggml-kfd.so` and `build/kfd_kernels.hsaco` into `$HOME/ll
 
 - **All GGUF quant types** (`F32`, `F16`, `BF16`, `F8_E4M3`, `Q4_0`–`Q8_0`, `Q2_K`–`Q6_K`, `IQ1`–`IQ4`, `MXFP4`, `NVFP4`, `Q1_0`, `Q2_0`, `TQ1_0`, `TQ2_0`, `PTQ1_0`), including quantized KV caches.
 - **Vision & speculative decoding:** full GPU `--mmproj` support, plus batched `draft-mtp` and `draft-dflash2`.
-- **Strix Halo optimizations:** 32 MiB MALL cache pinning, parameterized PM4 graph replay, exact 2-stage `lm_head` + 40-CU Top-K, and zero-overhead persistent autotuning (`tools/kfd_autotune.py`).
+- **Strix Halo optimizations:** 32 MiB MALL cache pinning, parameterized PM4 graph replay, optional 2-stage `lm_head`, 40-CU Top-K, and zero-overhead persistent autotuning (`tools/kfd_autotune.py`).
 - **Verified:** `28,666/28,666` `test-backend-ops` (`GGML_KFD_DETERMINISTIC=1`), `0` UBSan traps, `0` ASan/LSan leaks, `36/36` `llama-quantize` formats tested on `KFD0`, `60k` needle recall `3/3`.
 
 ## Key Environment Variables
@@ -61,7 +61,7 @@ Or copy both `build/libggml-kfd.so` and `build/kfd_kernels.hsaco` into `$HOME/ll
 | `GGML_KFD_HSACO` | *sibling of `.so`* | Override path to `kfd_kernels.hsaco` |
 | `GGML_KFD_AUTOTUNE` | *read-only load* | `1`: probe & save `~/.cache/ggml-kfd/autotune.json`; `0`: bypass |
 | `GGML_KFD_DETERMINISTIC` | `0` | `1`: bit-exact deterministic paths (`104/104` `GATED_DELTA_NET`) |
-| `GGML_KFD_LM_HEAD_2STAGE` | `1` | `0`: disable 2-stage `lm_head` screening |
+| `GGML_KFD_LM_HEAD_2STAGE` | `0` | `1`: 2-stage `lm_head` screening (faster, but scores outside the 512 best are 2-bit) |
 | `GGML_KFD_TIMING` | `0` | `1`: print per-graph timing stats |
 
 ## Tests
