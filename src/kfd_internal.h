@@ -3243,10 +3243,11 @@ static inline bool kfd_nt_enabled() {
     static const bool enabled = (std::getenv("GGML_KFD_NO_NT") == nullptr);
     return enabled;
 }
+// Off by default: tokens outside the 512 best keep a 2-bit score. GGML_KFD_LM_HEAD_2STAGE=1 turns it on.
 static inline bool kfd_lmhead_2stage_enabled() {
     static const bool enabled = []() {
         const char* e = std::getenv("GGML_KFD_LM_HEAD_2STAGE");
-        if (!e || e[0] == '\0') return true;
+        if (!e || e[0] == '\0') return false;
         if (std::strcmp(e, "0") == 0 ||
             std::strcmp(e, "off") == 0 || std::strcmp(e, "OFF") == 0 ||
             std::strcmp(e, "false") == 0 || std::strcmp(e, "FALSE") == 0) {

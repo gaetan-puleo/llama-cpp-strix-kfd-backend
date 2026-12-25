@@ -6,8 +6,8 @@ Inspired by Loom's draft/tune.py:
   1. Runs a GGML_KFD_AUTOTUNE=1 warmup pass to populate ~/.cache/ggml-kfd/autotune.json
      for the model's exact shapes.
   2. Sweeps micro-batch sizes (-ub) for peak prefill throughput.
-  3. Sweeps KFD dispatch toggles (GGML_KFD_NO_GDN_WMMA, GGML_KFD_NO_SPARSE_FA,
-     GGML_KFD_LM_HEAD_2STAGE) with strict gain/no-regression gating.
+  3. Sweeps KFD dispatch toggles (GGML_KFD_NO_GDN_WMMA, GGML_KFD_NO_SPARSE_FA)
+     with strict gain/no-regression gating.
   4. Optionally sweeps speculative decoding draft depths (--draft-max / --spec-draft-n-max)
      and computes a context-depth gate when --draft-model or --spec-type is provided.
   5. Saves a structured JSON profile and prints ready-to-paste llama-bench / llama-server
@@ -524,8 +524,7 @@ def main(argv: list[str] | None = None) -> int:
         candidates = [
             ("GGML_KFD_NO_GDN_WMMA", "1"),
             ("GGML_KFD_NO_SPARSE_FA", "1"),
-            ("GGML_KFD_LM_HEAD_2STAGE", "0"),
-            ("GGML_KFD_LM_HEAD_2STAGE", "1"),
+            # GGML_KFD_LM_HEAD_2STAGE is left out: it trades accuracy for speed
         ]
         for key, val in candidates:
             trial_env = {**base_env, **best_env, key: val}
