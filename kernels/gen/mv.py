@@ -5994,6 +5994,115 @@ static inline void w14d_warp_sum4_dpp_(float * o0, float * o1, float * o2, float
             occ_m4 = occ_128_hi if (tname in ("tq2_0", "iq4_xs", "q4_k", "q5_k", "q6_k")) else occ_128
             out.append(emit_kernel(f"k_mm_r{m4_rows}_{tname}_m4", mm_params + ["u32 kfd_slc"], body_m4, occ_m4))
 
+        # shared by 2B and 2C: inputs of 8 tokens into the LDS, then sums and results of 2 rows per wave
+        mm8_put = "\n".join(f"            if (t{q}_ok) {{ const f32x4 v_ = nb{q}_{j}; const u32x2 p_ = {{w14d_pk_f16_(v_[0], v_[1]), w14d_pk_f16_(v_[2], v_[3])}}; "
+                            f"lds_b[{'wid' if q == 0 else 'wid + 4u'}][{j * 32}u + lane] = p_; }}"
+                            for q in range(2) for j in range(8))
+        mm8_store = f"""    if (has0) {{
+        {" ".join(f"float s{r}{t} = 0.0f;" for r in range(2) for t in range(8))}
+        w14d_warp_sum4_dpp_(&s00, &s01, &s02, &s03, acc0_0, acc0_1, acc0_2, acc0_3);
+        w14d_warp_sum4_dpp_(&s10, &s11, &s12, &s13, acc1_0, acc1_1, acc1_2, acc1_3);
+        if (m_rem > 4u) {{
+            w14d_warp_sum4_dpp_(&s04, &s05, &s06, &s07, acc0_4, acc0_5, acc0_6, acc0_7);
+            w14d_warp_sum4_dpp_(&s14, &s15, &s16, &s17, acc1_4, acc1_5, acc1_6, acc1_7);
+        }}
+        if (lane == 0u) {{
+            u8 * cr_ = c_b + (u64)r0 * c_nb0 + (u64)m_off * c_nb1;
+            const float * add_b = add_p ? (add_p + (u64)r0 + (u64)m_off * (u64)add_stride_m) : (const float *)0;
+{chr(10).join(f'''            if ({t}u < m_rem) {{
+                *(float *)(cr_ + c_nb1 * {t}u) = add_b ? (s0{t} + add_b[(u64)add_stride_m * {t}u]) : s0{t};
+                if (has1) *(float *)(cr_ + c_nb0 + c_nb1 * {t}u) = add_b ? (s1{t} + add_b[1u + (u64)add_stride_m * {t}u]) : s1{t};
+            }}''' for t in range(8))}
+        }}
+    }}
+"""
+
+        # -----------------------------------------------------------------
+        # 2B) k_mm_lds_q6_k_m8 (bx=128, gx=(n+7)/8, gy=(m+7)/8; k % 1024 == 0): weights read once for 8 tokens,
+        #     inputs shared by the 8 rows of the group in the LDS.
+        # -----------------------------------------------------------------
+        if tname == "q6_k":
+            def ld6(fn, fl):
+                L = []
+                for r in range(2):
+                    ro = "0u" if r == 0 else "ro1"
+                    L.append(f"d{r}_ = (u16)__builtin_amdgcn_raw_buffer_load_b16(ra, (int)o_c, (int)sd{r}_, {fl}); "
+                             f"sc{r}_ = (u32x2)__builtin_amdgcn_raw_buffer_load_b64(ra, (int)(o_c + sc_off), (int)ss{r}_, {fl}); "
+                             f"ql{r}_ = (u32x4)__builtin_amdgcn_raw_buffer_load_b128(ra, (int)(o_c + ql_off), (int)sql{r}_, {fl}); "
+                             f"qh{r}_ = (u32x4)__builtin_amdgcn_raw_buffer_load_b128(ra, (int)(o_c + qh_off), (int)sqh{r}_, {fl});")
+                return "\n                ".join(L)
+            chunks = []  # (row -> 4 packed 6-bit values, accumulator, offset of the inputs)
+            for w in range(4):
+                chunks.append((lambda r, w=w: f"((ql{r}_[{w}] & 0x0f0f0f0fu) | (((qh{r}_[{w}] >> qh_sh) & 0x03030303u) << 4))", "_sl", w * 4))
+                chunks.append((lambda r, w=w: f"(((ql{r}_[{w}] >> 4) & 0x0f0f0f0fu) | ((qh{r}_[{w}] >> qh_sh) & 0x30303030u))", "_sh", 64 + w * 4))
+            get = "\n".join(f"            if (t{q}_ok) {{ " + " ".join(f"nb{q}_{j} = *(const f32x4 *)(my_b{q} + kb_ + {chunks[j][2]}u);" for j in range(8)) + " }" for q in range(2))
+            comp = []
+            for j, (fn, acc, _) in enumerate(chunks):
+                comp.append("                { u32 wa0_, wb0_, wa1_, wb1_; "
+                            f"w14d_u8x4_f16x2_({fn(0)}, nb_, &wa0_, &wb0_); w14d_u8x4_f16x2_({fn(1)}, nb_, &wa1_, &wb1_);")
+                for t in range(8):
+                    c_ = f"if (m_rem > {t}u) " if t else ""
+                    comp.append(f"                  {c_}{{ const u32x2 p_ = lds_b[{t}u][{j * 32}u + lane]; " + " ".join(
+                        f"{acc}{r}_{t} = w14d_dot2_(wa{r}_, p_[0], {acc}{r}_{t}); {acc}{r}_{t} = w14d_dot2_(wb{r}_, p_[1], {acc}{r}_{t});" for r in range(2)) + " }")
+                comp.append("                  __builtin_amdgcn_sched_barrier(0); }")
+            comp = "\n".join(comp)
+            body = f"""    __attribute__((address_space(3), aligned(16))) static u32x2 lds_b[8][256];
+    const u32 lane = LID_X() & 31u;
+    const u32 wid  = uni_u32_(LID_X() >> 5);
+    const u32 r0   = uni_u32_((WG_X() * 4u + wid) * 2u);
+    const bool has0 = (r0 < n), has1 = (r0 + 1u < n);
+{batch_setup}
+    const u32 nblocks = k >> 8;
+    const u32 m_off = uni_u32_(WG_Y() * 8u);
+    if (m_off >= m) return;
+    const u32 m_rem = uni_u32_(m - m_off);
+    const bool use_slc = (uni_u32_(kfd_slc & 1u) != 0u), is_soa = (uni_u32_(kfd_slc & 2u) != 0u);
+    const u32 sb = lane >> 3, g = lane & 7u, h = g >> 2, grp = (g >> 1) & 1u, is = g & 1u;
+    const u32 ql_off = h * 64u + grp * 32u + is * 16u, qh_off = h * 32u + is * 16u, sc_off = h * 8u;
+    const u32 sc_sh = (is + grp * 2u) * 8u, qh_sh = grp * 2u, b_off = h * 128u + grp * 32u + is * 16u;
+    const u32 rl0 = uni_u32_(r0 & 15u), rl1 = uni_u32_(has1 ? rl0 + 1u : rl0), ro1 = uni_u32_(has1 ? (u32)a_nb1 : 0u);
+    const u32 r_base = is_soa ? (r0 & ~15u) : r0;
+    const u32 stride = uni_u32_(is_soa ? 3360u : 210u);
+    const __amdgpu_buffer_rsrc_t ra = w14d_buf_rsrc_(a + (u64)ia2 * a_nb2 + (u64)ia3 * a_nb3 + (u64)(has0 ? r_base : 0u) * a_nb1, is_soa ? (nblocks * 3360u) : (nblocks * 210u + ro1));
+    const u32 sql0_ = uni_u32_(is_soa ? rl0 * 128u : 0u), sql1_ = uni_u32_(is_soa ? rl1 * 128u : ro1);
+    const u32 sqh0_ = uni_u32_(is_soa ? 2048u + rl0 * 64u : 128u), sqh1_ = uni_u32_(is_soa ? 2048u + rl1 * 64u : 128u + ro1);
+    const u32 ss0_ = uni_u32_(is_soa ? 3072u + rl0 * 16u : 192u), ss1_ = uni_u32_(is_soa ? 3072u + rl1 * 16u : 192u + ro1);
+    const u32 sd0_ = uni_u32_(is_soa ? 3328u + rl0 * 2u : 208u), sd1_ = uni_u32_(is_soa ? 3328u + rl1 * 2u : 208u + ro1);
+    const u8 * b_m = b_b + (u64)m_off * b_nb1;
+    const bool t0_ok = wid < m_rem, t1_ok = wid + 4u < m_rem;
+    const float * my_b0 = (const float *)(b_m + (u64)uni_u32_(t0_ok ? wid : 0u) * b_nb1);
+    const float * my_b1 = (const float *)(b_m + (u64)uni_u32_(t1_ok ? wid + 4u : 0u) * b_nb1);
+    const f16x2 nb_ = {{(f16)(-1056.0f), (f16)(-1056.0f)}};
+    {" ".join(f"float acc{r}_{t} = 0.0f;" for r in range(2) for t in range(8))}
+    #pragma clang loop unroll(disable)
+    for (u32 i_c = sb; i_c < nblocks; i_c += 4u) {{
+        const u32 o_c = i_c * stride, kb_ = i_c * 256u + b_off;
+        u16 d0_ = 0u, d1_ = 0u; u32x2 sc0_ = {{0u,0u}}, sc1_ = {{0u,0u}};
+        u32x4 ql0_ = {{0u,0u,0u,0u}}, ql1_ = {{0u,0u,0u,0u}}, qh0_ = {{0u,0u,0u,0u}}, qh1_ = {{0u,0u,0u,0u}};
+        if (has0) {{
+            if (__builtin_expect(use_slc, 1)) {{
+                {ld6("slc", 4)}
+            }} else {{
+                {ld6("c", 0)}
+            }}
+        }}
+        {{
+            {" ".join(f"f32x4 nb{q}_{j} = {{0,0,0,0}};" for q in range(2) for j in range(8))}
+{get}
+{mm8_put}
+        }}
+        BARRIER();
+        if (has0) {{
+            {" ".join(f"float _sl{r}_{t} = 0.0f, _sh{r}_{t} = 0.0f;" for r in range(2) for t in range(8))}
+{comp}
+{chr(10).join(f'''            {{ const float _d = fp16_to_f32(d{r}_), _s0 = (float)(i8)(sc{r}_[0] >> sc_sh), _s1 = (float)(i8)(sc{r}_[1] >> sc_sh);
+              ''' + " ".join(f"acc{r}_{t} += _d * (_s0 * _sl{r}_{t} + _s1 * _sh{r}_{t});" for t in range(8)) + " }" for r in range(2))}
+        }}
+        BARRIER();
+    }}
+{mm8_store}"""
+            out.append(emit_kernel("k_mm_lds_q6_k_m8", mm_params + ["u32 kfd_slc"], body, occ_128_hi))
+
         # k_mm_sk_*_m4_slc (19 kernels) removed (0 calls across all 7 models; routed to k_mm_r{2,4}_*_m4)
                 # k_mm_r1_*_m8_slc (19 kernels) unified into k_mm_r{2,4}_*_m4 & k_mm_sk_*_m4_slc via gy=(m+3)/4!
 
