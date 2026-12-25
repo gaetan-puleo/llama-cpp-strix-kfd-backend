@@ -14,9 +14,14 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
     static const bool kfd_timing = std::getenv("GGML_KFD_TIMING") != nullptr;
     static const char* kfd_ts_env = std::getenv("GGML_KFD_TS");
     static const int kfd_ts_target = kfd_ts_env ? (std::atoi(kfd_ts_env) > 1 ? std::atoi(kfd_ts_env) : 4) : -1;
+    // GGML_KFD_TS=A-B times graphs A to B (A >= 2)
+    static const int kfd_ts_last = [&]() {
+        const char* dash = kfd_ts_env ? std::strchr(kfd_ts_env, '-') : nullptr;
+        return dash ? std::max(std::atoi(dash + 1), kfd_ts_target) : kfd_ts_target;
+    }();
     static thread_local int ts_graph_num = 0;
     static thread_local std::vector<TsRec> ts_recs;
-    const bool do_ts = (kfd_ts_target >= 0) && (ts_graph_num == kfd_ts_target);
+    const bool do_ts = (kfd_ts_target >= 0) && ts_graph_num >= kfd_ts_target && ts_graph_num <= kfd_ts_last;
     ++ts_graph_num;
     struct TsScopeGuard {
         bool active;
@@ -31,6 +36,18 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
     }
     const auto t_enter = (kfd_timing || do_ts) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     static thread_local auto t_last_exit = std::chrono::steady_clock::now();
+    // which graph: tokens in, rows out, last node
+    char t_tag[96] = "";
+    if (kfd_timing || do_ts) {
+        long long n_in = 0;
+        for (int j = 0; j < cgraph->n_nodes && n_in == 0; ++j) {
+            const ggml_tensor* t = cgraph->nodes[j];
+            if (t && t->op == GGML_OP_GET_ROWS) n_in = t->ne[1];
+        }
+        const ggml_tensor* tl = cgraph->n_nodes > 0 ? cgraph->nodes[cgraph->n_nodes - 1] : nullptr;
+        std::snprintf(t_tag, sizeof(t_tag), " g=%d in=%lld out=%lld last=%.32s", ts_graph_num - 1, n_in,
+                      tl ? static_cast<long long>(tl->ne[1]) : 0LL, tl ? tl->name : "-");
+    }
     uint32_t stat_barriers = 0u;
     uint32_t stat_flush_barriers = 0u;
     uint32_t stat_fuse[64] = {};
@@ -601,8 +618,8 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                         double s_ms   = std::chrono::duration<double, std::milli>(t_before_fin_r - t_after_match_r).count();
                         double gpu_ms = std::chrono::duration<double, std::milli>(t_exit_r - t_before_fin_r).count();
                         t_last_exit = t_exit_r;
-                        std::fprintf(stderr, "[kfd-time] nodes=%4d bars=%4u(+%u flush) out=%.3fms enc=%.3fms(m=%.3f,p=0.000,s=%.3f) gpu=%.3fms tot=%.3fms [REPLAY]\n",
-                                     cgraph->n_nodes, cg.stat_bars, cg.stat_fbars, out_ms, enc_ms, m_ms, s_ms, gpu_ms, out_ms + enc_ms + gpu_ms);
+                        std::fprintf(stderr, "[kfd-time] nodes=%4d bars=%4u(+%u flush) out=%.3fms enc=%.3fms(m=%.3f,p=0.000,s=%.3f) gpu=%.3fms tot=%.3fms%s [REPLAY]\n",
+                                     cgraph->n_nodes, cg.stat_bars, cg.stat_fbars, out_ms, enc_ms, m_ms, s_ms, gpu_ms, out_ms + enc_ms + gpu_ms, t_tag);
                     }
                     return GGML_STATUS_SUCCESS;
                 }
@@ -975,8 +992,8 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                             double s_ms   = std::chrono::duration<double, std::milli>(t_before_fin_r - t_after_patch_r).count();
                             double gpu_ms = std::chrono::duration<double, std::milli>(t_exit_r - t_before_fin_r).count();
                             t_last_exit = t_exit_r;
-                            std::fprintf(stderr, "[kfd-time] nodes=%4d bars=%4u(+%u flush) out=%.3fms enc=%.3fms(m=%.3f,p=%.3f,s=%.3f) gpu=%.3fms tot=%.3fms [PARAM-REPLAY u=%zu p=%zu]\n",
-                                         cgraph->n_nodes, cg.stat_bars, cg.stat_fbars, out_ms, enc_ms, m_ms, p_ms, s_ms, gpu_ms, out_ms + enc_ms + gpu_ms,
+                            std::fprintf(stderr, "[kfd-time] nodes=%4d bars=%4u(+%u flush) out=%.3fms enc=%.3fms(m=%.3f,p=%.3f,s=%.3f) gpu=%.3fms tot=%.3fms%s [PARAM-REPLAY u=%zu p=%zu]\n",
+                                         cgraph->n_nodes, cg.stat_bars, cg.stat_fbars, out_ms, enc_ms, m_ms, p_ms, s_ms, gpu_ms, out_ms + enc_ms + gpu_ms, t_tag,
                                          param_dirty_units.size(), param_patches.size());
                         }
                         return GGML_STATUS_SUCCESS;
@@ -9939,8 +9956,8 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
         std::vector<std::pair<double, std::string>> rows;
         for (auto& kv : by_k) rows.push_back({kv.second, kv.first});
         std::sort(rows.begin(), rows.end(), [](const std::pair<double, std::string>& a, const std::pair<double, std::string>& b){ return a.first > b.first; });
-        std::fprintf(stderr, "=== [kfd-hw-ts] kernels=%zu cpu=%.3fms gpu_wall=%.3fms (est=%.1fMHz) ksum=%.3fms gap=%.3fms ===\n",
-                     ts_recs.size(), cpu_ms, wall_ms, freq_mhz, sum_ms, wall_ms - sum_ms);
+        std::fprintf(stderr, "=== [kfd-hw-ts] kernels=%zu cpu=%.3fms gpu_wall=%.3fms (est=%.1fMHz) ksum=%.3fms gap=%.3fms%s ===\n",
+                     ts_recs.size(), cpu_ms, wall_ms, freq_mhz, sum_ms, wall_ms - sum_ms, t_tag);
         for (size_t r_ = 0; r_ < std::min<size_t>(38, rows.size()); ++r_) {
             const auto& nm = rows[r_].second;
             double ms = rows[r_].first;
@@ -9955,8 +9972,8 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
         double enc_ms = std::chrono::duration<double, std::milli>(t_before_fin - t_enter).count();
         double gpu_ms = std::chrono::duration<double, std::milli>(t_exit - t_before_fin).count();
         t_last_exit = t_exit;
-        std::fprintf(stderr, "[kfd-time] nodes=%4d bars=%4u(+%u flush) out=%.3fms enc=%.3fms gpu=%.3fms tot=%.3fms\n",
-                     cgraph->n_nodes, stat_barriers, stat_flush_barriers, out_ms, enc_ms, gpu_ms, out_ms + enc_ms + gpu_ms);
+        std::fprintf(stderr, "[kfd-time] nodes=%4d bars=%4u(+%u flush) out=%.3fms enc=%.3fms gpu=%.3fms tot=%.3fms%s [ENCODE]\n",
+                     cgraph->n_nodes, stat_barriers, stat_flush_barriers, out_ms, enc_ms, gpu_ms, out_ms + enc_ms + gpu_ms, t_tag);
         static std::atomic<int> printed_once{0};
         if (printed_once.fetch_add(1, std::memory_order_relaxed) == 3) {
             std::fprintf(stderr, "[kfd-fuse]");
