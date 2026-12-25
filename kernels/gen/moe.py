@@ -3367,9 +3367,53 @@ static inline __attribute__((always_inline)) float moe_act_eval_(float x, u32 ac
                 }}
             }}"""
 
+    def _dedup_burst4_iq4xs(rsrcs, max_cnt):
+        """_dedup_burst4 for IQ4_XS (never in SoA panels)."""
+        R = range(len(rsrcs))
+        c = []
+        c.append("        " + " ".join(f"float D{t}_{r} = 0.0f;" for t in range(max_cnt) for r in R))
+        c.append("        {")
+        c.append("            const u32 nblocks = k >> 8, sb = lane >> 4, g16 = lane & 15u, ib = g16 >> 1;")
+        c.append("            const u32 b_off = ib * 32u + (g16 & 1u) * 8u, q_o = 8u + g16 * 8u, ls_sh = 4u * ib, hs_sh = 16u + 2u * ib;")
+        c.append("            u32 o_c = sb * 136u;")
+        c.append("            #pragma clang loop unroll(disable)")
+        c.append("            for (u32 i_c = sb; i_c < nblocks; i_c += 2u) {")
+        c.append("                " + " ".join(f"u32x2 h{r}_, q{r}_;" for r in R))
+        def arm(fn):
+            return " ".join(f"h{r}_ = {fn}_so_b64_({rn}, o_c, {ro}); q{r}_ = {fn}_so_b64_({rn}, o_c + q_o, {ro});" for r, (rn, ro, _) in enumerate(rsrcs))
+        c.append("                if (__builtin_expect(use_dlc, 1)) { " + arm("moe_ld_dec_slc") + " }")
+        c.append("                else { " + arm("moe_ld_c") + " }")
+        c.append("                const u32 kb_ = i_c * 256u + b_off;")
+        c.append("                f32x4 A0, A1, A2, A3, N0 = {0,0,0,0}, N1 = {0,0,0,0}, N2 = {0,0,0,0}, N3 = {0,0,0,0};")
+        def ldb(v, t):
+            return f"{{ moe_cf32p_t p_ = (moe_cf32p_t)lds_bp[{t}] + kb_; {v}0 = *(moe_cf32x4p_t)(p_); {v}1 = *(moe_cf32x4p_t)(p_ + 4u); {v}2 = *(moe_cf32x4p_t)(p_ + 16u); {v}3 = *(moe_cf32x4p_t)(p_ + 20u); }}"
+        c.append("                " + ldb("A", 0))
+        c.append("                if (cnt > 1u) " + ldb("N", 1))
+        c.append("                __builtin_amdgcn_sched_barrier(0);")
+        for r in R:
+            c.append(f"                const float dl{r}_ = fp16_to_f32((u16)h{r}_[0]) * (float)((i32)(((h{r}_[1] >> ls_sh) & 15u) | (((h{r}_[0] >> hs_sh) & 3u) << 4)) - 32);")
+            c.append(f"                const u32 ql0{r}_ = moe_iq4nl_u8x4_(q{r}_[0] & 0x0f0f0f0fu), ql1{r}_ = moe_iq4nl_u8x4_(q{r}_[1] & 0x0f0f0f0fu);")
+            c.append(f"                const u32 qh0{r}_ = moe_iq4nl_u8x4_((q{r}_[0] >> 4) & 0x0f0f0f0fu), qh1{r}_ = moe_iq4nl_u8x4_((q{r}_[1] >> 4) & 0x0f0f0f0fu);")
+        for t in range(max_cnt):
+            v = "A" if t % 2 == 0 else "N"
+            c.append(f"                if (cnt > {t}u) {{" if t else "                {")
+            c.append(f"                    const float b_ = 128.0f * (((({v}0[0]+{v}0[1])+({v}0[2]+{v}0[3])) + (({v}1[0]+{v}1[1])+({v}1[2]+{v}1[3]))) + ((({v}2[0]+{v}2[1])+({v}2[2]+{v}2[3])) + (({v}3[0]+{v}3[1])+({v}3[2]+{v}3[3]))));")
+            for r in R:
+                c.append(f"                    D{t}_{r} += dl{r}_ * (((dot4_u8_f32x4_(ql0{r}_, {v}0) + dot4_u8_f32x4_(ql1{r}_, {v}1)) + (dot4_u8_f32x4_(qh0{r}_, {v}2) + dot4_u8_f32x4_(qh1{r}_, {v}3))) - b_);")
+            if t + 2 < max_cnt:
+                c.append(f"                    if (cnt > {t + 2}u) " + ldb(v, t + 2))
+            c.append("                    __builtin_amdgcn_sched_barrier(0);")
+            c.append("                }")
+        c.append("                o_c += 272u;")
+        c.append("            }")
+        c.append("        }")
+        return "\n".join(c)
+
     def _dedup_burst4(tname, rsrcs, max_cnt):
         """Dot products of 4 rows with all the tokens of an expert, weights read once, into D<token>_<row>.
         rsrcs: (buffer, row offset, row in the SoA panel) for each row."""
+        if tname == "iq4_xs":
+            return _dedup_burst4_iq4xs(rsrcs, max_cnt)
         R = range(len(rsrcs))
         q5 = tname == "q5_k"
         b1, b2, b3 = (4, 32, 36) if q5 else (4, 64, 68)
@@ -3590,7 +3634,7 @@ static inline __attribute__((always_inline)) float moe_act_eval_(float x, u32 ac
 
     # 1B2. SMALL-BATCH M=2..16 GATE + UP: one task = one expert and up to 4 tokens, 4 weight rows at a time
     #      (same arguments as the task mode of k_moe_glu_m1_*)
-    for tname in ("q5_k", "q6_k"):
+    for tname in ("q5_k", "q6_k", "iq4_xs"):
         body = f"""    __attribute__((address_space(3), aligned(8))) static u64 lds_bp[4];
     const u32 lane = LID_X() & 31u;
     const u32 wid  = uni_u32_(LID_X() >> 5);

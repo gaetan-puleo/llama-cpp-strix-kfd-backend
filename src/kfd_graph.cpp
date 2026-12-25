@@ -8621,12 +8621,13 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                                                use_u32 ? 64 : 128, 1, 1, a);
                         if (fused_ok) ctx->registry->moe_buf_in_use = true;
                     }
-                } else if ((sw_ag->type == GGML_TYPE_Q5_K || sw_ag->type == GGML_TYPE_Q6_K) &&
+                } else if ((sw_ag->type == GGML_TYPE_Q5_K || sw_ag->type == GGML_TYPE_Q6_K ||
+                            (sw_ag->type == GGML_TYPE_IQ4_XS && kfd_iq4_glu_dedup())) &&
                            n_tokens >= 2u && n_tokens <= 16u && n_slots * n_tokens <= 256u &&
                            fuse_out->nb[0] == 4u) {
                     void* tbuf = w9a_ensure_moe_tasks(runtime, ctx->registry, ids);
                     if (tbuf) {
-                        const bool dedup = kfd_moe_dedup_burst();
+                        const bool dedup = sw_ag->type == GGML_TYPE_IQ4_XS || kfd_moe_dedup_burst();
                         std::snprintf(kn, sizeof(kn), dedup ? "k_moe_glu_dedup_%s" : "k_moe_glu_m1_%s", type_suffix(sw_ag->type));
                         ArgBuf a;
                         a.ptr(ag_ptr); a.ptr(au_ptr);
