@@ -8895,6 +8895,9 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
             if (!unit.moe_use_wmma) {
                 const bool dn_ded_m1 = moe_has_ded_dn_m1_wmma(as->type);
                 const bool dn_ded_m4 = moe_has_ded_dn_m4(as->type);
+                const bool dn_q4_dedup = as->type == GGML_TYPE_Q4_K && kfd_q4k_down_dedup() &&
+                                         fuse_out->nb[0] == 4u && probs->nb[1] == 4u &&
+                                         (probs->nb[2] & 3u) == 0u && probs->nb[2] < (65536u << 2);
                 const bool moe_m14_soa_tp = dn_ded_m1 && KfdRegistry::soa_type_ok(as->type);
                 const bool down_soa = moe_m14_soa_tp && ctx->registry->find_soa_exact(as, n, k);
                 if (!down_soa && ctx->registry->has_soa_overlap(as)) {
@@ -8933,7 +8936,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                         fused_ok = launch_args(runtime, kn, grid_for(n, 8u), 1, 1, 64, 1, 1, a);
                         if (fused_ok && used_mb44) ctx->registry->moe_buf_in_use = true;
                     }
-                } else if (dn_ded_m4) {
+                } else if (dn_ded_m4 && !dn_q4_dedup) {
                     void* tbuf = w9a_ensure_moe_tasks(runtime, ctx->registry, ids);
                     if (tbuf) {
                         const bool probs_alias = ranges_overlap(tensor_range(fuse_out), tensor_range(probs));
@@ -8988,7 +8991,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                             if (fused_ok) ctx->registry->moe_buf_in_use = true;
                         }
                     }
-                } else if ((as->type == GGML_TYPE_Q5_K || as->type == GGML_TYPE_Q6_K) &&
+                } else if ((as->type == GGML_TYPE_Q5_K || as->type == GGML_TYPE_Q6_K || dn_q4_dedup) &&
                            nt >= 2u && nt <= 16u && ns * nt <= 256u &&
                            fuse_out->nb[0] == 4u && probs->nb[1] == 4u &&
                            (probs->nb[2] & 3u) == 0u && probs->nb[2] < (65536u << 2)) {
@@ -9017,7 +9020,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                             }
                         }
                         if (ok_m4) {
-                            const bool dedup = kfd_moe_dedup_burst();
+                            const bool dedup = dn_q4_dedup || kfd_moe_dedup_burst();
                             std::snprintf(kn, sizeof(kn), dedup ? "k_moe_down_dedup_%s" : "k_moe_down_wsum_m1_%s", type_suffix(as->type));
                             ArgBuf a;
                             a.ptr(as->data); a.ptr(b->data); a.ptr(probs_ptr); a.ptr(fuse_out->data);
