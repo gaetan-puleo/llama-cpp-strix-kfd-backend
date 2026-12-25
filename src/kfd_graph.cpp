@@ -8824,7 +8824,8 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                         const uint32_t p_rows_w = KfdRegistry::soa_panel_rows(sw_ag->type);
                         const bool ag_off_ok = (sw_ag->nb[1] > 0u) && ((unit.moe_ag_off % (p_rows_w * sw_ag->nb[1])) == 0u);
                         const bool au_off_ok = (sw_au->nb[1] > 0u) && ((unit.moe_au_off % (p_rows_w * sw_au->nb[1])) == 0u);
-                        const bool glu_wmma_ded = moe_has_ded_glu_m1_wmma(sw_ag->type);
+                        const bool glu_wmma_ded = moe_has_ded_glu_m1_wmma(sw_ag->type) ||
+                                                  (sw_ag->type == GGML_TYPE_IQ4_XS && kfd_iq4_glu_wmma());
                         bool ag_soa = glu_wmma_ded && ((n & (p_rows_w - 1u)) == 0u) && ag_off_ok &&
                                       KfdRegistry::soa_type_ok(sw_ag->type) &&
                                       ctx->registry->find_soa_exact(sw_ag, static_cast<uint32_t>(sw_ag->ne[1]), k);

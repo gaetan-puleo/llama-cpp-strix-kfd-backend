@@ -3277,6 +3277,11 @@ static inline bool kfd_iq4_glu_m1() {
     static const bool on = kfd_env_not_zero("GGML_KFD_IQ4_GLU_M1");
     return on;
 }
+// IQ4_XS experts, gate and up, large batches
+static inline bool kfd_iq4_glu_wmma() {
+    static const bool on = kfd_env_not_zero("GGML_KFD_IQ4_GLU_WMMA");
+    return on;
+}
 // Dense Q8_0: GGML_KFD_Q8_M8 is the smallest batch that uses k_sp_mm_r8_q8_0_m8_slc (0: never)
 static inline uint32_t kfd_q8_m8_from() {
     static const uint32_t from = []() -> uint32_t {
