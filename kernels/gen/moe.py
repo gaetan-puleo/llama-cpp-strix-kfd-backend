@@ -3367,6 +3367,87 @@ static inline __attribute__((always_inline)) float moe_act_eval_(float x, u32 ac
                 }}
             }}"""
 
+    def _dedup_burst4(tname, rsrcs, max_cnt):
+        """Dot products of 4 rows with all the tokens of an expert, weights read once, into D<token>_<row>.
+        rsrcs: (buffer, row offset, row in the SoA panel) for each row."""
+        R = range(len(rsrcs))
+        q5 = tname == "q5_k"
+        b1, b2, b3 = (4, 32, 36) if q5 else (4, 64, 68)
+        c = []
+        c.append("        " + " ".join(f"float D{t}_{r} = 0.0f;" for t in range(max_cnt) for r in R))
+        c.append("        {")
+        c.append("            const u32 nblocks = k >> 8, sb = lane >> 4, g16 = lane & 15u;")
+        if q5:
+            c.append("            const u32 chunk = g16 >> 2, pos = (g16 & 3u) * 8u, sc_sh = (chunk & 1u) * 16u, b_off = chunk * 64u + pos;")
+            c.append("            const u32 hb_lo = 2u * chunk, hb_hi = 2u * chunk + 1u, hm_o = pos, q_o = chunk * 32u + pos;")
+            c.append("            const u32 blk_stride = uni_u32_(is_soa ? 2816u : 176u), step_o = uni_u32_(is_soa ? 5632u : 352u);")
+            for r, (_, ro, rl) in enumerate(rsrcs):
+                c.append(f"            const u32 sh{r}_ = uni_u32_(is_soa ? (2560u + ({rl}) * 16u) : ({ro})), shm{r}_ = uni_u32_(is_soa ? (2048u + ({rl}) * 32u) : (({ro}) + 16u)), sq{r}_ = uni_u32_(is_soa ? (({rl}) * 128u) : (({ro}) + 48u));")
+        else:
+            c.append("            const u32 h = g16 >> 3, p = (g16 >> 2) & 1u, l0 = (g16 & 3u) * 8u;")
+            c.append("            const u32 b_off = h * 128u + p * 32u + l0, sc_o = h * 8u, sc_sh = (p * 2u + (l0 >> 4)) * 8u;")
+            c.append("            const u32 ql_o = h * 64u + p * 32u + l0, qh_o = h * 32u + l0, qh_sh_lo = 2u * p, qh_sh_hi = 2u * p + 4u;")
+            c.append("            const u32 blk_stride = uni_u32_(is_soa ? 3360u : 210u), step_o = uni_u32_(is_soa ? 6720u : 420u);")
+            for r, (_, ro, rl) in enumerate(rsrcs):
+                c.append(f"            const u32 sd{r}_ = uni_u32_(is_soa ? (3328u + ({rl}) * 2u) : (({ro}) + 208u)), ss{r}_ = uni_u32_(is_soa ? (3072u + ({rl}) * 16u) : (({ro}) + 192u)), sql{r}_ = uni_u32_(is_soa ? (({rl}) * 128u) : ({ro})), sqh{r}_ = uni_u32_(is_soa ? (2048u + ({rl}) * 64u) : (({ro}) + 128u));")
+        c.append("            u32 o_c = sb * blk_stride;")
+        c.append("            #pragma clang loop unroll(disable)")
+        c.append("            for (u32 i_c = sb; i_c < nblocks; i_c += 2u) {")
+        def arm(fn):
+            if q5:
+                return " ".join(f"h{r}_ = {fn}_so_b128_({x[0]}, o_c, sh{r}_); hm{r}_ = {fn}_so_b64_({x[0]}, o_c + hm_o, shm{r}_); q{r}_ = {fn}_so_b64_({x[0]}, o_c + q_o, sq{r}_);" for r, x in enumerate(rsrcs))
+            return " ".join(f"dd{r}_ = {fn}_so_b16_({x[0]}, o_c, sd{r}_); sc{r}_ = {fn}_so_b64_({x[0]}, o_c + sc_o, ss{r}_); ql{r}_ = {fn}_so_b64_({x[0]}, o_c + ql_o, sql{r}_); qh{r}_ = {fn}_so_b64_({x[0]}, o_c + qh_o, sqh{r}_);" for r, x in enumerate(rsrcs))
+        c.append("                " + " ".join((f"u32x4 h{r}_; u32x2 hm{r}_, q{r}_;" if q5 else f"u16 dd{r}_; u32x2 sc{r}_, ql{r}_, qh{r}_;") for r in R))
+        c.append("                if (__builtin_expect(use_dlc, 1)) { " + arm("moe_ld_dec_slc") + " }")
+        c.append("                else { " + arm("moe_ld_c") + " }")
+        c.append("                const u32 kb_ = i_c * 256u + b_off;")
+        c.append("                f32x4 A0, A1, A2, A3, N0 = {0,0,0,0}, N1 = {0,0,0,0}, N2 = {0,0,0,0}, N3 = {0,0,0,0};")
+        def ldb(v, t):
+            return f"{{ moe_cf32p_t p_ = (moe_cf32p_t)lds_bp[{t}] + kb_; {v}0 = *(moe_cf32x4p_t)(p_); {v}1 = *(moe_cf32x4p_t)(p_ + {b1}u); {v}2 = *(moe_cf32x4p_t)(p_ + {b2}u); {v}3 = *(moe_cf32x4p_t)(p_ + {b3}u); }}"
+        c.append("                " + ldb("A", 0))
+        c.append("                if (cnt > 1u) " + ldb("N", 1))
+        c.append("                __builtin_amdgcn_sched_barrier(0);")
+        for r in R:
+            if q5:
+                c.append(f"""                u32 sc0{r}_, sc1{r}_, m0{r}_, m1{r}_;
+                if (is_soa) {{
+                    u32 soa_sh_ = (0u - (chunk << 3)) & 31u;
+                    u32 hi_ = (chunk >= 2u) ? h{r}_[3] : h{r}_[2];
+                    u32 lo_ = (chunk < 2u) ? h{r}_[1] : ((chunk == 2u) ? h{r}_[2] : h{r}_[3]);
+                    u32 pk_ = __builtin_amdgcn_alignbit(hi_, lo_, soa_sh_);
+                    sc0{r}_ = pk_ & 63u; m0{r}_ = (pk_ >> 6u) & 63u; sc1{r}_ = (pk_ >> 12u) & 63u; m1{r}_ = (pk_ >> 18u) & 63u;
+                }} else {{
+                    moe_unpack_q45_scales_(h{r}_[1], h{r}_[2], h{r}_[3], chunk, sc_sh, &sc0{r}_, &sc1{r}_, &m0{r}_, &m1{r}_);
+                }}
+                const float d{r}_ = fp16_to_f32((u16)h{r}_[0]), dm{r}_ = fp16_to_f32((u16)(h{r}_[0] >> 16));
+                const float dsc0{r}_ = d{r}_ * (float)sc0{r}_, dsc1{r}_ = d{r}_ * (float)sc1{r}_, dm0{r}_ = dm{r}_ * (float)m0{r}_, dm1{r}_ = dm{r}_ * (float)m1{r}_;
+                const u32 ql0{r}_ = moe_q5_pack4_(q{r}_[0], hm{r}_[0], hb_lo), ql1{r}_ = moe_q5_pack4_(q{r}_[1], hm{r}_[1], hb_lo);
+                const u32 qh0{r}_ = moe_q5_pack4_(q{r}_[0] >> 4, hm{r}_[0], hb_hi), qh1{r}_ = moe_q5_pack4_(q{r}_[1] >> 4, hm{r}_[1], hb_hi);""")
+            else:
+                c.append(f"""                const float d{r}_ = fp16_to_f32(dd{r}_);
+                const float dsl{r}_ = d{r}_ * (float)(i8)(sc{r}_[0] >> sc_sh), dsh{r}_ = d{r}_ * (float)(i8)(sc{r}_[1] >> sc_sh);
+                const u32 ql0{r}_ = moe_q6_pack4_(ql{r}_[0], qh{r}_[0], qh_sh_lo), ql1{r}_ = moe_q6_pack4_(ql{r}_[1], qh{r}_[1], qh_sh_lo);
+                const u32 qh0{r}_ = moe_q6_pack4_(ql{r}_[0] >> 4, qh{r}_[0], qh_sh_hi), qh1{r}_ = moe_q6_pack4_(ql{r}_[1] >> 4, qh{r}_[1], qh_sh_hi);""")
+        sc32 = "" if q5 else "32.0f * "
+        for t in range(max_cnt):
+            v = "A" if t % 2 == 0 else "N"
+            c.append(f"                if (cnt > {t}u) {{" if t else "                {")
+            c.append(f"                    const float blo_ = {sc32}((({v}0[0]+{v}0[1])+({v}0[2]+{v}0[3])) + (({v}1[0]+{v}1[1])+({v}1[2]+{v}1[3])));")
+            c.append(f"                    const float bhi_ = {sc32}((({v}2[0]+{v}2[1])+({v}2[2]+{v}2[3])) + (({v}3[0]+{v}3[1])+({v}3[2]+{v}3[3])));")
+            for r in R:
+                dots = f"const float slo_ = dot4_u8_f32x4_(ql0{r}_, {v}0) + dot4_u8_f32x4_(ql1{r}_, {v}1), shi_ = dot4_u8_f32x4_(qh0{r}_, {v}2) + dot4_u8_f32x4_(qh1{r}_, {v}3);"
+                acc = (f"D{t}_{r} += (dsc0{r}_ * slo_ + dsc1{r}_ * shi_) - (dm0{r}_ * blo_ + dm1{r}_ * bhi_);" if q5 else
+                       f"D{t}_{r} += dsl{r}_ * (slo_ - blo_) + dsh{r}_ * (shi_ - bhi_);")
+                c.append(f"                    {{ {dots} {acc} }}")
+            if t + 2 < max_cnt:
+                c.append(f"                    if (cnt > {t + 2}u) " + ldb(v, t + 2))
+            c.append("                    __builtin_amdgcn_sched_barrier(0);")
+            c.append("                }")
+        c.append("                o_c += step_o;")
+        c.append("            }")
+        c.append("        }")
+        return "\n".join(c)
+
     # =========================================================================
     # 1B. DECODE M=1 FUSED MoE GATE + UP + (BIAS) + ALL-7 GLU (4 wt rows/wave!)
     # =========================================================================
@@ -3506,6 +3587,64 @@ static inline __attribute__((always_inline)) float moe_act_eval_(float x, u32 ac
     }}
 """
             out.append(emit_kernel(f"k_moe_glu_m1_{tname}", glu_m1_params + ["u32 kfd_slc"], body, occ_64))
+
+    # 1B2. SMALL-BATCH M=2..16 GATE + UP: one task = one expert and up to 4 tokens, 4 weight rows at a time
+    #      (same arguments as the task mode of k_moe_glu_m1_*)
+    for tname in ("q5_k", "q6_k"):
+        body = f"""    __attribute__((address_space(3), aligned(8))) static u64 lds_bp[4];
+    const u32 lane = LID_X() & 31u;
+    const u32 wid  = uni_u32_(LID_X() >> 5);
+    const u32 ni0  = uni_u32_((WG_X() * 2u + wid) * 2u);
+    moe_cu32p_t tasks_buf = (moe_cu32p_t)ids;
+    const u32 task_id = uni_u32_(WG_Y());
+    if (task_id >= uni_u32_(tasks_buf[0])) return;
+    const u32 tbase  = 4u + task_id * 6u;
+    const i32 expert = (i32)uni_u32_(tasks_buf[tbase + 0u]);
+    const u32 cnt    = uni_u32_(tasks_buf[tbase + 1u]);
+    if (LID_X() < cnt) {{
+        u32 pt = tasks_buf[tbase + 2u + LID_X()];
+        lds_bp[LID_X()] = (u64)(b + (u64)((b_ne1 == 1u) ? 0u : ((pt & 0xffffu) % b_ne1)) * b_nb1 + (u64)(pt >> 16) * ids_nb0);
+    }}
+    BARRIER();
+    if (ni0 >= n) return;
+    const u32 ni1 = ni0 + 1u;
+    const bool has1 = (ni1 < n);
+    float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f, u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
+    float g4 = 0.0f, g5 = 0.0f, g6 = 0.0f, g7 = 0.0f, u4 = 0.0f, u5 = 0.0f, u6 = 0.0f, u7 = 0.0f;
+    if (expert >= 0) {{
+        const bool use_dlc = (uni_u32_(kfd_slc & 1u) != 0u);
+        const bool is_soa  = (uni_u32_(kfd_slc & 2u) != 0u);
+        const u32 rbytes = {rbytes_expr(tname)};
+        const u32 rl0 = uni_u32_(ni0 & 15u), rl1 = uni_u32_(has1 ? (rl0 + 1u) : rl0);
+        const u32 g_ro1 = uni_u32_(has1 ? (u32)ag_nb1 : 0u), u_ro1 = uni_u32_(has1 ? (u32)au_nb1 : 0u);
+        const u32 ni_base = is_soa ? (ni0 & ~15u) : ni0;
+        const __amdgpu_buffer_rsrc_t rg = moe_buf_rsrc_(ag + (u64)ni_base * ag_nb1 + (u64)(u32)expert * ag_nb2, is_soa ? (rbytes * 16u) : (rbytes + g_ro1));
+        const __amdgpu_buffer_rsrc_t ru = moe_buf_rsrc_(au + (u64)ni_base * au_nb1 + (u64)(u32)expert * au_nb2, is_soa ? (rbytes * 16u) : (rbytes + u_ro1));
+{_dedup_burst4(tname, [("rg", "0u", "rl0"), ("rg", "g_ro1", "rl1"), ("ru", "0u", "rl0"), ("ru", "u_ro1", "rl1")], 4)}
+        moe_warp_sum4_dpp_(&g0, &g1, &g2, &g3, D0_0, D1_0, D2_0, D3_0);
+        moe_warp_sum4_dpp_(&g4, &g5, &g6, &g7, D0_1, D1_1, D2_1, D3_1);
+        moe_warp_sum4_dpp_(&u0, &u1, &u2, &u3, D0_2, D1_2, D2_2, D3_2);
+        moe_warp_sum4_dpp_(&u4, &u5, &u6, &u7, D0_3, D1_3, D2_3, D3_3);
+    }}
+    if (lane == 0u) {{
+        const float bg0 = (bg && expert >= 0) ? *(moe_cf32p_t)(bg + (u64)(u32)expert * bg_nb1 + (u64)ni0 * 4u) : 0.0f;
+        const float bu0 = (bu && expert >= 0) ? *(moe_cf32p_t)(bu + (u64)(u32)expert * bu_nb1 + (u64)ni0 * 4u) : 0.0f;
+        const float bg1 = (bg && expert >= 0 && has1) ? *(moe_cf32p_t)(bg + (u64)(u32)expert * bg_nb1 + (u64)ni1 * 4u) : 0.0f;
+        const float bu1 = (bu && expert >= 0 && has1) ? *(moe_cf32p_t)(bu + (u64)(u32)expert * bu_nb1 + (u64)ni1 * 4u) : 0.0f;
+        #define MOE_GLU_ST_(T_, G0_, U0_, G1_, U1_) do {{ \\
+            const u32 pt_ = tasks_buf[tbase + 2u + (T_)]; \\
+            moe_f32p_t o_ = (moe_f32p_t)(c + (u64)ni0 * 4u + (u64)(pt_ & 0xffffu) * c_nb1 + (u64)(pt_ >> 16) * c_nb0); \\
+            o_[0] = glu_eval_((G0_) + bg0, (U0_) + bu0, glu_op, alpha, limit); \\
+            if (has1) o_[1] = glu_eval_((G1_) + bg1, (U1_) + bu1, glu_op, alpha, limit); \\
+        }} while (0)
+        MOE_GLU_ST_(0u, g0, u0, g4, u4);
+        if (cnt > 1u) MOE_GLU_ST_(1u, g1, u1, g5, u5);
+        if (cnt > 2u) MOE_GLU_ST_(2u, g2, u2, g6, u6);
+        if (cnt > 3u) MOE_GLU_ST_(3u, g3, u3, g7, u7);
+        #undef MOE_GLU_ST_
+    }}
+"""
+        out.append(emit_kernel(f"k_moe_glu_dedup_{tname}", glu_m1_params + ["u32 kfd_slc"], body, occ_64))
 
     # Universal rare-quant M=1 GLU (replaces 13 rare glu_m1_* + 13 rare glu_m4_* = -25 kernels; uniform-SGPR u32 qtype)
     rare_glu_m1_body = """    const u32 lane = LID_X() & 31u;
@@ -3750,6 +3889,95 @@ static inline __attribute__((always_inline)) float moe_act_eval_(float x, u32 ac
     }}
 """
             out.append(emit_kernel(f"k_moe_down_wsum_m1_{tname}", dn_m1_params + ["u32 kfd_slc"], body, occ_64))
+
+    # 1C2. SMALL-BATCH M=2..16 DOWN + WSUM: 4 weight rows at a time (same arguments as the task mode of k_moe_down_wsum_m1_*)
+    for tname in ("q5_k", "q6_k"):
+        rows4 = [("ra", "0u", "rl0"), ("ra", "ro1", "rl1"), ("ra", "ro2", "rl2"), ("ra", "ro3", "rl3")]
+        body = f"""    __attribute__((address_space(3), aligned(8))) static u64 lds_bp[8];
+    __attribute__((address_space(3), aligned(4))) static u32 lds_lt[8];
+    __attribute__((address_space(3), aligned(4))) static float lds_pr[8];
+    __attribute__((address_space(3), aligned(4))) static float lds_tot[2][4][8];
+    const u32 lane = LID_X() & 31u;
+    const u32 wid  = uni_u32_(LID_X() >> 5);
+    const u32 r0   = uni_u32_((WG_X() * 2u + wid) * 4u);
+    lds_tot[wid][lane >> 3][lane & 7u] = 0.0f;
+    const u32 rbytes = {rbytes_expr(tname)};
+    const bool use_dlc = (uni_u32_(kfd_slc & 1u) != 0u);
+    const bool is_soa  = (uni_u32_(kfd_slc & 2u) != 0u);
+    const bool has1 = (r0 + 1u < n), has2 = (r0 + 2u < n), has3 = (r0 + 3u < n);
+    const u32 rl0 = uni_u32_(r0 & 15u), rl1 = uni_u32_(has1 ? rl0 + 1u : rl0), rl2 = uni_u32_(has2 ? rl0 + 2u : rl0), rl3 = uni_u32_(has3 ? rl0 + 3u : rl0);
+    const u32 ro1 = uni_u32_(has1 ? (u32)a_nb1 : 0u), ro2 = uni_u32_(has2 ? (u32)a_nb1 * 2u : 0u), ro3 = uni_u32_(has3 ? (u32)a_nb1 * 3u : 0u);
+    const u32 r_base = is_soa ? (r0 & ~15u) : r0;
+    const u32 rbytes_all = uni_u32_(is_soa ? (rbytes * 16u) : (rbytes + (has3 ? ro3 : (has2 ? ro2 : ro1))));
+    moe_cu32p_t tasks_buf = (moe_cu32p_t)ids;
+    const u32 m = n_slots;
+    const u32 p_stride_f32 = uni_u32_(kfd_slc >> 16);
+    const u32 n_valid = uni_u32_(tasks_buf[1]);
+    const u32 tb_ = uni_u32_(WG_Y() * 8u);
+    #pragma clang loop unroll(disable)
+    for (u32 u = 0u; u < n_valid; ++u) {{
+        const u32 tbase  = 4u + u * 6u;
+        const i32 expert = (i32)uni_u32_(tasks_buf[tbase + 0u]);
+        const u32 cnt0   = uni_u32_(tasks_buf[tbase + 1u]);
+        const bool merge2 = (u + 1u < n_valid) && ((i32)uni_u32_(tasks_buf[tbase + 6u]) == expert);
+        const u32 cnt    = cnt0 + (merge2 ? uni_u32_(tasks_buf[tbase + 7u]) : 0u);
+        if (merge2) ++u;
+        if (m > 8u) {{
+            bool any_in = false;
+            for (u32 ti_ = 0u; ti_ < cnt; ++ti_) {{
+                u32 pt_ = (ti_ < cnt0) ? uni_u32_(tasks_buf[tbase + 2u + ti_]) : uni_u32_(tasks_buf[tbase + 8u + (ti_ - cnt0)]);
+                if (((pt_ >> 16) - tb_) < 8u) {{ any_in = true; break; }}
+            }}
+            if (!any_in) continue;
+        }}
+        if (LID_X() < 8u) {{
+            u32 ti_ = LID_X();
+            if (ti_ < cnt) {{
+                u32 pt = (ti_ < cnt0) ? tasks_buf[tbase + 2u + ti_] : tasks_buf[tbase + 8u + (ti_ - cnt0)];
+                u32 sl_ = pt & 0xffffu, tk_ = pt >> 16;
+                lds_bp[ti_] = (u64)(b + (u64)((b_ne1 == 1u) ? 0u : (sl_ % b_ne1)) * b_nb1 + (u64)tk_ * ids_nb0);
+                lds_lt[ti_] = tk_ - tb_;
+                lds_pr[ti_] = probs[(u64)tk_ * p_stride_f32 + sl_];
+            }} else {{
+                lds_lt[ti_] = 99u;
+                lds_pr[ti_] = 0.0f;
+            }}
+        }}
+        BARRIER();
+        if (r0 < n) {{
+        const __amdgpu_buffer_rsrc_t ra = moe_buf_rsrc_(as + (u64)r_base * a_nb1 + (u64)(u32)expert * a_nb2, rbytes_all);
+{_dedup_burst4(tname, rows4, 8)}
+{chr(10).join(f'''        moe_warp_sum4_dpp_(&D0_{r}, &D1_{r}, &D2_{r}, &D3_{r}, D0_{r}, D1_{r}, D2_{r}, D3_{r});
+        if (cnt > 4u) moe_warp_sum4_dpp_(&D4_{r}, &D5_{r}, &D6_{r}, &D7_{r}, D4_{r}, D5_{r}, D6_{r}, D7_{r});''' for r in range(4))}
+        if (lane == 0u) {{
+            #define MOE_DN_ACC_(R_, J_, DV_) do {{ u32 lt_ = lds_lt[(J_)]; if (lt_ < 8u) lds_tot[wid][(R_)][lt_] += lds_pr[(J_)] * ((DV_) * sv_ + bv_); }} while (0)
+{chr(10).join(f'''            if (r0 + {r}u < n) {{
+                const float sv_ = (scale_as && sa_mode != 0u) ? moe_load_sa_(scale_as, sa_mode, (u32)expert, r0 + {r}u, sa_nb0, sa_nb1) : 1.0f;
+                const float bv_ = bd ? *(moe_cf32p_t)(bd + (u64)(u32)expert * bd_nb1 + (u64)(r0 + {r}u) * 4u) : 0.0f;
+                MOE_DN_ACC_({r}u, 0u, D0_{r});
+                if (cnt > 1u) MOE_DN_ACC_({r}u, 1u, D1_{r});
+                if (cnt > 2u) MOE_DN_ACC_({r}u, 2u, D2_{r});
+                if (cnt > 3u) MOE_DN_ACC_({r}u, 3u, D3_{r});
+                if (cnt > 4u) {{
+                    MOE_DN_ACC_({r}u, 4u, D4_{r});
+                    if (cnt > 5u) MOE_DN_ACC_({r}u, 5u, D5_{r});
+                    if (cnt > 6u) MOE_DN_ACC_({r}u, 6u, D6_{r});
+                    if (cnt > 7u) MOE_DN_ACC_({r}u, 7u, D7_{r});
+                }}
+            }}''' for r in range(4))}
+            #undef MOE_DN_ACC_
+        }}
+        }}
+        BARRIER();
+    }}
+    if (r0 < n) {{
+        const u32 rr_ = lane >> 3, tt_ = lane & 7u;
+        if (r0 + rr_ < n && tb_ + tt_ < m) {{
+            *(moe_f32p_t)(c + (u64)(tb_ + tt_) * c_nb0 + (u64)(r0 + rr_) * 4u) = lds_tot[wid][rr_][tt_];
+        }}
+    }}
+"""
+        out.append(emit_kernel(f"k_moe_down_dedup_{tname}", dn_m1_params + ["u32 kfd_slc"], body, occ_64))
 
     # Universal rare-quant M=1 DOWN+WSUM (replaces 13 rare down_wsum_m1_* + 13 rare down_wsum_m4_* = -25 kernels; uniform-SGPR u32 qtype)
     rare_dn_m1_body = """    const u32 lane = LID_X() & 31u;

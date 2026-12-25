@@ -8622,7 +8622,8 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                            fuse_out->nb[0] == 4u) {
                     void* tbuf = w9a_ensure_moe_tasks(runtime, ctx->registry, ids);
                     if (tbuf) {
-                        std::snprintf(kn, sizeof(kn), "k_moe_glu_m1_%s", type_suffix(sw_ag->type));
+                        const bool dedup = kfd_moe_dedup_burst();
+                        std::snprintf(kn, sizeof(kn), dedup ? "k_moe_glu_dedup_%s" : "k_moe_glu_m1_%s", type_suffix(sw_ag->type));
                         ArgBuf a;
                         a.ptr(ag_ptr); a.ptr(au_ptr);
                         a.ptr(b->data); a.ptr(fuse_out->data); a.ptr(tbuf);
@@ -9009,7 +9010,8 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                             }
                         }
                         if (ok_m4) {
-                            std::snprintf(kn, sizeof(kn), "k_moe_down_wsum_m1_%s", type_suffix(as->type));
+                            const bool dedup = kfd_moe_dedup_burst();
+                            std::snprintf(kn, sizeof(kn), dedup ? "k_moe_down_dedup_%s" : "k_moe_down_wsum_m1_%s", type_suffix(as->type));
                             ArgBuf a;
                             a.ptr(as->data); a.ptr(b->data); a.ptr(probs_ptr); a.ptr(fuse_out->data);
                             a.ptr(tbuf); a.ptr(bd ? bd->data : nullptr); a.ptr(sa ? sa->data : nullptr);

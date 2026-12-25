@@ -3262,6 +3262,11 @@ static inline bool kfd_env_not_zero(const char* name) {
     const char* e = std::getenv(name);
     return !e || e[0] == '\0' || std::strcmp(e, "0") != 0;
 }
+// Q5_K and Q6_K experts, 2..16 tokens
+static inline bool kfd_moe_dedup_burst() {
+    static const bool on = kfd_env_not_zero("GGML_KFD_MOE_DEDUP_BURST");
+    return on;
+}
 // Dense Q8_0: GGML_KFD_Q8_M8 is the smallest batch that uses k_sp_mm_r8_q8_0_m8_slc (0: never)
 static inline uint32_t kfd_q8_m8_from() {
     static const uint32_t from = []() -> uint32_t {
