@@ -3286,6 +3286,15 @@ static inline uint32_t kfd_q8_m8_from() {
     }();
     return from;
 }
+// Dense Q5_K and Q6_K: GGML_KFD_QK_M8 is the smallest batch that uses k_mm_lds_q5_k_m8 and k_mm_sb1_q6_k_m8 (0: never)
+static inline uint32_t kfd_qk_m8_from() {
+    static const uint32_t from = []() -> uint32_t {
+        const char* e = std::getenv("GGML_KFD_QK_M8");
+        const int v = (e && e[0]) ? std::atoi(e) : 2;
+        return v <= 0 ? UINT32_MAX : static_cast<uint32_t>(std::max(v, 2));
+    }();
+    return from;
+}
 // Q6_K output matrix, 2..16 tokens
 static inline bool kfd_out_m8() {
     static const bool on = kfd_env_not_zero("GGML_KFD_OUT_M8");
@@ -3517,6 +3526,15 @@ static inline bool launch_w14d_mm(KfdRuntime& runtime, const ggml_tensor* a, con
     const uint32_t r_wg = ti.m4_rows * 4u;
     const uint32_t gx_r = (n + r_wg - 1u) / r_wg;
     const size_t wb_m4 = static_cast<size_t>(n) * a->nb[1];
+    // one read of the weights for 8 tokens, cached only if another group of 8 reads them again
+    if (m >= kfd_qk_m8_from() && ((a->type == GGML_TYPE_Q5_K && k % 1024u == 0u) ||
+                                  (a->type == GGML_TYPE_Q6_K && k == 256u && a->nb[1] <= 65536u && (!use_soa || n % 16u == 0u)))) {
+        const uint32_t gy8 = (m + 7u) / 8u;
+        const bool slc8 = !(gy8 > 1u && wb_m4 <= (24ULL << 20)) && kfd_use_slc_m4(wb_m4, a->data);
+        args.u32((slc8 ? 1u : 0u) | (use_soa ? 2u : 0u));
+        return a->type == GGML_TYPE_Q5_K ? launch_args(runtime, "k_mm_lds_q5_k_m8", (n + 7u) / 8u, gy8, bz, 128, 1, 1, args)
+                                         : launch_args(runtime, "k_mm_sb1_q6_k_m8", (n + 63u) / 64u, gy8, bz, 128, 1, 1, args);
+    }
     const bool slc = !(gy_m > 1u && wb_m4 <= (24ULL << 20)) && kfd_use_slc_m4(wb_m4, a->data);
     args.u32((slc ? 1u : 0u) | (use_soa ? 2u : 0u));
     // output matrix, too large for the cache: one read for 8 tokens
