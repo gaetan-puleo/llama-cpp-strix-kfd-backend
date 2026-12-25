@@ -43,6 +43,11 @@ CLANG_LINK_FLAGS = [
     "-nostdlib",
 ]
 
+# Kernels that spill at -O3 with upstream clang: compiled alone, with these extra flags.
+UPSTREAM_KERNEL_FLAGS = {
+    "k_moe_down_wsum_m4_q4_k": ["-O1"],
+}
+
 # Upstream clang wants unsigned vectors in the raw_buffer builtins, and loader_uninitialized
 # on static LDS variables. Not applied with AMD's clang.
 UPSTREAM_CLANG_COMPAT = """
@@ -167,6 +172,7 @@ def main() -> int:
 
     # Write per-family headers and shard .c files
     shards: list[tuple[str, Path, Path, Path, str]] = []  # (name, c_path, o_path, hash_path, eff_hash)
+    extra_flags: dict[str, list[str]] = {}  # shard name -> flags added after CLANG_COMPILE_FLAGS
     for fam_name, n_shards, shared_deps, _ in kgen.FAMILY_SPECS:
         fam_h_text = fix("".join(family_helpers[fam_name]))
         fam_h_name = f"h_fam_{fam_name}.h"
@@ -186,10 +192,23 @@ def main() -> int:
             inc_lines.append(f'#include "{fam_h_name}"')
         inc_prefix = "\n".join(inc_lines) + "\n"
 
+        units: list[tuple[str, list[str], list[str]]] = []  # (shard name, chunks, extra flags)
         for bidx, chunks in enumerate(family_buckets[fam_name]):
+            sname = f"shard_{fam_name}_{bidx:02d}"
+            rest = []
+            for p in chunks:
+                m = _KERNEL_NAME_RE.search(p)
+                fl = UPSTREAM_KERNEL_FLAGS.get(m.group(1)) if upstream and m else None
+                if fl:
+                    units.append((f"{sname}_{m.group(1)}", [p], fl))
+                else:
+                    rest.append(p)
+            units.append((sname, rest, []))
+
+        for sname, chunks, fl in units:
             if not chunks:
                 continue
-            sname = f"shard_{fam_name}_{bidx:02d}"
+            extra_flags[sname] = fl
             c_name = f"{sname}.c"
             o_name = f"{sname}.o"
             h_name = f"{sname}.sha256"
@@ -200,7 +219,7 @@ def main() -> int:
             o_path = shard_dir / o_name
             hash_path = shard_dir / h_name
             _write_if_changed(c_path, c_text)
-            eff_hash = _sha256("\0".join(dep_hash_parts) + "\0" + _sha256(c_text))
+            eff_hash = _sha256("\0".join(dep_hash_parts + fl) + "\0" + _sha256(c_text))
             shards.append((sname, c_path, o_path, hash_path, eff_hash))
 
     # Clean stale shard artifacts (e.g. if a shard count decreased)
@@ -242,10 +261,12 @@ def main() -> int:
     def _compile_one(item: tuple[str, Path, Path, Path, str]) -> tuple[str, float, str]:
         sname, c_path, o_path, hash_path, eff_hash = item
         tmp_o = shard_dir / f"{sname}.o.tmp"
-        inc_opt = ["-include-pch", str(pch_path)] if use_pch else ["-include", str(prelude_h)]
+        # the precompiled header does not fit other flags
+        inc_opt = ["-include-pch", str(pch_path)] if use_pch and not extra_flags[sname] else ["-include", str(prelude_h)]
         cmd = [
             clang,
             *CLANG_COMPILE_FLAGS,
+            *extra_flags[sname],
             "-I", str(shard_dir),
             *inc_opt,
             "-c", "-x", "c", str(c_path),
