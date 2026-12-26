@@ -3243,10 +3243,11 @@ static inline bool kfd_nt_enabled() {
     static const bool enabled = (std::getenv("GGML_KFD_NO_NT") == nullptr);
     return enabled;
 }
+// Off by default: tokens outside the 512 best keep a 2-bit score. GGML_KFD_LM_HEAD_2STAGE=1 turns it on.
 static inline bool kfd_lmhead_2stage_enabled() {
     static const bool enabled = []() {
         const char* e = std::getenv("GGML_KFD_LM_HEAD_2STAGE");
-        if (!e || e[0] == '\0') return true;
+        if (!e || e[0] == '\0') return false;
         if (std::strcmp(e, "0") == 0 ||
             std::strcmp(e, "off") == 0 || std::strcmp(e, "OFF") == 0 ||
             std::strcmp(e, "false") == 0 || std::strcmp(e, "FALSE") == 0) {
@@ -3255,6 +3256,59 @@ static inline bool kfd_lmhead_2stage_enabled() {
         return true;
     }();
     return enabled;
+}
+// Kernel switches: GGML_KFD_<NAME>=0 goes back to the previous kernel.
+static inline bool kfd_env_not_zero(const char* name) {
+    const char* e = std::getenv(name);
+    return !e || e[0] == '\0' || std::strcmp(e, "0") != 0;
+}
+// Q5_K and Q6_K experts, 2..16 tokens
+static inline bool kfd_moe_dedup_burst() {
+    static const bool on = kfd_env_not_zero("GGML_KFD_MOE_DEDUP_BURST");
+    return on;
+}
+// IQ4_XS experts, gate and up, 2..16 tokens
+static inline bool kfd_iq4_glu_dedup() {
+    static const bool on = kfd_env_not_zero("GGML_KFD_IQ4_GLU_DEDUP");
+    return on;
+}
+// IQ4_XS experts, gate and up, 1 token
+static inline bool kfd_iq4_glu_m1() {
+    static const bool on = kfd_env_not_zero("GGML_KFD_IQ4_GLU_M1");
+    return on;
+}
+// IQ4_XS experts, gate and up, large batches
+static inline bool kfd_iq4_glu_wmma() {
+    static const bool on = kfd_env_not_zero("GGML_KFD_IQ4_GLU_WMMA");
+    return on;
+}
+// Q4_K experts, down, 2..16 tokens
+static inline bool kfd_q4k_down_dedup() {
+    static const bool on = kfd_env_not_zero("GGML_KFD_Q4K_DOWN_DEDUP");
+    return on;
+}
+// Dense Q8_0: GGML_KFD_Q8_M8 is the smallest batch that uses k_sp_mm_r8_q8_0_m8_slc (0: never)
+static inline uint32_t kfd_q8_m8_from() {
+    static const uint32_t from = []() -> uint32_t {
+        const char* e = std::getenv("GGML_KFD_Q8_M8");
+        const int v = (e && e[0]) ? std::atoi(e) : 5;
+        return v > 0 ? static_cast<uint32_t>(v) : UINT32_MAX;
+    }();
+    return from;
+}
+// Dense Q5_K and Q6_K: GGML_KFD_QK_M8 is the smallest batch that uses k_mm_lds_q5_k_m8 and k_mm_sb1_q6_k_m8 (0: never)
+static inline uint32_t kfd_qk_m8_from() {
+    static const uint32_t from = []() -> uint32_t {
+        const char* e = std::getenv("GGML_KFD_QK_M8");
+        const int v = (e && e[0]) ? std::atoi(e) : 2;
+        return v <= 0 ? UINT32_MAX : static_cast<uint32_t>(std::max(v, 2));
+    }();
+    return from;
+}
+// Q6_K output matrix, 2..16 tokens
+static inline bool kfd_out_m8() {
+    static const bool on = kfd_env_not_zero("GGML_KFD_OUT_M8");
+    return on;
 }
 static inline uint32_t kfd_lmhead_topk() {
     static const uint32_t k = []() -> uint32_t {
@@ -3482,8 +3536,21 @@ static inline bool launch_w14d_mm(KfdRuntime& runtime, const ggml_tensor* a, con
     const uint32_t r_wg = ti.m4_rows * 4u;
     const uint32_t gx_r = (n + r_wg - 1u) / r_wg;
     const size_t wb_m4 = static_cast<size_t>(n) * a->nb[1];
+    // one read of the weights for 8 tokens, cached only if another group of 8 reads them again
+    if (m >= kfd_qk_m8_from() && ((a->type == GGML_TYPE_Q5_K && k % 1024u == 0u) ||
+                                  (a->type == GGML_TYPE_Q6_K && k == 256u && a->nb[1] <= 65536u && (!use_soa || n % 16u == 0u)))) {
+        const uint32_t gy8 = (m + 7u) / 8u;
+        const bool slc8 = !(gy8 > 1u && wb_m4 <= (24ULL << 20)) && kfd_use_slc_m4(wb_m4, a->data);
+        args.u32((slc8 ? 1u : 0u) | (use_soa ? 2u : 0u));
+        return a->type == GGML_TYPE_Q5_K ? launch_args(runtime, "k_mm_lds_q5_k_m8", (n + 7u) / 8u, gy8, bz, 128, 1, 1, args)
+                                         : launch_args(runtime, "k_mm_sb1_q6_k_m8", (n + 63u) / 64u, gy8, bz, 128, 1, 1, args);
+    }
     const bool slc = !(gy_m > 1u && wb_m4 <= (24ULL << 20)) && kfd_use_slc_m4(wb_m4, a->data);
     args.u32((slc ? 1u : 0u) | (use_soa ? 2u : 0u));
+    // output matrix, too large for the cache: one read for 8 tokens
+    if (a->type == GGML_TYPE_Q6_K && k % 1024u == 0u && wb_m4 > (24ULL << 20) && kfd_out_m8()) {
+        return launch_args(runtime, "k_mm_lds_q6_k_m8", (n + 7u) / 8u, (m + 7u) / 8u, bz, 128, 1, 1, args);
+    }
     std::snprintf(kname, sizeof(kname), "k_mm_r%u_%s_m4", ti.m4_rows, ti.sfx);
     return launch_args(runtime, kname, gx_r, gy_m, bz, 128, 1, 1, args);
 }

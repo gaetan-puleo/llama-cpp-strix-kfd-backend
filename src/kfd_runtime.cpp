@@ -864,7 +864,8 @@ struct KfdRuntime::Impl {
                                 static_cast<uint64_t>(base + rela.r_addend));
                 }
             } else if ((section.sh_type == SHT_SYMTAB || section.sh_type == SHT_DYNSYM) &&
-                       !symbol_section) {
+                       (!symbol_section || section.sh_size > symbol_section->sh_size)) {
+                // upstream clang leaves some kernels out of .dynsym: keep the larger table
                 symbol_section = &section;
             }
         }
