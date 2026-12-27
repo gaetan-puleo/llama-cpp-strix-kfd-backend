@@ -1,4 +1,5 @@
 #include "kfd_internal.h"
+#include "kfd_v2_bridge.h"
 
 namespace kfd_backend {
 
@@ -1378,6 +1379,7 @@ ggml_backend_t dev_init_backend(ggml_backend_dev_t dev, const char*) {
     ctx->backend.iface.free = backend_free;
     ctx->backend.iface.synchronize = backend_synchronize;
     ctx->backend.iface.graph_compute = backend_graph_compute;
+    ctx->backend.iface.graph_optimize = kfd_v2::bridge_optimize_graph;
     return &ctx->backend;
 }
 
@@ -1396,7 +1398,37 @@ ggml_backend_dev_t reg_get_device(ggml_backend_reg_t reg, size_t index) {
     if (index != 0) return nullptr;
     return &static_cast<KfdRegistry*>(reg->context)->dev;
 }
-void* reg_get_proc_address(ggml_backend_reg_t, const char*) { return nullptr; }
+const char* repack_buft_get_name(ggml_backend_buffer_type_t) { return "KFD_REPACK"; }
+bool repack_buft_is_host(ggml_backend_buffer_type_t) { return false; }
+size_t repack_buft_get_alloc_size(ggml_backend_buffer_type_t, const ggml_tensor* tensor) {
+    return kfd_v2::repack_get_alloc_size(tensor);
+}
+
+static ggml_backend_buffer_type_t* dev_get_extra_bufts(ggml_backend_dev_t dev) {
+    static thread_local ggml_backend_buffer_type repack_buft{};
+    static thread_local ggml_backend_buffer_type_t list[2] = {nullptr, nullptr};
+    KfdRegistry* registry = registry_from_dev(dev);
+    if (!registry) return nullptr;
+    repack_buft = registry->buft;
+    repack_buft.iface.get_name = repack_buft_get_name;
+    repack_buft.iface.is_host = repack_buft_is_host;
+    repack_buft.iface.get_alloc_size = repack_buft_get_alloc_size;
+    // Enable KFD_REPACK exposure only when explicitly opted in until all 36 legacy kernels consume padded nb1.
+    if (std::getenv("GGML_KFD_V2_REPACK") != nullptr) {
+        list[0] = &repack_buft;
+        list[1] = nullptr;
+    } else {
+        list[0] = nullptr;
+    }
+    return list;
+}
+
+void* reg_get_proc_address(ggml_backend_reg_t, const char* name) {
+    if (name && std::strcmp(name, "ggml_backend_dev_get_extra_bufts") == 0) {
+        return reinterpret_cast<void*>(dev_get_extra_bufts);
+    }
+    return nullptr;
+}
 
 ggml_backend_reg_t make_registry() {
     static std::once_flag init_once;

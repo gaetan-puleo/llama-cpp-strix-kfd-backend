@@ -1,0 +1,101 @@
+#pragma once
+
+#include "kfd_hw_profile.h"
+#include "kfd_layout.h"
+#include "kfd_model_spec.h"
+#include "kfd_planner.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+
+struct ggml_backend;
+struct ggml_backend_graph_optimize_params;
+struct ggml_cgraph;
+struct ggml_tensor;
+
+namespace kfd_v2 {
+
+struct KfdV2BridgeState {
+    KfdHwProfile hw = KfdHwProfile::strix_halo_default();
+    KfdLayoutRegistry layouts;
+    uint64_t last_model_key = 0;
+    uint64_t optimize_calls = 0;
+    uint64_t dispatched_ops = 0;
+    std::string loaded_overlay_hsaco;
+    std::string loaded_winners_path;
+    GraphPlanSummary last_summary{};
+};
+
+KfdV2BridgeState& bridge_state();
+
+// Maps ggml_type numeric id -> kfd-v2 quant_fmt name ("" if unsupported by core decoders).
+const char* ggml_type_to_v2_fmt(int ggml_type_id) noexcept;
+
+// Computes upload-time allocation size for KFD_REPACK buffer type (is_host=false).
+size_t repack_get_alloc_size(const ggml_tensor* tensor);
+
+// Runs ResidencyPlanner + KfdModelSpec once per unique graph shape inside graph_optimize.
+// Zero cost during PM4 replay. Optional env flags:
+//   GGML_KFD_V2_LOG=1     -> print residency plan, 4 KB hazards, and model_key
+//   GGML_KFD_V2_COMPILE=1 -> compile/load <model_key>.hsaco via kernels/model_compiler.py
+void bridge_optimize_graph(ggml_backend* backend,
+                           ggml_cgraph* cgraph,
+                           ggml_backend_graph_optimize_params* params);
+
+// Fast O(1) live dispatch hook for M=1 GEMV (enabled when GGML_KFD_V2_DISPATCH=1).
+// Returns true if the op was dispatched to a loaded ultra-specialized k2_gemv_* overlay kernel.
+bool bridge_try_dispatch_gemv(void* runtime_ptr,
+                              const ggml_tensor* W,
+                              const ggml_tensor* X,
+                              const ggml_tensor* Y,
+                              const void* add_ptr = nullptr);
+
+// Fast O(1) live dispatch hook for fused gate+up+SiLU (SwiGLU) GEMV (M=1).
+bool bridge_try_dispatch_swiglu(void* runtime_ptr,
+                                const ggml_tensor* Wg,
+                                const ggml_tensor* Wu,
+                                const ggml_tensor* X,
+                                const ggml_tensor* Y);
+
+// Fast O(1) live dispatch hooks for fused MoE M=1 (MUL_MAT_ID: gate+up+GLU & down+wsum).
+bool bridge_try_dispatch_moe_glu_m1(void* runtime_ptr,
+                                    const void* ag, const void* au,
+                                    const void* x, void* y,
+                                    const void* ids, const void* bg, const void* bu,
+                                    int ggml_type_id,
+                                    uint32_t N, uint32_t K, uint32_t n_slots, uint32_t x_ne1,
+                                    uint32_t glu_op, float alpha, float limit,
+                                    uint64_t ids_nb0, uint64_t ag_nb1, uint64_t ag_nb2,
+                                    uint64_t au_nb2, uint64_t x_nb1,
+                                    uint64_t y_nb0, uint64_t y_nb1,
+                                    uint64_t bg_nb1, uint64_t bu_nb1);
+
+bool bridge_try_dispatch_moe_down_m1(void* runtime_ptr,
+                                     const void* as, const void* x,
+                                     const void* probs, void* y,
+                                     const void* ids, const void* bd, const void* sa,
+                                     int ggml_type_id,
+                                     uint32_t N, uint32_t K, uint32_t n_slots,
+                                     uint32_t x_ne1, uint32_t sa_m,
+                                     uint64_t ids_nb0, uint64_t as_nb1, uint64_t as_nb2,
+                                     uint64_t x_nb1, uint64_t y_nb0,
+                                     uint64_t bd_nb1, uint64_t sa_nb0, uint64_t sa_nb1);
+
+// Fast O(1) live dispatch hook for kfd-v2 zero-LDS DPP RMSNorm+Mul (GGML_KFD_V2_ELEM=1).
+bool bridge_try_dispatch_rms_norm(void* runtime_ptr,
+                                  const void* x, const void* w, void* y,
+                                  uint32_t cols, uint32_t rows,
+                                  float eps, float inv_cols,
+                                  uint64_t x_nb1, uint64_t y_nb1);
+
+// Zero-external-tool in-process whole-graph autotuner (GGML_KFD_V2_AUTOTUNE=1).
+// Sweeps {base, mall_pin, stream_cold} x {swiglu=0,1} directly on live M=1 decode
+// graphs, caches the winner next to winners.tsv keyed by (hw_fp, model_key, hsaco),
+// and permanently unlocks PM4 replay once settled (zero overhead after tuning).
+bool bridge_autotune_probing() noexcept;
+uint64_t bridge_autotune_gen() noexcept;
+void bridge_autotune_begin_graph(void* runtime_ptr, const ggml_cgraph* cgraph);
+void bridge_autotune_end_graph();
+
+} // namespace kfd_v2

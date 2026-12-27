@@ -68,6 +68,11 @@ add_library(ggml-kfd SHARED
     src/kfd_graph.cpp
     src/kfd_runtime.cpp
     src/kfd_tuning.cpp
+    src/kfd_planner.cpp
+    src/kfd_layout.cpp
+    src/kfd_model_spec.cpp
+    src/kfd_probe.cpp
+    src/kfd_v2_bridge.cpp
 )
 add_dependencies(ggml-kfd kfd-kernels)
 target_compile_features(ggml-kfd PRIVATE cxx_std_17)

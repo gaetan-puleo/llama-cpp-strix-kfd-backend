@@ -1,4 +1,5 @@
 #include "kfd_internal.h"
+#include "kfd_v2_bridge.h"
 
 namespace kfd_backend {
 
@@ -247,13 +248,20 @@ bool dispatch_fast_mv_mm(
             case GGML_TYPE_IQ1_M:
             case GGML_TYPE_TQ1_0:
             case GGML_TYPE_TQ2_0:  mv_ok = (k & 255u) == 0; break;
+            case GGML_TYPE_F8_E4M3: mv_ok = (k & 31u) == 0; break;
+            case GGML_TYPE_NVFP4:
+            case GGML_TYPE_Q2_0:    mv_ok = (k & 63u) == 0; break;
+            case GGML_TYPE_Q1_0:
+            case GGML_TYPE_PTQ1_0:  mv_ok = (k & 127u) == 0; break;
             default: break;
         }
         if (!mv_ok) return true;
 
         if (const int r_lh = try_lmhead_2stage(); r_lh != 0) return r_lh > 0;
+        static const bool v2_bf16_raw = (std::getenv("GGML_KFD_V2_BF16_RAW") != nullptr);
+        static const bool v2_f32_raw  = (std::getenv("GGML_KFD_V2_F32_RAW") != nullptr);
         if (src0_readonly && !kfd_zip_disabled() && registry) {
-            if (a->type == GGML_TYPE_BF16) {
+            if (a->type == GGML_TYPE_BF16 && !v2_bf16_raw) {
                 if (const auto ze = registry->find_zip(a)) {
                     *handled = true;
                     if (ze->fmt == 3) {
@@ -262,7 +270,7 @@ bool dispatch_fast_mv_mm(
                         zc.u32(n); zc.u32(k);
                         zc.u64(ze->esc_off_byte); zc.u32(static_cast<uint32_t>(ze->esc_dat_byte)); zc.u64(dst->nb[0]);
                         zc.u32(kfd_use_nt_for(ze->zip_bytes, a->data) ? 1u : 0u);
-                        if (k == 2048u && n >= 4096u && n <= 16384u) {
+                        if (k >= 2048u && n >= 2048u && n <= 16384u) {
                             return launch_args_static(runtime, "k_mv_sk2_bx64_zip3c_bf16_slc", n, 1, 1, 64, 1, 1, zc);
                         }
                         const bool use_sk_zc = (k >= 1024u) && ((n <= 16384u) || k >= 8192u);
@@ -272,7 +280,7 @@ bool dispatch_fast_mv_mm(
                     }
                     *handled = false;
                 }
-            } else if (a->type == GGML_TYPE_F32) {
+            } else if (a->type == GGML_TYPE_F32 && !v2_f32_raw) {
                 if (const auto ze = registry->find_zip_f32(a)) {
                     if (ze->fmt == 6) {
                         *handled = true;
@@ -296,6 +304,11 @@ bool dispatch_fast_mv_mm(
         }
 
         ArgBuf fargs;
+        if ((!add_other || (add_other->type == GGML_TYPE_F32 && add_other->nb[0] == sizeof(float))) &&
+            kfd_v2::bridge_try_dispatch_gemv(&runtime, a, b, dst, add_ptr)) {
+            *handled = true;
+            return true;
+        }
         fargs.ptr(a->data); fargs.ptr(b->data); fargs.ptr(dst->data); fargs.ptr(add_ptr);
         fargs.u32(n); fargs.u32(k);
         fargs.u64(a->nb[1]); fargs.u64(dst->nb[0]);
@@ -503,6 +516,10 @@ bool dispatch_mul_mat_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_
             const uintptr_t b_addr = reinterpret_cast<uintptr_t>(b->data);
             const uintptr_t a_addr = reinterpret_cast<uintptr_t>(a->data);
             if (m == 1u && !dst_opt) {
+                static const bool v2_force_raw = (std::getenv("GGML_KFD_V2_FORCE_RAW") != nullptr);
+                if (v2_force_raw && !sa && !sb && kfd_v2::bridge_try_dispatch_gemv(&runtime, a, b, node)) {
+                    return true;
+                }
                 bool fast_handled = false;
                 const bool fast_ok = dispatch_fast_mv_mm(runtime, registry, node, node, nullptr, src0_readonly, &fast_handled);
                 if (fast_handled) return fast_ok;

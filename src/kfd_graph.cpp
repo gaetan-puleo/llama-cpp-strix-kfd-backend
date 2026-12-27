@@ -1,4 +1,5 @@
 #include "kfd_internal.h"
+#include "kfd_v2_bridge.h"
 
 namespace kfd_backend {
 
@@ -11,6 +12,8 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
     }
     KfdRuntime& runtime = ctx->registry->runtime;
     KfdRuntime::BatchGuard batch_guard(runtime);
+    kfd_v2::bridge_autotune_begin_graph(&runtime, cgraph);
+    struct V2AtGuard { ~V2AtGuard() { kfd_v2::bridge_autotune_end_graph(); } } v2_at_guard;
     static const bool kfd_timing = std::getenv("GGML_KFD_TIMING") != nullptr;
     static const char* kfd_ts_env = std::getenv("GGML_KFD_TS");
     static const int kfd_ts_target = kfd_ts_env ? (std::atoi(kfd_ts_env) > 1 ? std::atoi(kfd_ts_env) : 4) : -1;
@@ -286,7 +289,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
     static const bool no_replay = std::getenv("GGML_KFD_NO_REPLAY") != nullptr;
     static const bool no_param_replay = std::getenv("GGML_KFD_NO_PARAM_REPLAY") != nullptr;
     static const bool has_zipf_dump = std::getenv("GGML_KFD_ZIPF_DUMP") != nullptr;
-    const bool allow_replay = !no_replay && !has_zipf_dump && !do_ts && !kfd_trace && !strict_barrier && !kfd_profile_enabled() && !kfd_autotune_probing();
+    const bool allow_replay = !no_replay && !has_zipf_dump && !do_ts && !kfd_trace && !strict_barrier && !kfd_profile_enabled() && !kfd_autotune_probing() && !kfd_v2::bridge_autotune_probing();
     const bool allow_param_replay = allow_replay && !no_param_replay;
     struct MetaSnap {
         uint8_t op;
@@ -397,6 +400,12 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
     }();
     static thread_local CachedGraph replay_cache[kReplayMaxSlots];
     static thread_local uint64_t replay_lru = 0;
+    static thread_local uint64_t last_v2_at_gen = 0;
+    const uint64_t cur_v2_at_gen = kfd_v2::bridge_autotune_gen();
+    if (__builtin_expect(cur_v2_at_gen != last_v2_at_gen, 0)) {
+        last_v2_at_gen = cur_v2_at_gen;
+        for (auto& cg_ : replay_cache) cg_.valid = false;
+    }
     const void* cg_first_data = (cgraph->n_nodes > 0 && cgraph->nodes[0]) ? cgraph->nodes[0]->data : nullptr;
     const void* cg_last_data  = (cgraph->n_nodes > 0 && cgraph->nodes[cgraph->n_nodes - 1]) ? cgraph->nodes[cgraph->n_nodes - 1]->data : nullptr;
 
@@ -7307,6 +7316,9 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 }
             }
             if (!fused_ok) {
+                fused_ok = kfd_v2::bridge_try_dispatch_swiglu(&runtime, sw_ag, sw_au, node->src[1], fuse_out);
+            }
+            if (!fused_ok) {
             if (w14d_type_ok(sw_ag->type, k, true, true)) {
                 const bool use_w14_slc = kfd_use_nt_for(static_cast<size_t>(n) * sw_ag->nb[1], sw_ag->data) ||
                                          kfd_use_nt_for(static_cast<size_t>(n) * sw_au->nb[1], sw_au->data);
@@ -8573,6 +8585,16 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                 const uint32_t kfd_slc_val = (slc ? 1u : 0u) | (glu_soa ? 2u : 0u);
                 char kn[64];
                 if (n_tokens == 1u) {
+                    if (!glu_soa && sw_ag->type == sw_au->type && sw_ag->nb[1] == sw_au->nb[1]) {
+                        fused_ok = kfd_v2::bridge_try_dispatch_moe_glu_m1(
+                            &runtime, ag_ptr, au_ptr, b->data, fuse_out->data, ids->data, bg_ptr, bu_ptr,
+                            static_cast<int>(sw_ag->type), n, k, n_slots, static_cast<uint32_t>(b->ne[1]),
+                            unit.moe_glu_op, fuse_f0, fuse_f1,
+                            ids->nb[0], sw_ag->nb[1], sw_ag->nb[2], sw_au->nb[2],
+                            b->nb[1], fuse_out->nb[0], fuse_out->nb[1],
+                            bg ? bg->nb[1] : 0u, bu ? bu->nb[1] : 0u);
+                    }
+                    if (!fused_ok) {
                     if (glu_ded_m1) std::snprintf(kn, sizeof(kn), "k_moe_glu_m1_%s", type_suffix(sw_ag->type));
                     else std::snprintf(kn, sizeof(kn), "k_moe_glu_m1_rare");
                     ArgBuf a;
@@ -8593,6 +8615,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                         const uint32_t r_groups = (sw_ag->type == GGML_TYPE_Q8_0) ? ((n + 3u) >> 2) : ((n + 1u) >> 1);
                         const uint64_t waves = static_cast<uint64_t>(r_groups) * n_slots;
                         fused_ok = launch_args(runtime, kn, grid_for(waves, 2u), 1, 1, 64, 1, 1, a);
+                    }
                     }
                 } else if (glu_ded_m4) {
                     void* tbuf = w9a_ensure_moe_tasks(runtime, ctx->registry, ids);
@@ -8921,6 +8944,16 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                     uint64_t ids_nb0      = ids->nb[0];
                     bool used_mb44        = false;
                     if (copy_moe_m1_alias(fuse_out, b, ids, probs, ns, b_ptr, b_nb1, ids_ptr, ids_nb0, probs_ptr, used_mb44)) {
+                        if (!down_soa) {
+                            fused_ok = kfd_v2::bridge_try_dispatch_moe_down_m1(
+                                &runtime, as->data, b_ptr, probs_ptr, fuse_out->data,
+                                ids_ptr, bd ? bd->data : nullptr, sa ? sa->data : nullptr,
+                                static_cast<int>(as->type), n, k, ns,
+                                static_cast<uint32_t>(b->ne[1]), sa_m,
+                                ids_nb0, as->nb[1], as->nb[2], b_nb1, fuse_out->nb[0],
+                                bd ? bd->nb[1] : 0u, sa ? sa->nb[0] : 0u, sa ? sa->nb[1] : 0u);
+                        }
+                        if (!fused_ok) {
                         if (dn_ded_m1) std::snprintf(kn, sizeof(kn), "k_moe_down_wsum_m1_%s", type_suffix(as->type));
                         else std::snprintf(kn, sizeof(kn), "k_moe_down_wsum_m1_rare");
                         ArgBuf a;
@@ -8934,6 +8967,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
                         a.u32(kfd_slc_val);
                         if (!dn_ded_m1) a.u32(static_cast<uint32_t>(kv_type_id(as->type)));
                         fused_ok = launch_args(runtime, kn, grid_for(n, 8u), 1, 1, 64, 1, 1, a);
+                        }
                         if (fused_ok && used_mb44) ctx->registry->moe_buf_in_use = true;
                     }
                 } else if (dn_ded_m4 && !dn_q4_dedup) {

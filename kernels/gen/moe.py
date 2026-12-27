@@ -747,7 +747,7 @@ static inline void w12_dml_unpack_q45_scales_(u32 h1, u32 h2, u32 h3, u32 chunk,
     *m1  = hi ? hi_m1  : lo_m1;
 }
 static inline float w12_dml_zip3_dot8_(
-    u32x2 sm, u32 ex_raw, u32 pal_v,
+    u32x2 sm, u32 ex_raw, u32 pal_lo, u32 pal_hi,
     u32 w_lo, u32 w_hi, u32 b_sh,
     u32 n_esc, u32 esc_b, w12_dml_cu8_p esc_tile,
     f32x4 ba, f32x4 bb)
@@ -755,14 +755,19 @@ static inline float w12_dml_zip3_dot8_(
     u32 lo = (u32)__builtin_amdgcn_ds_bpermute((int)w_lo, (int)ex_raw);
     u32 hi = (u32)__builtin_amdgcn_ds_bpermute((int)w_hi, (int)ex_raw);
     u32 ex24 = __builtin_amdgcn_alignbit(hi, lo, b_sh);
-    u32 e0 = (u32)__builtin_amdgcn_ds_bpermute((int)((ex24 << 2)  & 0x1cu), (int)pal_v);
-    u32 e1 = (u32)__builtin_amdgcn_ds_bpermute((int)((ex24 >> 1)  & 0x1cu), (int)pal_v);
-    u32 e2 = (u32)__builtin_amdgcn_ds_bpermute((int)((ex24 >> 4)  & 0x1cu), (int)pal_v);
-    u32 e3 = (u32)__builtin_amdgcn_ds_bpermute((int)((ex24 >> 7)  & 0x1cu), (int)pal_v);
-    u32 e4 = (u32)__builtin_amdgcn_ds_bpermute((int)((ex24 >> 10) & 0x1cu), (int)pal_v);
-    u32 e5 = (u32)__builtin_amdgcn_ds_bpermute((int)((ex24 >> 13) & 0x1cu), (int)pal_v);
-    u32 e6 = (u32)__builtin_amdgcn_ds_bpermute((int)((ex24 >> 16) & 0x1cu), (int)pal_v);
-    u32 e7 = (u32)__builtin_amdgcn_ds_bpermute((int)((ex24 >> 19) & 0x1cu), (int)pal_v);
+    // 2x 1-cycle v_perm_b32 replacing 8x ds_bpermute LDS-crossbar palette lookups!
+    u32 sel0 = (ex24 & 7u) | (((ex24 >> 3) & 7u) << 8) | (((ex24 >> 6) & 7u) << 16) | (((ex24 >> 9) & 7u) << 24);
+    u32 sel1 = ((ex24 >> 12) & 7u) | (((ex24 >> 15) & 7u) << 8) | (((ex24 >> 18) & 7u) << 16) | (((ex24 >> 21) & 7u) << 24);
+    u32 p0 = __builtin_amdgcn_perm(pal_hi, pal_lo, sel0);
+    u32 p1 = __builtin_amdgcn_perm(pal_hi, pal_lo, sel1);
+    u32 e0 = (p0 & 0xffu) << 23;
+    u32 e1 = (p0 & 0xff00u) << 15;
+    u32 e2 = (p0 & 0xff0000u) << 7;
+    u32 e3 = (p0 >> 24) << 23;
+    u32 e4 = (p1 & 0xffu) << 23;
+    u32 e5 = (p1 & 0xff00u) << 15;
+    u32 e6 = (p1 & 0xff0000u) << 7;
+    u32 e7 = (p1 >> 24) << 23;
     if (__builtin_expect(n_esc != 0u, 0)) {
         u32 is7 = ex24 & (ex24 >> 1) & (ex24 >> 2) & 0x00249249u;
         if (__builtin_expect(n_esc <= 32u, 1)) {
@@ -960,33 +965,47 @@ static inline float w12_dml_zip3_dot8_(
     const u32 r_cnt   = uni_u32_(r_end - r_start);
     const u32 pair    = uni_u32_(wid >> 1);
     const u32 half_w  = uni_u32_(wid & 1u);
-    BARRIER();
+    const bool active_r = (pair < r_cnt);
 
-    if (pair < r_cnt) {
-        const u32 row   = uni_u32_(r_start + pair);
-        const u32 s_rot = uni_u32_((row * 3u) & 7u);
-        const u32 s0    = uni_u32_((half_w + s_rot) & 7u);
-        const u32 s1    = uni_u32_((s0 + 2u) & 7u);
-        const u32 s2    = uni_u32_((s0 + 4u) & 7u);
-        const u32 s3    = uni_u32_((s0 + 6u) & 7u);
-        const u32 sm_off = lane * 8u;
-        const u32 ex_off = (lane < 24u) ? (256u + lane * 4u) : 256u;
+    // Issue ALL tile + metadata + palette DRAM loads BEFORE the lds_b BARRIER() so DRAM latency overlaps!
+    const u32 row   = uni_u32_(r_start + pair);
+    const u32 s_rot = uni_u32_((row * 3u) & 7u);
+    const u32 s0    = uni_u32_((half_w + s_rot) & 7u);
+    const u32 s1    = uni_u32_((s0 + 2u) & 7u);
+    const u32 s2    = uni_u32_((s0 + 4u) & 7u);
+    const u32 s3    = uni_u32_((s0 + 6u) & 7u);
+    const u32 sm_off = lane * 8u;
+    const u32 ex_off = (lane < 24u) ? (256u + lane * 4u) : 256u;
+    u32x2 sm0 = {0u, 0u}, sm1 = {0u, 0u}, sm2 = {0u, 0u}, sm3 = {0u, 0u};
+    u32 ex0 = 0u, ex1 = 0u, ex2 = 0u, ex3 = 0u, pal_b = 0u, row_ebase = 0u, ro_v = 0u;
+    w12_dml_cu16_p rel_off = (w12_dml_cu16_p)(zbuf + esc_off_byte + (u64)n_exp * 4u) + (u64)row * 9u;
+    if (active_r) {
         w12_dml_cu8_p arow = zbuf + 256u + (u64)row * row_stride;
         __amdgpu_buffer_rsrc_t rr = w12_dml_buf_rsrc_(arow, 2816u);
         u32 o0 = s0 * 352u, o1 = s1 * 352u, o2 = s2 * 352u, o3 = s3 * 352u;
-        // Issue ALL 4 tiles' SLC=1 loads + metadata upfront in one burst!
-        u32x2 sm0 = w12_dml_ld_slc_b64_(rr, o0 + sm_off);
-        u32   ex0 = w12_dml_ld_slc_b32_(rr, o0 + ex_off);
-        u32x2 sm1 = w12_dml_ld_slc_b64_(rr, o1 + sm_off);
-        u32   ex1 = w12_dml_ld_slc_b32_(rr, o1 + ex_off);
-        u32x2 sm2 = w12_dml_ld_slc_b64_(rr, o2 + sm_off);
-        u32   ex2 = w12_dml_ld_slc_b32_(rr, o2 + ex_off);
-        u32x2 sm3 = w12_dml_ld_slc_b64_(rr, o3 + sm_off);
-        u32   ex3 = w12_dml_ld_slc_b32_(rr, o3 + ex_off);
-        const u32 pal_v = (lane < 8u) ? ((w12_dml_cu32_p)zbuf)[lane] : 0u;
-        const u32 row_ebase = ((w12_dml_cu32_p)(zbuf + esc_off_byte))[row];
-        w12_dml_cu16_p rel_off = (w12_dml_cu16_p)(zbuf + esc_off_byte + (u64)n_exp * 4u) + (u64)row * 9u;
-        const u32 ro_v = (lane <= 8u) ? (u32)rel_off[lane] : 0u;
+        sm0 = w12_dml_ld_slc_b64_(rr, o0 + sm_off);
+        ex0 = w12_dml_ld_slc_b32_(rr, o0 + ex_off);
+        sm1 = w12_dml_ld_slc_b64_(rr, o1 + sm_off);
+        ex1 = w12_dml_ld_slc_b32_(rr, o1 + ex_off);
+        sm2 = w12_dml_ld_slc_b64_(rr, o2 + sm_off);
+        ex2 = w12_dml_ld_slc_b32_(rr, o2 + ex_off);
+        sm3 = w12_dml_ld_slc_b64_(rr, o3 + sm_off);
+        ex3 = w12_dml_ld_slc_b32_(rr, o3 + ex_off);
+        pal_b = ((lane < 8u) ? ((w12_dml_cu32_p)zbuf)[lane] : 0u) >> 23;
+        row_ebase = ((w12_dml_cu32_p)(zbuf + esc_off_byte))[row];
+        ro_v = (lane <= 8u) ? (u32)rel_off[lane] : 0u;
+    }
+    BARRIER();
+
+    if (active_r) {
+        const u32 pal_lo = ((u32)__builtin_amdgcn_readlane((int)pal_b, 0)      )
+                         | ((u32)__builtin_amdgcn_readlane((int)pal_b, 1) <<  8)
+                         | ((u32)__builtin_amdgcn_readlane((int)pal_b, 2) << 16)
+                         | ((u32)__builtin_amdgcn_readlane((int)pal_b, 3) << 24);
+        const u32 pal_hi = ((u32)__builtin_amdgcn_readlane((int)pal_b, 4)      )
+                         | ((u32)__builtin_amdgcn_readlane((int)pal_b, 5) <<  8)
+                         | ((u32)__builtin_amdgcn_readlane((int)pal_b, 6) << 16)
+                         | ((u32)__builtin_amdgcn_readlane((int)pal_b, 7) << 24);
 
         const u32 eo0 = (u32)__builtin_amdgcn_readlane((int)ro_v, (int)s0);
         const u32 ne0 = (u32)__builtin_amdgcn_readlane((int)ro_v, (int)(s0 + 1u)) - eo0;
@@ -1008,19 +1027,19 @@ static inline float w12_dml_zip3_dot8_(
         float acc = 0.0f;
         {
             u32 bi = (s0 * 32u + lane) * 2u; u32 sw = (bi >> 3) & 1u;
-            acc += w12_dml_zip3_dot8_(sm0, ex0, pal_v, w_lo, w_hi, b_sh, ne0, eb0, esc_row + eo0, lds_b[bi ^ sw], lds_b[(bi + 1u) ^ sw]);
+            acc += w12_dml_zip3_dot8_(sm0, ex0, pal_lo, pal_hi, w_lo, w_hi, b_sh, ne0, eb0, esc_row + eo0, lds_b[bi ^ sw], lds_b[(bi + 1u) ^ sw]);
         }
         {
             u32 bi = (s1 * 32u + lane) * 2u; u32 sw = (bi >> 3) & 1u;
-            acc += w12_dml_zip3_dot8_(sm1, ex1, pal_v, w_lo, w_hi, b_sh, ne1, eb1, esc_row + eo1, lds_b[bi ^ sw], lds_b[(bi + 1u) ^ sw]);
+            acc += w12_dml_zip3_dot8_(sm1, ex1, pal_lo, pal_hi, w_lo, w_hi, b_sh, ne1, eb1, esc_row + eo1, lds_b[bi ^ sw], lds_b[(bi + 1u) ^ sw]);
         }
         {
             u32 bi = (s2 * 32u + lane) * 2u; u32 sw = (bi >> 3) & 1u;
-            acc += w12_dml_zip3_dot8_(sm2, ex2, pal_v, w_lo, w_hi, b_sh, ne2, eb2, esc_row + eo2, lds_b[bi ^ sw], lds_b[(bi + 1u) ^ sw]);
+            acc += w12_dml_zip3_dot8_(sm2, ex2, pal_lo, pal_hi, w_lo, w_hi, b_sh, ne2, eb2, esc_row + eo2, lds_b[bi ^ sw], lds_b[(bi + 1u) ^ sw]);
         }
         {
             u32 bi = (s3 * 32u + lane) * 2u; u32 sw = (bi >> 3) & 1u;
-            acc += w12_dml_zip3_dot8_(sm3, ex3, pal_v, w_lo, w_hi, b_sh, ne3, eb3, esc_row + eo3, lds_b[bi ^ sw], lds_b[(bi + 1u) ^ sw]);
+            acc += w12_dml_zip3_dot8_(sm3, ex3, pal_lo, pal_hi, w_lo, w_hi, b_sh, ne3, eb3, esc_row + eo3, lds_b[bi ^ sw], lds_b[(bi + 1u) ^ sw]);
         }
         float ws = w9a_warp_sum_dpp_(acc);
         if (lane == 0u) lds_r[wid] = ws;

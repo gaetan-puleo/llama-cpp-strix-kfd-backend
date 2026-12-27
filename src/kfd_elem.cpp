@@ -1,4 +1,5 @@
 #include "kfd_internal.h"
+#include "kfd_v2_bridge.h"
 
 namespace kfd_backend {
 
@@ -281,6 +282,14 @@ bool launch_tbo_math_op(KfdRuntime& rt, uint32_t gx, uint32_t bx, const TboMathO
 }
 
 bool launch_rms_norm_mul_v4(KfdRuntime& rt, uint32_t gx, const RmsNormMulArgs& r, bool is_static) {
+    if (r.mode == 0u && r.flags == 0u && !r.aux && !r.aux_dst && r.w &&
+        r.ne2 == 1u && r.ne3 == 1u && r.w_nb1 == 0u &&
+        r.scale_mult == 1.0f && r.bias == 0.0f &&
+        ((reinterpret_cast<uintptr_t>(r.src) | reinterpret_cast<uintptr_t>(r.w) |
+          reinterpret_cast<uintptr_t>(r.dst) | r.nb1 | r.d_nb1) & 15u) == 0u &&
+        kfd_v2::bridge_try_dispatch_rms_norm(&rt, r.src, r.w, r.dst, r.ne0, r.ne1, r.eps, r.inv_ne0, r.nb1, r.d_nb1)) {
+        return true;
+    }
     ArgBuf a;
     a.ptr(r.src); a.ptr(r.w); a.ptr(r.aux); a.ptr(r.aux_dst); a.ptr(r.dst);
     a.u32(r.ne0); a.u32(r.ne1); a.u32(r.ne2); a.u32(r.ne3);
