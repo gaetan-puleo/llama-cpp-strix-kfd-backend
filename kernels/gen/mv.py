@@ -4450,17 +4450,17 @@ static inline float w13e_dot16_r1_(u32x4 q, const float * bp) {
     const u32 r0   = uni_u32_(WG_X()) * 64u + lane * 2u;
     const bool r_ok = (r0 + 1u < n);
     float a0 = 0.0f, a1 = 0.0f;
-    if (r_ok) {
-        const u32 nb = k >> 5;
-        const u32 n2 = n >> 1;
-        const u16 * __restrict__ q2 = (const u16 *)(q + r0);
-        const u32 * __restrict__ d2 = (const u32 *)(d + r0);
-        const float * __restrict__ bf = (const float *)b;
-        #pragma clang loop unroll(disable)
-        for (u32 bi = wid; bi < nb; bi += 16u) {
-            float hv = bf[(u64)bi * 32u + lane];
-            u32 m = __builtin_amdgcn_ballot_w32(hv != 0.0f);
-            if (m == 0u) continue;
+    const u32 nb = k >> 5;
+    const u32 n2 = n >> 1;
+    const u16 * __restrict__ q2 = (const u16 *)(q + r0);
+    const u32 * __restrict__ d2 = (const u32 *)(d + r0);
+    const float * __restrict__ bf = (const float *)b;
+    #pragma clang loop unroll(disable)
+    for (u32 bi = wid; bi < nb; bi += 16u) {
+        float hv = bf[(u64)bi * 32u + lane];
+        u32 m = __builtin_amdgcn_ballot_w32(hv != 0.0f);
+        if (m == 0u) continue;
+        if (r_ok) {
             u32 dw = __builtin_nontemporal_load(&d2[(u64)bi * n2]);
             float s0 = fp16_to_f32((u16)(dw & 0xffffu));
             float s1 = fp16_to_f32((u16)(dw >> 16));
@@ -4528,25 +4528,25 @@ static inline float w13e_dot16_r1_(u32x4 q, const float * bp) {
     const bool r_ok = (r0 + 1u < n);
     float a0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float a1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    if (r_ok) {
-        const u32 nb = k >> 5;
-        const u32 n2 = n >> 1;
-        const u16 * __restrict__ q2 = (const u16 *)(q + r0);
-        const u32 * __restrict__ d2 = (const u32 *)(d + r0);
-        #pragma clang loop unroll(disable)
-        for (u32 bi = wid; bi < nb; bi += 16u) {
-            float hv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            u32 m_un = 0u;
-            #pragma unroll
-            for (u32 t = 0u; t < 4u; ++t) {
-                if (t < m) {
-                    const float * __restrict__ bf = (const float *)(b + (u64)t * b_nb1);
-                    float v = bf[(u64)bi * 32u + lane];
-                    hv[t] = v;
-                    m_un |= __builtin_amdgcn_ballot_w32(v != 0.0f);
-                }
+    const u32 nb = k >> 5;
+    const u32 n2 = n >> 1;
+    const u16 * __restrict__ q2 = (const u16 *)(q + r0);
+    const u32 * __restrict__ d2 = (const u32 *)(d + r0);
+    #pragma clang loop unroll(disable)
+    for (u32 bi = wid; bi < nb; bi += 16u) {
+        float hv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        u32 m_un = 0u;
+        #pragma unroll
+        for (u32 t = 0u; t < 4u; ++t) {
+            if (t < m) {
+                const float * __restrict__ bf = (const float *)(b + (u64)t * b_nb1);
+                float v = bf[(u64)bi * 32u + lane];
+                hv[t] = v;
+                m_un |= __builtin_amdgcn_ballot_w32(v != 0.0f);
             }
-            if (m_un == 0u) continue;
+        }
+        if (m_un == 0u) continue;
+        if (r_ok) {
             u32 dw = __builtin_nontemporal_load(&d2[(u64)bi * n2]);
             float s0 = fp16_to_f32((u16)(dw & 0xffffu));
             float s1 = fp16_to_f32((u16)(dw >> 16));

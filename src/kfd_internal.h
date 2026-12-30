@@ -1184,7 +1184,7 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
             }
         }
         c11_entries.swap(kept);
-        if (changed) zip_epoch.fetch_add(1u, std::memory_order_relaxed);
+        if (changed) zip_epoch.fetch_add(1u, std::memory_order_acq_rel);
     }
 
     std::optional<C11Entry> find_c11(const ggml_tensor* a) {
@@ -1351,7 +1351,7 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
         }
         if (w != lmh_rq_entries.size()) {
             lmh_rq_entries.resize(w);
-            zip_epoch.fetch_add(1u, std::memory_order_relaxed);
+            zip_epoch.fetch_add(1u, std::memory_order_acq_rel);
         }
     }
 
@@ -1411,7 +1411,7 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
         }
         if (w != lmh_q4_entries.size()) {
             lmh_q4_entries.resize(w);
-            zip_epoch.fetch_add(1u, std::memory_order_relaxed);
+            zip_epoch.fetch_add(1u, std::memory_order_acq_rel);
         }
     }
 

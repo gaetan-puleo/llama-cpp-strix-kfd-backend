@@ -1882,7 +1882,8 @@ bool dispatch_mul_mat_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_
                         #undef KFD_ASSERT_WCONV
                         const bool is_dbA64_q_type =
                             a_ptr == a->data && (a->type == GGML_TYPE_Q8_0 || a->type == GGML_TYPE_MXFP4);
-                        const bool dbA64_q_elig = is_256 && !use_dbA64 && !mm_conv_kq && is_dbA64_q_type &&
+                        const bool dbA64_q_elig = is_256 && !use_dbA64 && !mm_conv_256 &&
+                            !(dst_opt && dst_opt->act_op) && is_dbA64_q_type &&
                             ((n & 127u) == 0u) && ((m & 255u) == 0u) && ((k & 63u) == 0u) && (k >= 128u) &&
                             ((((reinterpret_cast<uintptr_t>(b_ptr) | b_nb1_eff) & 15u) == 0ULL));
                         bool use_dbA64_q = false;
@@ -1901,7 +1902,8 @@ bool dispatch_mul_mat_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_
                             registry->restore_aos_range(alo, alo + ggml_nbytes(a), false);
                         }
                         const uint64_t a_nb1_arg = wmma256_soa_ok ? (a_nb1_eff | (1ULL << 63)) : a_nb1_eff;
-                        if (is_256 && !(sa && !fold_sa) && ((use_dbA64 && !mm_conv_fp16) || dbA64_q_elig)) {
+                        if (is_256 && !(sa && !fold_sa) && !(dst_opt && (dst_opt->act_op || (dst_opt->conv_coef && dst_opt->conv_raw))) &&
+                            ((use_dbA64 && !mm_conv_fp16) || dbA64_q_elig)) {
                             const int eff_type = is_fp16_eff ? (is_bf16_u ? int(GGML_TYPE_BF16) : int(GGML_TYPE_F16)) : int(a->type);
                             if (kfd_v2::bridge_try_dispatch_wmma_dba64(
                                     &runtime, registry ? &registry->autotune_ts_buf : nullptr,
@@ -1934,6 +1936,7 @@ bool dispatch_mul_mat_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_
                             ((k & 63u) == 0u) && (k >= 128u) &&
                             ((((reinterpret_cast<uintptr_t>(b_ptr) | b_nb1_eff) & 15u) == 0ULL)) &&
                             (static_cast<uint64_t>(a_nb1_eff) * n <= 0xffffffffULL) &&
+                            (static_cast<uint64_t>(b_nb1_eff) * m <= 0xffffffffULL) &&
                             ((static_cast<uint64_t>(k >> 6) * 1088ULL) * ((n + 15u) >> 4) <= 0xffffffffULL);
                         bool q8_dc_forced_tile = false;
                         if (regw_q8_elig) {

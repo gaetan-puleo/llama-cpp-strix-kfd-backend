@@ -1418,9 +1418,11 @@ bool supports_op(const ggml_tensor* op) {
                 if (extra->type != GGML_TYPE_I32 || extra->ne[1] != top_k->ne[1] ||
                     extra->ne[2] != top_k->ne[2] || extra->ne[3] != top_k->ne[3]) return false;
             }
+            if (op->nb[0] != ggml_type_size(op->type)) return false;
             if (tensors_may_overlap(mask, op) &&
                 (mask->data != op->data || mask->ne[1] != op->ne[1] ||
                  mask->ne[2] != op->ne[2] || mask->ne[3] != op->ne[3] ||
+                 mask->nb[1] != op->nb[1] || mask->nb[2] != op->nb[2] || mask->nb[3] != op->nb[3] ||
                  mask->ne[0] > (mask->type == GGML_TYPE_F16 ? 16384 : 8192))) return false;
             return dims_fit_u32(mask) && dims_fit_u32(top_k) && dims_fit_u32(op);
         }

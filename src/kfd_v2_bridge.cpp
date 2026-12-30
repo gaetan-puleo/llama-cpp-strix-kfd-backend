@@ -449,6 +449,8 @@ static void maybe_repack_alias_weights(kfd_backend::KfdBackend* bctx, const ggml
         }
     }
     if (!pending_release.empty()) {
+        // Invalidate PM4 replay caches before releasing shadow VAs so captured kargs never replay freed buffers.
+        bctx->registry->zip_epoch.fetch_add(1u, std::memory_order_acq_rel);
         // Wait for any in-flight repack dispatch holding a shadow VA to finish launching
         // before draining the GPU and releasing the allocation (lock order: never hold g_win_mu here).
         std::unique_lock<std::shared_mutex> shadow_lk(g_shadow_rw);
