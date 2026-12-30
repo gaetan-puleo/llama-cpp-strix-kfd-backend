@@ -3360,7 +3360,7 @@ static inline void w12_fa_v_perm_store_bk32_s_(
     }}
 """
     out.append(emit_kernel("k_fa_sp256_f16", w12_qkv_params, body_sp256_f16,
-                           attrs="amdgpu_flat_work_group_size(64, 64), amdgpu_waves_per_eu(6, 12)"))
+                           attrs="amdgpu_flat_work_group_size(64, 64), amdgpu_waves_per_eu(3, 12)"))
 
     # --- 5B. k_fa_sp256_{q8_0,q4_0}: 64-thread (2-wave) Br=16, Bc=32, D=256 Sparse DSA Prefill (Q8_0/Q4_0 KV) ---
     for kvname in ("q8_0", "q4_0"):

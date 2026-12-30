@@ -231,8 +231,8 @@ static inline kfd_w_u32x2 kfd_w_pk_q8(kfd_u32 w, kfd_w_f16x2 d2) {
     return (kfd_w_u32x2){ua.u, ub.u};
 }
 static inline float kfd_w_e8m0_half(kfd_u8 e) {
-    kfd_u32 bits = (e == 0u) ? 0x00200000u : ((kfd_u32)e << 23);
-    return __builtin_bit_cast(float, bits) * 0.5f;
+    kfd_u32 bits = (e < 2u) ? (0x00200000u << e) : ((kfd_u32)(e - 1u) << 23);
+    return __builtin_bit_cast(float, bits);
 }
 static inline kfd_w_u32x2 kfd_w_fp4_lo(kfd_u32 qw, kfd_w_f16x2 dv) {
     kfd_u32 m4  = qw & 0x07070707u;
