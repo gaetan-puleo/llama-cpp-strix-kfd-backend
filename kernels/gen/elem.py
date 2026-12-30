@@ -2525,12 +2525,14 @@ def emit_training_math_kernels():
             BARRIER();
             float mx = fmaxf_(fmaxf_(fmaxf_(lds_a[0],lds_a[1]), fmaxf_(lds_a[2],lds_a[3])),
                               fmaxf_(fmaxf_(lds_a[4],lds_a[5]), fmaxf_(lds_a[6],lds_a[7])));
-            float rsum = (lmax == neg_inf_f()) ? 0.0f : ((lmax == mx) ? lsum : (lsum * fast_expf_(lmax - mx)));
+            float rsum = (lmax == neg_inf_f() && lsum == lsum) ? 0.0f : ((lmax == mx) ? lsum : (lsum * fast_expf_(lmax - mx)));
             { float wr_ = w12_23_warp_sum_dpp_(rsum); if (lane == 0u) lds_b[wid] = wr_; }
             BARRIER();
             float sm = (lds_b[0]+lds_b[1]+lds_b[2]+lds_b[3]) + (lds_b[4]+lds_b[5]+lds_b[6]+lds_b[7]);
             const float pos_inf = -neg_inf_f();
-            if (__builtin_expect(u0 > 0u && mx == pos_inf && sm > 0.0f, 0)) {
+            if (__builtin_expect(u0 > 0u && sm != sm, 0)) {
+                acc += sm;
+            } else if (__builtin_expect(u0 > 0u && mx == pos_inf && sm > 0.0f, 0)) {
                 float lp_inf = 0.0f;
                 for (u32 i = tid; i < u0; i += 256u) {
                     float y = q1[i];

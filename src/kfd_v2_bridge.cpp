@@ -609,7 +609,8 @@ void bridge_clear_shadows(void* runtime_ptr, std::atomic<uint64_t>* zip_epoch) {
 static void maybe_load_scanned_winners(kfd_backend::KfdBackend* bctx) {
     const char* wpath = std::getenv("GGML_KFD_V2_WINNERS");
     if (!wpath || !wpath[0] || !bctx || !bctx->registry) return;
-    // Lock order: g_at_mu -> g_win_mu -> g_mm4_mu.
+    // Lock order: rt.mutex_ -> g_at_mu -> g_win_mu -> g_mm4_mu.
+    KfdRuntime::BatchGuard rt_guard(bctx->registry->runtime);
     std::lock_guard<std::mutex> at_lock(g_at_mu);
     std::lock_guard<std::mutex> lock(g_win_mu);
     if (g_winners_loaded && bridge_state().loaded_winners_path == wpath) return;

@@ -970,13 +970,14 @@ public:
         return KfdAutotuneCache::instance().lookup(key, cv) ? cv : default_knob;
     }
 
-    void end_graph(KfdRuntime& rt) {
+    void end_graph(KfdRuntime& rt, bool graph_ok = true) {
         if (!t_active_ || !t_sig_) return;
         const bool was_meas = t_measuring_;
         SigState* stp = t_sig_;
         t_active_ = false;
         t_measuring_ = false;
         t_sig_ = nullptr;
+        if (!graph_ok) return;
 
         if (was_meas) {
             // Reject mismatched graph shapes BEFORE flushing, timing, or mutating session state.
@@ -995,7 +996,7 @@ public:
         double ms = 0.0;
         if (was_meas) {
             rt.flush();
-            rt.finish();
+            if (!rt.finish()) return;
             ms = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - t_t0_).count();
         }

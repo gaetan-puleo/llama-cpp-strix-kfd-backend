@@ -1738,7 +1738,7 @@ std::atomic<KfdRegistry*> g_tree_reg{nullptr};
 } // namespace
 
 bool kfd_vocab_trim_enabled() noexcept {
-    return g_vtrim_on.load(std::memory_order_relaxed);
+    return g_vtrim_on.load(std::memory_order_acquire);
 }
 
 uint64_t kfd_vocab_trim_gen() noexcept {
@@ -1765,9 +1765,10 @@ void kfd_vtrim_detach_registry(KfdRegistry* reg) noexcept {
 bool kfd_vocab_trim_sync_gpu(KfdRuntime& rt, KfdRegistry* reg, const void* w_ptr,
                              const uint32_t** out_ids, uint32_t* out_n) {
     if (!reg || !out_ids || !out_n || !kfd_vocab_trim_enabled()) return false;
-    const uint64_t cur_gen = g_vtrim_gen.load(std::memory_order_acquire);
-    if (cur_gen == 0u) return false;
+    if (g_vtrim_gen.load(std::memory_order_acquire) == 0u) return false;
     std::lock_guard<std::mutex> lk(g_vtrim_mu);
+    const uint64_t cur_gen = g_vtrim_gen.load(std::memory_order_acquire);
+    if (cur_gen == 0u || !g_vtrim_on.load(std::memory_order_acquire)) return false;
     register_vtrim_reg_locked(reg);
     if (g_vtrim_ids.empty() || (g_vtrim_w_ptr != nullptr && g_vtrim_w_ptr != w_ptr)) return false;
     const uint32_t n_sub = static_cast<uint32_t>(g_vtrim_ids.size());
@@ -2315,15 +2316,16 @@ extern "C" KFD_EXPORT int ggml_backend_score(void) {
 extern "C" KFD_EXPORT int kfd_drafter_set_vocab_trim(const void* w_ptr, const uint32_t* ids_u32, uint32_t n_sub) {
     std::lock_guard<std::mutex> lk(kfd_backend::g_vtrim_mu);
     if (n_sub == 0u || !ids_u32) {
-        const bool prev_on = kfd_backend::g_vtrim_on.exchange(false, std::memory_order_acq_rel);
+        const bool prev_on = kfd_backend::g_vtrim_on.load(std::memory_order_relaxed);
         const bool changed = prev_on || kfd_backend::g_vtrim_w_ptr != nullptr || !kfd_backend::g_vtrim_ids.empty();
         kfd_backend::g_vtrim_w_ptr = nullptr;
         kfd_backend::g_vtrim_ids.clear();
         kfd_backend::g_vtrim_gen.fetch_add(1u, std::memory_order_release);
         if (changed) kfd_backend::bump_vtrim_regs_locked();
+        kfd_backend::g_vtrim_on.store(false, std::memory_order_release);
         return 1;
     }
-    const bool prev_on = kfd_backend::g_vtrim_on.load(std::memory_order_acquire);
+    const bool prev_on = kfd_backend::g_vtrim_on.load(std::memory_order_relaxed);
     const bool changed = (!prev_on) || kfd_backend::g_vtrim_w_ptr != w_ptr ||
                          kfd_backend::g_vtrim_ids.size() != n_sub ||
                          std::memcmp(kfd_backend::g_vtrim_ids.data(), ids_u32,
@@ -2331,16 +2333,17 @@ extern "C" KFD_EXPORT int kfd_drafter_set_vocab_trim(const void* w_ptr, const ui
     kfd_backend::g_vtrim_w_ptr = w_ptr;
     kfd_backend::g_vtrim_ids.assign(ids_u32, ids_u32 + n_sub);
     kfd_backend::g_vtrim_gen.fetch_add(1u, std::memory_order_release);
-    kfd_backend::g_vtrim_on.store(true, std::memory_order_release);
     if (changed) kfd_backend::bump_vtrim_regs_locked();
+    kfd_backend::g_vtrim_on.store(true, std::memory_order_release);
     return 1;
 }
 extern "C" KFD_EXPORT int kfd_drafter_set_vocab_trim_enabled(int on) {
     const bool want = (on != 0);
-    const bool prev = kfd_backend::g_vtrim_on.exchange(want, std::memory_order_acq_rel);
+    std::lock_guard<std::mutex> lk(kfd_backend::g_vtrim_mu);
+    const bool prev = kfd_backend::g_vtrim_on.load(std::memory_order_relaxed);
     if (prev != want) {
-        std::lock_guard<std::mutex> lk(kfd_backend::g_vtrim_mu);
         kfd_backend::bump_vtrim_regs_locked();
+        kfd_backend::g_vtrim_on.store(want, std::memory_order_release);
     }
     return 1;
 }

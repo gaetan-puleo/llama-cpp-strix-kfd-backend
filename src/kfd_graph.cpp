@@ -66,7 +66,8 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
     KfdWholeGraphTuner::instance().begin_graph(cgraph->n_nodes, whole_tok_est, whole_model_fp, whole_kv_est);
     struct WholeAtGuard {
         KfdRuntime& rt;
-        ~WholeAtGuard() { KfdWholeGraphTuner::instance().end_graph(rt); }
+        bool ok = false;
+        ~WholeAtGuard() { KfdWholeGraphTuner::instance().end_graph(rt, ok); }
     } whole_at_guard{runtime};
 
     static thread_local graph_impl::KfdGraphState st;
@@ -117,11 +118,16 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
     ctx->registry->invalidate_caches();
 
     ggml_status early_ret = GGML_STATUS_SUCCESS;
-    if (graph_impl::kfd_graph_prep(st, early_ret)) return early_ret;
+    if (graph_impl::kfd_graph_prep(st, early_ret)) {
+        whole_at_guard.ok = (early_ret == GGML_STATUS_SUCCESS);
+        return early_ret;
+    }
     if (!graph_impl::kfd_graph_fuse_core(st)) return GGML_STATUS_FAILED;
     graph_impl::kfd_graph_fuse_passes(st);
     graph_impl::kfd_graph_sched(st);
-    return graph_impl::kfd_graph_dispatch(st);
+    const ggml_status disp_ret = graph_impl::kfd_graph_dispatch(st);
+    whole_at_guard.ok = (disp_ret == GGML_STATUS_SUCCESS);
+    return disp_ret;
 }
 
 } // namespace kfd_backend
