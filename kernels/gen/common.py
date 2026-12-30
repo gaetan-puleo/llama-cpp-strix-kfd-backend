@@ -203,11 +203,10 @@ static inline u32 pack_fp4_pair_(f16x2 dv, u32 n0, u32 n1) {
 }
 
 static inline float fp4_val_f32_(u32 nib) {
-    static const float kfp4[16] = {
-        0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 6.0f, 8.0f, 12.0f,
-        0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f
-    };
-    return kfp4[nib & 15u];
+    u32 mag = __builtin_amdgcn_perm(0x4a484644u, 0x42403c00u, nib & 7u) & 0xffu;
+    u32 h16 = (mag << 8) | ((nib & 8u) << 12);
+    union { u16 u; f16 f; } hf; hf.u = (u16)h16;
+    return (float)hf.f;
 }
 
 static inline u32 pack_fp4_pair_e_(u32 e, f16x2 dv, u32 n0, u32 n1) {
@@ -215,10 +214,8 @@ static inline u32 pack_fp4_pair_e_(u32 e, f16x2 dv, u32 n0, u32 n1) {
     union { u32 u; float f; } su;
     su.u = (e < 2u) ? (0x00200000u << e) : ((e - 1u) << 23);
     float s = su.f;
-    float v0 = fp4_val_f32_(n0) * s;
-    float v1 = fp4_val_f32_(n1) * s;
-    if (v0 > 65504.0f) v0 = 65504.0f; else if (v0 < -65504.0f) v0 = -65504.0f;
-    if (v1 > 65504.0f) v1 = 65504.0f; else if (v1 < -65504.0f) v1 = -65504.0f;
+    float v0 = __builtin_fminf(__builtin_fmaxf(fp4_val_f32_(n0) * s, -65504.0f), 65504.0f);
+    float v1 = __builtin_fminf(__builtin_fmaxf(fp4_val_f32_(n1) * s, -65504.0f), 65504.0f);
     return pack_f16x2_(v0, v1);
 }
 

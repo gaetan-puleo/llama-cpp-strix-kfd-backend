@@ -1,8 +1,14 @@
 #pragma once
 
 #include "kfd_runtime.h"
+#include "kfd_config.h"
+#include "kfd_sidecar_registry.h"
 #include "kfd_tuning.h"
 #include "kfd_autotune.h"
+#include "kfd_c11.h"
+#include "kfd_pack.h"
+#include "kfd_tree_ctx.h"
+#include "kfd_v2_bridge.h"
 
 #include "ggml-backend-impl.h"
 #include "ggml-impl.h"
@@ -57,6 +63,23 @@ static inline void nt_memcpy_to_gtt(void* dst_p, const void* src_p, size_t n) {
     }
 #endif
     std::memcpy(dst_p, src_p, n);
+}
+
+static inline void nt_flush_edges(uint8_t* p, size_t n) {
+#if defined(__x86_64__) && defined(__AVX2__)
+    if (!p || n == 0u) return;
+    if (n < 256u) {
+        for (size_t off_c = 0; off_c < n; off_c += 64u) _mm_clflush(p + off_c);
+        _mm_clflush(p + n - 1u);
+        return;
+    }
+    _mm_clflush(p);
+    const size_t tail_lo = (n > 160u ? (n - 160u) : 0u) & ~size_t(63u);
+    for (size_t off_c = tail_lo; off_c < n; off_c += 64u) _mm_clflush(p + off_c);
+    _mm_clflush(p + n - 1u);
+#else
+    (void)p; (void)n;
+#endif
 }
 
 
@@ -142,12 +165,12 @@ struct W14dTypeInfo {
 };
 static inline W14dTypeInfo w14d_type_info(ggml_type t) {
     switch (t) {
-        case GGML_TYPE_Q4_1:    return {"q4_1",     31u, 5u, 4u,  20u, 2u, 4u, false, false};
-        case GGML_TYPE_Q5_0:    return {"q5_0",     31u, 5u, 4u,  22u, 2u, 4u, true,  false};
+        case GGML_TYPE_Q4_1:    return {"q4_1",     31u, 5u, 4u,  20u, 2u, 4u, true,  true};
+        case GGML_TYPE_Q5_0:    return {"q5_0",     31u, 5u, 4u,  22u, 2u, 4u, true,  true};
         case GGML_TYPE_Q5_1:    return {"q5_1",     31u, 5u, 4u,  24u, 2u, 4u, false, false};
         case GGML_TYPE_IQ4_NL:  return {"iq4_nl",   31u, 5u, 4u,  18u, 2u, 4u, true,  true};
         case GGML_TYPE_TQ2_0:   return {"tq2_0",   255u, 8u, 2u,  66u, 2u, 4u, true,  true};
-        case GGML_TYPE_TQ1_0:   return {"tq1_0",   255u, 8u, 2u,  54u, 2u, 2u, true,  false};
+        case GGML_TYPE_TQ1_0:   return {"tq1_0",   255u, 8u, 2u,  54u, 2u, 2u, true,  true};
         case GGML_TYPE_Q2_K:    return {"q2_k",    255u, 8u, 2u,  84u, 2u, 4u, true,  true};
         case GGML_TYPE_Q3_K:    return {"q3_k",    255u, 8u, 2u, 110u, 2u, 4u, true,  true};
         case GGML_TYPE_IQ4_XS:  return {"iq4_xs",  255u, 8u, 2u, 136u, 4u, 4u, true,  true};
@@ -158,9 +181,12 @@ static inline W14dTypeInfo w14d_type_info(ggml_type t) {
         case GGML_TYPE_IQ2_XS:  return {"iq2_xs",  255u, 8u, 2u,  74u, 2u, 4u, true,  true};
         case GGML_TYPE_IQ2_S:   return {"iq2_s",   255u, 8u, 2u,  82u, 2u, 2u, true,  false};
         case GGML_TYPE_IQ3_XXS: return {"iq3_xxs", 255u, 8u, 2u,  98u, 1u, 4u, true,  true};
-        case GGML_TYPE_IQ3_S:   return {"iq3_s",   255u, 8u, 2u, 110u, 1u, 4u, true,  true};
+        case GGML_TYPE_IQ3_S:   return {"iq3_s",   255u, 8u, 2u, 110u, 1u, 4u, true,  false};
         case GGML_TYPE_IQ1_S:   return {"iq1_s",   255u, 8u, 2u,  50u, 2u, 2u, true,  false};
         case GGML_TYPE_IQ1_M:   return {"iq1_m",   255u, 8u, 2u,  56u, 2u, 2u, true,  false};
+        case GGML_TYPE_Q1_0:    return {"q1_0",    127u, 7u, 3u,  18u, 2u, 2u, true,  true};
+        case GGML_TYPE_Q2_0:    return {"q2_0",     63u, 6u, 4u,  18u, 2u, 2u, true,  true};
+        case GGML_TYPE_PTQ1_0:  return {"ptq1_0",  127u, 7u, 3u,  28u, 2u, 2u, true,  true};
         default:                return {nullptr,     0u, 0u, 0u,   0u, 0u, 0u, false, false};
     }
 }
@@ -173,16 +199,15 @@ static inline bool w14d_wmma_sfx_ok(const char* sfx) {
            std::strcmp(sfx, "iq1_m") == 0;
 }
 static inline bool w14d_type_ok(ggml_type t, uint32_t k, bool need_m1, bool need_swiglu) {
-    if (need_swiglu) {
-        if (t != GGML_TYPE_TQ2_0) return false;
-    }
     const W14dTypeInfo ti = w14d_type_info(t);
     if (!ti.sfx || k == 0u || (k & ti.k_mask) != 0u) return false;
-    if (!need_m1) {
+    if (need_swiglu) {
+        if (!ti.has_m1 || !ti.has_swiglu) return false;
+    } else if (!need_m1) {
         if (t != GGML_TYPE_Q4_K && t != GGML_TYPE_Q5_K && t != GGML_TYPE_Q6_K &&
             t != GGML_TYPE_Q5_1 && t != GGML_TYPE_TQ2_0 && t != GGML_TYPE_IQ3_S) return false;
     } else {
-        if (!ti.has_m1 && t != GGML_TYPE_Q4_1) return false;
+        if (!ti.has_m1) return false;
     }
     return static_cast<uint64_t>(k >> ti.k_shift) * ti.blk_bytes <= 0x7fffffffULL;
 }
@@ -312,6 +337,7 @@ static inline KfdFastDiv32 kfd_make_fast_div32(uint32_t d) {
 }
 
 struct KfdRegistry;
+void kfd_vtrim_detach_registry(KfdRegistry* reg) noexcept;
 
 struct KfdBuffer {
     std::shared_ptr<KfdRegistry> registry_ref;
@@ -377,6 +403,115 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
 
     bool ensure_ready();
     bool patch_no_realloc = false;
+    KfdAllocation conv_raw_buf{};
+    size_t conv_raw_bytes = 0;
+    void* ensure_conv_raw(size_t bytes) {
+        if (bytes == 0) return nullptr;
+        if (bytes > conv_raw_bytes) {
+            if (patch_no_realloc) return nullptr;
+            const size_t aligned = (bytes + 4095u) & ~size_t(4095u);
+            KfdAllocation next = runtime.alloc_vram(aligned);
+            if (!next.va) return nullptr;
+            if (conv_raw_buf.va) retired_scratch.push_back(conv_raw_buf);
+            conv_raw_buf = next;
+            conv_raw_bytes = next.size;
+            zip_epoch.fetch_add(1u, std::memory_order_acq_rel);
+        }
+        return runtime.address(conv_raw_buf);
+    }
+    KfdAllocation hc_tmp_buf[2]{};
+    size_t hc_tmp_bytes[2]{};
+    void* ensure_hc_tmp(size_t bytes, size_t slot = 0u) {
+        if (bytes == 0 || slot >= 2u) return nullptr;
+        if (bytes > hc_tmp_bytes[slot]) {
+            if (patch_no_realloc) return nullptr;
+            const size_t aligned = (bytes + 4095u) & ~size_t(4095u);
+            KfdAllocation next = runtime.alloc_vram(aligned);
+            if (!next.va) return nullptr;
+            if (hc_tmp_buf[slot].va) retired_scratch.push_back(hc_tmp_buf[slot]);
+            hc_tmp_buf[slot] = next;
+            hc_tmp_bytes[slot] = next.size;
+            zip_epoch.fetch_add(1u, std::memory_order_acq_rel);
+        }
+        return runtime.address(hc_tmp_buf[slot]);
+    }
+    void* hc_tmp_ptr(size_t slot) const {
+        return (slot < 2u && hc_tmp_buf[slot].va) ? runtime.address(hc_tmp_buf[slot]) : nullptr;
+    }
+    KfdAllocation gr_tmp_buf{};
+    size_t gr_tmp_bytes = 0;
+    void* ensure_gr_tmp(size_t bytes) {
+        if (bytes == 0) return nullptr;
+        if (bytes > gr_tmp_bytes) {
+            if (patch_no_realloc) return nullptr;
+            const size_t aligned = (bytes + 4095u) & ~size_t(4095u);
+            KfdAllocation next = runtime.alloc_vram(aligned);
+            if (!next.va) return nullptr;
+            if (gr_tmp_buf.va) retired_scratch.push_back(gr_tmp_buf);
+            gr_tmp_buf = next;
+            gr_tmp_bytes = next.size;
+            zip_epoch.fetch_add(1u, std::memory_order_acq_rel);
+        }
+        return runtime.address(gr_tmp_buf);
+    }
+    KfdAllocation moe_grp_buf{};
+    size_t moe_grp_bytes = 0;
+    void* ensure_moe_grp(size_t bytes) {
+        if (bytes == 0) return nullptr;
+        if (bytes > moe_grp_bytes) {
+            if (patch_no_realloc) return nullptr;
+            const size_t aligned = (bytes + 4095u) & ~size_t(4095u);
+            KfdAllocation next = runtime.alloc_vram(aligned);
+            if (!next.va) return nullptr;
+            std::memset(runtime.address(next), 0, 4096u);
+            runtime.mark_host_written();
+            if (moe_grp_buf.va) retired_scratch.push_back(moe_grp_buf);
+            moe_grp_buf = next;
+            moe_grp_bytes = next.size;
+            zip_epoch.fetch_add(1u, std::memory_order_acq_rel);
+        }
+        return runtime.address(moe_grp_buf);
+    }
+    KfdAllocation gdn_state_mid_buf{};
+    size_t gdn_state_mid_bytes = 0;
+    void* ensure_gdn_state_mid(size_t bytes) {
+        if (bytes == 0) return nullptr;
+        if (bytes > gdn_state_mid_bytes) {
+            if (patch_no_realloc) return nullptr;
+            const size_t aligned = (bytes + 4095u) & ~size_t(4095u);
+            KfdAllocation next = runtime.alloc_vram(aligned);
+            if (!next.va) return nullptr;
+            if (gdn_state_mid_buf.va) retired_scratch.push_back(gdn_state_mid_buf);
+            gdn_state_mid_buf = next;
+            gdn_state_mid_bytes = next.size;
+            zip_epoch.fetch_add(1u, std::memory_order_acq_rel);
+        }
+        return runtime.address(gdn_state_mid_buf);
+    }
+    static constexpr uint32_t kMoeGrpParamsSlots = 256u;
+    static constexpr size_t   kMoeGrpParamsStride = 128u;
+    KfdAllocation moe_grp_params_buf{};
+    uint32_t moe_grp_params_slot = 0u;
+    uint32_t moe_grp_params_in_flight = 0u;
+    void* next_moe_grp_params_slot() {
+        if (!moe_grp_params_buf.va) {
+            if (patch_no_realloc) return nullptr;
+            const size_t bytes = static_cast<size_t>(kMoeGrpParamsSlots) * kMoeGrpParamsStride;
+            KfdAllocation next = runtime.alloc(bytes, /*uncached=*/true);
+            if (!next.va) return nullptr;
+            moe_grp_params_buf = next;
+        }
+        if (moe_grp_params_in_flight >= kMoeGrpParamsSlots) {
+            if (!runtime.mark_host_written()) return nullptr;
+            moe_grp_params_in_flight = 0u;
+        }
+        const uint32_t slot = moe_grp_params_slot;
+        moe_grp_params_slot = (slot + 1u) & (kMoeGrpParamsSlots - 1u);
+        ++moe_grp_params_in_flight;
+        uint8_t* base = static_cast<uint8_t*>(runtime.address(moe_grp_params_buf));
+        return base + static_cast<size_t>(slot) * kMoeGrpParamsStride;
+    }
+
     void* ensure_scratch(size_t bytes) {
         if (bytes == 0) return nullptr;
         if (bytes > scratch_bytes) {
@@ -417,9 +552,243 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
     KfdAllocation moe_buf{};
     size_t moe_buf_bytes = 0;
     bool moe_buf_in_use = false;
+    KfdAllocation moe_fused_q8_buf{};
+    void* ensure_moe_fused_q8_buf() {
+        if (!moe_fused_q8_buf.va) {
+            if (patch_no_realloc) return nullptr;
+            moe_fused_q8_buf = runtime.alloc_vram(1179648u); // 1.125 MiB (supports k_moe_fused_q8_m1..m16)
+            if (!moe_fused_q8_buf.va) return nullptr;
+            std::memset(runtime.address(moe_fused_q8_buf), 0, moe_fused_q8_buf.size);
+            runtime.mark_host_written();
+        }
+        return runtime.address(moe_fused_q8_buf);
+    }
+    KfdAllocation c11_claims_buf{};
+    void* ensure_c11_claims_buf() {
+        if (!c11_claims_buf.va) {
+            if (patch_no_realloc) return nullptr;
+            c11_claims_buf = runtime.alloc_vram(65536u); // 1024 x 64B cache-line slots (isolated per matrix & M=1/M>1)
+            if (!c11_claims_buf.va) return nullptr;
+            std::memset(runtime.address(c11_claims_buf), 0, c11_claims_buf.size);
+            runtime.mark_host_written();
+        }
+        return runtime.address(c11_claims_buf);
+    }
+    KfdAllocation fa_sc_sync_buf{};
+    void* ensure_fa_sc_sync_buf() {
+        if (!fa_sc_sync_buf.va) {
+            if (patch_no_realloc) return nullptr;
+            fa_sc_sync_buf = runtime.alloc_vram(4096u); // persistent zeroed 128 B (16 x 2 u32) split-combine sync
+            if (!fa_sc_sync_buf.va) return nullptr;
+            std::memset(runtime.address(fa_sc_sync_buf), 0, fa_sc_sync_buf.size);
+            runtime.mark_host_written();
+        }
+        return runtime.address(fa_sc_sync_buf);
+    }
+    KfdAllocation zero_f32_buf{};
+    void* ensure_zero_f32_buf() {
+        if (!zero_f32_buf.va) {
+            if (patch_no_realloc) return nullptr;
+            zero_f32_buf = runtime.alloc_vram(256u); // read-only zeroed FP32 constant buffer
+            if (!zero_f32_buf.va) return nullptr;
+            std::memset(runtime.address(zero_f32_buf), 0, zero_f32_buf.size);
+            runtime.mark_host_written();
+        }
+        return runtime.address(zero_f32_buf);
+    }
+    KfdAllocation vocab_trim_buf{};
+    const void* vocab_trim_w_ptr = nullptr;
+    uint64_t vocab_trim_gen = 0u;
+    uint32_t vocab_trim_n   = 0u;
+    struct TreeGdnPoolSlot { KfdAllocation u{}, kn{}, g{}; };
+    struct TreeGdnLayerRec {
+        const void* state_in = nullptr;
+        void* state_out = nullptr;
+        const void* tail_lo = nullptr;
+        const void* tail_hi = nullptr;
+        uint8_t* state_base = nullptr;
+        uint64_t state_row_stride = 0u;
+        uint64_t st_stride_f = 0u;
+        uint32_t H = 0u, B = 0u, ns = 0u, nek1 = 0u, pool_idx = 0u;
+    };
+    struct TreeConvPoolSlot { KfdAllocation pre_state{}, x_tokens{}, gather{}; };
+    struct TreeConvLayerRec {
+        const void* state_in = nullptr;
+        void* state_out = nullptr;
+        const void* conv_input_ptr = nullptr;
+        uint64_t si_nb1 = 0u, si_nb2 = 0u, sd_nb2 = 0u;
+        uint32_t nr = 0u, ns = 0u, B = 0u, pool_idx = 0u;
+    };
+    struct TreeConvSlotRec {
+        uint8_t* base = nullptr;
+        uint64_t slot_stride = 0u;
+        uint32_t nr = 0u;
+        uint32_t max_rows = 0u;
+        const void* conv_input_ptr = nullptr;
+        bool is_tape = false; // true: [nr, 3+B] ring/tape (write rows path_len+{0,1,2}); false: [3, K, nr] slot
+    };
+    struct TreeKvLayerRec {
+        void* kv_data = nullptr;
+        uint64_t kv_nb1 = 0u;
+        uint64_t max_rows = 0u;
+        uint32_t row_bytes = 0u;
+        const void* idxs_ptr = nullptr;
+        uint32_t idxs_slot = 0u;
+        uint32_t idxs_i64 = 0u;
+        uint64_t idxs_nb0 = 0u;
+        uint32_t B = 0u;
+    };
+    KfdAllocation tree_meta_buf{}; // [0..127]=parent[32], [256..511]=anc_mask[32], [512..639]=path_ids[32], [768..895]=rope_pos1d[32], [1024..1535]=rope_pos4d[128]
+    KfdAllocation tree_mask_scratch{};
+    KfdAllocation tree_kv_idxs_buf{}; // GPU-ordered I64[32] slot snapshots (prevents gallocr reuse corruption)
+    const void* tree_last_mask_src = nullptr;
+    size_t tree_last_mask_bytes = 0u;
+    std::vector<uint8_t> tree_last_mask_raw;
+    uint64_t tree_synced_gen = 0u;
+    uint64_t tree_mask_gen = 0u;
+    std::vector<TreeGdnPoolSlot> tree_gdn_pool;
+    std::vector<TreeConvPoolSlot> tree_conv_pool;
+    std::vector<TreeGdnLayerRec> tree_gdn_recs;
+    std::vector<TreeConvLayerRec> tree_conv_recs;
+    std::vector<TreeConvSlotRec> tree_conv_slot_recs;
+    std::vector<TreeKvLayerRec> tree_kv_recs;
+    void reset_tree_round() {
+        tree_gdn_recs.clear();
+        tree_conv_recs.clear();
+        tree_conv_slot_recs.clear();
+        tree_kv_recs.clear();
+        tree_last_mask_src = nullptr;
+        tree_last_mask_bytes = 0u;
+        tree_last_mask_raw.clear();
+        tree_mask_gen = 0u;
+    }
+    void release_tree_allocs() {
+        if (tree_meta_buf.va) { runtime.release(tree_meta_buf); tree_meta_buf = {}; }
+        if (tree_mask_scratch.va) { runtime.release(tree_mask_scratch); tree_mask_scratch = {}; }
+        if (tree_kv_idxs_buf.va) { runtime.release(tree_kv_idxs_buf); tree_kv_idxs_buf = {}; }
+        for (auto& s : tree_gdn_pool) {
+            if (s.u.va) runtime.release(s.u);
+            if (s.kn.va) runtime.release(s.kn);
+            if (s.g.va) runtime.release(s.g);
+        }
+        tree_gdn_pool.clear();
+        for (auto& s : tree_conv_pool) {
+            if (s.pre_state.va) runtime.release(s.pre_state);
+            if (s.x_tokens.va) runtime.release(s.x_tokens);
+            if (s.gather.va) runtime.release(s.gather);
+        }
+        tree_conv_pool.clear();
+        reset_tree_round();
+        tree_synced_gen = 0u;
+    }
+    bool ensure_tree_meta_synced(const kfd_tree_ctx::KfdTreeState& ts, uint64_t gen) {
+        if (!ts.active || gen == 0u) return false;
+        if (!tree_meta_buf.va) {
+            tree_meta_buf = runtime.alloc(4096u, false);
+            if (!tree_meta_buf.va) return false;
+        }
+        if (tree_synced_gen != gen) {
+            uint8_t* base = static_cast<uint8_t*>(runtime.address(tree_meta_buf));
+            std::memset(base, 0, 2048u);
+            std::memcpy(base + 0u, ts.parent, static_cast<size_t>(ts.B) * sizeof(int32_t));
+            std::memcpy(base + 256u, ts.anc_mask, static_cast<size_t>(ts.B) * sizeof(uint64_t));
+            std::memcpy(base + 768u, ts.rope_pos, static_cast<size_t>(ts.B) * sizeof(int32_t));
+            int32_t* p4 = reinterpret_cast<int32_t*>(base + 1024u);
+            for (uint32_t s = 0u; s < 3u; ++s) {
+                std::memcpy(p4 + static_cast<size_t>(s) * ts.B, ts.rope_pos, static_cast<size_t>(ts.B) * sizeof(int32_t));
+            }
+            int32_t* cs_gpu = reinterpret_cast<int32_t*>(base + 1536u);
+            for (uint32_t u = 0u; u < ts.B; ++u) {
+                cs_gpu[u * 4u + 0u] = ts.conv_src[u][0];
+                cs_gpu[u * 4u + 1u] = ts.conv_src[u][1];
+                cs_gpu[u * 4u + 2u] = ts.conv_src[u][2];
+                cs_gpu[u * 4u + 3u] = static_cast<int32_t>(u);
+            }
+#if defined(__x86_64__)
+            for (size_t off = 0u; off < 2048u; off += 64u) _mm_clflush(base + off);
+            _mm_sfence();
+#endif
+            runtime.mark_host_written();
+            tree_synced_gen = gen;
+        }
+        return true;
+    }
+    TreeGdnPoolSlot* ensure_tree_gdn_slot(uint32_t idx, uint32_t B, uint32_t H, uint32_t ns, uint32_t nek1) {
+        if (tree_gdn_pool.size() <= idx) tree_gdn_pool.resize(static_cast<size_t>(idx) + 1u);
+        auto& sl = tree_gdn_pool[idx];
+        const size_t u_need  = (static_cast<size_t>(B) * H * 128u * sizeof(float) + 4095u) & ~size_t(4095u);
+        const size_t kn_need = (static_cast<size_t>(B) * nek1 * 128u * sizeof(float) + 4095u) & ~size_t(4095u);
+        const size_t g_need  = (static_cast<size_t>(B) * H * sizeof(float) + 4095u) & ~size_t(4095u);
+        const size_t u_tot = u_need * ns, kn_tot = kn_need * ns, g_tot = g_need * ns;
+        if (sl.u.size < u_tot) { KfdAllocation n = runtime.alloc(u_tot, false); if (!n.va) return nullptr; if (sl.u.va) retired_scratch.push_back(sl.u); sl.u = n; }
+        if (sl.kn.size < kn_tot) { KfdAllocation n = runtime.alloc(kn_tot, false); if (!n.va) return nullptr; if (sl.kn.va) retired_scratch.push_back(sl.kn); sl.kn = n; }
+        if (sl.g.size < g_tot) { KfdAllocation n = runtime.alloc(g_tot, false); if (!n.va) return nullptr; if (sl.g.va) retired_scratch.push_back(sl.g); sl.g = n; }
+        return &sl;
+    }
+    TreeConvPoolSlot* ensure_tree_conv_slot(uint32_t idx, uint32_t B, uint32_t nr, uint32_t ns) {
+        if (tree_conv_pool.size() <= idx) tree_conv_pool.resize(static_cast<size_t>(idx) + 1u);
+        auto& sl = tree_conv_pool[idx];
+        const size_t pre_need = (static_cast<size_t>(3u) * nr * ns * sizeof(float) + 4095u) & ~size_t(4095u);
+        const size_t x_need   = (static_cast<size_t>(B) * nr * ns * sizeof(float) + 4095u) & ~size_t(4095u);
+        const size_t gat_need = (static_cast<size_t>(4u) * B * nr * ns * sizeof(float) + 4095u) & ~size_t(4095u);
+        if (sl.pre_state.size < pre_need) { KfdAllocation n = runtime.alloc(pre_need, false); if (!n.va) return nullptr; if (sl.pre_state.va) retired_scratch.push_back(sl.pre_state); sl.pre_state = n; }
+        if (sl.x_tokens.size < x_need) { KfdAllocation n = runtime.alloc(x_need, false); if (!n.va) return nullptr; if (sl.x_tokens.va) retired_scratch.push_back(sl.x_tokens); sl.x_tokens = n; }
+        if (sl.gather.size < gat_need) { KfdAllocation n = runtime.alloc(gat_need, false); if (!n.va) return nullptr; if (sl.gather.va) retired_scratch.push_back(sl.gather); sl.gather = n; }
+        return &sl;
+    }
+    void* ensure_tree_mask_scratch(size_t bytes) {
+        const size_t need = (bytes + 4095u) & ~size_t(4095u);
+        if (tree_mask_scratch.size < need) {
+            KfdAllocation n = runtime.alloc(need, false);
+            if (!n.va) return nullptr;
+            if (tree_mask_scratch.va) retired_scratch.push_back(tree_mask_scratch);
+            tree_mask_scratch = n;
+        }
+        return runtime.address(tree_mask_scratch);
+    }
+    int64_t* ensure_tree_kv_idxs_slot(uint32_t idx) {
+        const size_t slot_bytes = kfd_tree_ctx::kMaxTreeBatch * sizeof(int64_t); // 256 B
+        const size_t need = (static_cast<size_t>(idx) + 1u) * slot_bytes;
+        if (tree_kv_idxs_buf.size < need) {
+            const size_t alloc_sz = ((std::max<size_t>(need, 65536u)) + 4095u) & ~size_t(4095u);
+            KfdAllocation n = runtime.alloc(alloc_sz, false);
+            if (!n.va) return nullptr;
+            if (tree_kv_idxs_buf.va) {
+                if (!runtime.finish()) {
+                    runtime.release(n);
+                    return nullptr;
+                }
+                std::memcpy(runtime.address(n), runtime.address(tree_kv_idxs_buf), tree_kv_idxs_buf.size);
+                retired_scratch.push_back(tree_kv_idxs_buf);
+            }
+            tree_kv_idxs_buf = n;
+        }
+        return reinterpret_cast<int64_t*>(static_cast<uint8_t*>(runtime.address(tree_kv_idxs_buf)) +
+                                         static_cast<size_t>(idx) * slot_bytes);
+    }
+    bool record_tree_conv_slots(const ggml_tensor* sr, uint32_t B) {
+        (void)B;
+        if (!sr || sr->op != GGML_OP_SET_ROWS || !sr->src[1] || !sr->src[2]) return false;
+        const ggml_tensor* idxs = sr->src[1];
+        const ggml_tensor* dst  = sr->src[2];
+        if (!dst->data || dst->ne[0] != 3 || dst->ne[2] <= 1 || dst->ne[3] != 1) return false;
+        if (dst->type != GGML_TYPE_F32 || dst->nb[0] != sizeof(float) ||
+            dst->nb[2] != 3u * sizeof(float)) return false;
+        if (dst->ne[1] > 1 && dst->nb[1] < static_cast<size_t>(dst->ne[2]) * 3u * sizeof(float)) return false;
+        if ((idxs->type != GGML_TYPE_I32 && idxs->type != GGML_TYPE_I64) ||
+            idxs->ne[0] < 1 || idxs->ne[0] > 64 || idxs->ne[1] != 1) return false;
+        if (B > 0u && idxs->ne[0] != static_cast<int64_t>(B)) return false;
+        const ggml_tensor* ci_src = sr->src[0];
+        while (ci_src && ci_src->view_src) ci_src = ci_src->view_src;
+        tree_conv_slot_recs.push_back({static_cast<uint8_t*>(dst->data), dst->nb[1],
+                                       static_cast<uint32_t>(dst->ne[2]),
+                                       static_cast<uint32_t>(dst->ne[1]), ci_src, false});
+        return true;
+    }
     KfdAllocation lmhead_cand_buf{};
     KfdAllocation lmhead_topk_ws{};
     KfdAllocation autotune_ts_buf{};
+    KfdAllocation autotune_flush_buf{}; // lazily allocated 64 MiB MALL-eviction scratch (Probe mode only)
     KfdAllocation hw_ts_buf{};
     void* ensure_lmhead_cand_buf() {
         if (!lmhead_cand_buf.va) {
@@ -455,6 +824,7 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
         uint8_t* p_bpad = nullptr;
         uint8_t* p_tokpos = nullptr;
         bool has_w12_meta = false;
+        bool panel64 = false;
     } moe_cache;
     struct W9aMoeCache {
         bool valid = false;
@@ -477,6 +847,7 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
         moe_cache.valid = false;
         w9a_moe_cache.valid = false;
         moe_buf_in_use = false;
+        moe_grp_params_in_flight = 0u;
     }
 
     void* ensure_moe_buf(size_t bytes) {
@@ -531,6 +902,7 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
         size_t orig_bytes = 0;
         size_t zip_bytes = 0;
     };
+    KfdSidecarRegistry layout_reg{runtime};
     std::mutex zip_mutex;
     std::vector<ZipEntry> zip_entries;
     std::unordered_map<const void*, size_t> zip_by_ptr;
@@ -564,6 +936,139 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
     std::atomic<uintptr_t> hc_max_hi_a{0};
     size_t hc_total_bytes = 0;
 
+    struct Q8KmajEntry {
+        const void* src_ptr = nullptr;
+        uintptr_t src_lo = 0;
+        uintptr_t src_hi = 0;
+        uint32_t n = 0;
+        uint32_t k = 0;
+        uint64_t nb1 = 0;
+        KfdAllocation alloc{};
+        void* ptr = nullptr;
+        uint64_t d_off = 0;
+        size_t alloc_bytes = 0;
+    };
+    std::mutex q8_kmaj_mutex;
+    std::vector<Q8KmajEntry> q8_kmaj_entries;
+    std::unordered_map<const void*, size_t> q8_kmaj_by_ptr;
+    uintptr_t q8_kmaj_min_lo = UINTPTR_MAX;
+    uintptr_t q8_kmaj_max_hi = 0;
+    std::atomic<uintptr_t> q8_kmaj_min_lo_a{UINTPTR_MAX};
+    std::atomic<uintptr_t> q8_kmaj_max_hi_a{0};
+    size_t q8_kmaj_total_bytes = 0;
+
+    struct Q8DcEntry {
+        const void* src_ptr = nullptr;
+        uintptr_t src_lo = 0;
+        uintptr_t src_hi = 0;
+        uint32_t n = 0;
+        uint32_t k = 0;
+        uint64_t nb1 = 0;
+        KfdAllocation alloc{};
+        void* ptr = nullptr;
+        uint64_t dc_off = 0;
+        size_t alloc_bytes = 0;
+    };
+    std::mutex q8_dc_mutex;
+    std::vector<Q8DcEntry> q8_dc_entries;
+    std::unordered_map<const void*, size_t> q8_dc_by_ptr;
+    uintptr_t q8_dc_min_lo = UINTPTR_MAX;
+    uintptr_t q8_dc_max_hi = 0;
+    std::atomic<uintptr_t> q8_dc_min_lo_a{UINTPTR_MAX};
+    std::atomic<uintptr_t> q8_dc_max_hi_a{0};
+    size_t q8_dc_total_bytes = 0;
+
+    struct LmheadQ4Entry {
+        const void* src_ptr = nullptr;
+        uintptr_t src_lo = 0;
+        uintptr_t src_hi = 0;
+        uint32_t n = 0;
+        uint32_t k = 0;
+        uint64_t nb1 = 0;
+        KfdAllocation alloc{};
+        void* ptr = nullptr;
+        uint64_t d_off = 0;
+        uint64_t c_off = 0;
+        uint64_t ub_off = 0;
+        uint64_t cand_off = 0;
+        uint64_t meta_off = 0;
+        uint64_t thresh_off = 0;
+        size_t alloc_bytes = 0;
+    };
+    std::mutex lmh_q4_mutex;
+    std::vector<LmheadQ4Entry> lmh_q4_entries;
+
+    struct LmheadRqEntry {
+        const void* src_ptr = nullptr;
+        uintptr_t src_lo = 0;
+        uintptr_t src_hi = 0;
+        uint32_t n = 0;
+        uint32_t k = 0;
+        uint32_t psteps = 0;
+        uint32_t wtype = 0;
+        uint64_t nb1 = 0;
+        KfdAllocation alloc{};
+        void* ptr = nullptr;
+        uint64_t prefix_off = 0;
+        uint64_t pcoef_off = 0;
+        uint64_t rest_b1_off = 0;
+        uint64_t second_b2_off = 0;
+        uint64_t rcoef_off = 0;
+        uint64_t third_b3_off = 0;
+        uint64_t tcoef_off = 0;
+        uint64_t b3coef_off = 0;
+        bool use_b3 = false;
+        uint64_t bounds_off = 0;
+        uint64_t left_off = 0;
+        uint64_t rest_list_off = 0;
+        uint64_t scratch_off = 0;
+        uint64_t col_off = 0;
+        uint64_t col_inv_off = 0;
+        uint64_t ema_x2_off = 0;
+        uint64_t mean_off = 0;
+        uint64_t rms_w_off = 0;
+        size_t alloc_bytes = 0;
+        uint64_t col_sig = 0;
+        uint32_t sample_cnt = 0;
+        uint64_t left_sum = 0;
+        bool adapted = false;
+        bool adapting_armed = false;
+        KfdAllocation batch_alloc{};
+        void* batch_ptr = nullptr;
+        uint64_t batch_bounds_off = 0;
+        uint64_t batch_sc_off = 0;
+        size_t batch_bytes = 0;
+        bool valid = false;
+    };
+    std::mutex lmh_rq_mutex;
+    std::vector<LmheadRqEntry> lmh_rq_entries;
+    std::atomic<uint32_t> lmh_rq_adapting_cnt{0u};
+
+    struct C11Entry {
+        const void* src_ptr = nullptr;
+        uintptr_t src_lo = 0;
+        uintptr_t src_hi = 0;
+        uint32_t n = 0;
+        uint32_t k = 0;
+        uint64_t nb1 = 0;
+        uint32_t units = 0;
+        uint32_t min_length = 0;
+        uint32_t claims_slot = 0;
+        KfdAllocation alloc{};
+        void* data_ptr = nullptr;
+        void* hdr_ptr = nullptr;
+        void* tbl_ptr = nullptr;
+        size_t alloc_bytes = 0;
+    };
+    static constexpr uint32_t kMaxC11ClaimSlots = 512u;
+    std::mutex c11_mutex;
+    std::vector<C11Entry> c11_entries;
+    std::unordered_map<const void*, size_t> c11_by_ptr;
+    size_t c11_total_bytes = 0;
+    uint32_t c11_count = 0;
+    uint32_t c11_next_claim_slot = 0;
+    std::vector<uint32_t> c11_free_claim_slots;
+
     void drain_retired_scratch() {
         for (auto& a : retired_scratch) {
             if (a.va) runtime.release(a);
@@ -572,9 +1077,18 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
     }
 
     ~KfdRegistry() {
+        kfd_vtrim_detach_registry(this);
+        kfd_v2::bridge_clear_shadows(&runtime);
         drain_retired_scratch();
         if (scratch.va) runtime.release(scratch);
         if (moe_buf.va) runtime.release(moe_buf);
+        if (moe_fused_q8_buf.va) runtime.release(moe_fused_q8_buf);
+        if (moe_grp_buf.va) runtime.release(moe_grp_buf);
+        if (gdn_state_mid_buf.va) runtime.release(gdn_state_mid_buf);
+        if (moe_grp_params_buf.va) runtime.release(moe_grp_params_buf);
+        if (c11_claims_buf.va) runtime.release(c11_claims_buf);
+        if (fa_sc_sync_buf.va) runtime.release(fa_sc_sync_buf);
+        if (zero_f32_buf.va) runtime.release(zero_f32_buf);
         if (mega_sync_buf.va) runtime.release(mega_sync_buf);
         if (mega_moe_sync_buf.va) runtime.release(mega_moe_sync_buf);
         for (int s = 0; s < kPackSlots; ++s) {
@@ -582,18 +1096,24 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
         }
         if (lmhead_cand_buf.va) runtime.release(lmhead_cand_buf);
         if (lmhead_topk_ws.va) runtime.release(lmhead_topk_ws);
+        if (vocab_trim_buf.va) runtime.release(vocab_trim_buf);
+        release_tree_allocs();
         if (autotune_ts_buf.va) { runtime.release(autotune_ts_buf); autotune_ts_buf = {}; }
+        if (autotune_flush_buf.va) { runtime.release(autotune_flush_buf); autotune_flush_buf = {}; }
         if (hw_ts_buf.va) { runtime.release(hw_ts_buf); hw_ts_buf = {}; }
-        for (auto& e : zip_entries) {
-            if (e.alloc.va) runtime.release(e.alloc);
-        }
+        layout_reg.release_all();
         zip_entries.clear();
         zip_by_ptr.clear();
-        for (auto& e : hc_entries) {
-            if (e.alloc.va) runtime.release(e.alloc);
-        }
         hc_entries.clear();
         hc_by_ptr.clear();
+        q8_kmaj_entries.clear();
+        q8_kmaj_by_ptr.clear();
+        q8_dc_entries.clear();
+        q8_dc_by_ptr.clear();
+        lmh_q4_entries.clear();
+        lmh_rq_entries.clear();
+        c11_entries.clear();
+        c11_by_ptr.clear();
     }
 
     void rebuild_zip_index_locked() {
@@ -615,7 +1135,6 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
         const uintptr_t zlo = zip_min_lo_a.load(std::memory_order_acquire);
         const uintptr_t zhi = zip_max_hi_a.load(std::memory_order_acquire);
         if (__builtin_expect(hi > zlo && lo < zhi, 0)) {
-            std::vector<KfdAllocation> to_free;
             {
                 std::lock_guard<std::mutex> lk(zip_mutex);
                 if (!zip_entries.empty() && hi > zip_min_lo && lo < zip_max_hi) {
@@ -625,7 +1144,6 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
                         auto& e = zip_entries[i];
                         if (lo < e.src_hi && e.src_lo < hi) {
                             if (e.alloc.va) {
-                                to_free.push_back(e.alloc);
                                 if (zip_total_bytes >= e.zip_bytes) zip_total_bytes -= e.zip_bytes;
                                 else zip_total_bytes = 0;
                             }
@@ -642,9 +1160,386 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
                     }
                 }
             }
-            for (const auto& a : to_free) runtime.release(a);
         }
         invalidate_hc_range(lo, hi);
+        invalidate_q8_kmaj_range(lo, hi);
+        invalidate_q8_dc_range(lo, hi);
+        invalidate_lmh_q4_range(lo, hi);
+        invalidate_lmh_rq_range(lo, hi);
+        invalidate_c11_range(lo, hi);
+        const bool inv_layout = layout_reg.invalidate_range(lo, hi);
+        if (inv_layout) {
+            zip_epoch.fetch_add(1u, std::memory_order_acq_rel);
+        }
+        (void)kfd_v2::bridge_invalidate_shadow_range(&runtime, lo, hi, &zip_epoch);
+    }
+
+    void invalidate_c11_range(uintptr_t lo, uintptr_t hi) {
+        if (lo >= hi) return;
+        std::lock_guard<std::mutex> lk(c11_mutex);
+        if (c11_entries.empty()) return;
+        bool changed = false;
+        std::vector<C11Entry> kept;
+        kept.reserve(c11_entries.size());
+        c11_by_ptr.clear();
+        c11_total_bytes = 0;
+        for (const auto& e : c11_entries) {
+            if (!(lo < e.src_hi && e.src_lo < hi)) {
+                c11_by_ptr[e.src_ptr] = kept.size();
+                c11_total_bytes += e.alloc_bytes;
+                kept.push_back(e);
+            } else {
+                if (e.claims_slot < kMaxC11ClaimSlots) {
+                    c11_free_claim_slots.push_back(e.claims_slot);
+                }
+                changed = true;
+            }
+        }
+        c11_entries.swap(kept);
+        if (changed) zip_epoch.fetch_add(1u, std::memory_order_acq_rel);
+    }
+
+    std::optional<C11Entry> find_c11(const ggml_tensor* a) {
+        if (!a || !a->data || a->ne[2] != 1 || a->ne[3] != 1) return std::nullopt;
+        std::lock_guard<std::mutex> lk(c11_mutex);
+        auto it = c11_by_ptr.find(a->data);
+        if (it == c11_by_ptr.end()) return std::nullopt;
+        const C11Entry& e = c11_entries[it->second];
+        if (e.n != static_cast<uint32_t>(a->ne[1]) ||
+            e.k != static_cast<uint32_t>(a->ne[0]) ||
+            e.nb1 != a->nb[1]) return std::nullopt;
+        return e;
+    }
+
+    bool ensure_c11_bf16(const ggml_tensor* a, bool& created_any, uint32_t m_hint = 1u) {
+        const int c11_env = kfd_config().c11_mode;
+        if (c11_env == 0 || !a || !a->data || a->type != GGML_TYPE_BF16) return false;
+        if (a->ne[2] != 1 || a->ne[3] != 1) return false;
+        const uint32_t k = static_cast<uint32_t>(a->ne[0]);
+        const uint32_t n = static_cast<uint32_t>(a->ne[1]);
+        if ((k != 2048u && k != 4096u) || n < kfd_c11::kMinRows || a->nb[0] != 2u) return false;
+        if (a->nb[1] < static_cast<size_t>(k) * 2u || (a->nb[1] & 1u) != 0u ||
+            (reinterpret_cast<uintptr_t>(a->data) & 1u) != 0u) return false;
+        const uint32_t chunks = n * (k / 2048u);
+        if ((chunks & 1u) != 0u) return false;
+        if (c11_env < 0 && !kfd_autotune_probing() && !kfd_autotune_whole()) {
+            int knob = 0;
+            bool ok_knob = false;
+            if (m_hint >= 2u && m_hint <= 8u) {
+                const KfdTuneKey ckey_m{TUNE_MV_BF16_C11, static_cast<uint32_t>(a->type), m_hint, n, k};
+                if (KfdAutotuneCache::instance().lookup(ckey_m, knob)) ok_knob = (knob == 1);
+                else {
+                    const KfdTuneKey ckey1{TUNE_MV_BF16_C11, static_cast<uint32_t>(a->type), 1u, n, k};
+                    if (KfdAutotuneCache::instance().lookup(ckey1, knob)) ok_knob = (knob == 1);
+                }
+            } else {
+                const KfdTuneKey ckey{TUNE_MV_BF16_C11, static_cast<uint32_t>(a->type), 1u, n, k};
+                if (KfdAutotuneCache::instance().lookup(ckey, knob)) ok_knob = (knob == 1);
+                else ok_knob = (n >= 2048u);
+            }
+            if (!ok_knob) return false;
+        }
+        uint32_t claim_slot = 0u;
+        bool reused_claim_slot = false;
+        {
+            std::lock_guard<std::mutex> lk(c11_mutex);
+            if (c11_by_ptr.find(a->data) != c11_by_ptr.end()) return true;
+            if (!c11_free_claim_slots.empty()) {
+                claim_slot = c11_free_claim_slots.back();
+                c11_free_claim_slots.pop_back();
+                reused_claim_slot = true;
+            } else if (c11_next_claim_slot < kMaxC11ClaimSlots) {
+                claim_slot = c11_next_claim_slot++;
+            } else {
+                return false;
+            }
+        }
+        auto release_claim_slot = [&]() {
+            std::lock_guard<std::mutex> lk(c11_mutex);
+            c11_free_claim_slots.push_back(claim_slot);
+        };
+        kfd_c11::HostData hd;
+        if (!kfd_c11::encode_bf16(static_cast<const uint8_t*>(a->data), n, k, a->nb[1], &hd)) {
+            release_claim_slot();
+            return false;
+        }
+        const size_t data_bytes = hd.data_words * sizeof(uint32_t);
+        const size_t hdr_off = (data_bytes + 255u) & ~size_t(255u);
+        const size_t tbl_off = (hdr_off + hd.header_bytes + 255u) & ~size_t(255u);
+        const size_t alloc_sz = (tbl_off + hd.table.size() * sizeof(uint32_t) + 4095u) & ~size_t(4095u);
+        KfdAllocation alloc = runtime.alloc(alloc_sz, false);
+        if (!alloc.va) {
+            release_claim_slot();
+            return false;
+        }
+        if (reused_claim_slot && c11_claims_buf.va) {
+            if (!runtime.finish()) {
+                runtime.release(alloc);
+                release_claim_slot();
+                return false;
+            }
+            uint8_t* cp = static_cast<uint8_t*>(runtime.address(c11_claims_buf)) +
+                          static_cast<size_t>(claim_slot) * 2u * 64u;
+            std::memset(cp, 0, 128u);
+#if defined(__x86_64__)
+            _mm_clflush(cp);
+            _mm_clflush(cp + 64u);
+            _mm_sfence();
+#endif
+            if (!runtime.mark_host_written()) {
+                runtime.release(alloc);
+                release_claim_slot();
+                return false;
+            }
+        }
+        uint8_t* bp = static_cast<uint8_t*>(runtime.address(alloc));
+        nt_memcpy_to_gtt(bp, hd.data.data(), data_bytes);
+        nt_memcpy_to_gtt(bp + hdr_off, hd.headers.data(), hd.header_bytes);
+        nt_memcpy_to_gtt(bp + tbl_off, hd.table.data(), hd.table.size() * sizeof(uint32_t));
+#if defined(__x86_64__) && defined(__AVX2__)
+        nt_flush_edges(bp, data_bytes);
+        nt_flush_edges(bp + hdr_off, hd.header_bytes);
+        nt_flush_edges(bp + tbl_off, hd.table.size() * sizeof(uint32_t));
+        _mm_sfence();
+#endif
+        bool release_dup = false;
+        {
+            std::lock_guard<std::mutex> lk(c11_mutex);
+            if (c11_by_ptr.find(a->data) != c11_by_ptr.end()) {
+                c11_free_claim_slots.push_back(claim_slot);
+                release_dup = true;
+            } else {
+                C11Entry e{};
+                e.src_ptr = a->data;
+                e.src_lo = reinterpret_cast<uintptr_t>(a->data);
+                e.src_hi = e.src_lo + static_cast<size_t>(n - 1u) * a->nb[1] + static_cast<size_t>(k) * 2u;
+                e.n = n; e.k = k; e.nb1 = a->nb[1];
+                e.units = chunks / 2u;
+                e.min_length = hd.min_length;
+                e.claims_slot = claim_slot;
+                e.alloc = alloc;
+                e.data_ptr = bp;
+                e.hdr_ptr = bp + hdr_off;
+                e.tbl_ptr = bp + tbl_off;
+                e.alloc_bytes = alloc_sz;
+                c11_by_ptr[a->data] = c11_entries.size();
+                c11_entries.push_back(e);
+                layout_reg.register_entry(KfdSidecarKind::C11Bf16, e.src_ptr, e.src_lo, e.src_hi, e.alloc, e.alloc_bytes);
+                c11_total_bytes += alloc_sz;
+                ++c11_count;
+            }
+        }
+        if (release_dup) {
+            runtime.release(alloc);
+            return true;
+        }
+        const bool c11_log = kfd_config().c11_log;
+        if (c11_log) {
+            const double orig_b = double(n) * double(k) * 2.0;
+            std::fprintf(stderr, "[kfd-c11] BF16 %ux%u: %.2f MB -> %.2f MB (%.2f bpw, min_len=%u)\n",
+                         k, n, orig_b / 1e6, double(alloc_sz) / 1e6,
+                         8.0 * double(alloc_sz) / (double(n) * double(k)), hd.min_length);
+        }
+        created_any = true;
+        return true;
+    }
+
+    void invalidate_lmh_rq_range(uintptr_t lo, uintptr_t hi) {
+        if (lo >= hi) return;
+        std::lock_guard<std::mutex> lk(lmh_rq_mutex);
+        if (lmh_rq_entries.empty()) return;
+        size_t w = 0;
+        for (size_t i = 0; i < lmh_rq_entries.size(); ++i) {
+            auto& e = lmh_rq_entries[i];
+            if (lo < e.src_hi && e.src_lo < hi) {
+                if (e.adapting_armed) {
+                    e.adapting_armed = false;
+                    lmh_rq_adapting_cnt.fetch_sub(1u, std::memory_order_relaxed);
+                }
+            } else {
+                if (w != i) lmh_rq_entries[w] = e;
+                ++w;
+            }
+        }
+        if (w != lmh_rq_entries.size()) {
+            lmh_rq_entries.resize(w);
+            zip_epoch.fetch_add(1u, std::memory_order_acq_rel);
+        }
+    }
+
+    void* ensure_lmh_rq_batch_ws(LmheadRqEntry& entry, uint64_t* out_bounds_off, uint64_t* out_sc_off) {
+        std::lock_guard<std::mutex> lk(lmh_rq_mutex);
+        for (auto& e : lmh_rq_entries) {
+            if (e.src_ptr == entry.src_ptr && e.n == entry.n && e.k == entry.k &&
+                e.psteps == entry.psteps && e.nb1 == entry.nb1) {
+                if (!e.batch_alloc.va) {
+                    if (patch_no_realloc) return nullptr;
+                    const uint64_t padded = (static_cast<uint64_t>(e.n) + 255ULL) & ~255ULL;
+                    const uint64_t bounds_bytes = 8ULL * padded * 4ULL;
+                    const uint64_t sc_off = (bounds_bytes + 255ULL) & ~255ULL;
+                    const size_t alloc_sz = static_cast<size_t>((sc_off + 45056ULL + 4095ULL) & ~4095ULL);
+                    KfdAllocation alloc = runtime.alloc(alloc_sz, false);
+                    if (!alloc.va) return nullptr;
+                    void* ptr = runtime.address(alloc);
+                    std::memset(static_cast<uint8_t*>(ptr) + sc_off, 0, 45056u);
+                    runtime.mark_host_written();
+                    e.batch_alloc = alloc;
+                    e.batch_ptr = ptr;
+                    e.batch_bounds_off = 0ULL;
+                    e.batch_sc_off = sc_off;
+                    e.batch_bytes = alloc_sz;
+                    layout_reg.set_aux_alloc(KfdSidecarKind::LmheadRq, e.src_ptr, e.src_lo, e.src_hi, alloc, alloc_sz);
+                }
+                if (out_bounds_off) *out_bounds_off = e.batch_bounds_off;
+                if (out_sc_off) *out_sc_off = e.batch_sc_off;
+                return e.batch_ptr;
+            }
+        }
+        return nullptr;
+    }
+
+    std::optional<LmheadRqEntry> find_lmh_rq(const ggml_tensor* a, uint32_t n, uint32_t k, uint32_t psteps) {
+        if (!a || !a->data) return std::nullopt;
+        std::lock_guard<std::mutex> lk(lmh_rq_mutex);
+        for (const auto& e : lmh_rq_entries) {
+            if (e.src_ptr == a->data && e.n == n && e.k == k && e.psteps == psteps && e.nb1 == a->nb[1]) {
+                return e;
+            }
+        }
+        return std::nullopt;
+    }
+
+    void invalidate_lmh_q4_range(uintptr_t lo, uintptr_t hi) {
+        if (lo >= hi) return;
+        std::lock_guard<std::mutex> lk(lmh_q4_mutex);
+        if (lmh_q4_entries.empty()) return;
+        size_t w = 0;
+        for (size_t i = 0; i < lmh_q4_entries.size(); ++i) {
+            auto& e = lmh_q4_entries[i];
+            if (!(lo < e.src_hi && e.src_lo < hi)) {
+                if (w != i) lmh_q4_entries[w] = e;
+                ++w;
+            }
+        }
+        if (w != lmh_q4_entries.size()) {
+            lmh_q4_entries.resize(w);
+            zip_epoch.fetch_add(1u, std::memory_order_acq_rel);
+        }
+    }
+
+    std::optional<LmheadQ4Entry> find_lmh_q4(const ggml_tensor* a, uint32_t n, uint32_t k) {
+        if (!a || !a->data) return std::nullopt;
+        std::lock_guard<std::mutex> lk(lmh_q4_mutex);
+        for (const auto& e : lmh_q4_entries) {
+            if (e.src_ptr == a->data && e.n == n && e.k == k && e.nb1 == a->nb[1]) return e;
+        }
+        return std::nullopt;
+    }
+
+    void rebuild_q8_kmaj_index_locked() {
+        q8_kmaj_by_ptr.clear();
+        q8_kmaj_min_lo = UINTPTR_MAX;
+        q8_kmaj_max_hi = 0;
+        for (size_t i = 0; i < q8_kmaj_entries.size(); ++i) {
+            const auto& e = q8_kmaj_entries[i];
+            q8_kmaj_by_ptr[e.src_ptr] = i;
+            if (e.src_lo < q8_kmaj_min_lo) q8_kmaj_min_lo = e.src_lo;
+            if (e.src_hi > q8_kmaj_max_hi) q8_kmaj_max_hi = e.src_hi;
+        }
+        q8_kmaj_min_lo_a.store(q8_kmaj_min_lo, std::memory_order_release);
+        q8_kmaj_max_hi_a.store(q8_kmaj_max_hi, std::memory_order_release);
+    }
+
+    void invalidate_q8_kmaj_range(uintptr_t lo, uintptr_t hi) {
+        if (lo >= hi) return;
+        const uintptr_t qlo = q8_kmaj_min_lo_a.load(std::memory_order_acquire);
+        const uintptr_t qhi = q8_kmaj_max_hi_a.load(std::memory_order_acquire);
+        if (__builtin_expect(hi <= qlo || lo >= qhi, 1)) return;
+        std::lock_guard<std::mutex> lk(q8_kmaj_mutex);
+        if (q8_kmaj_entries.empty() || hi <= q8_kmaj_min_lo || lo >= q8_kmaj_max_hi) return;
+        bool changed = false;
+        size_t w = 0;
+        for (size_t i = 0; i < q8_kmaj_entries.size(); ++i) {
+            auto& e = q8_kmaj_entries[i];
+            if (lo < e.src_hi && e.src_lo < hi) {
+                if (e.alloc.va) {
+                    if (q8_kmaj_total_bytes >= e.alloc_bytes) q8_kmaj_total_bytes -= e.alloc_bytes;
+                    else q8_kmaj_total_bytes = 0;
+                }
+                changed = true;
+            } else {
+                if (w != i) q8_kmaj_entries[w] = e;
+                ++w;
+            }
+        }
+        if (changed) {
+            q8_kmaj_entries.resize(w);
+            rebuild_q8_kmaj_index_locked();
+            ++zip_epoch;
+        }
+    }
+
+    std::optional<Q8KmajEntry> find_q8_kmaj(const ggml_tensor* a, uint32_t n, uint32_t k) {
+        if (!a || !a->data) return std::nullopt;
+        std::lock_guard<std::mutex> lk(q8_kmaj_mutex);
+        auto it = q8_kmaj_by_ptr.find(a->data);
+        if (it == q8_kmaj_by_ptr.end()) return std::nullopt;
+        const auto& e = q8_kmaj_entries[it->second];
+        if (!e.ptr || e.n != n || e.k != k || e.nb1 != a->nb[1]) return std::nullopt;
+        return e;
+    }
+
+    void rebuild_q8_dc_index_locked() {
+        q8_dc_by_ptr.clear();
+        q8_dc_min_lo = UINTPTR_MAX;
+        q8_dc_max_hi = 0;
+        for (size_t i = 0; i < q8_dc_entries.size(); ++i) {
+            const auto& e = q8_dc_entries[i];
+            q8_dc_by_ptr[e.src_ptr] = i;
+            if (e.src_lo < q8_dc_min_lo) q8_dc_min_lo = e.src_lo;
+            if (e.src_hi > q8_dc_max_hi) q8_dc_max_hi = e.src_hi;
+        }
+        q8_dc_min_lo_a.store(q8_dc_min_lo, std::memory_order_release);
+        q8_dc_max_hi_a.store(q8_dc_max_hi, std::memory_order_release);
+    }
+
+    void invalidate_q8_dc_range(uintptr_t lo, uintptr_t hi) {
+        if (lo >= hi) return;
+        const uintptr_t qlo = q8_dc_min_lo_a.load(std::memory_order_acquire);
+        const uintptr_t qhi = q8_dc_max_hi_a.load(std::memory_order_acquire);
+        if (__builtin_expect(hi <= qlo || lo >= qhi, 1)) return;
+        std::lock_guard<std::mutex> lk(q8_dc_mutex);
+        if (q8_dc_entries.empty() || hi <= q8_dc_min_lo || lo >= q8_dc_max_hi) return;
+        bool changed = false;
+        size_t w = 0;
+        for (size_t i = 0; i < q8_dc_entries.size(); ++i) {
+            auto& e = q8_dc_entries[i];
+            if (lo < e.src_hi && e.src_lo < hi) {
+                if (e.alloc.va) {
+                    if (q8_dc_total_bytes >= e.alloc_bytes) q8_dc_total_bytes -= e.alloc_bytes;
+                    else q8_dc_total_bytes = 0;
+                }
+                changed = true;
+            } else {
+                if (w != i) q8_dc_entries[w] = e;
+                ++w;
+            }
+        }
+        if (changed) {
+            q8_dc_entries.resize(w);
+            rebuild_q8_dc_index_locked();
+            ++zip_epoch;
+        }
+    }
+
+    std::optional<Q8DcEntry> find_q8_dc(const ggml_tensor* a, uint32_t n, uint32_t k) {
+        if (!a || !a->data) return std::nullopt;
+        std::lock_guard<std::mutex> lk(q8_dc_mutex);
+        auto it = q8_dc_by_ptr.find(a->data);
+        if (it == q8_dc_by_ptr.end()) return std::nullopt;
+        const auto& e = q8_dc_entries[it->second];
+        if (!e.ptr || e.n != n || e.k != k || e.nb1 != a->nb[1]) return std::nullopt;
+        return e;
     }
 
     void rebuild_hc_index_locked() {
@@ -666,33 +1561,28 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
         const uintptr_t hlo = hc_min_lo_a.load(std::memory_order_acquire);
         const uintptr_t hhi = hc_max_hi_a.load(std::memory_order_acquire);
         if (__builtin_expect(hi <= hlo || lo >= hhi, 1)) return;
-        std::vector<KfdAllocation> to_free;
-        {
-            std::lock_guard<std::mutex> lk(hc_mutex);
-            if (hc_entries.empty() || hi <= hc_min_lo || lo >= hc_max_hi) return;
-            bool changed = false;
-            size_t w = 0;
-            for (size_t i = 0; i < hc_entries.size(); ++i) {
-                auto& e = hc_entries[i];
-                if (lo < e.src_hi && e.src_lo < hi) {
-                    if (e.alloc.va) {
-                        to_free.push_back(e.alloc);
-                        if (hc_total_bytes >= e.pack_bytes) hc_total_bytes -= e.pack_bytes;
-                        else hc_total_bytes = 0;
-                    }
-                    changed = true;
-                } else {
-                    if (w != i) hc_entries[w] = e;
-                    ++w;
+        std::lock_guard<std::mutex> lk(hc_mutex);
+        if (hc_entries.empty() || hi <= hc_min_lo || lo >= hc_max_hi) return;
+        bool changed = false;
+        size_t w = 0;
+        for (size_t i = 0; i < hc_entries.size(); ++i) {
+            auto& e = hc_entries[i];
+            if (lo < e.src_hi && e.src_lo < hi) {
+                if (e.alloc.va) {
+                    if (hc_total_bytes >= e.pack_bytes) hc_total_bytes -= e.pack_bytes;
+                    else hc_total_bytes = 0;
                 }
-            }
-            if (changed) {
-                hc_entries.resize(w);
-                rebuild_hc_index_locked();
-                ++zip_epoch;
+                changed = true;
+            } else {
+                if (w != i) hc_entries[w] = e;
+                ++w;
             }
         }
-        for (const auto& a : to_free) runtime.release(a);
+        if (changed) {
+            hc_entries.resize(w);
+            rebuild_hc_index_locked();
+            ++zip_epoch;
+        }
     }
 
     std::optional<HcPackEntry> find_hc_pack(const ggml_tensor* a) {
@@ -789,15 +1679,20 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
                     e.alloc = alloc;
                     e.ptr = dst_base;
                     e.pack_bytes = data_bytes;
-                    hc_total_bytes += data_bytes;
-                    hc_entries.push_back(e);
-                    rebuild_hc_index_locked();
-                    ++zip_epoch;
-                }
+                hc_total_bytes += data_bytes;
+                hc_entries.push_back(e);
+                layout_reg.register_entry(KfdSidecarKind::HcPack, e.src_ptr, e.src_lo, e.src_hi, e.alloc, e.pack_bytes);
+                rebuild_hc_index_locked();
+                ++zip_epoch;
             }
-            if (release_dup) { runtime.release(alloc); return false; }
-            created_any = true;
-            return true;
+        }
+        if (release_dup) { runtime.release(alloc); return false; }
+        if (kfd_config().zip_log) {
+            std::fprintf(stderr, "[kfd-hc-pack] BF16 %ux%u: %.2f MB -> %.2f MB (100.00%%, fmt=2)\n",
+                         k, n, double(n) * double(k) * 2.0 / 1e6, double(data_bytes) / 1e6);
+        }
+        created_any = true;
+        return true;
         }
 
         // BF16 -> 4-row per-lane interleaved ZipBF16-4 (1536B/group, 3 x 512B b128!)
@@ -911,9 +1806,7 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
             for (size_t off_c = 0; off_c < static_cast<size_t>(n + 1u) * 4u; off_c += 64u) {
                 _mm_clflush(dst_base + esc_off_byte + off_c);
             }
-            for (size_t off_c = 0; off_c < all_escs.size() * sizeof(EscItemHc); off_c += 64u) {
-                _mm_clflush(dst_base + esc_dat_byte + off_c);
-            }
+            nt_flush_edges(dst_base + esc_dat_byte, all_escs.size() * sizeof(EscItemHc));
 #endif
         }
 #if defined(__x86_64__) && defined(__AVX2__)
@@ -936,11 +1829,18 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
                 e.pack_bytes = final_bytes;
                 hc_total_bytes += final_bytes;
                 hc_entries.push_back(e);
+                layout_reg.register_entry(KfdSidecarKind::HcPack, e.src_ptr, e.src_lo, e.src_hi, e.alloc, e.pack_bytes);
                 rebuild_hc_index_locked();
                 ++zip_epoch;
             }
         }
         if (release_dup) { runtime.release(alloc); return false; }
+        if (kfd_config().zip_log) {
+            const double orig_b = double(n) * double(k) * 2.0;
+            std::fprintf(stderr, "[kfd-hc-zip1] BF16 %ux%u: %.2f MB -> %.2f MB (%.2f%%, fmt=1)\n",
+                         k, n, orig_b / 1e6, double(final_bytes) / 1e6,
+                         orig_b > 0.0 ? 100.0 * double(final_bytes) / orig_b : 100.0);
+        }
         created_any = true;
         return true;
     }
@@ -1193,6 +2093,7 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
                 e.zip_bytes = total_bytes;
                 zip_total_bytes += total_bytes;
                 zip_entries.push_back(e);
+                layout_reg.register_entry(KfdSidecarKind::Zip, e.src_ptr, e.src_lo, e.src_hi, e.alloc, e.zip_bytes);
                 rebuild_zip_index_locked();
                 ++zip_epoch;
             }
@@ -1237,12 +2138,7 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
                 }
                 return false; // different view at same address: skip safely
             }
-            static const size_t max_zip_bytes = []() -> size_t {
-                const char* e = std::getenv("GGML_KFD_ZIP_MAX_MB");
-                if (e && e[0]) return static_cast<size_t>(std::strtoull(e, nullptr, 10)) << 20;
-                return size_t(8192) << 20; // 8 GiB safety cap
-            }();
-            if (zip_total_bytes + (orig_bytes * 3u) / 4u > max_zip_bytes) return false;
+            if (zip_total_bytes + (orig_bytes * 3u) / 4u > zip_max_budget_bytes()) return false;
         }
 
         const uint8_t* src_base = static_cast<const uint8_t*>(a->data);
@@ -1433,7 +2329,7 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
                         for (size_t off_c = 0; off_c < rows_start; off_c += 64u) _mm_clflush(dst3c + off_c);
                         _mm_sfence();
 #endif
-                        static const bool zip_log3c = std::getenv("GGML_KFD_ZIP_LOG") != nullptr;
+                        const bool zip_log3c = kfd_config().zip_log;
                         if (zip_log3c) {
                             std::fprintf(stderr, "[kfd-zip3c] BF16 %ux%u: %.2f MB -> %.2f MB (%.2f%%, esc=%llu = %.3f%%)\n",
                                          k, n, orig_bytes / 1e6, final_bytes3c / 1e6,
@@ -1460,6 +2356,7 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
                                 e.zip_bytes = final_bytes3c;
                                 zip_total_bytes += final_bytes3c;
                                 zip_entries.push_back(e);
+                                layout_reg.register_entry(KfdSidecarKind::Zip, e.src_ptr, e.src_lo, e.src_hi, e.alloc, e.zip_bytes);
                                 rebuild_zip_index_locked();
                                 ++zip_epoch;
                             }
@@ -1640,6 +2537,7 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
                                 e.zip_bytes = alloc3.size;
                                 zip_total_bytes += alloc3.size;
                                 zip_entries.push_back(e);
+                                layout_reg.register_entry(KfdSidecarKind::Zip, e.src_ptr, e.src_lo, e.src_hi, e.alloc, e.zip_bytes);
                                 rebuild_zip_index_locked();
                                 ++zip_epoch;
                             }
@@ -1663,7 +2561,7 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
         uint8_t* dst_bf = static_cast<uint8_t*>(runtime.address(alloc_bf));
         nt_memcpy_to_gtt(dst_bf, bf16.data(), ne * 2u);
 #if defined(__x86_64__)
-        for (size_t off_c = 0; off_c < bf_bytes; off_c += 64u) _mm_clflush(dst_bf + off_c);
+        nt_flush_edges(dst_bf, ne * 2u);
         _mm_sfence();
 #endif
         bool release_dup = false, already_has = false;
@@ -1684,6 +2582,7 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
                 e.zip_bytes = alloc_bf.size;
                 zip_total_bytes += alloc_bf.size;
                 zip_entries.push_back(e);
+                layout_reg.register_entry(KfdSidecarKind::Zip, e.src_ptr, e.src_lo, e.src_hi, e.alloc, e.zip_bytes);
                 rebuild_zip_index_locked();
                 ++zip_epoch;
             }
@@ -1767,7 +2666,7 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
         for (size_t off_c = 0; off_c < rows_start; off_c += 64u) _mm_clflush(dst + off_c);
         _mm_sfence();
 #endif
-        static const bool zip_log = std::getenv("GGML_KFD_ZIP_LOG") != nullptr;
+        const bool zip_log = kfd_config().zip_log;
         if (zip_log) {
             const double ne_tot = double(n) * double(k) * double(ne2);
             std::fprintf(stderr, "[%s] %ux%ux%u: %.2f MB -> %.2f MB (%.2f%%, esc=%llu = %.3f%%)\n",
@@ -1795,6 +2694,7 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
                 e.zip_bytes = final_bytes;
                 zip_total_bytes += final_bytes;
                 zip_entries.push_back(e);
+                layout_reg.register_entry(KfdSidecarKind::Zip, e.src_ptr, e.src_lo, e.src_hi, e.alloc, e.zip_bytes);
                 rebuild_zip_index_locked();
                 ++zip_epoch;
             }
@@ -2373,7 +3273,331 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
         uint32_t ne2 = 0;
         size_t nb1 = 0;
         size_t nb2 = 0;
+        bool is_cm64 = false;
+        bool is_k2 = false;
+        uint8_t cm_em = 0u; // 0 = raw u16 plane, 2 = E2 (2b delta, 12 blk/u32), 3 = E3 (3b delta, 8 blk/u32), 4 = E3S (E3 + 0xFF sentinel escape slot), 5 = ER4 (raw grouped [stages/4][n][8], (k&255)==0)
     };
+    static inline bool mxfp4_k2_enabled() {
+        static const bool en = []() {
+            const char* e = std::getenv("GGML_KFD_NO_MX4_K2");
+            return e == nullptr || e[0] == '\0' || std::strcmp(e, "0") == 0;
+        }();
+        return en;
+    }
+    static inline bool mxfp4_cm64_enabled() {
+        static const bool en = []() {
+            const char* e = std::getenv("GGML_KFD_NO_CM64");
+            return e == nullptr || e[0] == '\0' || std::strcmp(e, "0") == 0;
+        }();
+        return en;
+    }
+    static inline bool mxfp4_e2_enabled() {
+        static const bool en = []() {
+            const char* e = std::getenv("GGML_KFD_NO_E2");
+            return e == nullptr || e[0] == '\0' || std::strcmp(e, "0") == 0;
+        }();
+        return en;
+    }
+    static inline uint32_t mxfp4_e2_words(uint32_t k) {
+        const uint32_t kb = k >> 5;
+        return (kb + 11u) / 12u;
+    }
+    static inline uint32_t mxfp4_e3_words(uint32_t k) {
+        const uint32_t kb = k >> 5;
+        return (kb + 7u) >> 3;
+    }
+    static uint32_t cm64_check_em_slice(const uint8_t* src, uint32_t n, uint32_t k) {
+        const size_t kb = static_cast<size_t>(k >> 5);
+        const size_t rb = kb * 17u;
+        bool ok2 = (k >= 128u), ok3 = ((k & 255u) == 0u), ok4 = ok3 && !kfd_config().no_e3s;
+        for (uint32_t r = 0u; r < n && (ok2 || ok3); ++r) {
+            const uint8_t* sr = src + static_cast<size_t>(r) * rb;
+            if (ok2) {
+                for (size_t g0 = 0; g0 < kb; g0 += 12u) {
+                    const size_t ge = std::min(kb, g0 + 12u);
+                    uint8_t mn = 255u, mx = 0u;
+                    for (size_t j = g0; j < ge; ++j) {
+                        const uint8_t e = sr[j * 17u];
+                        if (e < mn) mn = e;
+                        if (e > mx) mx = e;
+                    }
+                    if (static_cast<uint32_t>(mx) - static_cast<uint32_t>(mn) > 3u) { ok2 = false; break; }
+                }
+            }
+            if (ok3) {
+                for (size_t g0 = 0; g0 < kb; g0 += 8u) {
+                    const size_t ge = std::min(kb, g0 + 8u);
+                    uint8_t mn = 255u, mx = 0u;
+                    for (size_t j = g0; j < ge; ++j) {
+                        const uint8_t e = sr[j * 17u];
+                        if (e < mn) mn = e;
+                        if (e > mx) mx = e;
+                    }
+                    if (static_cast<uint32_t>(mx) - static_cast<uint32_t>(mn) > 7u) { ok3 = false; break; }
+                }
+            }
+        }
+        if (ok2) return 2u;
+        if (ok3) return 3u;
+        if (ok4) {
+            const size_t e3_pl_sz = static_cast<size_t>(mxfp4_e3_words(k)) * static_cast<size_t>(n) * 4u;
+            const size_t max_bad4 = std::min<size_t>(e3_pl_sz / 8u, 0x1000000ULL);
+            size_t bad4 = 0u;
+            for (uint32_t r = 0u; r < n && ok4; ++r) {
+                const uint8_t* sr = src + static_cast<size_t>(r) * rb;
+                for (size_t g0 = 0; g0 < kb; g0 += 8u) {
+                    const size_t ge = std::min(kb, g0 + 8u);
+                    uint8_t mn = 255u, mx = 0u;
+                    for (size_t j = g0; j < ge; ++j) {
+                        const uint8_t e = sr[j * 17u];
+                        if (e < mn) mn = e;
+                        if (e > mx) mx = e;
+                    }
+                    if (mn == 0xffu) { ok4 = false; break; }
+                    if (static_cast<uint32_t>(mx) - static_cast<uint32_t>(mn) > 7u) {
+                        if (++bad4 > max_bad4) { ok4 = false; break; }
+                    }
+                }
+            }
+        }
+        return ok4 ? 4u : (((k & 255u) == 0u) ? 5u : 0u);
+    }
+    static void cm64_transform_mxfp4(const uint8_t* src, uint8_t* dst, uint32_t n, uint32_t k, bool to_cm, uint8_t cm_em = 0u, bool k2_q = false) {
+        const size_t stages = static_cast<size_t>(k >> 6);
+        const size_t kb = stages * 2u;
+        const size_t rb = stages * 34u;
+        const size_t q_st_stride = static_cast<size_t>(n) * 32u;
+        const size_t q1_off = static_cast<size_t>(n) * 16u;
+        const size_t e_plane_off = stages * q_st_stride;
+        const size_t e_st_stride = static_cast<size_t>(n) * 2u;
+        const size_t er4_st_stride = static_cast<size_t>(n) * 8u;
+        const size_t e2_w = mxfp4_e2_words(k);
+        const size_t e3_w = mxfp4_e3_words(k);
+        const size_t e2_stride = static_cast<size_t>(n) * 4u;
+        const size_t e3_pl_sz = e3_w * e2_stride;
+        const size_t esc_off  = e_plane_off + e3_pl_sz;
+        const size_t max_esc  = std::min<size_t>(e3_pl_sz / 8u, 0x1000000ULL);
+        uint32_t esc_slot = 0u;
+        if (to_cm) {
+            for (uint32_t r = 0u; r < n; ++r) {
+                const uint8_t* sr = src + static_cast<size_t>(r) * rb;
+                const size_t r16 = static_cast<size_t>(r) * 16u;
+                const size_t r2  = static_cast<size_t>(r) * 2u;
+                const size_t r4  = static_cast<size_t>(r) * 4u;
+                const size_t r8  = static_cast<size_t>(r) * 8u;
+                for (size_t st = 0; st < stages; ++st) {
+                    const uint8_t* sb0 = sr + st * 34u;
+                    const uint8_t* sb1 = sb0 + 17u;
+                    if (k2_q) {
+                        uint8_t* q0p = dst + st * q_st_stride + r;
+                        uint8_t* q1p = q0p + q1_off;
+                        for (size_t o = 0; o < 16u; ++o) {
+                            q0p[o * n] = sb0[1u + o];
+                            q1p[o * n] = sb1[1u + o];
+                        }
+                    } else {
+                        std::memcpy(dst + st * q_st_stride + r16,          sb0 + 1u, 16u);
+                        std::memcpy(dst + st * q_st_stride + q1_off + r16, sb1 + 1u, 16u);
+                    }
+                    if (cm_em == 0u) {
+                        uint8_t* ep = dst + e_plane_off + st * e_st_stride + r2;
+                        ep[0] = sb0[0];
+                        ep[1] = sb1[0];
+                    } else if (cm_em == 5u) {
+                        uint8_t* ep = dst + e_plane_off + (st >> 2) * er4_st_stride + r8 + (st & 3u) * 2u;
+                        ep[0] = sb0[0];
+                        ep[1] = sb1[0];
+                    }
+                }
+                if (cm_em == 2u) {
+                    for (size_t gi = 0; gi < e2_w; ++gi) {
+                        const size_t g0 = gi * 12u;
+                        const size_t ge = std::min(kb, g0 + 12u);
+                        uint8_t mn = 255u;
+                        for (size_t j = g0; j < ge; ++j) {
+                            const uint8_t e = sr[j * 17u];
+                            if (e < mn) mn = e;
+                        }
+                        uint32_t pk = static_cast<uint32_t>(mn);
+                        for (size_t j = g0; j < ge; ++j) {
+                            const uint32_t d = static_cast<uint32_t>(sr[j * 17u]) - static_cast<uint32_t>(mn);
+                            pk |= (d & 3u) << (8u + 2u * static_cast<uint32_t>(j - g0));
+                        }
+                        std::memcpy(dst + e_plane_off + gi * e2_stride + r4, &pk, 4u);
+                    }
+                } else if (cm_em == 3u) {
+                    for (size_t gi = 0; gi < e3_w; ++gi) {
+                        const size_t g0 = gi * 8u;
+                        const size_t ge = std::min(kb, g0 + 8u);
+                        uint8_t mn = 255u;
+                        for (size_t j = g0; j < ge; ++j) {
+                            const uint8_t e = sr[j * 17u];
+                            if (e < mn) mn = e;
+                        }
+                        uint32_t pk = static_cast<uint32_t>(mn);
+                        for (size_t j = g0; j < ge; ++j) {
+                            const uint32_t d = static_cast<uint32_t>(sr[j * 17u]) - static_cast<uint32_t>(mn);
+                            pk |= (d & 7u) << (8u + 3u * static_cast<uint32_t>(j - g0));
+                        }
+                        std::memcpy(dst + e_plane_off + gi * e2_stride + r4, &pk, 4u);
+                    }
+                } else if (cm_em == 4u) {
+                    for (size_t gi = 0; gi < e3_w; ++gi) {
+                        const size_t g0 = gi * 8u;
+                        const size_t ge = std::min(kb, g0 + 8u);
+                        uint8_t mn = 255u, mx = 0u;
+                        for (size_t j = g0; j < ge; ++j) {
+                            const uint8_t e = sr[j * 17u];
+                            if (e < mn) mn = e;
+                            if (e > mx) mx = e;
+                        }
+                        uint32_t pk = 0u;
+                        if (static_cast<uint32_t>(mx) - static_cast<uint32_t>(mn) <= 7u && mn != 0xffu) {
+                            pk = static_cast<uint32_t>(mn);
+                            for (size_t j = g0; j < ge; ++j) {
+                                const uint32_t d = static_cast<uint32_t>(sr[j * 17u]) - static_cast<uint32_t>(mn);
+                                pk |= (d & 7u) << (8u + 3u * static_cast<uint32_t>(j - g0));
+                            }
+                        } else if (esc_slot < max_esc) {
+                            const uint32_t slot = esc_slot++;
+                            pk = 0xffu | (slot << 8u);
+                            uint8_t* ep = dst + esc_off + static_cast<size_t>(slot) * 8u;
+                            for (size_t j = g0; j < ge; ++j) {
+                                ep[j - g0] = sr[j * 17u];
+                            }
+                        }
+                        std::memcpy(dst + e_plane_off + gi * e2_stride + r4, &pk, 4u);
+                    }
+                }
+            }
+        } else {
+            for (uint32_t r = 0u; r < n; ++r) {
+                uint8_t* dr = dst + static_cast<size_t>(r) * rb;
+                const size_t r16 = static_cast<size_t>(r) * 16u;
+                const size_t r2  = static_cast<size_t>(r) * 2u;
+                const size_t r4  = static_cast<size_t>(r) * 4u;
+                const size_t r8  = static_cast<size_t>(r) * 8u;
+                for (size_t st = 0; st < stages; ++st) {
+                    uint8_t* db0 = dr + st * 34u;
+                    uint8_t* db1 = db0 + 17u;
+                    if (cm_em == 0u) {
+                        const uint8_t* ep = src + e_plane_off + st * e_st_stride + r2;
+                        db0[0] = ep[0];
+                        db1[0] = ep[1];
+                    } else if (cm_em == 5u) {
+                        const uint8_t* ep = src + e_plane_off + (st >> 2) * er4_st_stride + r8 + (st & 3u) * 2u;
+                        db0[0] = ep[0];
+                        db1[0] = ep[1];
+                    } else if (cm_em == 2u) {
+                        const size_t b0 = st * 2u, b1 = b0 + 1u;
+                        uint32_t pk0 = 0u, pk1 = 0u;
+                        std::memcpy(&pk0, src + e_plane_off + (b0 / 12u) * e2_stride + r4, 4u);
+                        std::memcpy(&pk1, src + e_plane_off + (b1 / 12u) * e2_stride + r4, 4u);
+                        db0[0] = static_cast<uint8_t>((pk0 & 0xffu) + ((pk0 >> (8u + 2u * (b0 % 12u))) & 3u));
+                        db1[0] = static_cast<uint8_t>((pk1 & 0xffu) + ((pk1 >> (8u + 2u * (b1 % 12u))) & 3u));
+                    } else if (cm_em == 4u) {
+                        const size_t b0 = st * 2u, b1 = b0 + 1u;
+                        const size_t gi = b0 >> 3;
+                        const size_t sub_g = st & 3u;
+                        uint32_t pk = 0u;
+                        std::memcpy(&pk, src + e_plane_off + gi * e2_stride + r4, 4u);
+                        if ((pk & 0xffu) == 0xffu) {
+                            const size_t slot = static_cast<size_t>(pk >> 8u);
+                            if (slot < max_esc) {
+                                const uint8_t* ep = src + esc_off + slot * 8u + sub_g * 2u;
+                                db0[0] = ep[0];
+                                db1[0] = ep[1];
+                            } else {
+                                db0[0] = 0u;
+                                db1[0] = 0u;
+                            }
+                        } else {
+                            db0[0] = static_cast<uint8_t>((pk & 0xffu) + ((pk >> (8u + 3u * (b0 & 7u))) & 7u));
+                            db1[0] = static_cast<uint8_t>((pk & 0xffu) + ((pk >> (8u + 3u * (b1 & 7u))) & 7u));
+                        }
+                    } else {
+                        const size_t b0 = st * 2u, b1 = b0 + 1u;
+                        uint32_t pk0 = 0u, pk1 = 0u;
+                        std::memcpy(&pk0, src + e_plane_off + (b0 >> 3) * e2_stride + r4, 4u);
+                        std::memcpy(&pk1, src + e_plane_off + (b1 >> 3) * e2_stride + r4, 4u);
+                        db0[0] = static_cast<uint8_t>((pk0 & 0xffu) + ((pk0 >> (8u + 3u * (b0 & 7u))) & 7u));
+                        db1[0] = static_cast<uint8_t>((pk1 & 0xffu) + ((pk1 >> (8u + 3u * (b1 & 7u))) & 7u));
+                    }
+                    if (k2_q) {
+                        const uint8_t* q0p = src + st * q_st_stride + r;
+                        const uint8_t* q1p = q0p + q1_off;
+                        for (size_t o = 0; o < 16u; ++o) {
+                            db0[1u + o] = q0p[o * n];
+                            db1[1u + o] = q1p[o * n];
+                        }
+                    } else {
+                        std::memcpy(db0 + 1u, src + st * q_st_stride + r16,          16u);
+                        std::memcpy(db1 + 1u, src + st * q_st_stride + q1_off + r16, 16u);
+                    }
+                }
+            }
+        }
+    }
+    static uint8_t cm64_repack_mxfp4_inplace(uint8_t* base, uint32_t n, uint32_t k,
+                                             uint32_t n_slices, size_t slice_bytes, bool to_cm, uint8_t want_em, bool k2_q = false) {
+        if (slice_bytes == 0 || n == 0 || n_slices == 0) return 0u;
+        const uint32_t hw_t = std::max<uint32_t>(1u, std::min<uint32_t>(16u, std::thread::hardware_concurrency()));
+        const uint32_t max_t_mem = static_cast<uint32_t>(std::max<size_t>(1u, (64ULL << 20) / std::max<size_t>(1u, slice_bytes)));
+        const uint32_t nt = std::min<uint32_t>(hw_t, std::min<uint32_t>(n_slices, max_t_mem));
+        uint8_t cm_em = want_em;
+        if (to_cm && want_em != 0u) {
+            std::atomic<uint32_t> best_a{2u};
+            auto em_rank = [](uint32_t em) -> uint32_t {
+                return (em == 2u) ? 0u : ((em == 3u) ? 1u : ((em == 4u) ? 2u : ((em == 5u) ? 3u : 4u)));
+            };
+            auto chk = [&](uint32_t s0, uint32_t s1) {
+                for (uint32_t s = s0; s < s1; ++s) {
+                    uint32_t cur = best_a.load(std::memory_order_relaxed);
+                    if (cur == 0u) return;
+                    const uint32_t em = cm64_check_em_slice(base + static_cast<size_t>(s) * slice_bytes, n, k);
+                    if (em == 0u) { best_a.store(0u, std::memory_order_relaxed); return; }
+                    const uint32_t er = em_rank(em);
+                    while (er > em_rank(cur)) {
+                        if (best_a.compare_exchange_weak(cur, em, std::memory_order_relaxed)) break;
+                        if (cur == 0u) return;
+                    }
+                }
+            };
+            if (nt <= 1u) chk(0u, n_slices);
+            else {
+                std::vector<std::thread> ws;
+                const uint32_t ch = (n_slices + nt - 1u) / nt;
+                for (uint32_t t = 1u; t < nt; ++t) {
+                    const uint32_t a = std::min(n_slices, t * ch), b = std::min(n_slices, (t + 1u) * ch);
+                    if (a < b) ws.emplace_back(chk, a, b);
+                }
+                chk(0u, std::min(n_slices, ch));
+                for (auto& w : ws) w.join();
+            }
+            cm_em = static_cast<uint8_t>(best_a.load(std::memory_order_relaxed));
+        }
+        auto work = [&](uint32_t s0, uint32_t s1) {
+            std::vector<uint8_t> tmp(slice_bytes);
+            for (uint32_t s = s0; s < s1; ++s) {
+                uint8_t* sp = base + static_cast<size_t>(s) * slice_bytes;
+                cm64_transform_mxfp4(sp, tmp.data(), n, k, to_cm, cm_em, k2_q);
+                nt_memcpy_to_gtt(sp, tmp.data(), slice_bytes);
+            }
+        };
+        if (nt <= 1u) {
+            work(0u, n_slices);
+        } else {
+            std::vector<std::thread> ws;
+            const uint32_t ch = (n_slices + nt - 1u) / nt;
+            for (uint32_t t = 1u; t < nt; ++t) {
+                const uint32_t a = std::min(n_slices, t * ch), b = std::min(n_slices, (t + 1u) * ch);
+                if (a < b) ws.emplace_back(work, a, b);
+            }
+            work(0u, std::min(n_slices, ch));
+            for (auto& w : ws) w.join();
+        }
+        return cm_em;
+    }
     mutable std::mutex soa_mutex;
     std::vector<SoaEntry> soa_entries; // sorted by lo, non-overlapping
     std::atomic<uintptr_t> soa_min_lo_a{UINTPTR_MAX};
@@ -2761,10 +3985,46 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
         if (soa_entries.empty()) return false;
         auto it = std::lower_bound(soa_entries.begin(), soa_entries.end(), lo,
                                    [](const SoaEntry& e, uintptr_t x) { return e.lo < x; });
-        return it != soa_entries.end() && it->lo == lo &&
+        return it != soa_entries.end() && it->lo == lo && !it->is_cm64 &&
                it->type == t->type && it->ne0 == k_req && it->ne1 == n_req &&
                it->ne2 == static_cast<uint32_t>(t->ne[2]) &&
                it->nb1 == t->nb[1] && it->nb2 == t->nb[2];
+    }
+    bool find_cm64_exact(const ggml_tensor* t, uint32_t n_req, uint32_t k_req, uint8_t* out_em = nullptr) const {
+        if (!t || !t->data || t->type != GGML_TYPE_MXFP4) return false;
+        const uintptr_t lo = reinterpret_cast<uintptr_t>(t->data);
+        if (lo < soa_min_lo_a.load(std::memory_order_acquire) ||
+            lo >= soa_max_hi_a.load(std::memory_order_acquire)) return false;
+        std::lock_guard<std::mutex> lk(soa_mutex);
+        if (soa_entries.empty()) return false;
+        auto it = std::lower_bound(soa_entries.begin(), soa_entries.end(), lo,
+                                   [](const SoaEntry& e, uintptr_t x) { return e.lo < x; });
+        if (it != soa_entries.end() && it->lo == lo && it->is_cm64 && !it->is_k2 &&
+            it->type == t->type && it->ne0 == k_req && it->ne1 == n_req &&
+            it->ne2 == static_cast<uint32_t>(t->ne[2]) &&
+            it->nb1 == t->nb[1] && it->nb2 == t->nb[2]) {
+            if (out_em) *out_em = it->cm_em;
+            return true;
+        }
+        return false;
+    }
+    bool find_k2_exact(const ggml_tensor* t, uint32_t n_req, uint32_t k_req, uint8_t* out_em = nullptr) const {
+        if (!t || !t->data || t->type != GGML_TYPE_MXFP4) return false;
+        const uintptr_t lo = reinterpret_cast<uintptr_t>(t->data);
+        if (lo < soa_min_lo_a.load(std::memory_order_acquire) ||
+            lo >= soa_max_hi_a.load(std::memory_order_acquire)) return false;
+        std::lock_guard<std::mutex> lk(soa_mutex);
+        if (soa_entries.empty()) return false;
+        auto it = std::lower_bound(soa_entries.begin(), soa_entries.end(), lo,
+                                   [](const SoaEntry& e, uintptr_t x) { return e.lo < x; });
+        if (it != soa_entries.end() && it->lo == lo && it->is_cm64 && it->is_k2 &&
+            it->type == t->type && it->ne0 == k_req && it->ne1 == n_req &&
+            it->ne2 == static_cast<uint32_t>(t->ne[2]) &&
+            it->nb1 == t->nb[1] && it->nb2 == t->nb[2]) {
+            if (out_em) *out_em = it->cm_em;
+            return true;
+        }
+        return false;
     }
     bool has_soa_overlap(uintptr_t lo, uintptr_t hi) const {
         if (lo >= hi) return false;
@@ -2782,7 +4042,102 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
         return has_soa_overlap(lo, lo + ggml_nbytes(t));
     }
     mutable std::recursive_mutex soa_op_mutex;
-    bool ensure_soa_tensor(const ggml_tensor* t, bool finish_gpu = true) {
+    bool pack_init_done = false;
+    std::vector<kfd_v4::KfdPackReader> pack_readers;
+    size_t pack_hits = 0u;
+    size_t pack_hit_bytes = 0u;
+    double pack_hit_ms = 0.0;
+    static inline bool pack_log_enabled() {
+        static const bool en = []() {
+            const char* e = std::getenv("GGML_KFD_PACK_LOG");
+            return e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0;
+        }();
+        return en;
+    }
+    void ensure_pack_readers_locked() {
+        if (pack_init_done) return;
+        pack_init_done = true;
+        const char* env = std::getenv("GGML_KFD_PACK_PATH");
+        if (!env || env[0] == '\0') return;
+        const std::string_view spec(env);
+        size_t pos = 0u;
+        while (pos <= spec.size()) {
+            const size_t sep = spec.find_first_of(":;", pos);
+            const size_t end = (sep == std::string_view::npos) ? spec.size() : sep;
+            const std::string_view tok = spec.substr(pos, end - pos);
+            if (!tok.empty()) {
+                std::string path(tok);
+                kfd_v4::KfdPackReader reader;
+                std::string err;
+                if (reader.open(path, &err)) {
+                    std::fprintf(stderr, "[kfd-pack] opened %s (%zu tensors)\n",
+                                 path.c_str(), reader.tensor_count());
+                    pack_readers.push_back(std::move(reader));
+                } else {
+                    std::fprintf(stderr, "[kfd-pack] warning: failed to open %s: %s\n",
+                                 path.c_str(), err.c_str());
+                }
+            }
+            if (sep == std::string_view::npos) break;
+            pos = sep + 1u;
+        }
+    }
+    bool try_load_cm64_from_pack_locked(const ggml_tensor* t,
+                                        uint32_t k,
+                                        uint32_t n,
+                                        uint32_t n_sl,
+                                        size_t slice_bytes,
+                                        uint8_t* out_cm_em) {
+        if (pack_readers.empty() || !t || t->name[0] == '\0') return false;
+        const void* nul = std::memchr(t->name, '\0', sizeof(t->name));
+        if (!nul) return false;
+        const size_t name_len = static_cast<size_t>(static_cast<const char*>(nul) - t->name);
+        if (name_len == 0u) return false;
+        const std::string_view name(t->name, name_len);
+        const size_t expected_bytes = static_cast<size_t>(n_sl) * slice_bytes;
+        const bool e2_ok = mxfp4_e2_enabled();
+        for (const auto& reader : pack_readers) {
+            const auto view = reader.find(name);
+            if (!view.has_value()) continue;
+            if ((view->flags & kfd_v4::kFlagCm64) == 0u) return false;
+            if (view->ne[0] != static_cast<uint64_t>(k) ||
+                view->ne[1] != static_cast<uint64_t>(n) ||
+                view->ne[2] != static_cast<uint64_t>(n_sl) ||
+                view->ne[3] != 1u) {
+                return false;
+            }
+            if (view->bytes != expected_bytes || view->ptr == nullptr) return false;
+            uint8_t em = 0u;
+            switch (view->dtype) {
+                case kfd_v4::PackDType::MXFP4_CM64_RAW: em = 0u; break;
+                case kfd_v4::PackDType::MXFP4_CM64_E2:  em = 2u; break;
+                case kfd_v4::PackDType::MXFP4_CM64_E3:  em = 3u; break;
+                default: return false;
+            }
+            if (!e2_ok && em != 0u) return false;
+            const auto t0 = std::chrono::steady_clock::now();
+            nt_memcpy_to_gtt(t->data, view->ptr, view->bytes);
+            const auto t1 = std::chrono::steady_clock::now();
+            const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            pack_hits += 1u;
+            pack_hit_bytes += view->bytes;
+            pack_hit_ms += ms;
+            if (pack_hits == 1u || pack_log_enabled()) {
+                std::fprintf(stderr,
+                             "[kfd-pack] hit #%zu %.*s (%s, %zu B, %.2f ms; total %.1f MiB in %.1f ms)\n",
+                             pack_hits,
+                             static_cast<int>(name.size()), name.data(),
+                             kfd_v4::pack_dtype_name(view->dtype),
+                             view->bytes, ms,
+                             static_cast<double>(pack_hit_bytes) / (1024.0 * 1024.0),
+                             pack_hit_ms);
+            }
+            if (out_cm_em) *out_cm_em = em;
+            return true;
+        }
+        return false;
+    }
+    bool ensure_soa_tensor(const ggml_tensor* t, bool finish_gpu = true, bool allow_cm64 = true, bool allow_k2 = false) {
         if (!soa_enabled() || !t || !t->data || t->op != GGML_OP_NONE) return false;
         if (!soa_type_ok(t->type)) return false;
         const uint32_t p_rows = soa_panel_rows(t->type);
@@ -2801,7 +4156,11 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
         const uintptr_t hi = lo + static_cast<size_t>(n_sl) * slice_bytes;
         if ((lo & 15u) != 0u || (slice_bytes & 15u) != 0u) return false;
         if (t->type == GGML_TYPE_Q8_0 && find_hc_pack(t).has_value()) return false;
+        const bool use_cm64 = (allow_cm64 && t->type == GGML_TYPE_MXFP4 && n_sl > 1u && n >= 256u && (n & 31u) == 0u &&
+                               (k & 63u) == 0u && mxfp4_cm64_enabled());
+        const bool use_k2 = use_cm64 && allow_k2 && (n & 255u) == 0u && mxfp4_k2_enabled();
         std::lock_guard<std::recursive_mutex> op_lk(soa_op_mutex);
+        ensure_pack_readers_locked();
         {
             std::lock_guard<std::mutex> lk(soa_mutex);
             if (non_soa_ptrs.count(lo)) return false;
@@ -2810,15 +4169,23 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
             if (it != soa_entries.end() && it->lo < hi) {
                 return it->lo == lo && it->hi == hi && it->type == t->type &&
                        it->ne0 == k && it->ne1 == n && it->ne2 == n_sl &&
-                       it->nb1 == t->nb[1] && it->nb2 == t->nb[2];
+                       it->nb1 == t->nb[1] && it->nb2 == t->nb[2] &&
+                       it->is_cm64 == use_cm64 && it->is_k2 == use_k2;
             }
         }
         if (finish_gpu) runtime.finish();
-        soa_repack_inplace(t->type, static_cast<uint8_t*>(t->data), n, k, n_sl, slice_bytes, true);
+        uint8_t cm_em = 0u;
+        if (use_cm64) {
+            if (use_k2 || !try_load_cm64_from_pack_locked(t, k, n, n_sl, slice_bytes, &cm_em)) {
+                cm_em = cm64_repack_mxfp4_inplace(static_cast<uint8_t*>(t->data), n, k, n_sl, slice_bytes, true, mxfp4_e2_enabled() ? 1u : 0u, use_k2);
+            }
+        } else {
+            soa_repack_inplace(t->type, static_cast<uint8_t*>(t->data), n, k, n_sl, slice_bytes, true);
+        }
         runtime.mark_host_written();
         {
             std::lock_guard<std::mutex> lk(soa_mutex);
-            SoaEntry e{lo, hi, t->type, k, n, n_sl, t->nb[1], t->nb[2]};
+            SoaEntry e{lo, hi, t->type, k, n, n_sl, t->nb[1], t->nb[2], use_cm64, use_k2, cm_em};
             auto it = std::lower_bound(soa_entries.begin(), soa_entries.end(), lo,
                                        [](const SoaEntry& x, uintptr_t y) { return x.lo < y; });
             soa_entries.insert(it, e);
@@ -2852,7 +4219,46 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
         if (finish_gpu) runtime.finish();
         for (const auto& e : hit) {
             const size_t sb = static_cast<size_t>(e.ne1) * e.nb1;
-            soa_repack_inplace(e.type, reinterpret_cast<uint8_t*>(e.lo), e.ne1, e.ne0, e.ne2, sb, false);
+            if (e.is_cm64) cm64_repack_mxfp4_inplace(reinterpret_cast<uint8_t*>(e.lo), e.ne1, e.ne0, e.ne2, sb, false, e.cm_em, e.is_k2);
+            else soa_repack_inplace(e.type, reinterpret_cast<uint8_t*>(e.lo), e.ne1, e.ne0, e.ne2, sb, false);
+        }
+        runtime.mark_host_written();
+    }
+    void restore_aos_batch(const std::vector<std::pair<uintptr_t, uintptr_t>>& ranges,
+                           bool mark_non_soa = false, bool finish_gpu = true) {
+        if (ranges.empty()) return;
+        std::lock_guard<std::recursive_mutex> op_lk(soa_op_mutex);
+        std::vector<SoaEntry> hit;
+        {
+            std::lock_guard<std::mutex> lk(soa_mutex);
+            if (soa_entries.empty()) {
+                if (mark_non_soa) {
+                    for (const auto& [lo, hi] : ranges) {
+                        if (lo < hi) non_soa_ptrs.insert(lo);
+                    }
+                }
+                return;
+            }
+            for (const auto& [lo, hi] : ranges) {
+                if (lo >= hi) continue;
+                auto it = std::upper_bound(soa_entries.begin(), soa_entries.end(), lo,
+                                           [](uintptr_t x, const SoaEntry& e) { return x < e.hi; });
+                while (it != soa_entries.end() && it->lo < hi) {
+                    hit.push_back(*it);
+                    if (mark_non_soa || ++soa_restore_cnt[it->lo] >= 2u) non_soa_ptrs.insert(it->lo);
+                    it = soa_entries.erase(it);
+                }
+                if (mark_non_soa) non_soa_ptrs.insert(lo);
+            }
+            if (!hit.empty()) update_soa_bounds_locked();
+        }
+        if (hit.empty()) return;
+        zip_epoch.fetch_add(1u, std::memory_order_acq_rel);
+        if (finish_gpu) runtime.finish();
+        for (const auto& e : hit) {
+            const size_t sb = static_cast<size_t>(e.ne1) * e.nb1;
+            if (e.is_cm64) cm64_repack_mxfp4_inplace(reinterpret_cast<uint8_t*>(e.lo), e.ne1, e.ne0, e.ne2, sb, false, e.cm_em, e.is_k2);
+            else soa_repack_inplace(e.type, reinterpret_cast<uint8_t*>(e.lo), e.ne1, e.ne0, e.ne2, sb, false);
         }
         runtime.mark_host_written();
     }
@@ -2897,7 +4303,8 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
             runtime.finish();
             for (const auto& e : partial_restore) {
                 const size_t sb = static_cast<size_t>(e.ne1) * e.nb1;
-                soa_repack_inplace(e.type, reinterpret_cast<uint8_t*>(e.lo), e.ne1, e.ne0, e.ne2, sb, false);
+                if (e.is_cm64) cm64_repack_mxfp4_inplace(reinterpret_cast<uint8_t*>(e.lo), e.ne1, e.ne0, e.ne2, sb, false, e.cm_em, e.is_k2);
+                else soa_repack_inplace(e.type, reinterpret_cast<uint8_t*>(e.lo), e.ne1, e.ne0, e.ne2, sb, false);
             }
             runtime.mark_host_written();
         }
@@ -2926,8 +4333,14 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
             const uint8_t* src_b = reinterpret_cast<const uint8_t*>(exact.lo);
             uint8_t* dst_b = static_cast<uint8_t*>(dst);
             for (uint32_t s = 0u; s < exact.ne2; ++s) {
-                soa_transform_rows(exact.type, src_b + static_cast<size_t>(s) * sb,
-                                   dst_b + static_cast<size_t>(s) * sb, exact.ne1, exact.ne0, 0u, exact.ne1, false);
+                if (exact.is_cm64) {
+                    cm64_transform_mxfp4(src_b + static_cast<size_t>(s) * sb,
+                                         dst_b + static_cast<size_t>(s) * sb,
+                                         exact.ne1, exact.ne0, false, exact.cm_em, exact.is_k2);
+                } else {
+                    soa_transform_rows(exact.type, src_b + static_cast<size_t>(s) * sb,
+                                       dst_b + static_cast<size_t>(s) * sb, exact.ne1, exact.ne0, 0u, exact.ne1, false);
+                }
             }
             return true;
         }
@@ -3243,6 +4656,48 @@ static inline bool kfd_nt_enabled() {
     static const bool enabled = (std::getenv("GGML_KFD_NO_NT") == nullptr);
     return enabled;
 }
+static inline bool kfd_lmhead_q4_exact_enabled() {
+    static const bool en = []() {
+        const char* e = std::getenv("GGML_KFD_LMHEAD_Q4_EXACT");
+        return e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0;
+    }();
+    return en;
+}
+// Returns: 0 = forced off (GGML_KFD_NO_LMHEAD_RABITQ=1 or GGML_KFD_LMHEAD_RABITQ=0/off/false),
+//          1 = forced on  (GGML_KFD_LMHEAD_RABITQ=1/on/true),
+//         -1 = auto (default ON; consults TUNE_LMHEAD_RABITQ in autotune.json).
+static inline int kfd_lmhead_rabitq_env() {
+    static const int v = []() {
+        if (const char* n = std::getenv("GGML_KFD_NO_LMHEAD_RABITQ"); n && n[0] && std::strcmp(n, "0") != 0) return 0;
+        const char* e = std::getenv("GGML_KFD_LMHEAD_RABITQ");
+        if (!e || !e[0]) return -1;
+        if (std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0 || std::strcmp(e, "false") == 0) return 0;
+        return 1;
+    }();
+    return v;
+}
+static inline uint32_t kfd_lmhead_rabitq_prefix_env(uint32_t k) {
+    const uint32_t total = ((k + 511u) & ~511u) / 128u;
+    const char* e = std::getenv("GGML_KFD_LMHEAD_RABITQ_PREFIX");
+    if (e && e[0]) {
+        const int v = std::atoi(e);
+        if (v == 8 || v == 12 || v == 16 || v == 24) {
+            if (static_cast<uint32_t>(v) <= total) return static_cast<uint32_t>(v);
+        }
+    }
+    return 0u;
+}
+static inline uint32_t kfd_lmhead_rabitq_prefix(uint32_t k) {
+    const uint32_t p = kfd_lmhead_rabitq_prefix_env(k);
+    return p ? p : (((k + 511u) & ~511u) / 128u);
+}
+static inline float kfd_lmhead_q4_margin() {
+    static const float m = []() {
+        const char* e = std::getenv("GGML_KFD_LMHEAD_Q4_MARGIN");
+        return (e && e[0]) ? static_cast<float>(std::atof(e)) : 0.0f;
+    }();
+    return m;
+}
 // Off by default: tokens outside the 512 best keep a 2-bit score. GGML_KFD_LM_HEAD_2STAGE=1 turns it on.
 static inline bool kfd_lmhead_2stage_enabled() {
     static const bool enabled = []() {
@@ -3463,6 +4918,11 @@ inline bool launch_args_static(KfdRuntime& runtime, const char* static_name,
                                const ArgBuf& args) {
     return launch_args_impl(runtime, static_name, true, gx, gy, gz, bx, by, bz, args);
 }
+// Forbid mutable char* / stack char[] buffers (find_kernel_static caches by pointer address).
+inline bool launch_args_static(KfdRuntime&, char*,
+                               uint32_t, uint32_t, uint32_t,
+                               uint32_t, uint32_t, uint32_t,
+                               const ArgBuf&) = delete;
 
 inline bool launch_args(KfdRuntime& runtime, const char* name,
                         uint32_t gx, uint32_t gy, uint32_t gz,
@@ -3487,7 +4947,7 @@ static inline bool launch_w13e_q8_mv1(KfdRuntime& runtime, uint32_t n, uint32_t 
         return launch_args_static(runtime, "k_mv_sk_2l_q8_0",
             n, 1, 1, 128, 1, 1, sargs);
     }
-    if (k <= 2560u || (k <= 3072u && n <= 2560u)) {
+    if (k <= 3072u) {
         return launch_args_static(runtime, "k_mv_sk6_2l_q8_0",
             n, 1, 1, 192, 1, 1, sargs);
     }
@@ -3499,8 +4959,8 @@ static inline bool launch_w14d_mv1(KfdRuntime& runtime, ggml_type atype, uint32_
                                    bool use_nt, const ArgBuf& fargs) {
     ArgBuf sargs = fargs;
     sargs.u32(use_nt ? 1u : 0u);
-    if (atype == GGML_TYPE_TQ2_0 || atype == GGML_TYPE_IQ3_S) {
-        const W14dTypeInfo ti = w14d_type_info(atype);
+    const W14dTypeInfo ti = w14d_type_info(atype);
+    if (ti.sfx && ti.has_m1) {
         const uint32_t nblocks = k >> ti.k_shift;
         const uint32_t nsteps4 = nblocks >> (ti.step_shift + 2u);
         const uint32_t r_wg    = ti.m1_rows * 4u;
@@ -3601,7 +5061,9 @@ struct PackBLayout {
 static inline PackBLayout kfd_compute_pack_b_layout(uint32_t m, uint32_t k, uint32_t batch2, uint32_t batch3) {
     const uint32_t k_pad = ((k + 63u) & ~63u);
     uint32_t k_stride = (k_pad + 127u) & ~127u;
-    if ((k_stride & 128u) == 0u) k_stride += 128u;
+    if ((k_stride & 128u) == 0u) {
+        k_stride += 128u;
+    }
     const uint64_t d_nb1 = static_cast<uint64_t>(k_stride) * 2u;
     const uint64_t d_nb2 = d_nb1 * m;
     const uint64_t d_nb3 = d_nb2 * batch2;
@@ -3625,6 +5087,15 @@ struct FaSparseOpt {
 struct MmDstOpt {
     void* data = nullptr;
     uint64_t nb1 = 0u;
+    uint32_t act_op = 0u; // 0=none, 1=relu2, 5=softcap-16 relu2
+    const void* conv_coef = nullptr;
+    void* conv_raw = nullptr;
+    uint64_t conv_coef_nb1 = 0u;
+    uint64_t conv_raw_nb1 = 0u;
+    uint32_t conv_c_off = 0u;
+    uint32_t conv_nr = 0u;
+    void* conv_orig_dst = nullptr;
+    uint64_t conv_orig_nb1 = 0u;
 };
 
 struct Dsv4HcOpArgs {
@@ -3724,14 +5195,42 @@ bool launch_im2col_op(KfdRuntime& rt, uint32_t gx, uint32_t gy, uint32_t gz, uin
 bool launch_conv_nd_op(KfdRuntime& rt, uint32_t gx, uint32_t gy, uint32_t gz, uint32_t bx, const ConvNdOpArgs& o);
 bool launch_pool_op(KfdRuntime& rt, uint32_t gx, uint32_t gy, uint32_t gz, uint32_t bx, const PoolOpArgs& o);
 bool launch_w12_pack_b_pad(KfdRuntime& runtime, const void* src_ptr, ggml_type src_type, void* dst_ptr, bool dst_bf16, uint32_t m, uint32_t k, uint32_t k_pad, uint32_t batch2, uint32_t batch3, uint64_t s_nb1, uint64_t s_nb2, uint64_t s_nb3, uint64_t d_nb1, uint64_t d_nb2, uint64_t d_nb3, uint64_t pbytes, uint32_t extra_flags = 0u);
-int kfd_pick_pack_victim(KfdRegistry* registry, int exclude_slot);
+int kfd_pick_pack_victim(KfdRegistry* registry, int exclude_slot, int exclude_slot2 = -1);
 bool kfd_will_use_wmma_pack_b(const ggml_tensor* mm, bool* out_need_bf16);
-int kfd_alloc_prepack_slot(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* b_cons, bool is_bf16, int exclude_slot, uint32_t pin_uses, PackBLayout* out_lay, void** out_ptr);
+int kfd_alloc_prepack_slot(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* b_cons, bool is_bf16, int exclude_slot, uint32_t pin_uses, PackBLayout* out_lay, void** out_ptr, int exclude_slot2 = -1);
+void kfd_invalidate_prepack_slot(KfdRegistry* registry, int slot);
 void* w9a_ensure_moe_tasks(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* ids);
 bool w12_launch_moe_group(KfdRuntime& runtime, const ggml_tensor* ids, uint8_t* p_meta, uint8_t* p_pairs, uint8_t* p_tokpos, uint8_t* p_desc, uint32_t n_experts, uint32_t n_slots, uint32_t n_tokens, uint32_t tile_bn);
 bool w12_launch_moe_pack_b(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* b, uint8_t* p_pairs, uint8_t* p_tokpos, uint8_t* p_meta, uint8_t* p_bpad, uint32_t n_tokens, uint32_t n_slots, uint32_t k, uint32_t k_pad, uint64_t d_nb1, uint64_t bpad_sz, bool moe_bf16);
 bool moe_dispatch_mul_mat_id(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* as, const ggml_tensor* b, const ggml_tensor* ids, const ggml_tensor* sa, const ggml_tensor* out, uint32_t sa_mode, bool moe_allow_wmma, bool* handled, uint32_t act_op = 0u, bool out_sorted_f16 = false);
 bool dispatch_fast_mv_mm(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* mm, const ggml_tensor* dst, const ggml_tensor* add_other, bool src0_readonly, bool* handled, bool allow_m4_16 = false);
+bool kfd_vocab_trim_enabled() noexcept;
+uint64_t kfd_vocab_trim_gen() noexcept;
+bool kfd_vocab_trim_sync_gpu(KfdRuntime& rt, KfdRegistry* reg, const void* w_ptr,
+                             const uint32_t** out_ids, uint32_t* out_n);
+bool kfd_vocab_trim_resync_if_dirty(KfdRuntime& rt, KfdRegistry* reg);
+kfd_tree_ctx::KfdTreeState& kfd_tree_state() noexcept;
+uint64_t kfd_tree_gen() noexcept;
+void kfd_tree_set_registry(KfdRegistry* reg) noexcept;
+const void* kfd_tree_rope_pos_ptr(KfdRegistry* reg, const ggml_tensor* pos, uint32_t B);
+bool kfd_tree_apply_mask_patch(KfdRuntime& rt, KfdRegistry* reg, const ggml_tensor* mask,
+                               uint32_t n_q, uint32_t n_cols, const void** out_ptr);
+bool kfd_tree_dispatch_gdn_verify(KfdRuntime& rt, KfdRegistry* reg,
+                                  const ggml_tensor* q, const ggml_tensor* k, const ggml_tensor* v,
+                                  const ggml_tensor* g, const ggml_tensor* beta, const ggml_tensor* state,
+                                  void* dst, void* state_out,
+                                  uint32_t H, uint32_t B, uint32_t ns,
+                                  uint32_t neq1, uint32_t nek1, uint32_t rq3, uint32_t rk3,
+                                  float q_eps, float q_sc, float k_eps, float k_sc,
+                                  const void* tail_lo = nullptr, const void* tail_hi = nullptr);
+bool kfd_tree_try_capture_gdn_cpy(KfdRegistry* reg, const ggml_tensor* src0, const ggml_tensor* dst);
+void kfd_tree_record_kv(KfdRegistry* reg, const ggml_tensor* sr, uint32_t B);
+bool kfd_tree_dispatch_conv_verify(KfdRuntime& rt, KfdRegistry* reg,
+                                   const ggml_tensor* si, const ggml_tensor* qv, const ggml_tensor* cf,
+                                   const ggml_tensor* fuse_out2, const ggml_tensor* fuse_out,
+                                   uint32_t nr, uint32_t B, uint32_t ns, uint64_t sd_nb2,
+                                   bool apply_silu = true, bool cat_mode = false);
+
 bool dispatch_mul_mat_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* node, bool src0_readonly, bool dual_pack_b, const MmDstOpt* dst_opt = nullptr);
 bool dispatch_mul_mat_id_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* node, bool skip_moe_zero_neg);
 bool launch_fa_reduce(KfdRuntime& runtime, void* scratch, const ggml_tensor* sinks, const ggml_tensor* node, FaGateOpt* fa_gate, uint32_t dv_fa, uint32_t n_q, uint32_t n_h, uint32_t n_batch, uint32_t split, uint64_t rows_total, bool vbatch_d = false);
@@ -3740,9 +5239,31 @@ bool launch_dsv4_hc_op(KfdRuntime& rt, uint32_t gx, uint32_t gy, uint32_t gz, ui
 bool launch_topk_op(KfdRuntime& rt, uint32_t gx, uint32_t gy, uint32_t gz, uint32_t bx, const TopkOpArgs& c);
 bool launch_ssm_conv_op(KfdRuntime& rt, uint32_t gx, uint32_t gy, uint32_t gz, uint32_t bx, const void* src, const void* coef, void* dst, uint32_t type, uint32_t nc, uint32_t nr, uint32_t nt, uint32_t ns, uint64_t s_nb0, uint64_t s_nb1, uint64_t s_nb2, uint64_t c_nb0, uint64_t c_nb1, uint64_t d_nb0, uint64_t d_nb1, uint64_t d_nb2, uint32_t mode);
 bool launch_recurrent_op(KfdRuntime& rt, uint32_t gx, uint32_t bx, const void* p0, const void* p1, const void* p2, const void* p3, const void* p4, const void* p5, const void* state_in, void* dst, uint32_t S, uint32_t H, uint32_t T, uint32_t ns, uint32_t tseq, float scale, uint32_t op, uint32_t mode);
-bool launch_gdn_unified(KfdRuntime& rt, uint32_t gx, uint32_t bx, const ggml_tensor* q, const ggml_tensor* k, const ggml_tensor* v, const ggml_tensor* g, const ggml_tensor* beta, const ggml_tensor* state, const ggml_tensor* pk, const ggml_tensor* pv, const ggml_tensor* pgb, const ggml_tensor* nrep, void* dst, void* state_dst, uint32_t qkv_type, uint32_t S, uint32_t H, uint32_t nt, uint32_t ns, uint32_t K, uint32_t kda, uint32_t neq1, uint32_t nek1, uint32_t rq3, uint32_t rk3, int32_t n_pend, uint32_t keep, uint32_t has_replay, float q_eps, float q_sc, float k_eps, float k_sc, uint32_t kfd_slc, uint32_t fast_mode);
-bool launch_gdn_wmma_c64(KfdRuntime& rt, KfdRegistry* registry, const ggml_tensor* q, const ggml_tensor* k, const ggml_tensor* v, const ggml_tensor* g, const ggml_tensor* beta, const ggml_tensor* state, void* dst, void* state_dst, uint32_t H, uint32_t nt, uint32_t ns, uint32_t neq1, uint32_t nek1, uint32_t rq3, uint32_t rk3, float q_eps, float q_sc, float k_eps, float k_sc, uint32_t kfd_slc, uint32_t fast_mode);
-bool launch_hc_post_op(KfdRuntime& rt, uint32_t gx, uint32_t gy, uint32_t bx, const HcPostOpArgs& h, bool is_static = false);
+bool launch_gdn_unified(KfdRuntime& rt, uint32_t gx, uint32_t bx, const ggml_tensor* q, const ggml_tensor* k, const ggml_tensor* v, const ggml_tensor* g, const ggml_tensor* beta, const ggml_tensor* state, const ggml_tensor* pk, const ggml_tensor* pv, const ggml_tensor* pgb, const ggml_tensor* nrep, void* dst, void* state_dst, uint32_t qkv_type, uint32_t S, uint32_t H, uint32_t nt, uint32_t ns, uint32_t K, uint32_t kda, uint32_t neq1, uint32_t nek1, uint32_t rq3, uint32_t rk3, int32_t n_pend, uint32_t keep, uint32_t has_replay, float q_eps, float q_sc, float k_eps, float k_sc, uint32_t kfd_slc, uint32_t fast_mode, int qid = 0);
+bool launch_gdn_wmma_c64(KfdRuntime& rt, KfdRegistry* registry, const ggml_tensor* q, const ggml_tensor* k, const ggml_tensor* v, const ggml_tensor* g, const ggml_tensor* beta, const ggml_tensor* state, void* dst, void* state_dst, uint32_t H, uint32_t nt, uint32_t ns, uint32_t neq1, uint32_t nek1, uint32_t rq3, uint32_t rk3, float q_eps, float q_sc, float k_eps, float k_sc, uint32_t kfd_slc, uint32_t fast_mode, int qid = 0);
+bool kfd_gdn_tree_wy_verify(KfdRuntime& rt,
+                            const void* q, const void* k, const void* v,
+                            const void* g, const void* beta, const void* state_in,
+                            const int32_t* parent, const uint64_t* anc_mask,
+                            void* dst, void* u_out, void* k_norm_out, void* g_out,
+                            uint64_t state_seq_stride_floats,
+                            uint64_t q_nb1, uint64_t q_nb2, uint64_t q_nb3,
+                            uint64_t k_nb1, uint64_t k_nb2, uint64_t k_nb3,
+                            uint64_t v_nb1, uint64_t v_nb2, uint64_t v_nb3,
+                            uint64_t g_nb1, uint64_t g_nb2, uint64_t g_nb3,
+                            uint64_t b_nb1, uint64_t b_nb2, uint64_t b_nb3,
+                            uint32_t H, uint32_t B, uint32_t ns,
+                            uint32_t neq1, uint32_t nek1, uint32_t rq3, uint32_t rk3,
+                            float q_eps, float q_sc, float k_eps, float k_sc,
+                            uint32_t flags = 0u, int qid = 0);
+bool kfd_gdn_tree_commit(KfdRuntime& rt,
+                         const void* state_in, void* state_out,
+                         const void* u_buf, const void* k_norm_buf, const void* g_buf,
+                         const int32_t* path_ids,
+                         uint64_t state_seq_stride_floats,
+                         uint32_t H, uint32_t B, uint32_t ns, uint32_t nek1,
+                         uint32_t path_len, uint32_t flags = 0u, int qid = 0);
+bool launch_hc_post_op(KfdRuntime& rt, uint32_t gx, uint32_t gy, uint32_t bx, const HcPostOpArgs& h, bool is_static = false, int kern_override = -1, KfdAllocation* ts_alloc = nullptr);
 bool launch_decode_fused_op(KfdRuntime& rt, uint32_t gx, uint32_t gy, uint32_t gz, uint32_t bx, const DecodeFusedOpArgs& o);
 bool launch_tbo_layout_op(KfdRuntime& rt, uint32_t gx, uint32_t gy, uint32_t gz, uint32_t bx, const TboLayoutOpArgs& o, bool is_static = false);
 bool launch_tbo_math_op(KfdRuntime& rt, uint32_t gx, uint32_t bx, const TboMathOpArgs& o);

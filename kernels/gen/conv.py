@@ -1110,11 +1110,6 @@ static inline f32x4 conv_im2col_ld_v4_(
     return out
 
 
-def emit_im2col_back_kernel():
-    # Consolidated into k_im2col_op (mode 8) in emit_w12_conv_im2col_kernels()
-    return []
-
-
 def emit_w12_conv_im2col_kernels():
     out = []
 
