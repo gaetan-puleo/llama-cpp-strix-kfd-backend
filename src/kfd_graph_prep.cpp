@@ -784,9 +784,20 @@ bool kfd_graph_prep(KfdGraphState& st, ggml_status& early_ret) {
                     runtime.end_patch();
                 }
                 if (patch_ok && cg.zip_epoch == ctx->registry->zip_epoch.load(std::memory_order_acquire)) {
+                    bool rw_counts_ok = true;
+                    for (uint32_t ui : param_dirty_units) {
+                        const PatchableUnit& pu = cg.units[ui];
+                        if (param_new_r_slice[ui].second != pu.read_cnt ||
+                            param_new_w_slice[ui].second != pu.write_cnt) {
+                            rw_counts_ok = false;
+                            break;
+                        }
+                    }
                     const auto t_after_patch_r = kfd_timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                     uint64_t new_gen = 0;
-                    if (runtime.replay_patched(cg.pm4, cg.karg, param_patches, param_patch_bytes, cg.karg_gen, new_gen, cg.side_cap.pm4.empty() ? nullptr : &cg.side_cap)) {
+                    if (!rw_counts_ok) {
+                        cg.valid = false;
+                    } else if (runtime.replay_patched(cg.pm4, cg.karg, param_patches, param_patch_bytes, cg.karg_gen, new_gen, cg.side_cap.pm4.empty() ? nullptr : &cg.side_cap)) {
                         // Sync cached snapshot metadata with the newly patched karg state
                         for (const auto& ch : param_changed_nodes) {
                             const ggml_tensor* t = cgraph->nodes[ch.node_idx];
@@ -818,18 +829,14 @@ bool kfd_graph_prep(KfdGraphState& st, ggml_status& early_ret) {
                                 cg.meta[static_cast<size_t>(j)].view_src_data = t->view_src ? t->view_src->data : nullptr;
                             }
                         }
-                        // Update captured read/write slices for dirty units (same-size in-place)
+                        // Update captured read/write slices for dirty units (same-size in-place; counts verified above)
                         for (uint32_t ui : param_dirty_units) {
                             PatchableUnit& pu = cg.units[ui];
-                            if (param_new_r_slice[ui].second == pu.read_cnt) {
-                                for (uint32_t k_ = 0u; k_ < pu.read_cnt; ++k_) {
-                                    cg.unit_reads_cap[pu.read_off + k_] = param_new_r[param_new_r_slice[ui].first + k_];
-                                }
+                            for (uint32_t k_ = 0u; k_ < pu.read_cnt; ++k_) {
+                                cg.unit_reads_cap[pu.read_off + k_] = param_new_r[param_new_r_slice[ui].first + k_];
                             }
-                            if (param_new_w_slice[ui].second == pu.write_cnt) {
-                                for (uint32_t k_ = 0u; k_ < pu.write_cnt; ++k_) {
-                                    cg.unit_writes_cap[pu.write_off + k_] = param_new_w[param_new_w_slice[ui].first + k_];
-                                }
+                            for (uint32_t k_ = 0u; k_ < pu.write_cnt; ++k_) {
+                                cg.unit_writes_cap[pu.write_off + k_] = param_new_w[param_new_w_slice[ui].first + k_];
                             }
                         }
                         cg.first_data = cg_first_data;
@@ -1508,6 +1515,7 @@ bool kfd_graph_prep(KfdGraphState& st, ggml_status& early_ret) {
             }
         }
     }
+    cur_zip_epoch = ctx->registry->zip_epoch.load(std::memory_order_acquire);
     do_capture = allow_replay && !is_prefill_graph && cgraph->n_nodes >= 4 &&
                             !block_capture_for_rq && runtime.begin_capture();
 

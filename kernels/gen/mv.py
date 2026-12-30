@@ -7395,6 +7395,7 @@ static inline __attribute__((always_inline)) u32 w14d_f32_ord_key_(float v) {
     fu.f = v;
     u32 u = fu.u;
     if ((u & 0x7f800000u) == 0x7f800000u && (u & 0x007fffffu) != 0u) return 0u;
+    if (u == 0x80000000u) u = 0u;
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 static inline __attribute__((always_inline)) u32 w14d_warp_scan_incl_u32_(u32 v, u32 lane) {

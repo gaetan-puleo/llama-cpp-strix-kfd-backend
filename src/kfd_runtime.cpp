@@ -1034,22 +1034,34 @@ struct KfdRuntime::Impl {
         if (side_q.queue_id < 0) return true;
         const uint32_t main_gcr = AM_READ_INV | AM_GL2_INV | (code_dirty ? AM_CODE_INV : 0u);
         const size_t main_need = main_gcr ? 15u : 7u;
-        const size_t side_need = (side_q.stream_is_open ? 10u : 0u) + 8u;
+        const size_t side_need = (side_q.stream_is_open ? 10u : 0u) + (side_q.code_dirty ? 8u : 0u) + 8u;
         if (!ensure_side_ring_space(side_need) || !ensure_ring_space(main_need)) return false;
 
         // Monotonic 64-bit signal on dedicated cacheline xq_sig_va + 64 (single end-of-pass join).
         const uint64_t saved_s1_put = side_q.put;
         const size_t saved_side_cap_sz = side_capture_words.size();
         const uint64_t saved_xq_side = xq_side_val;
+        const bool saved_code_dirty = side_q.code_dirty;
+        auto rollback_side = [&]() {
+            if (side_q.committed <= saved_s1_put) {
+                side_q.put = saved_s1_put;
+                if (side_capturing && side_capture_words.size() > saved_side_cap_sz) {
+                    side_capture_words.resize(saved_side_cap_sz);
+                }
+                side_q.code_dirty = saved_code_dirty;
+                xq_side_val = saved_xq_side;
+            } else {
+                // Already kicked to hardware during emit_side_raw; never rewind put past committed
+                // or reuse a signal value that may already be in flight.
+                if (side_capturing) side_capture_failed = true;
+                if (side_q.committed != side_q.put) kick_side();
+            }
+        };
         const uint64_t val = ++xq_side_val;
         const uint64_t va  = xq_sig_va + 64u;
         // Flush in-flight side dispatches (CS_PARTIAL_FLUSH + AM_BARRIER_INV + RM_GCR_ALL) before signaling q0.
         if (side_q.stream_is_open && !barrier_side()) {
-            side_q.put = saved_s1_put;
-            if (side_capturing && side_capture_words.size() > saved_side_cap_sz) {
-                side_capture_words.resize(saved_side_cap_sz);
-            }
-            xq_side_val = saved_xq_side;
+            rollback_side();
             return false;
         }
         const uint32_t event = EV_CACHE_FLUSH_AND_INV_TS | (EV_INDEX_END_OF_PIPE << 8) | RM_GCR_ALL;
@@ -1059,11 +1071,7 @@ struct KfdRuntime::Impl {
                                    static_cast<uint32_t>(va), static_cast<uint32_t>(va >> 32),
                                    static_cast<uint32_t>(val), static_cast<uint32_t>(val >> 32), 0u};
         if (!emit_side_raw(sig_w, 8)) {
-            side_q.put = saved_s1_put;
-            if (side_capturing && side_capture_words.size() > saved_side_cap_sz) {
-                side_capture_words.resize(saved_side_cap_sz);
-            }
-            xq_side_val = saved_xq_side;
+            rollback_side();
             return false;
         }
         (void)ro;
@@ -1088,11 +1096,7 @@ struct KfdRuntime::Impl {
             main_ok = emit_raw(wait_w, 7);
         }
         if (!main_ok) {
-            side_q.put = saved_s1_put;
-            if (side_capturing && side_capture_words.size() > saved_side_cap_sz) {
-                side_capture_words.resize(saved_side_cap_sz);
-            }
-            xq_side_val = saved_xq_side;
+            rollback_side();
             return false;
         }
         kick_side();
@@ -1793,6 +1797,7 @@ struct KfdRuntime::Impl {
 
     bool wait(uint64_t target) {
         if (gpu_hung) {
+            if (error.empty()) error = "GPU is hung (prior fence timeout)";
             return false;
         }
         const auto start = std::chrono::steady_clock::now();

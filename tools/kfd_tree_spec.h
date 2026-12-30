@@ -52,6 +52,7 @@ struct DraftTree {
         from_retrieval[0] = 0;
         prob[0] = 1.0f;
         cum_prob[0] = 1.0f;
+        mask.fill(0);
         mask[0] = 1ULL;
         child_off.fill(0);
     }
@@ -683,6 +684,7 @@ inline GraftResult graft_suffix_chain(DraftTree& tree,
         tree.token[u] = retrieval_toks[matched + added];
         tree.parent[u] = static_cast<int32_t>(anchor);
         tree.depth[u] = static_cast<uint8_t>(tree.depth[anchor] + 1u);
+        tree.mask[u] = tree.mask[static_cast<uint32_t>(tree.parent[u])] | (1ULL << u);
         tree.from_retrieval[u] = 1u;
         tree.prob[u] = conf;
         tree.cum_prob[u] = chain_gain[added];

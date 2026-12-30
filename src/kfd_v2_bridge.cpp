@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <fstream>
 #include <mutex>
+#include <shared_mutex>
 #include <spawn.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -75,6 +76,7 @@ static inline uint32_t v2_fmt_name_id(const std::string& name) noexcept {
 }
 
 static std::mutex g_win_mu;
+static std::shared_mutex g_shadow_rw;
 static std::mutex g_mm4_mu;
 static std::mutex g_at_mu;
 static std::unordered_map<std::string, ScannedWinner> g_scanned_winners;
@@ -447,6 +449,9 @@ static void maybe_repack_alias_weights(kfd_backend::KfdBackend* bctx, const ggml
         }
     }
     if (!pending_release.empty()) {
+        // Wait for any in-flight repack dispatch holding a shadow VA to finish launching
+        // before draining the GPU and releasing the allocation (lock order: never hold g_win_mu here).
+        std::unique_lock<std::shared_mutex> shadow_lk(g_shadow_rw);
         rt.finish();
         for (const auto& al : pending_release) {
             rt.release(al);
@@ -974,6 +979,10 @@ bool bridge_try_dispatch_gemv(void* runtime_ptr,
     uint64_t skey = 0;
     bool hit_fast = false;
     std::string sym_copy;
+    std::shared_lock<std::shared_mutex> shadow_lk;
+    if (__builtin_expect(repack_on, 0)) {
+        shadow_lk = std::shared_lock<std::shared_mutex>(g_shadow_rw);
+    }
     {
         std::lock_guard<std::mutex> lock(g_win_mu);
         if (__builtin_expect(repack_on && g_has_repack_shadows.load(std::memory_order_acquire), 0)) {

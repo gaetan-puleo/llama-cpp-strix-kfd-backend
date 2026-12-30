@@ -189,7 +189,7 @@ static inline void elem_cvt4_f32_16_(const u8 * sp, u8 * dp, u32 stype, u32 dtyp
             else if (op == 2u) r[c] = -x;
             else if (op == 0u) r[c] = fabsf(x);
             else if (op == 29u) r[c] = x * p0 + p1;
-            else r[c] = x;
+            else r[c] = unary_eval_(op, x, p0, p1, p2, p3);
         }
         ((f32x4 *)(dst + (u64)i1 * d_nb1 + (u64)i2 * d_nb2 + (u64)i3 * d_nb3))[i0_4] = r;
         return;

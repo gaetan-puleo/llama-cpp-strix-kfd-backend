@@ -424,6 +424,17 @@ static inline bool mul_fits_u32(int64_t a, int64_t b, int64_t c = 1, int64_t d =
     return true;
 }
 
+static inline bool tensors_may_overlap(const ggml_tensor* a, const ggml_tensor* b) {
+    if (!a || !b || !a->data || !b->data) return false;
+    const uintptr_t a0 = reinterpret_cast<uintptr_t>(a->data);
+    const uintptr_t b0 = reinterpret_cast<uintptr_t>(b->data);
+    const size_t an = ggml_nbytes(a);
+    const size_t bn = ggml_nbytes(b);
+    if (an == 0u || bn == 0u) return a0 == b0;
+    if (a0 > UINTPTR_MAX - an || b0 > UINTPTR_MAX - bn) return true;
+    return a0 < b0 + bn && b0 < a0 + an;
+}
+
 bool supports_op(const ggml_tensor* op) {
     if (!op) return false;
     const ggml_tensor* src0 = op->src[0];
@@ -877,6 +888,7 @@ bool supports_op(const ggml_tensor* op) {
             if (src0->ne[0] <= 0 || src0->ne[0] > (1 << 24)) return false;
             if (!ggml_are_same_shape(src0, op)) return false;
             if (src0->nb[0] != sizeof(float) || op->nb[0] != sizeof(int32_t)) return false;
+            if (tensors_may_overlap(src0, op)) return false;
             if (static_cast<uint64_t>(src0->ne[1]) * static_cast<uint64_t>(src0->ne[2]) * static_cast<uint64_t>(src0->ne[3]) > 0xffffffffULL) return false;
             if ((src0->ne[2] > 1 || src0->ne[3] > 1) && src0->ne[0] > 8192) {
                 if (src0->nb[2] != src0->nb[1] * static_cast<size_t>(src0->ne[1]) ||
@@ -892,6 +904,7 @@ bool supports_op(const ggml_tensor* op) {
             if (op->ne[0] <= 0 || op->ne[0] > src0->ne[0]) return false;
             if (op->ne[1] != src0->ne[1] || op->ne[2] != src0->ne[2] || op->ne[3] != src0->ne[3]) return false;
             if (src0->nb[0] != sizeof(float) || op->nb[0] != sizeof(int32_t)) return false;
+            if (tensors_may_overlap(src0, op)) return false;
             if (static_cast<uint64_t>(src0->ne[1]) * static_cast<uint64_t>(src0->ne[2]) * static_cast<uint64_t>(src0->ne[3]) > 0xffffffffULL) return false;
             const bool uses_w12_3d =
                 (src0->ne[0] >= 256 && op->ne[0] < src0->ne[0]) || (src0->ne[0] <= 8192);
@@ -960,7 +973,8 @@ bool supports_op(const ggml_tensor* op) {
             if (src0->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) return false;
             if (!ggml_are_same_shape(src0, op)) return false;
             if (src0->nb[0] != 4 || op->nb[0] != 4) return false;
-            return dims_fit_u32(src0) && dims_fit_u32(op);
+            return dims_fit_u32(src0) && dims_fit_u32(op) &&
+                   mul_fits_u32(op->ne[1], op->ne[2], op->ne[3]);
         }
         case GGML_OP_COUNT_EQUAL: {
             if (!src0 || !src1) return false;
@@ -1051,6 +1065,7 @@ bool supports_op(const ggml_tensor* op) {
         case GGML_OP_SOFT_MAX_BACK: {
             if (!src0 || !src1) return false;
             if (src0->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) return false;
+            if (src0->nb[0] != sizeof(float) || src1->nb[0] != sizeof(float) || op->nb[0] != sizeof(float)) return false;
             if (!ggml_are_same_shape(src0, src1) || !ggml_are_same_shape(src0, op)) return false;
             if (op_f32(op, 1) != 0.0f) return false;
             return dims_fit_u32(src0) && dims_fit_u32(op) &&
@@ -1073,7 +1088,7 @@ bool supports_op(const ggml_tensor* op) {
             if (!src0 || src0->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) return false;
             const int32_t p0 = op_i32(op, 0), p1 = op_i32(op, 1);
             if (p0 < 0 || p1 < 0 || p0 >= src0->ne[0] || p1 >= src0->ne[0]) return false;
-            if (!ggml_is_contiguous(src0)) return false;
+            if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(op)) return false;
             if (op->ne[0] != src0->ne[0] + p0 + p1 || op->ne[1] != src0->ne[1] ||
                 op->ne[2] != src0->ne[2] || op->ne[3] != src0->ne[3]) return false;
             return dims_fit_u32(src0) && dims_fit_u32(op);
@@ -1089,6 +1104,7 @@ bool supports_op(const ggml_tensor* op) {
         }
         case GGML_OP_TIMESTEP_EMBEDDING: {
             if (!src0 || src0->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) return false;
+            if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(op)) return false;
             const int32_t dim = op_i32(op, 0);
             if (dim <= 0 || op->ne[0] != dim || op->ne[1] != src0->ne[0]) return false;
             return dims_fit_u32(src0) && dims_fit_u32(op);
@@ -1112,16 +1128,19 @@ bool supports_op(const ggml_tensor* op) {
         }
         case GGML_OP_WIN_PART: {
             if (!src0 || src0->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 || src0->ne[3] != 1) return false;
+            if (!ggml_is_contiguous(op)) return false;
             if (op_i32(op, 0) <= 0) return false;
             return dims_fit_u32(src0) && dims_fit_u32(op);
         }
         case GGML_OP_WIN_UNPART: {
             if (!src0 || src0->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) return false;
+            if (!ggml_is_contiguous(op)) return false;
             if (op_i32(op, 0) <= 0) return false;
             return dims_fit_u32(src0) && dims_fit_u32(op);
         }
         case GGML_OP_GET_REL_POS: {
             if (!src0 || src0->type != GGML_TYPE_F16 || op->type != GGML_TYPE_F16) return false;
+            if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(op)) return false;
             if (op->ne[0] != src0->ne[0] || op->ne[1] != op->ne[2] || op->ne[3] != 1) return false;
             if (op->ne[1] * 2 - 1 != src0->ne[1]) return false;
             return dims_fit_u32(src0) && dims_fit_u32(op);
@@ -1134,7 +1153,8 @@ bool supports_op(const ggml_tensor* op) {
             if (src1->ne[0] != src2->ne[0] || src1->ne[1] != src2->ne[1] || src1->ne[2] != src2->ne[2]) return false;
             if (src1->ne[3] != src0->ne[2] || src1->ne[0] * src1->ne[0] != src0->ne[0]) return false;
             if (src1->ne[1] * src1->ne[2] != src0->ne[1]) return false;
-            return dims_fit_u32(src0) && dims_fit_u32(op);
+            return dims_fit_u32(src0) && dims_fit_u32(op) &&
+                   mul_fits_u32(src1->ne[1], src1->ne[2], src1->ne[3]);
         }
         case GGML_OP_UPSCALE: {
             if (!src0 || src0->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) return false;
@@ -1250,7 +1270,10 @@ bool supports_op(const ggml_tensor* op) {
             if (src0->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) return false;
             if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(op)) return false;
             if (!(src1->type == GGML_TYPE_F32 || op_i32(op, 0) == GGML_OP_POOL_AVG)) return false;
-            return dims_fit_u32(src0) && dims_fit_u32(src1) && dims_fit_u32(op);
+            if (op_i32(op, 1) <= 0 || op_i32(op, 2) <= 0 ||
+                op_i32(op, 3) <= 0 || op_i32(op, 4) <= 0) return false;
+            return dims_fit_u32(src0) && dims_fit_u32(src1) && dims_fit_u32(op) &&
+                   mul_fits_u32(src1->ne[2], src1->ne[3]);
         }
         case GGML_OP_SSM_CONV: {
             if (!src0 || !src1) return false;
@@ -1395,6 +1418,10 @@ bool supports_op(const ggml_tensor* op) {
                 if (extra->type != GGML_TYPE_I32 || extra->ne[1] != top_k->ne[1] ||
                     extra->ne[2] != top_k->ne[2] || extra->ne[3] != top_k->ne[3]) return false;
             }
+            if (tensors_may_overlap(mask, op) &&
+                (mask->data != op->data || mask->ne[1] != op->ne[1] ||
+                 mask->ne[2] != op->ne[2] || mask->ne[3] != op->ne[3] ||
+                 mask->ne[0] > (mask->type == GGML_TYPE_F16 ? 16384 : 8192))) return false;
             return dims_fit_u32(mask) && dims_fit_u32(top_k) && dims_fit_u32(op);
         }
         case GGML_OP_CROSS_ENTROPY_LOSS: {
@@ -1403,7 +1430,8 @@ bool supports_op(const ggml_tensor* op) {
             if (src0->ne[1] <= 0 || src0->ne[2] <= 0 || src0->ne[3] <= 0) return false;
             if (!ggml_are_same_shape(src0, src1) || !ggml_is_scalar(op)) return false;
             if (src0->nb[0] != sizeof(float) || src1->nb[0] != sizeof(float)) return false;
-            return dims_fit_u32(src0) && dims_fit_u32(src1);
+            return dims_fit_u32(src0) && dims_fit_u32(src1) &&
+                   mul_fits_u32(src0->ne[1], src0->ne[2], src0->ne[3]);
         }
         case GGML_OP_CROSS_ENTROPY_LOSS_BACK: {
             const ggml_tensor* grad = src0;
@@ -1478,7 +1506,7 @@ bool supports_op(const ggml_tensor* op) {
                 const int32_t n_group = op_i32(op, 9);
                 if (n_group <= 0 || n_group > 32) return false;
                 const int64_t n_grp1_i64 = (top_k->ne[1] + n_group - 1) / n_group;
-                const int64_t exp_ne1 = (op->type == GGML_TYPE_I32) ? n_grp1_i64 : (n_grp1_i64 * n_group);
+                const int64_t exp_ne1 = (op->type == GGML_TYPE_I32) ? n_grp1_i64 : top_k->ne[1];
                 if (op->ne[1] != exp_ne1 || op->ne[2] != top_k->ne[2] || op->ne[3] != top_k->ne[3]) return false;
                 if (score && (score->type != GGML_TYPE_F32 || score->ne[1] != top_k->ne[1] ||
                               score->ne[2] != top_k->ne[2] || score->ne[3] != top_k->ne[3])) return false;
@@ -2066,11 +2094,26 @@ bool kfd_tree_commit_impl(uint32_t path_len, const int32_t* path_ids) {
             }
         }
         if (match_si < 0) {
-            for (size_t si_i = 0u; si_i < reg->tree_conv_slot_recs.size(); ++si_i) {
-                if (!slot_claimed[si_i] && reg->tree_conv_slot_recs[si_i].nr == c.nr) {
-                    match_si = static_cast<int>(si_i);
-                    break;
+            if (c.conv_input_ptr == nullptr) {
+                for (size_t si_i = 0u; si_i < reg->tree_conv_slot_recs.size(); ++si_i) {
+                    const auto& sr = reg->tree_conv_slot_recs[si_i];
+                    if (!slot_claimed[si_i] && !sr.is_tape && sr.nr == c.nr && rollback < sr.max_rows) {
+                        match_si = static_cast<int>(si_i);
+                        break;
+                    }
                 }
+            } else {
+                int cand = -1;
+                size_t cand_cnt = 0u;
+                for (size_t si_i = 0u; si_i < reg->tree_conv_slot_recs.size(); ++si_i) {
+                    const auto& sr = reg->tree_conv_slot_recs[si_i];
+                    if (!slot_claimed[si_i] && sr.nr == c.nr &&
+                        (sr.is_tape ? (path_len + kfd_tree_ctx::kMaxConvHist <= sr.max_rows) : (rollback < sr.max_rows))) {
+                        cand = static_cast<int>(si_i);
+                        ++cand_cnt;
+                    }
+                }
+                if (cand_cnt == 1u) match_si = cand;
             }
         }
         float* dst_p = nullptr;

@@ -2264,10 +2264,10 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                     const uint64_t n_grp1 = (top_k->ne[1] + n_group - 1) / n_group;
                     const uint64_t grid = n_grp1 * ne2 * ne3;
                     if (n_group <= 32 && grid <= 0xffffffffULL &&
-                        top_k->nb[1] <= 0xffffffffULL && node->nb[1] <= 0xffffffffULL &&
-                        (!score || score->nb[1] <= 0xffffffffULL) &&
-                        (!blocks || blocks->nb[1] <= 0xffffffffULL) &&
-                        (!extra || extra->nb[1] <= 0xffffffffULL)) {
+                        top_k->nb[0] <= 0xffffULL && top_k->nb[1] <= 0xffffffffULL && node->nb[1] <= 0xffffffffULL &&
+                        (!score || (score->nb[0] <= 0xffffULL && score->nb[1] <= 0xffffffffULL)) &&
+                        (!blocks || (blocks->nb[0] <= 0xffffULL && blocks->nb[1] <= 0xffffffffULL)) &&
+                        (!extra || (extra->nb[0] <= 0xffffULL && extra->nb[1] <= 0xffffffffULL))) {
                         const uint32_t tkr_flags = (static_cast<uint32_t>(type_code(node->type)) & 15u)
                             | ((score ? 1u : 0u) << 4) | ((blocks ? 1u : 0u) << 5)
                             | ((extra ? 1u : 0u) << 6) | ((is_list & 1u) << 7)

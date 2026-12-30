@@ -764,8 +764,12 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
         const ggml_tensor* idxs = sr->src[1];
         const ggml_tensor* dst  = sr->src[2];
         if (!dst->data || dst->ne[0] != 3 || dst->ne[2] <= 1 || dst->ne[3] != 1) return false;
+        if (dst->type != GGML_TYPE_F32 || dst->nb[0] != sizeof(float) ||
+            dst->nb[2] != 3u * sizeof(float)) return false;
+        if (dst->ne[1] > 1 && dst->nb[1] < static_cast<size_t>(dst->ne[2]) * 3u * sizeof(float)) return false;
         if ((idxs->type != GGML_TYPE_I32 && idxs->type != GGML_TYPE_I64) ||
             idxs->ne[0] < 1 || idxs->ne[0] > 64 || idxs->ne[1] != 1) return false;
+        if (B > 0u && idxs->ne[0] != static_cast<int64_t>(B)) return false;
         const ggml_tensor* ci_src = sr->src[0];
         while (ci_src && ci_src->view_src) ci_src = ci_src->view_src;
         tree_conv_slot_recs.push_back({static_cast<uint8_t*>(dst->data), dst->nb[1],
@@ -1048,12 +1052,14 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
         void* tbl_ptr = nullptr;
         size_t alloc_bytes = 0;
     };
+    static constexpr uint32_t kMaxC11ClaimSlots = 512u;
     std::mutex c11_mutex;
     std::vector<C11Entry> c11_entries;
     std::unordered_map<const void*, size_t> c11_by_ptr;
     size_t c11_total_bytes = 0;
     uint32_t c11_count = 0;
     uint32_t c11_next_claim_slot = 0;
+    std::vector<uint32_t> c11_free_claim_slots;
 
     void drain_retired_scratch() {
         for (auto& a : retired_scratch) {
@@ -1151,13 +1157,16 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
         invalidate_lmh_q4_range(lo, hi);
         invalidate_lmh_rq_range(lo, hi);
         invalidate_c11_range(lo, hi);
-        layout_reg.invalidate_range(lo, hi);
+        if (layout_reg.invalidate_range(lo, hi)) {
+            zip_epoch.fetch_add(1u, std::memory_order_acq_rel);
+        }
     }
 
     void invalidate_c11_range(uintptr_t lo, uintptr_t hi) {
         if (lo >= hi) return;
         std::lock_guard<std::mutex> lk(c11_mutex);
         if (c11_entries.empty()) return;
+        bool changed = false;
         std::vector<C11Entry> kept;
         kept.reserve(c11_entries.size());
         c11_by_ptr.clear();
@@ -1167,9 +1176,15 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
                 c11_by_ptr[e.src_ptr] = kept.size();
                 c11_total_bytes += e.alloc_bytes;
                 kept.push_back(e);
+            } else {
+                if (e.claims_slot < kMaxC11ClaimSlots) {
+                    c11_free_claim_slots.push_back(e.claims_slot);
+                }
+                changed = true;
             }
         }
         c11_entries.swap(kept);
+        if (changed) zip_epoch.fetch_add(1u, std::memory_order_relaxed);
     }
 
     std::optional<C11Entry> find_c11(const ggml_tensor* a) {
@@ -1212,18 +1227,59 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
             }
             if (!ok_knob) return false;
         }
+        uint32_t claim_slot = 0u;
+        bool reused_claim_slot = false;
         {
             std::lock_guard<std::mutex> lk(c11_mutex);
             if (c11_by_ptr.find(a->data) != c11_by_ptr.end()) return true;
+            if (!c11_free_claim_slots.empty()) {
+                claim_slot = c11_free_claim_slots.back();
+                c11_free_claim_slots.pop_back();
+                reused_claim_slot = true;
+            } else if (c11_next_claim_slot < kMaxC11ClaimSlots) {
+                claim_slot = c11_next_claim_slot++;
+            } else {
+                return false;
+            }
         }
+        auto release_claim_slot = [&]() {
+            std::lock_guard<std::mutex> lk(c11_mutex);
+            c11_free_claim_slots.push_back(claim_slot);
+        };
         kfd_c11::HostData hd;
-        if (!kfd_c11::encode_bf16(static_cast<const uint8_t*>(a->data), n, k, a->nb[1], &hd)) return false;
+        if (!kfd_c11::encode_bf16(static_cast<const uint8_t*>(a->data), n, k, a->nb[1], &hd)) {
+            release_claim_slot();
+            return false;
+        }
         const size_t data_bytes = hd.data_words * sizeof(uint32_t);
         const size_t hdr_off = (data_bytes + 255u) & ~size_t(255u);
         const size_t tbl_off = (hdr_off + hd.header_bytes + 255u) & ~size_t(255u);
         const size_t alloc_sz = (tbl_off + hd.table.size() * sizeof(uint32_t) + 4095u) & ~size_t(4095u);
         KfdAllocation alloc = runtime.alloc(alloc_sz, false);
-        if (!alloc.va) return false;
+        if (!alloc.va) {
+            release_claim_slot();
+            return false;
+        }
+        if (reused_claim_slot && c11_claims_buf.va) {
+            if (!runtime.finish()) {
+                runtime.release(alloc);
+                release_claim_slot();
+                return false;
+            }
+            uint8_t* cp = static_cast<uint8_t*>(runtime.address(c11_claims_buf)) +
+                          static_cast<size_t>(claim_slot) * 2u * 64u;
+            std::memset(cp, 0, 128u);
+#if defined(__x86_64__)
+            _mm_clflush(cp);
+            _mm_clflush(cp + 64u);
+            _mm_sfence();
+#endif
+            if (!runtime.mark_host_written()) {
+                runtime.release(alloc);
+                release_claim_slot();
+                return false;
+            }
+        }
         uint8_t* bp = static_cast<uint8_t*>(runtime.address(alloc));
         nt_memcpy_to_gtt(bp, hd.data.data(), data_bytes);
         nt_memcpy_to_gtt(bp + hdr_off, hd.headers.data(), hd.header_bytes);
@@ -1238,6 +1294,7 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
         {
             std::lock_guard<std::mutex> lk(c11_mutex);
             if (c11_by_ptr.find(a->data) != c11_by_ptr.end()) {
+                c11_free_claim_slots.push_back(claim_slot);
                 release_dup = true;
             } else {
                 C11Entry e{};
@@ -1247,7 +1304,7 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
                 e.n = n; e.k = k; e.nb1 = a->nb[1];
                 e.units = chunks / 2u;
                 e.min_length = hd.min_length;
-                e.claims_slot = c11_next_claim_slot++;
+                e.claims_slot = claim_slot;
                 e.alloc = alloc;
                 e.data_ptr = bp;
                 e.hdr_ptr = bp + hdr_off;
@@ -1292,7 +1349,10 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
                 ++w;
             }
         }
-        lmh_rq_entries.resize(w);
+        if (w != lmh_rq_entries.size()) {
+            lmh_rq_entries.resize(w);
+            zip_epoch.fetch_add(1u, std::memory_order_relaxed);
+        }
     }
 
     void* ensure_lmh_rq_batch_ws(LmheadRqEntry& entry, uint64_t* out_bounds_off, uint64_t* out_sc_off) {
@@ -1349,7 +1409,10 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
                 ++w;
             }
         }
-        lmh_q4_entries.resize(w);
+        if (w != lmh_q4_entries.size()) {
+            lmh_q4_entries.resize(w);
+            zip_epoch.fetch_add(1u, std::memory_order_relaxed);
+        }
     }
 
     std::optional<LmheadQ4Entry> find_lmh_q4(const ggml_tensor* a, uint32_t n, uint32_t k) {
@@ -4081,6 +4144,9 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
         const uintptr_t hi = lo + static_cast<size_t>(n_sl) * slice_bytes;
         if ((lo & 15u) != 0u || (slice_bytes & 15u) != 0u) return false;
         if (t->type == GGML_TYPE_Q8_0 && find_hc_pack(t).has_value()) return false;
+        const bool use_cm64 = (allow_cm64 && t->type == GGML_TYPE_MXFP4 && n_sl > 1u && n >= 256u && (n & 31u) == 0u &&
+                               (k & 63u) == 0u && mxfp4_cm64_enabled());
+        const bool use_k2 = use_cm64 && allow_k2 && (n & 255u) == 0u && mxfp4_k2_enabled();
         std::lock_guard<std::recursive_mutex> op_lk(soa_op_mutex);
         ensure_pack_readers_locked();
         {
@@ -4091,13 +4157,11 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
             if (it != soa_entries.end() && it->lo < hi) {
                 return it->lo == lo && it->hi == hi && it->type == t->type &&
                        it->ne0 == k && it->ne1 == n && it->ne2 == n_sl &&
-                       it->nb1 == t->nb[1] && it->nb2 == t->nb[2];
+                       it->nb1 == t->nb[1] && it->nb2 == t->nb[2] &&
+                       it->is_cm64 == use_cm64 && it->is_k2 == use_k2;
             }
         }
         if (finish_gpu) runtime.finish();
-        const bool use_cm64 = (allow_cm64 && t->type == GGML_TYPE_MXFP4 && n_sl > 1u && n >= 256u && (n & 31u) == 0u &&
-                               (k & 63u) == 0u && mxfp4_cm64_enabled());
-        const bool use_k2 = use_cm64 && allow_k2 && (n & 255u) == 0u && mxfp4_k2_enabled();
         uint8_t cm_em = 0u;
         if (use_cm64) {
             if (use_k2 || !try_load_cm64_from_pack_locked(t, k, n, n_sl, slice_bytes, &cm_em)) {

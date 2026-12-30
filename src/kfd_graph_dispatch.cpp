@@ -1270,7 +1270,7 @@ ggml_status kfd_graph_dispatch(KfdGraphState& st) {
                         s_bf16 = kfd_alloc_prepack_slot(runtime, ctx->registry, unit.pack_bf16_b, true,  hc17_x_slot, unit.pack_elide_f32 ? unit.pack_bf16_uses : 0u, &lb_lay, &p_bf16);
                         if (s_bf16 >= 0) ctx->registry->pack_slots[s_bf16].in_use = true;
                     }
-                    if (unit.pack_f16_b)  s_f16  = kfd_alloc_prepack_slot(runtime, ctx->registry, unit.pack_f16_b,  false, s_bf16 >= 0 ? s_bf16 : hc17_x_slot, unit.pack_elide_f32 ? unit.pack_f16_uses  : 0u, &lf_lay, &p_f16);
+                    if (unit.pack_f16_b)  s_f16  = kfd_alloc_prepack_slot(runtime, ctx->registry, unit.pack_f16_b,  false, s_bf16 >= 0 ? s_bf16 : hc17_x_slot, unit.pack_elide_f32 ? unit.pack_f16_uses  : 0u, &lf_lay, &p_f16, hc17_x_slot);
                     const bool elide_17 = unit.pack_elide_f32 && (!unit.pack_bf16_b || s_bf16 >= 0) && (!unit.pack_f16_b || s_f16 >= 0);
                     if (s_bf16 >= 0 || s_f16 >= 0) {
                         if (!elide_17) {
@@ -4259,7 +4259,9 @@ ggml_status kfd_graph_dispatch(KfdGraphState& st) {
     pf_guard.join();
     if (do_capture) {
         runtime.flush(); // Kick GPU immediately so snapshot & karg backup overlap with GPU execution!
-        if (!ctx->registry->retired_scratch.empty()) {
+        const uint64_t cap_zip_epoch0 = st.cur_zip_epoch;
+        if (!ctx->registry->retired_scratch.empty() ||
+            ctx->registry->zip_epoch.load(std::memory_order_acquire) != cap_zip_epoch0) {
             runtime.abort_capture();
         } else {
         int slot = 0;
@@ -4273,7 +4275,8 @@ ggml_status kfd_graph_dispatch(KfdGraphState& st) {
         std::vector<KfdCaptureEvent> ev_tmp;
         KfdSideCapture side_tmp;
         uint64_t kg_tmp = 0;
-        if (runtime.end_capture(pm4_tmp, karg_tmp, kg_tmp, &ev_tmp, &side_tmp)) {
+        if (runtime.end_capture(pm4_tmp, karg_tmp, kg_tmp, &ev_tmp, &side_tmp) &&
+            ctx->registry->zip_epoch.load(std::memory_order_acquire) == cap_zip_epoch0) {
             cg.side_cap = std::move(side_tmp);
             cg.valid = true;
             cg.reg_ptr = ctx->registry;
@@ -4289,7 +4292,7 @@ ggml_status kfd_graph_dispatch(KfdGraphState& st) {
             cg.mega_sync_va = ctx->registry->mega_sync_buf.va;
             cg.mega_moe_sync_va = ctx->registry->mega_moe_sync_buf.va;
             for (int s = 0; s < KfdRegistry::kPackSlots; ++s) cg.pack_va[s] = ctx->registry->pack_slots[s].buf.va;
-            cg.zip_epoch = ctx->registry->zip_epoch.load(std::memory_order_acquire);
+            cg.zip_epoch = cap_zip_epoch0;
             cg.karg_gen = kg_tmp;
             cg.stat_bars = stat_barriers;
             cg.stat_fbars = stat_flush_barriers;

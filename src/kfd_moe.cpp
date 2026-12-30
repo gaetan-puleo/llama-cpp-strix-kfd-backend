@@ -362,14 +362,16 @@ bool moe_dispatch_mul_mat_id(
                         ok_p = launch_args(runtime, "k_moe_group_single", 1, 1, 1, 256, 1, 1, gargs);
                     }
                     if (ok_p) {
-                        const uintptr_t ilo = reinterpret_cast<uintptr_t>(ids->data);
-                        mc = {true, false, ids->data, ilo, ilo + ggml_nbytes(ids),
-                              nullptr, 0u, 0u, 0,
-                              n_experts, n_slots, n_tokens, tile_bn, k, b_ne1_u,
-                              ids->nb[0], ids->nb[1], 0u, 0u,
-                              p_meta, p_pairs, p_desc, nullptr, nullptr, true};
                         ok_p = runtime.barrier();
-                        if (ok_p) registry->clear_in_use();
+                        if (ok_p) {
+                            const uintptr_t ilo = reinterpret_cast<uintptr_t>(ids->data);
+                            mc = {true, false, ids->data, ilo, ilo + ggml_nbytes(ids),
+                                  nullptr, 0u, 0u, 0,
+                                  n_experts, n_slots, n_tokens, tile_bn, k, b_ne1_u,
+                                  ids->nb[0], ids->nb[1], 0u, 0u,
+                                  p_meta, p_pairs, p_desc, nullptr, nullptr, true};
+                            registry->clear_in_use();
+                        }
                     }
                 }
                 if (!ok_p) { *handled = true; return false; }
@@ -378,6 +380,7 @@ bool moe_dispatch_mul_mat_id(
                     (tile_bn == 64u || tile_bn == 128u) &&
                     as->type == GGML_TYPE_MXFP4 &&
                     ((k & 63u) == 0u) && (k >= 64u) &&
+                    (((reinterpret_cast<uintptr_t>(b->data) | b->nb[1] | b->nb[2]) & 15u) == 0u) &&
                     (static_cast<uint64_t>(as->nb[1]) * n <= 0xffffffffULL) &&
                     ((static_cast<uint64_t>(as->nb[1]) * 4ULL) * ((n + 3u) >> 2) <= 0xffffffffULL);
                 const bool up_regw_q4_elig = !kfd_config().no_moe_dn_regw && !use_moe_regw_up &&

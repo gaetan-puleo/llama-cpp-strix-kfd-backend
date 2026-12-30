@@ -940,7 +940,7 @@ bool dispatch_fast_mv_mm(
                 if (c11_env != 0 && n >= kfd_c11::kMinRows && b->nb[0] == sizeof(float) && (reinterpret_cast<uintptr_t>(b->data) & 15u) == 0u) {
                     if (const auto ce = registry->find_c11(a)) {
                         void* claims_ptr = registry->ensure_c11_claims_buf();
-                        if (claims_ptr) {
+                        if (claims_ptr && ce->claims_slot < KfdRegistry::kMaxC11ClaimSlots) {
                             const KfdTuneKey ckey{TUNE_MV_BF16_C11, static_cast<uint32_t>(a->type), 1u, n, k};
                             int use_c11 = (c11_env == 1 || n >= 2048u) ? 1 : 0;
                             const bool c_whole = (c11_env != 1) && kfd_autotune_whole() && ze && ze->fmt == 3;
@@ -955,7 +955,7 @@ bool dispatch_fast_mv_mm(
                                 const uint32_t max_wg = (k == 4096u) ? c11_k4096_wg : 40u;
                                 const uint32_t n_wg = std::min<uint32_t>(max_wg, (ce->units + 7u) / 8u);
                                 void* claims_slot_ptr = static_cast<uint8_t*>(claims_ptr) +
-                                    static_cast<size_t>((ce->claims_slot * 2u) & 1023u) * 64u;
+                                    static_cast<size_t>(ce->claims_slot) * 2u * 64u;
                                 const uint32_t slc_flag = static_cast<uint32_t>(c11_slc_env);
                                 ArgBuf ca;
                                 ca.ptr(ce->data_ptr); ca.ptr(ce->hdr_ptr); ca.ptr(ce->tbl_ptr); ca.ptr(claims_slot_ptr);

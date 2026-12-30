@@ -529,6 +529,9 @@ bool dispatch_fa_ext_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_t
             const uint32_t dk_fa = static_cast<uint32_t>(q->ne[0]);
             const uint32_t dv_fa = static_cast<uint32_t>(v->ne[0]);
             const uint32_t nav_b = (dv_fa + 31u) / 32u;
+            const bool f16_kv_al16 = (k->type != GGML_TYPE_F16) ||
+                                     (((reinterpret_cast<uintptr_t>(k->data) | k->nb[1] | k->nb[2] | k->nb[3] |
+                                        reinterpret_cast<uintptr_t>(v->data) | v->nb[1] | v->nb[2] | v->nb[3]) & 15u) == 0u);
             const bool fa_kv_same_fast = (k->type == v->type) &&
                                          ((k->type == GGML_TYPE_F16 && (dk_fa & 7u) == 0u && (dv_fa & 7u) == 0u) ||
                                           k->type == GGML_TYPE_F32 ||
@@ -555,7 +558,7 @@ bool dispatch_fa_ext_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_t
                 const uint64_t v_span = static_cast<uint64_t>(v->ne[1]) * v->nb[1];
                 const bool is_512 = (dk_fa > 256u || dv_fa > 256u);
                 const bool use_w12_sp = !is_512 && (dk_fa > 128u || dv_fa > 128u) &&
-                                        (!fa_gate || n_q >= 16u);
+                                        f16_kv_al16 && (!fa_gate || n_q >= 16u);
                 if (k_span <= 0x70000000ULL && v_span <= 0x70000000ULL && (is_512 || rk2 >= 4u)) {
                     const bool vbatch = (n_q > 1u);
                     const uint32_t eff_n_q = 1u;
@@ -980,7 +983,7 @@ bool dispatch_fa_ext_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_t
                     return true;
                 }
                 // Wave 12: D in (128, 256] Prefill WMMA for F16 (zero Q-pack) and Q8_0/Q4_0
-                if (use_wmma && !kv_is_f32) {
+                if (use_wmma && !kv_is_f32 && f16_kv_al16) {
                     if (q->type != GGML_TYPE_F32) goto fa_tile_fallback;
                     const bool is_f16_kv = (k->type == GGML_TYPE_F16);
                     const uint32_t br_w12 = 64u;
