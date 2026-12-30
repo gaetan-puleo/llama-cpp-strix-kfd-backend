@@ -309,8 +309,27 @@ void kfd_graph_fuse_passes(KfdGraphState& st) {
                             nd->ne[2] == 1 && nd->ne[3] == 1 &&
                             aligned16(nw->data) && aligned16(nz->data) && aligned16(nd->data) &&
                             ((nw->nb[1] | nz->nb[1] | nd->nb[1]) & 15u) == 0u) {
-                            bool can_pull_ng = true;
-                            for (size_t um = static_cast<size_t>(gi_idx) + 1u; um < uk; ++um) {
+                            const MemRange nd_r = tensor_range(nd);
+                            const MemRange nw_r = tensor_range(nw);
+                            const MemRange nz_r = tensor_range(nz);
+                            const MemRange c_sd_r = tensor_range(c_sd);
+                            const bool has_ug_out = (ug.fuse_out != nullptr);
+                            const MemRange ug_out_r = has_ug_out ? tensor_range(ug.fuse_out) : MemRange{0, 0};
+                            const bool nd_disjoint =
+                                !ranges_overlap(nd_r, tensor_range(c_si)) &&
+                                !ranges_overlap(nd_r, tensor_range(c_qv)) &&
+                                !ranges_overlap(nd_r, tensor_range(c_cf)) &&
+                                !ranges_overlap(nd_r, c_sd_r) &&
+                                (!gn->src[3] || !ranges_overlap(nd_r, tensor_range(gn->src[3]))) &&
+                                (!gn->src[4] || !ranges_overlap(nd_r, tensor_range(gn->src[4]))) &&
+                                (!gn->src[5] || !ranges_overlap(nd_r, tensor_range(gn->src[5]))) &&
+                                (!has_ug_out || !ranges_overlap(nd_r, ug_out_r)) &&
+                                (nd->data == gn->data || !ranges_overlap(nd_r, gdn_out_r));
+                            const bool nw_nz_disjoint =
+                                !ranges_overlap(nw_r, c_sd_r) && !ranges_overlap(nz_r, c_sd_r) &&
+                                (!has_ug_out || (!ranges_overlap(nw_r, ug_out_r) && !ranges_overlap(nz_r, ug_out_r)));
+                            bool can_pull_ng = nd_disjoint && nw_nz_disjoint;
+                            for (size_t um = static_cast<size_t>(gi_idx) + 1u; um < uk && can_pull_ng; ++um) {
                                 if (op_units[um].mega_dead) continue;
                                 if (units_conflict(op_units[um], op_units[uk]) ||
                                     unit_touches_range(op_units[um], gdn_out_r, true, true)) {
@@ -1486,27 +1505,47 @@ void kfd_graph_fuse_passes(KfdGraphState& st) {
                             if (unit_ov_w2f(op_units[mid], r_y2) || unit_ov_r2f(op_units[mid], r_y2)) y2_need_tmp = true;
                         }
                         if (ok_y2 && y2_need_tmp) {
-                            // Redirect y2 via hc_tmp tail slot to its sole fuse_kind==1 (RMS_NORM) consumer!
-                            for (size_t k = jr2 + 1u; k < op_units.size() && k <= jr2 + 8u; ++k) {
-                                const OpUnit& uk = op_units[k];
-                                if (uk.mega_dead) continue;
-                                const ggml_tensor* kn = cgraph->nodes[uk.node_idx];
-                                if (uk.fuse_kind == 1 && !uk.sk_hmid_ptr) {
-                                    if (kn && kn->src[0] && kn->src[0]->data == y2_out->data &&
-                                        kn->src[0]->nb[0] == sizeof(float) && y2_out->nb[0] == sizeof(float) &&
-                                        kn->src[0]->nb[1] == static_cast<size_t>(kn->src[0]->ne[0]) * sizeof(float) &&
-                                        y2_out->nb[1] == static_cast<size_t>(y2_out->ne[0]) * sizeof(float) &&
-                                        static_cast<uint64_t>(kn->src[0]->ne[0]) * static_cast<uint64_t>(kn->src[0]->ne[1]) ==
-                                        static_cast<uint64_t>(y2_out->ne[0]) * static_cast<uint64_t>(y2_out->ne[1]) &&
-                                        kn->src[0]->ne[2] == 1 && kn->src[0]->ne[3] == 1 &&
-                                        y2_out->ne[2] == 1 && y2_out->ne[3] == 1) {
-                                        jy2 = k;
-                                        break;
+                            if ((y2_out->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
+                                ok_y2 = false;
+                            } else {
+                                // Redirect y2 via hc_tmp tail slot to its sole fuse_kind==1 (RMS_NORM) consumer!
+                                for (size_t k = jr2 + 1u; k < op_units.size() && k <= jr2 + 8u; ++k) {
+                                    const OpUnit& uk = op_units[k];
+                                    if (uk.mega_dead) continue;
+                                    const ggml_tensor* kn = cgraph->nodes[uk.node_idx];
+                                    if (uk.fuse_kind == 1 && !uk.sk_hmid_ptr) {
+                                        if (kn && kn->src[0] && kn->src[0]->data == y2_out->data &&
+                                            kn->src[0]->nb[0] == sizeof(float) && y2_out->nb[0] == sizeof(float) &&
+                                            kn->src[0]->nb[1] == static_cast<size_t>(kn->src[0]->ne[0]) * sizeof(float) &&
+                                            y2_out->nb[1] == static_cast<size_t>(y2_out->ne[0]) * sizeof(float) &&
+                                            static_cast<uint64_t>(kn->src[0]->ne[0]) * static_cast<uint64_t>(kn->src[0]->ne[1]) ==
+                                            static_cast<uint64_t>(y2_out->ne[0]) * static_cast<uint64_t>(y2_out->ne[1]) &&
+                                            kn->src[0]->ne[2] == 1 && kn->src[0]->ne[3] == 1 &&
+                                            y2_out->ne[2] == 1 && y2_out->ne[3] == 1) {
+                                            jy2 = k;
+                                            break;
+                                        }
+                                    }
+                                    if (unit_ov_w2f(uk, r_y2) || unit_ov_r2f(uk, r_y2)) break;
+                                }
+                                if (jy2 == op_units.size()) {
+                                    ok_y2 = false;
+                                } else {
+                                    for (size_t k = jy2 + 1u; k < op_units.size(); ++k) {
+                                        const OpUnit& uk = op_units[k];
+                                        if (uk.mega_dead) continue;
+                                        if (unit_ov_r2f(uk, r_y2)) { ok_y2 = false; break; }
+                                        if (unit_ov_w2f(uk, r_y2)) {
+                                            bool full_cov = false;
+                                            for (uint32_t w_ = 0u; w_ < uk.write_cnt; ++w_) {
+                                                const MemRange& uw = unit_writes[uk.write_off + w_];
+                                                if (uw.lo <= r_y2.lo && uw.hi >= r_y2.hi) { full_cov = true; break; }
+                                            }
+                                            if (full_cov) break;
+                                        }
                                     }
                                 }
-                                if (unit_ov_w2f(uk, r_y2) || unit_ov_r2f(uk, r_y2)) break;
                             }
-                            if (jy2 == op_units.size()) ok_y2 = false;
                         }
                         if (!ok_y2) ok_tr = false;
                     }
@@ -2831,6 +2870,7 @@ void kfd_graph_fuse_passes(KfdGraphState& st) {
                 const uint32_t u_nt = static_cast<uint32_t>(u_ids->ne[1]);
                 if (!moe_std_m1_ok(u_as->type, u_k) || u_nt < 8u || u_nt >= 65536u || u_ns >= 65536u ||
                     u_ne == 0u || u_ne > 512u || u_n < 16u || (u_n & 31u) != 0u || u_k < 32u ||
+                    op_i32(unode, 0) == GGML_PREC_F32 ||
                     u_b->type != GGML_TYPE_F32 || u_b->nb[0] != 4u ||
                     unode->type != GGML_TYPE_F32 || unode->nb[0] != 4u ||
                     (unode->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
@@ -2912,11 +2952,27 @@ void kfd_graph_fuse_passes(KfdGraphState& st) {
                             ranges_overlap(tensor_range(u_ids), dor)) break;
                         // Fuse: up_proj writes act_op(up) as sorted F16 into act_out; elide ua; down_proj reads sorted F16!
                         const bool env_no_moe_grp4 = kfd_config().no_moe_grp4;
-                        bool can_grp4 = !env_no_moe_grp4 && KfdRegistry::mxfp4_cm64_enabled() &&
+                        auto can_grp4_as_ok = [](const ggml_tensor* t, uint32_t k_t, uint32_t n_t) -> bool {
+                            const uint32_t n_sl_t = static_cast<uint32_t>(t->ne[2]);
+                            if (k_t < 64u || (k_t & 63u) != 0u || n_t < 256u || (n_t & 31u) != 0u || n_sl_t <= 1u) return false;
+                            const size_t rb = ggml_row_size(t->type, k_t);
+                            if (t->nb[0] != ggml_type_size(t->type) || t->nb[1] != rb) return false;
+                            const size_t slice_bytes = static_cast<size_t>(n_t) * rb;
+                            if (t->nb[2] != slice_bytes) return false;
+                            return (reinterpret_cast<uintptr_t>(t->data) & 15u) == 0u && (slice_bytes & 15u) == 0u;
+                        };
+                        bool can_grp4 = !env_no_moe_grp4 && !kfd_config().no_moe_regw && KfdRegistry::mxfp4_cm64_enabled() &&
                             u_as->type == GGML_TYPE_MXFP4 && d_as->type == GGML_TYPE_MXFP4 &&
                             ((u_k & 63u) == 0u) && ((u_n & 63u) == 0u) && u_ne >= 64u &&
+                            u_n >= 256u && d_as->ne[1] >= 256 && (d_as->ne[1] & 31) == 0 &&
                             (static_cast<uint64_t>(u_as->nb[1]) * u_n <= 0xffffffffULL) &&
-                            (static_cast<uint64_t>(d_as->nb[1]) * static_cast<uint64_t>(d_as->ne[1]) <= 0xffffffffULL);
+                            (static_cast<uint64_t>(d_as->nb[1]) * static_cast<uint64_t>(d_as->ne[1]) <= 0xffffffffULL) &&
+                            ((static_cast<uint64_t>(d_as->nb[1]) * 4ULL) * ((static_cast<uint64_t>(d_as->ne[1]) + 3ULL) >> 2) <= 0xffffffffULL) &&
+                            (((reinterpret_cast<uintptr_t>(u_b->data) | u_b->nb[1] | u_b->nb[2]) & 15u) == 0u) &&
+                            !ranges_overlap(dor, tensor_range(u_b)) &&
+                            !ranges_overlap(dor, tensor_range(u_as)) &&
+                            can_grp4_as_ok(u_as, u_k, u_n) &&
+                            can_grp4_as_ok(d_as, u_n, static_cast<uint32_t>(d_as->ne[1]));
                         if (can_grp4) {
                             const MemRange r_uas = tensor_range(u_as);
                             const MemRange r_ub  = tensor_range(u_b);
@@ -2956,6 +3012,17 @@ void kfd_graph_fuse_passes(KfdGraphState& st) {
                             break;
                         }
                         if (d_probs_alias) break;
+                        const bool can_bn128_up = moe_has_ded_dn_m1_wmma(u_as->type) &&
+                            (u_as->type == GGML_TYPE_MXFP4 || (u_as->type == GGML_TYPE_Q4_K && ((u_k & 255u) == 0u))) &&
+                            ((u_k & 63u) == 0u) && (u_k >= 64u) &&
+                            (static_cast<uint64_t>(u_as->nb[1]) * u_n <= 0xffffffffULL) &&
+                            ((static_cast<uint64_t>(u_as->nb[1]) * 4ULL) * ((static_cast<uint64_t>(u_n) + 3ULL) >> 2) <= 0xffffffffULL);
+                        const bool can_bn128_dn = moe_has_ded_dn_m1_wmma(d_as->type) &&
+                            (d_as->type == GGML_TYPE_Q4_K || d_as->type == GGML_TYPE_Q5_K ||
+                             d_as->type == GGML_TYPE_Q6_K || d_as->type == GGML_TYPE_IQ4_XS ||
+                             d_as->type == GGML_TYPE_Q8_0 || d_as->type == GGML_TYPE_MXFP4 ||
+                             d_as->type == GGML_TYPE_Q5_1);
+                        if (can_bn128_up != can_bn128_dn) break;
                         uu.moe_up_act_op = act_op;
                         uu.moe_up_out = act_out;
                         uu.moe_f16_bridge = true;

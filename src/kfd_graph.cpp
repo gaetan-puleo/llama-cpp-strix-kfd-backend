@@ -12,7 +12,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
     KfdRuntime& runtime = ctx->registry->runtime;
     KfdRuntime::BatchGuard batch_guard(runtime);
     kfd_v2::bridge_autotune_begin_graph(&runtime, cgraph);
-    struct V2AtGuard { ~V2AtGuard() { kfd_v2::bridge_autotune_end_graph(); } } v2_at_guard;
+    struct V2AtGuard { bool ok = false; ~V2AtGuard() { kfd_v2::bridge_autotune_end_graph(ok); } } v2_at_guard;
     int64_t whole_tok_est = 0;
     int64_t whole_kv_est = 0;
     uint64_t whole_model_fp = 0u;
@@ -120,6 +120,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
     ggml_status early_ret = GGML_STATUS_SUCCESS;
     if (graph_impl::kfd_graph_prep(st, early_ret)) {
         whole_at_guard.ok = (early_ret == GGML_STATUS_SUCCESS);
+        v2_at_guard.ok = whole_at_guard.ok;
         return early_ret;
     }
     if (!graph_impl::kfd_graph_fuse_core(st)) return GGML_STATUS_FAILED;
@@ -127,6 +128,7 @@ ggml_status backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
     graph_impl::kfd_graph_sched(st);
     const ggml_status disp_ret = graph_impl::kfd_graph_dispatch(st);
     whole_at_guard.ok = (disp_ret == GGML_STATUS_SUCCESS);
+    v2_at_guard.ok = whole_at_guard.ok;
     return disp_ret;
 }
 

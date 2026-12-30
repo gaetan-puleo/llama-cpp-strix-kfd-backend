@@ -111,7 +111,7 @@ bool bridge_try_dispatch_mm(void* runtime_ptr,
 bool bridge_autotune_probing() noexcept;
 uint64_t bridge_autotune_gen() noexcept;
 void bridge_autotune_begin_graph(void* runtime_ptr, const ggml_cgraph* cgraph);
-void bridge_autotune_end_graph();
+void bridge_autotune_end_graph(bool graph_ok = true);
 
 // Dynamic kfd-v2 prefill overlay dispatch & GPU-timestamp autotuning.
 // Enabled when GGML_KFD_V2_PREFILL_HSACO points to a prefill_v2_overlay_*.hsaco

@@ -2335,6 +2335,7 @@ extern "C" KFD_EXPORT int kfd_drafter_set_vocab_trim(const void* w_ptr, const ui
     kfd_backend::g_vtrim_gen.fetch_add(1u, std::memory_order_release);
     if (changed) kfd_backend::bump_vtrim_regs_locked();
     kfd_backend::g_vtrim_on.store(true, std::memory_order_release);
+    if (changed) kfd_backend::bump_vtrim_regs_locked();
     return 1;
 }
 extern "C" KFD_EXPORT int kfd_drafter_set_vocab_trim_enabled(int on) {
@@ -2344,6 +2345,7 @@ extern "C" KFD_EXPORT int kfd_drafter_set_vocab_trim_enabled(int on) {
     if (prev != want) {
         kfd_backend::bump_vtrim_regs_locked();
         kfd_backend::g_vtrim_on.store(want, std::memory_order_release);
+        if (want) kfd_backend::bump_vtrim_regs_locked();
     }
     return 1;
 }

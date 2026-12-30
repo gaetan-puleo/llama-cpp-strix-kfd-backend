@@ -2827,7 +2827,7 @@ bool kfd_graph_fuse_core(KfdGraphState& st) {
                 const ggml_tensor* x    = s1_is_b1d ? s0 : s1;
                 const ggml_tensor* bias = s1_is_b1d ? s1 : s0;
                 const uint64_t rows54 = static_cast<uint64_t>(node->ne[1]) * node->ne[2] * node->ne[3];
-                if (rows54 > 0ULL && rows54 <= 0xffffffffULL &&
+                if (rows54 > 0ULL && rows54 <= 65535ULL * 4ULL &&
                     x->type == GGML_TYPE_F32 && bias->type == GGML_TYPE_F32 &&
                     x->nb[0] == 4u && ggml_is_contiguous(bias) &&
                     aligned16(x->data) && aligned16(bias->data) &&

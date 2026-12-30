@@ -2518,7 +2518,7 @@ def emit_training_math_kernels():
             for (u32 i = tid; i < u0; i += 256u) {
                 float v = q0[i], y = q1[i];
                 if (y != 0.0f) { lp01 += v * y; lp1 += y; }
-                if (v > lmax) { lsum = (lmax == neg_inf_f()) ? 1.0f : (lsum * fast_expf_(lmax - v) + 1.0f); lmax = v; }
+                if (v > lmax) { lsum = (lmax == neg_inf_f() && lsum == lsum) ? 1.0f : (lsum * fast_expf_(lmax - v) + 1.0f); lmax = v; }
                 else if (v != neg_inf_f()) lsum += (v == lmax) ? 1.0f : fast_expf_(v - lmax);
             }
             { float wr_ = w12_23_warp_max_dpp_(lmax); if (lane == 0u) lds_a[wid] = wr_; }

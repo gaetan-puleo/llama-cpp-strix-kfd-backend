@@ -211,6 +211,7 @@ bool dispatch_fast_mv_mm(
         const uint32_t* ids_gpu = nullptr;
         uint32_t n_sub = 0u;
         if (!kfd_vocab_trim_sync_gpu(runtime, registry, a->data, &ids_gpu, &n_sub) || n_sub == 0u) return 0;
+        kfd_ensure_aos(registry, a, true);
         *handled = true;
         if (!launch_fill_f32(runtime, dst->data, -std::numeric_limits<float>::infinity(), n * m)) return -1;
         if (!runtime.barrier()) return -1;

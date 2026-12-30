@@ -16,6 +16,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <spawn.h>
+#include <sstream>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -92,7 +93,7 @@ static std::string g_loaded_model_key;
 
 // Optional hardware timestamp profiler (GGML_KFD_V2_PROF=1, 0 ns overhead when unset!)
 struct V2ProfRec {
-    const char* name;
+    std::string name;
     uint64_t bytes;
     uint32_t gx;
     uint32_t slot;
@@ -223,11 +224,14 @@ static bool try_load_autotune_cache_locked(KfdRuntime* rt) {
     if (cp.empty()) return false;
     std::ifstream in(cp);
     if (!in) return false;
+    std::string header;
+    if (!std::getline(in, header)) return false;
+    std::istringstream hss(header);
     std::string fp, mk, hsaco, label;
     int sw = 0, moe_raw = 0;
     double med = 0.0;
-    if (!(in >> fp >> mk >> hsaco >> label >> sw >> med)) return false;
-    if (in >> moe_raw) {} // optional 7th field: legacy 0/1 or new bitmask 0..3
+    if (!(hss >> fp >> mk >> hsaco >> label >> sw >> med)) return false;
+    hss >> moe_raw; // optional 7th field: legacy 0/1 or new bitmask 0..3
     const int moe_mask = (moe_raw == 1 && label.find("+moe_g") == std::string::npos) ? 3 : (moe_raw & 3);
     const auto& st = bridge_state();
     if (fp != st.hw.fingerprint_hex() || mk != g_loaded_model_key || hsaco != st.loaded_overlay_hsaco) {
@@ -239,13 +243,14 @@ static bool try_load_autotune_cache_locked(KfdRuntime* rt) {
                      : nullptr;
     g_fast_winners = build_role_table(rt, g_fast_winners, role);
     // Apply any optional Phase-2 per-shape role overrides persisted after the header line
-    std::string line;
-    std::getline(in, line);
     uint32_t overrides = 0;
     while (in >> fp >> mk) {
         const uint64_t key = static_cast<uint64_t>(std::strtoull(fp.c_str(), nullptr, 16));
         auto it = g_fast_winners.find(key);
         if (it != g_fast_winners.end()) {
+            if (replace_role_sym(mk, "X") != replace_role_sym(it->second.symbol, "X")) {
+                continue;
+            }
             auto kh = rt->find_kernel(mk.c_str());
             if (kh) {
                 it->second.symbol = mk;
@@ -418,7 +423,7 @@ static void maybe_repack_alias_weights(kfd_backend::KfdBackend* bctx, const ggml
                 continue;
             }
             const uint64_t safe_s = st.hw.safe_row_stride(raw_s, 128);
-            if (safe_s <= raw_s || safe_s > UINT32_MAX || n_rows > (0xffffffffULL / safe_s)) {
+            if (safe_s <= raw_s || safe_s > 0xfffffu || n_rows > (0xffffffffULL / safe_s)) {
                 if (it != g_repack_shadows.end()) (void)release_shadow_locked(it, rt, pending_release);
                 continue;
             }
@@ -609,6 +614,7 @@ void bridge_clear_shadows(void* runtime_ptr, std::atomic<uint64_t>* zip_epoch) {
 static void maybe_load_scanned_winners(kfd_backend::KfdBackend* bctx) {
     const char* wpath = std::getenv("GGML_KFD_V2_WINNERS");
     if (!wpath || !wpath[0] || !bctx || !bctx->registry) return;
+    if (!bctx->registry->ensure_ready()) return;
     // Lock order: rt.mutex_ -> g_at_mu -> g_win_mu -> g_mm4_mu.
     KfdRuntime::BatchGuard rt_guard(bctx->registry->runtime);
     std::lock_guard<std::mutex> at_lock(g_at_mu);
@@ -623,7 +629,7 @@ static void maybe_load_scanned_winners(kfd_backend::KfdBackend* bctx) {
                      wpath, fp.c_str(), bridge_state().hw.fingerprint_hex().c_str());
         return;
     }
-    if (!bctx->registry->ensure_ready() || !bctx->registry->runtime.load_hsaco(hsaco)) {
+    if (!bctx->registry->runtime.load_hsaco(hsaco)) {
         std::fprintf(stderr, "[kfd-v2] failed to load scanned hsaco %s\n", hsaco.c_str());
         return;
     }
@@ -666,9 +672,11 @@ static void maybe_load_scanned_winners(kfd_backend::KfdBackend* bctx) {
             if (sw.kh && b1 != std::string::npos && b2 != std::string::npos &&
                 pk != std::string::npos && ps != std::string::npos) {
                 const uint32_t fid = v2_fmt_name_id(skey.substr(b1 + 1, b2 - b1 - 1));
-                const uint32_t K = static_cast<uint32_t>(std::strtoul(skey.c_str() + pk + 3, nullptr, 10));
-                const uint32_t S = static_cast<uint32_t>(std::strtoul(skey.c_str() + ps + 3, nullptr, 10));
-                if (fid != 0xffu) {
+                const unsigned long k_ul = std::strtoul(skey.c_str() + pk + 3, nullptr, 10);
+                const unsigned long s_ul = std::strtoul(skey.c_str() + ps + 3, nullptr, 10);
+                if (fid != 0xffu && k_ul <= 0xfffffuL && s_ul <= 0xfffffuL) {
+                    const uint32_t K = static_cast<uint32_t>(k_ul);
+                    const uint32_t S = static_cast<uint32_t>(s_ul);
                     if (skey.rfind("swiglu|", 0) == 0) tmp_swiglu[pack_shape_id(fid, K, S)] = sw;
                     else if (skey.rfind("moe_glu|", 0) == 0) tmp_moe_glu[pack_shape_id(fid, K, S)] = sw;
                     else if (skey.rfind("moe_down|", 0) == 0) tmp_moe_down[pack_shape_id(fid, K, S)] = sw;
@@ -1101,7 +1109,7 @@ bool bridge_try_dispatch_gemv(void* runtime_ptr,
     if (fmt[0] == '\0') return false;
     if (W->ne[0] <= 0 || W->ne[0] > 16384 || (W->ne[0] % 32) != 0 ||
         W->ne[1] <= 0 || static_cast<uint64_t>(W->ne[1]) > UINT32_MAX ||
-        W->nb[1] <= 0 || static_cast<uint64_t>(W->nb[1]) > UINT32_MAX) return false;
+        W->nb[1] <= 0 || static_cast<uint64_t>(W->nb[1]) > 0xfffffu) return false;
     const uint32_t K = static_cast<uint32_t>(W->ne[0]);
     const uint32_t N = static_cast<uint32_t>(W->ne[1]);
     uint32_t stride_b = static_cast<uint32_t>(W->nb[1]);
@@ -1128,12 +1136,14 @@ bool bridge_try_dispatch_gemv(void* runtime_ptr,
             auto rit = g_repack_shadows.find(static_cast<uintptr_t>(w_va));
             if (rit != g_repack_shadows.end() && rit->second.rt == rt &&
                 rit->second.raw_stride == stride_b && rit->second.n_rows == N &&
-                rit->second.type == static_cast<int>(W->type)) {
+                rit->second.type == static_cast<int>(W->type) &&
+                rit->second.padded_stride <= 0xfffffu) {
                 w_va = rit->second.alloc.va;
                 stride_b = static_cast<uint32_t>(rit->second.padded_stride);
             }
         }
         // 1. Zero-alloc O(1) lookup with pre-resolved kernel handle!
+        if (K > 0xfffffu || stride_b > 0xfffffu) return false;
         if (__builtin_expect(!g_fast_winners.empty(), 1)) {
             skey = pack_shape_id(v2_fmt_id(static_cast<int>(W->type)), K, stride_b);
             auto it = g_fast_winners.find(skey);
@@ -1212,7 +1222,7 @@ bool bridge_try_dispatch_swiglu(void* runtime_ptr,
     if (Wg->nb[1] != Wu->nb[1] || Wg->ne[0] != Wu->ne[0] || Wg->ne[1] != Wu->ne[1]) return false;
     if (Wg->ne[0] <= 0 || Wg->ne[0] > 16384 || (Wg->ne[0] % 32) != 0 ||
         Wg->ne[1] <= 0 || static_cast<uint64_t>(Wg->ne[1]) > UINT32_MAX ||
-        Wg->nb[1] <= 0 || static_cast<uint64_t>(Wg->nb[1]) > UINT32_MAX) return false;
+        Wg->nb[1] <= 0 || static_cast<uint64_t>(Wg->nb[1]) > 0xfffffu) return false;
     const uint32_t K = static_cast<uint32_t>(Wg->ne[0]);
     const uint32_t N = static_cast<uint32_t>(Wg->ne[1]);
     const uint32_t S = static_cast<uint32_t>(Wg->nb[1]);
@@ -1264,7 +1274,7 @@ bool bridge_try_dispatch_moe_glu_m1(void* runtime_ptr,
                                (std::getenv("GGML_KFD_V2_MOE_GLU") != nullptr);
     static const bool prof_on = (std::getenv("GGML_KFD_V2_PROF") != nullptr);
     if (!(env_on || g_moe_glu_active.load(std::memory_order_acquire)) || !runtime_ptr || !ag || !au || !x || !y || !ids ||
-        ag_nb1 > UINT32_MAX) return false;
+        K > 0xfffffu || ag_nb1 > 0xfffffu) return false;
     KfdRuntime::KernelHandle kh = nullptr;
     uint32_t w = 0, rpw = 1;
     std::string sym_copy;
@@ -1314,7 +1324,7 @@ bool bridge_try_dispatch_moe_down_m1(void* runtime_ptr,
                                (std::getenv("GGML_KFD_V2_MOE_DOWN") != nullptr);
     static const bool prof_on = (std::getenv("GGML_KFD_V2_PROF") != nullptr);
     if (!(env_on || g_moe_down_active.load(std::memory_order_acquire)) || !runtime_ptr || !as || !x || !probs || !y || !ids ||
-        as_nb1 > UINT32_MAX) return false;
+        K > 0xfffffu || as_nb1 > 0xfffffu) return false;
     KfdRuntime::KernelHandle kh = nullptr;
     uint32_t w = 0, rpw = 1;
     std::string sym_copy;
@@ -1414,7 +1424,7 @@ bool bridge_try_dispatch_mm(void* runtime_ptr,
     if (W->ne[0] <= 0 || W->ne[0] > 16384 || (W->ne[0] % 32) != 0 ||
         W->ne[1] <= 0 || static_cast<uint64_t>(W->ne[1]) > UINT32_MAX ||
         X->ne[1] < 2 || X->ne[1] > 8 ||
-        W->nb[1] <= 0 || static_cast<uint64_t>(W->nb[1]) > UINT32_MAX) return false;
+        W->nb[1] <= 0 || static_cast<uint64_t>(W->nb[1]) > 0xfffffu) return false;
     const uint32_t K = static_cast<uint32_t>(W->ne[0]);
     const uint32_t N = static_cast<uint32_t>(W->ne[1]);
     const uint32_t M = static_cast<uint32_t>(X->ne[1]);
@@ -1544,7 +1554,15 @@ void bridge_autotune_begin_graph(void* runtime_ptr, const ggml_cgraph* cgraph) {
     g_at_t0 = std::chrono::steady_clock::now();
 }
 
-void bridge_autotune_end_graph() {
+void bridge_autotune_end_graph(bool graph_ok) {
+    if (__builtin_expect(!graph_ok, 0)) {
+        g_at_graph_active = false;
+        if (g_prof_active) {
+            g_prof_active = false;
+            g_prof_recs.clear();
+        }
+        return;
+    }
     if (__builtin_expect(g_prof_active && !g_prof_dumped, 0)) {
         g_prof_active = false;
         g_prof_dumped = true;
