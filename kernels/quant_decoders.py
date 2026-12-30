@@ -73,9 +73,8 @@ static inline float kfd_f8_e4m3_to_f32(kfd_u8 x) {
 }
 
 static inline float kfd_e8m0_half(kfd_u8 b) {
-    if (b == 0u) return 0.5f * 5.8774717541114375e-39f;
     union { kfd_u32 u; float f; } x;
-    x.u = ((kfd_u32)(b - 1u)) << 23;
+    x.u = (b < 2u) ? (0x00200000u << b) : ((kfd_u32)(b - 1u) << 23);
     return x.f;
 }
 

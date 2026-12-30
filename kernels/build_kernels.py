@@ -63,9 +63,9 @@ typedef unsigned kfdc_u4 __attribute__((ext_vector_type(4)));
 _LDS_STATIC_RE = re.compile(r"__attribute__\(\(address_space\(3\)((?:, aligned\(\d+\))?)\)\)(\s+static\b)")
 
 
-def _is_upstream_clang(clang: str) -> bool:
+def _is_upstream_clang(clang: str) -> tuple[bool, str]:
     v = subprocess.run([clang, "--version"], stdout=subprocess.PIPE, text=True, check=True).stdout
-    return "AMD clang" not in v and "roc-" not in v
+    return ("AMD clang" not in v and "roc-" not in v), v.strip()
 
 
 def _lds_uninitialized(text: str) -> str:
@@ -119,7 +119,7 @@ def main() -> int:
 
     # 1) Generate prelude header + per-family headers + balanced .c shards
     t_gen0 = time.monotonic()
-    upstream = _is_upstream_clang(clang)
+    upstream, clang_version = _is_upstream_clang(clang)
     fix = _lds_uninitialized if upstream else (lambda text: text)
     prelude_text = fix((UPSTREAM_CLANG_COMPAT if upstream else "") + kgen.build_prelude_text())
     prelude_h = shard_dir / "kfd_prelude.h"
@@ -127,7 +127,7 @@ def main() -> int:
     prelude_hash = _sha256(prelude_text)
 
     flags_sig = _sha256(
-        clang + "\0" + "\0".join(CLANG_COMPILE_FLAGS) + ("\0nopch" if args.no_pch else "\0pch")
+        clang + "\0" + clang_version + "\0" + "\0".join(CLANG_COMPILE_FLAGS) + ("\0nopch" if args.no_pch else "\0pch")
     )
 
     shared_chunks: dict[str, list[str]] = {tag: [] for tag in kgen.SHARED_HELPER_EMITTERS.values()}
@@ -223,6 +223,8 @@ def main() -> int:
             shards.append((sname, c_path, o_path, hash_path, eff_hash))
 
     # Clean stale shard artifacts (e.g. if a shard count decreased)
+    link_hash_path = shard_dir / "kfd_kernels.link.sha256"
+    expected_files.add(link_hash_path.name)
     for p in shard_dir.iterdir():
         if p.name not in expected_files and p.is_file():
             try:
@@ -290,9 +292,13 @@ def main() -> int:
                     sys.stderr.write(out)
     t_cmp = time.monotonic() - t_cmp0
 
-    # 4) Link all .o shards into final HSACO if any shard changed or HSACO missing
+    # 4) Link all .o shards into final HSACO if any shard, link flag, or shard list changed
     o_files = [str(o_path) for _, _, o_path, _, _ in shards]
-    need_link = bool(dirty) or (not out_hsaco.exists())
+    link_sig = _sha256(
+        "\0".join([clang_version, *CLANG_LINK_FLAGS, *(f"{sname}:{eff_hash}" for sname, _, _, _, eff_hash in shards)])
+    )
+    cur_link_sig = link_hash_path.read_text("utf-8").strip() if link_hash_path.exists() else ""
+    need_link = bool(dirty) or (not out_hsaco.exists()) or (cur_link_sig != link_sig)
     if not need_link:
         hsaco_mtime = out_hsaco.stat().st_mtime
         if any(o_path.stat().st_mtime > hsaco_mtime for _, _, o_path, _, _ in shards):
@@ -306,6 +312,7 @@ def main() -> int:
         if out.strip():
             sys.stderr.write(out)
         tmp_hsaco.replace(out_hsaco)
+        link_hash_path.write_text(link_sig + "\n", encoding="utf-8")
 
     t_total = time.monotonic() - t_all
     slow_str = ""
