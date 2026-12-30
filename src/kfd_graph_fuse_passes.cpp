@@ -2429,6 +2429,8 @@ void kfd_graph_fuse_passes(KfdGraphState& st) {
             const size_t raw_bytes = static_cast<size_t>(n_tiles_t) * 6u * static_cast<size_t>(nr) * 4u;
             void* raw_p = ctx->registry->ensure_conv_raw(raw_bytes);
             if (!raw_p) continue;
+            const MemRange r_raw{reinterpret_cast<uintptr_t>(raw_p),
+                                 reinterpret_cast<uintptr_t>(raw_p) + raw_bytes};
             for (int si = 0; si < n_sl; ++si) {
                 OpUnit& lu = op_units[slices[si].ui];
                 lu.mm_dst_ptr      = static_cast<uint8_t*>(cout->data) + static_cast<uint64_t>(slices[si].c_off) * 4u;
@@ -2457,6 +2459,12 @@ void kfd_graph_fuse_passes(KfdGraphState& st) {
                     lu.write_off = new_wo; lu.write_cnt = 1u;
                     lu.w_min = r_cout.lo; lu.w_max = r_cout.hi;
                 }
+                if (r_raw.lo < r_raw.hi) {
+                    unit_writes.push_back(r_raw);
+                    lu.write_cnt += 1u;
+                    lu.w_min = std::min(lu.w_min, r_raw.lo);
+                    lu.w_max = std::max(lu.w_max, r_raw.hi);
+                }
             }
             if (is_conv_ext) {
                 cu.mc_state_in  = st_in_cu;
@@ -2465,6 +2473,18 @@ void kfd_graph_fuse_passes(KfdGraphState& st) {
                 if (st_out_cu && ranges_overlap(r_stin, r_stout)) cu.uses_scratch = true;
                 f55_log(ctag, "FIRED", nr, nt, ns, static_cast<uint32_t>(n_sl), sum_n,
                         (is_f37 && conv_pf_infos[cu.conv_pf_idx].mid_gr) ? 1 : 0);
+            }
+            if (r_raw.lo < r_raw.hi) {
+                const uint32_t new_ro_cu = static_cast<uint32_t>(unit_reads.size());
+                for (uint32_t ri_ = 0u; ri_ < cu.read_cnt; ++ri_) {
+                    const MemRange rr = unit_reads[cu.read_off + ri_];
+                    unit_reads.push_back(rr);
+                }
+                unit_reads.push_back(r_raw);
+                cu.read_off = new_ro_cu;
+                cu.read_cnt = static_cast<uint32_t>(unit_reads.size()) - new_ro_cu;
+                cu.r_min = std::min(cu.r_min, r_raw.lo);
+                cu.r_max = std::max(cu.r_max, r_raw.hi);
             }
             cu.fuse_kind   = 61;
             cu.mc_bounce_ptr = raw_p;
@@ -3082,6 +3102,7 @@ void kfd_graph_fuse_passes(KfdGraphState& st) {
                         break;
                     }
                     ug.moe_fused_q8 = true;
+                    ug.uses_scratch = true; // serialize shared moe_fused_q8_buf across m=1..16 (no moe_buf_in_use barrier)
                     ug.moe_fd_as = d_as;
                     ug.moe_fd_probs = d_probs;
                     ug.moe_fd_out = d_out;

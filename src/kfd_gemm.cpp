@@ -873,6 +873,7 @@ bool dispatch_fast_mv_mm(
             registry->q8_kmaj_total_bytes += alloc_sz;
             registry->rebuild_q8_kmaj_index_locked();
         }
+        registry->zip_epoch.fetch_add(1u, std::memory_order_acq_rel);
         return e;
     };
 
@@ -1060,6 +1061,7 @@ bool dispatch_fast_mv_mm(
                                 registry->lmh_q4_entries.push_back(e);
                                 registry->layout_reg.register_entry(KfdSidecarKind::LmheadQ4, e.src_ptr, e.src_lo, e.src_hi, e.alloc, e.alloc_bytes);
                             }
+                            registry->zip_epoch.fetch_add(1u, std::memory_order_acq_rel);
                             qe = e;
                         } else {
                             runtime.release(alloc);
@@ -1091,7 +1093,7 @@ bool dispatch_fast_mv_mm(
                     return launch_args_static(runtime, "k_lmhead_q4_rescore", 160, 1, 1, 128, 1, 1, a4);
                 }
             }
-            if (k >= 2048u && n >= 512u && (n & 1u) == 0u && !use_soa &&
+            if (src0_readonly && k >= 2048u && n >= 512u && (n & 1u) == 0u && !use_soa &&
                 b->type == GGML_TYPE_F32 && b->nb[0] == sizeof(float) &&
                 (reinterpret_cast<uintptr_t>(b->data) & 3u) == 0u &&
                 static_cast<uint64_t>(k) * n <= 0x7fffffffULL) {
@@ -1156,7 +1158,7 @@ bool dispatch_fast_mv_mm(
     if (const int r_vt = try_drafter_vocab_trim(); r_vt != 0) return r_vt > 0;
     if (const int r_lh = try_lmhead_2stage(); r_lh != 0) return r_lh > 0;
     if (const int r_rq = try_lmhead_rabitq(); r_rq != 0) return r_rq > 0;
-    if (m >= 2u && m <= 6u && a->type == GGML_TYPE_Q8_0 && registry && !add_ptr &&
+    if (src0_readonly && m >= 2u && m <= 6u && a->type == GGML_TYPE_Q8_0 && registry && !add_ptr &&
         batch2 == 1u && batch3 == 1u && a_ne2 == 1u && a_ne3 == 1u &&
         n >= 512u && (n & 1u) == 0u && (k & 31u) == 0u &&
         ((m == 2u && k >= 4096u) || (m >= 3u && k >= 8192u)) &&

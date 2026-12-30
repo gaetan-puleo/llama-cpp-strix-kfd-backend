@@ -453,6 +453,19 @@ bool kfd_graph_fuse_core(KfdGraphState& st) {
         }
         return true;
     };
+    auto lmhead_2stage_scr = [](const ggml_tensor* t) -> bool {
+        if (!t || t->op != GGML_OP_MUL_MAT || !kfd_lmhead_2stage_enabled()) return false;
+        const ggml_tensor* a = t->src[0];
+        const ggml_tensor* b = t->src[1];
+        if (!a || !b || t->src[2] || t->src[3]) return false;
+        if (b->type != GGML_TYPE_F32 || t->type != GGML_TYPE_F32) return false;
+        if (a->ne[2] != 1 || a->ne[3] != 1 || b->ne[2] != 1 || b->ne[3] != 1) return false;
+        if (a->ne[1] < 65536 || (a->ne[0] & 63) != 0 || t->nb[0] != sizeof(float)) return false;
+        if (b->ne[1] < 1 || b->ne[1] > 16) return false;
+        if (b->ne[1] > 1 && ((b->nb[1] & 15u) != 0u || (t->nb[1] & 3u) != 0u)) return false;
+        return a->type == GGML_TYPE_Q8_0 || a->type == GGML_TYPE_BF16 ||
+               ((a->type == GGML_TYPE_Q6_K || a->type == GGML_TYPE_Q4_K) && (a->ne[0] & 255) == 0);
+    };
     auto append_simple_unit = [&](int u_idx) {
         ggml_tensor* un = cgraph->nodes[u_idx];
         OpUnit u{};
@@ -481,7 +494,8 @@ bool kfd_graph_fuse_core(KfdGraphState& st) {
         const bool gdn_wmma_scr_s = un->op == GGML_OP_GATED_DELTA_NET &&
             un->src[2] && un->src[3] && un->src[2]->ne[0] == 128 &&
             un->src[3]->ne[0] != 128 && un->src[2]->ne[2] >= 128;
-        u.uses_scratch = (w8b_gdn_scr_s || gdn_wmma_scr_s || un->op == GGML_OP_FLASH_ATTN_EXT || un->op == GGML_OP_FLASH_ATTN_BACK ||
+        u.uses_scratch = (w8b_gdn_scr_s || gdn_wmma_scr_s || lmhead_2stage_scr(un) ||
+                          un->op == GGML_OP_FLASH_ATTN_EXT || un->op == GGML_OP_FLASH_ATTN_BACK ||
                           ssm_uses_scratch(un) ||
                           ((un->op == GGML_OP_ARGSORT || un->op == GGML_OP_TOP_K) && un->src[0] && un->src[0]->ne[0] > 8192) ||
                           un->op == GGML_OP_CONV_2D || un->op == GGML_OP_CONV_3D ||
@@ -544,7 +558,8 @@ bool kfd_graph_fuse_core(KfdGraphState& st) {
                ((node->src[0]->ne[0] > 128 && node->src[1]->ne[2] >= 16) ||
                 (node->src[0]->ne[0] <= 128 && node->src[1]->ne[2] >= 64)))
             : (node->op == GGML_OP_SSM_SCAN);
-        const bool uses_scratch = (node->op == GGML_OP_FLASH_ATTN_EXT ||
+        const bool uses_scratch = (lmhead_2stage_scr(node) ||
+                                   node->op == GGML_OP_FLASH_ATTN_EXT ||
                                    ssm_scr_n ||
                                    ((node->op == GGML_OP_ARGSORT || node->op == GGML_OP_TOP_K) && node->src[0] && node->src[0]->ne[0] > 8192) ||
                                    node->op == GGML_OP_CONV_2D || node->op == GGML_OP_CONV_3D ||

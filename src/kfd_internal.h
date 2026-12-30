@@ -8,6 +8,7 @@
 #include "kfd_c11.h"
 #include "kfd_pack.h"
 #include "kfd_tree_ctx.h"
+#include "kfd_v2_bridge.h"
 
 #include "ggml-backend-impl.h"
 #include "ggml-impl.h"
@@ -336,6 +337,7 @@ static inline KfdFastDiv32 kfd_make_fast_div32(uint32_t d) {
 }
 
 struct KfdRegistry;
+void kfd_vtrim_detach_registry(KfdRegistry* reg) noexcept;
 
 struct KfdBuffer {
     std::shared_ptr<KfdRegistry> registry_ref;
@@ -428,6 +430,7 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
             if (hc_tmp_buf[slot].va) retired_scratch.push_back(hc_tmp_buf[slot]);
             hc_tmp_buf[slot] = next;
             hc_tmp_bytes[slot] = next.size;
+            zip_epoch.fetch_add(1u, std::memory_order_acq_rel);
         }
         return runtime.address(hc_tmp_buf[slot]);
     }
@@ -1069,6 +1072,8 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
     }
 
     ~KfdRegistry() {
+        kfd_vtrim_detach_registry(this);
+        kfd_v2::bridge_clear_shadows(&runtime);
         drain_retired_scratch();
         if (scratch.va) runtime.release(scratch);
         if (moe_buf.va) runtime.release(moe_buf);
@@ -1157,7 +1162,9 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
         invalidate_lmh_q4_range(lo, hi);
         invalidate_lmh_rq_range(lo, hi);
         invalidate_c11_range(lo, hi);
-        if (layout_reg.invalidate_range(lo, hi)) {
+        const bool inv_layout = layout_reg.invalidate_range(lo, hi);
+        const bool inv_shadow = kfd_v2::bridge_invalidate_shadow_range(&runtime, lo, hi);
+        if (inv_layout || inv_shadow) {
             zip_epoch.fetch_add(1u, std::memory_order_acq_rel);
         }
     }

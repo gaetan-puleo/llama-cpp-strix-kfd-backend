@@ -10705,7 +10705,7 @@ struct MoeRegWFp4Blk_ { u32x4 q0, q1; u32 e01; };
     if (sl < n_slots) {
         expert = (i32)uni_u32_((u32)(*(const __attribute__((address_space(1))) i32 *)((moe_cptr_t)ids + (u64)sl * ids_nb0)));
     }
-    if (expert >= 0 && r_ok) {
+    if (expert >= 0) {
         const u32 cm_em = uni_u32_((kfd_slc >> 1) & 7u);
         const u32 stages = uni_u32_(k >> 6);
         const u32 nb = uni_u32_(k >> 5);
@@ -10726,79 +10726,81 @@ struct MoeRegWFp4Blk_ { u32x4 q0, q1; u32 e01; };
             float v1 = (lane < 16u) ? hb[lane + 16u] : 0.0f;
             u32 m = __builtin_amdgcn_ballot_w32(v0 != 0.0f || v1 != 0.0f) & 0xffffu;
             if (m == 0u) continue;
-            /* Overlap exponent (ep) DRAM loads with qb weight loads & FP4 decode/FMA loop! */
-            u32 pk0 = 0u, pk1 = 0u, e0_raw = 0u, e1_raw = 0u, e_sh = 0u, e_b_in = 0u;
-            if (cm_em == 0u) {
+            if (r_ok) {
+                /* Overlap exponent (ep) DRAM loads with qb weight loads & FP4 decode/FMA loop! */
+                u32 pk0 = 0u, pk1 = 0u, e0_raw = 0u, e1_raw = 0u, e_sh = 0u, e_b_in = 0u;
+                if (cm_em == 0u) {
+                    const u32 st = bi >> 1, kb = bi & 1u;
+                    e0_raw = (u32)(*(const __attribute__((address_space(1))) u8 *)(e_base + (u64)st * e_st_stride + (u64)(r0 + 0u) * 2u + kb));
+                    e1_raw = (u32)(*(const __attribute__((address_space(1))) u8 *)(e_base + (u64)st * e_st_stride + (u64)(r0 + 1u) * 2u + kb));
+                } else if (cm_em == 5u) {
+                    u32 gi = bi >> 3, b_in = bi & 7u;
+                    e0_raw = (u32)(*(const __attribute__((address_space(1))) u8 *)(e_base + (u64)gi * (e_stride * 2u) + (u64)(r0 + 0u) * 8u + b_in));
+                    e1_raw = (u32)(*(const __attribute__((address_space(1))) u8 *)(e_base + (u64)gi * (e_stride * 2u) + (u64)(r0 + 1u) * 8u + b_in));
+                } else if (cm_em == 2u) {
+                    u32 gi = bi / 12u;
+                    e_sh = 8u + 2u * (bi - gi * 12u);
+                    const u32 * ep = (const u32 *)(e_base + (u64)gi * e_stride + (u64)r0 * 4u);
+                    pk0 = __builtin_nontemporal_load(ep);
+                    pk1 = __builtin_nontemporal_load(ep + 1);
+                } else {
+                    u32 gi = bi >> 3;
+                    e_b_in = bi & 7u;
+                    e_sh = 8u + 3u * e_b_in;
+                    const u32 * ep = (const u32 *)(e_base + (u64)gi * e_stride + (u64)r0 * 4u);
+                    pk0 = __builtin_nontemporal_load(ep);
+                    pk1 = __builtin_nontemporal_load(ep + 1);
+                }
                 const u32 st = bi >> 1, kb = bi & 1u;
-                e0_raw = (u32)(*(const __attribute__((address_space(1))) u8 *)(e_base + (u64)st * e_st_stride + (u64)(r0 + 0u) * 2u + kb));
-                e1_raw = (u32)(*(const __attribute__((address_space(1))) u8 *)(e_base + (u64)st * e_st_stride + (u64)(r0 + 1u) * 2u + kb));
-            } else if (cm_em == 5u) {
-                u32 gi = bi >> 3, b_in = bi & 7u;
-                e0_raw = (u32)(*(const __attribute__((address_space(1))) u8 *)(e_base + (u64)gi * (e_stride * 2u) + (u64)(r0 + 0u) * 8u + b_in));
-                e1_raw = (u32)(*(const __attribute__((address_space(1))) u8 *)(e_base + (u64)gi * (e_stride * 2u) + (u64)(r0 + 1u) * 8u + b_in));
-            } else if (cm_em == 2u) {
-                u32 gi = bi / 12u;
-                e_sh = 8u + 2u * (bi - gi * 12u);
-                const u32 * ep = (const u32 *)(e_base + (u64)gi * e_stride + (u64)r0 * 4u);
-                pk0 = __builtin_nontemporal_load(ep);
-                pk1 = __builtin_nontemporal_load(ep + 1);
-            } else {
-                u32 gi = bi >> 3;
-                e_b_in = bi & 7u;
-                e_sh = 8u + 3u * e_b_in;
-                const u32 * ep = (const u32 *)(e_base + (u64)gi * e_stride + (u64)r0 * 4u);
-                pk0 = __builtin_nontemporal_load(ep);
-                pk1 = __builtin_nontemporal_load(ep + 1);
-            }
-            const u32 st = bi >> 1, kb = bi & 1u;
-            const u16 * __restrict__ qb = (const u16 *)(a_base + (u64)st * q_st_stride + (kb ? ((u64)n * 16ULL) : 0ULL) + r0);
-            float b0 = 0.0f, b1 = 0.0f;
-            while (m) {
-                u32 os[8];
-                int cnt = 0;
-                #pragma unroll
-                for (int j = 0; j < 8; ++j) if (m) { os[cnt++] = (u32)__builtin_ctz(m); m &= m - 1u; }
-                u16 qs[8];
-                #pragma unroll
-                for (int j = 0; j < 8; ++j) if (j < cnt) qs[j] = __builtin_nontemporal_load(&qb[(u64)os[j] * n2]);
-                __builtin_amdgcn_sched_barrier(0);
-                #pragma unroll
-                for (int j = 0; j < 8; ++j) if (j < cnt) {
-                    float hv0 = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, v0), (int)os[j]));
-                    float hv1 = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, v1), (int)os[j]));
-                    u32 w = (u32)qs[j];
-                    if (hv0 != 0.0f) {
-                        u32 hi4 = __builtin_amdgcn_perm(0x4a484644u, 0x42403c00u, w & 0x0707u) | ((w & 0x0808u) << 4);
-                        u32 h01 = __builtin_amdgcn_perm(0u, hi4, 0x010c000cu);
-                        b0 = moe_fma_mix_lo_(h01, hv0, b0);
-                        b1 = moe_fma_mix_hi_(h01, hv0, b1);
-                    }
-                    if (hv1 != 0.0f) {
-                        u32 hi4 = __builtin_amdgcn_perm(0x4a484644u, 0x42403c00u, (w >> 4) & 0x0707u) | (w & 0x8080u);
-                        u32 h01 = __builtin_amdgcn_perm(0u, hi4, 0x010c000cu);
-                        b0 = moe_fma_mix_lo_(h01, hv1, b0);
-                        b1 = moe_fma_mix_hi_(h01, hv1, b1);
+                const u16 * __restrict__ qb = (const u16 *)(a_base + (u64)st * q_st_stride + (kb ? ((u64)n * 16ULL) : 0ULL) + r0);
+                float b0 = 0.0f, b1 = 0.0f;
+                while (m) {
+                    u32 os[8];
+                    int cnt = 0;
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) if (m) { os[cnt++] = (u32)__builtin_ctz(m); m &= m - 1u; }
+                    u16 qs[8];
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) if (j < cnt) qs[j] = __builtin_nontemporal_load(&qb[(u64)os[j] * n2]);
+                    __builtin_amdgcn_sched_barrier(0);
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) if (j < cnt) {
+                        float hv0 = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, v0), (int)os[j]));
+                        float hv1 = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, v1), (int)os[j]));
+                        u32 w = (u32)qs[j];
+                        if (hv0 != 0.0f) {
+                            u32 hi4 = __builtin_amdgcn_perm(0x4a484644u, 0x42403c00u, w & 0x0707u) | ((w & 0x0808u) << 4);
+                            u32 h01 = __builtin_amdgcn_perm(0u, hi4, 0x010c000cu);
+                            b0 = moe_fma_mix_lo_(h01, hv0, b0);
+                            b1 = moe_fma_mix_hi_(h01, hv0, b1);
+                        }
+                        if (hv1 != 0.0f) {
+                            u32 hi4 = __builtin_amdgcn_perm(0x4a484644u, 0x42403c00u, (w >> 4) & 0x0707u) | (w & 0x8080u);
+                            u32 h01 = __builtin_amdgcn_perm(0u, hi4, 0x010c000cu);
+                            b0 = moe_fma_mix_lo_(h01, hv1, b0);
+                            b1 = moe_fma_mix_hi_(h01, hv1, b1);
+                        }
                     }
                 }
+                u32 e0_v, e1_v;
+                if (cm_em == 0u || cm_em == 5u) {
+                    e0_v = e0_raw;
+                    e1_v = e1_raw;
+                } else if (cm_em == 2u) {
+                    e0_v = (pk0 & 0xffu) + ((pk0 >> e_sh) & 3u);
+                    e1_v = (pk1 & 0xffu) + ((pk1 >> e_sh) & 3u);
+                } else if (cm_em == 3u) {
+                    e0_v = (pk0 & 0xffu) + ((pk0 >> e_sh) & 7u);
+                    e1_v = (pk1 & 0xffu) + ((pk1 >> e_sh) & 7u);
+                } else {
+                    u32 bs0 = pk0 & 0xffu, bs1 = pk1 & 0xffu;
+                    e0_v = __builtin_expect(bs0 == 0xffu, 0) ? (u32)(*(const __attribute__((address_space(1))) u8 *)(esc_base + (u64)(pk0 >> 8) * 8u + e_b_in)) : (bs0 + ((pk0 >> e_sh) & 7u));
+                    e1_v = __builtin_expect(bs1 == 0xffu, 0) ? (u32)(*(const __attribute__((address_space(1))) u8 *)(esc_base + (u64)(pk1 >> 8) * 8u + e_b_in)) : (bs1 + ((pk1 >> e_sh) & 7u));
+                }
+                float s0 = e8m0_half((u8)e0_v), s1 = e8m0_half((u8)e1_v);
+                a0 += s0 * b0;
+                a1 += s1 * b1;
             }
-            u32 e0_v, e1_v;
-            if (cm_em == 0u || cm_em == 5u) {
-                e0_v = e0_raw;
-                e1_v = e1_raw;
-            } else if (cm_em == 2u) {
-                e0_v = (pk0 & 0xffu) + ((pk0 >> e_sh) & 3u);
-                e1_v = (pk1 & 0xffu) + ((pk1 >> e_sh) & 3u);
-            } else if (cm_em == 3u) {
-                e0_v = (pk0 & 0xffu) + ((pk0 >> e_sh) & 7u);
-                e1_v = (pk1 & 0xffu) + ((pk1 >> e_sh) & 7u);
-            } else {
-                u32 bs0 = pk0 & 0xffu, bs1 = pk1 & 0xffu;
-                e0_v = __builtin_expect(bs0 == 0xffu, 0) ? (u32)(*(const __attribute__((address_space(1))) u8 *)(esc_base + (u64)(pk0 >> 8) * 8u + e_b_in)) : (bs0 + ((pk0 >> e_sh) & 7u));
-                e1_v = __builtin_expect(bs1 == 0xffu, 0) ? (u32)(*(const __attribute__((address_space(1))) u8 *)(esc_base + (u64)(pk1 >> 8) * 8u + e_b_in)) : (bs1 + ((pk1 >> e_sh) & 7u));
-            }
-            float s0 = e8m0_half((u8)e0_v), s1 = e8m0_half((u8)e1_v);
-            a0 += s0 * b0;
-            a1 += s1 * b1;
         }
     }
     lds_red[wid * 64u + lane * 2u + 0u] = a0;
@@ -10887,7 +10889,7 @@ struct MoeRegWFp4Blk_ { u32x4 q0, q1; u32 e01; };
     }
     float a0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float a1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    if (r_ok) {
+    {
         const u32 cm_em = uni_u32_((kfd_slc >> 1) & 7u);
         const u32 stages = uni_u32_(k >> 6);
         const u32 nb = uni_u32_(k >> 5);
@@ -10915,75 +10917,77 @@ struct MoeRegWFp4Blk_ { u32x4 q0, q1; u32 e01; };
                 float v1 = (lane < 16u) ? hb[lane + 16u] : 0.0f;
                 u32 mm = __builtin_amdgcn_ballot_w32(v0 != 0.0f || v1 != 0.0f) & 0xffffu;
                 if (mm == 0u) continue;
-                u32 e0_v, e1_v;
-                if (cm_em == 0u) {
+                if (r_ok) {
+                    u32 e0_v, e1_v;
+                    if (cm_em == 0u) {
+                        const u32 st = bi >> 1, kb = bi & 1u;
+                        e0_v = (u32)(*(const __attribute__((address_space(1))) u8 *)(e_base + (u64)st * e_st_stride + (u64)(r0 + 0u) * 2u + kb));
+                        e1_v = (u32)(*(const __attribute__((address_space(1))) u8 *)(e_base + (u64)st * e_st_stride + (u64)(r0 + 1u) * 2u + kb));
+                    } else if (cm_em == 5u) {
+                        u32 gi = bi >> 3, b_in = bi & 7u;
+                        e0_v = (u32)(*(const __attribute__((address_space(1))) u8 *)(e_base + (u64)gi * (e_stride * 2u) + (u64)(r0 + 0u) * 8u + b_in));
+                        e1_v = (u32)(*(const __attribute__((address_space(1))) u8 *)(e_base + (u64)gi * (e_stride * 2u) + (u64)(r0 + 1u) * 8u + b_in));
+                    } else if (cm_em == 2u) {
+                        u32 gi = bi / 12u;
+                        u32 sh = 8u + 2u * (bi - gi * 12u);
+                        const u32 * ep = (const u32 *)(e_base + (u64)gi * e_stride + (u64)r0 * 4u);
+                        u32 pk0 = __builtin_nontemporal_load(ep);
+                        u32 pk1 = __builtin_nontemporal_load(ep + 1);
+                        e0_v = (pk0 & 0xffu) + ((pk0 >> sh) & 3u);
+                        e1_v = (pk1 & 0xffu) + ((pk1 >> sh) & 3u);
+                    } else if (cm_em == 3u) {
+                        u32 gi = bi >> 3;
+                        u32 sh = 8u + 3u * (bi & 7u);
+                        const u32 * ep = (const u32 *)(e_base + (u64)gi * e_stride + (u64)r0 * 4u);
+                        u32 pk0 = __builtin_nontemporal_load(ep);
+                        u32 pk1 = __builtin_nontemporal_load(ep + 1);
+                        e0_v = (pk0 & 0xffu) + ((pk0 >> sh) & 7u);
+                        e1_v = (pk1 & 0xffu) + ((pk1 >> sh) & 7u);
+                    } else {
+                        u32 gi = bi >> 3;
+                        u32 b_in = bi & 7u;
+                        u32 sh = 8u + 3u * b_in;
+                        const u32 * ep = (const u32 *)(e_base + (u64)gi * e_stride + (u64)r0 * 4u);
+                        u32 pk0 = __builtin_nontemporal_load(ep);
+                        u32 pk1 = __builtin_nontemporal_load(ep + 1);
+                        u32 bs0 = pk0 & 0xffu, bs1 = pk1 & 0xffu;
+                        e0_v = __builtin_expect(bs0 == 0xffu, 0) ? (u32)(*(const __attribute__((address_space(1))) u8 *)(esc_base + (u64)(pk0 >> 8) * 8u + b_in)) : (bs0 + ((pk0 >> sh) & 7u));
+                        e1_v = __builtin_expect(bs1 == 0xffu, 0) ? (u32)(*(const __attribute__((address_space(1))) u8 *)(esc_base + (u64)(pk1 >> 8) * 8u + b_in)) : (bs1 + ((pk1 >> sh) & 7u));
+                    }
+                    float s0 = e8m0_half((u8)e0_v), s1 = e8m0_half((u8)e1_v);
                     const u32 st = bi >> 1, kb = bi & 1u;
-                    e0_v = (u32)(*(const __attribute__((address_space(1))) u8 *)(e_base + (u64)st * e_st_stride + (u64)(r0 + 0u) * 2u + kb));
-                    e1_v = (u32)(*(const __attribute__((address_space(1))) u8 *)(e_base + (u64)st * e_st_stride + (u64)(r0 + 1u) * 2u + kb));
-                } else if (cm_em == 5u) {
-                    u32 gi = bi >> 3, b_in = bi & 7u;
-                    e0_v = (u32)(*(const __attribute__((address_space(1))) u8 *)(e_base + (u64)gi * (e_stride * 2u) + (u64)(r0 + 0u) * 8u + b_in));
-                    e1_v = (u32)(*(const __attribute__((address_space(1))) u8 *)(e_base + (u64)gi * (e_stride * 2u) + (u64)(r0 + 1u) * 8u + b_in));
-                } else if (cm_em == 2u) {
-                    u32 gi = bi / 12u;
-                    u32 sh = 8u + 2u * (bi - gi * 12u);
-                    const u32 * ep = (const u32 *)(e_base + (u64)gi * e_stride + (u64)r0 * 4u);
-                    u32 pk0 = __builtin_nontemporal_load(ep);
-                    u32 pk1 = __builtin_nontemporal_load(ep + 1);
-                    e0_v = (pk0 & 0xffu) + ((pk0 >> sh) & 3u);
-                    e1_v = (pk1 & 0xffu) + ((pk1 >> sh) & 3u);
-                } else if (cm_em == 3u) {
-                    u32 gi = bi >> 3;
-                    u32 sh = 8u + 3u * (bi & 7u);
-                    const u32 * ep = (const u32 *)(e_base + (u64)gi * e_stride + (u64)r0 * 4u);
-                    u32 pk0 = __builtin_nontemporal_load(ep);
-                    u32 pk1 = __builtin_nontemporal_load(ep + 1);
-                    e0_v = (pk0 & 0xffu) + ((pk0 >> sh) & 7u);
-                    e1_v = (pk1 & 0xffu) + ((pk1 >> sh) & 7u);
-                } else {
-                    u32 gi = bi >> 3;
-                    u32 b_in = bi & 7u;
-                    u32 sh = 8u + 3u * b_in;
-                    const u32 * ep = (const u32 *)(e_base + (u64)gi * e_stride + (u64)r0 * 4u);
-                    u32 pk0 = __builtin_nontemporal_load(ep);
-                    u32 pk1 = __builtin_nontemporal_load(ep + 1);
-                    u32 bs0 = pk0 & 0xffu, bs1 = pk1 & 0xffu;
-                    e0_v = __builtin_expect(bs0 == 0xffu, 0) ? (u32)(*(const __attribute__((address_space(1))) u8 *)(esc_base + (u64)(pk0 >> 8) * 8u + b_in)) : (bs0 + ((pk0 >> sh) & 7u));
-                    e1_v = __builtin_expect(bs1 == 0xffu, 0) ? (u32)(*(const __attribute__((address_space(1))) u8 *)(esc_base + (u64)(pk1 >> 8) * 8u + b_in)) : (bs1 + ((pk1 >> sh) & 7u));
-                }
-                float s0 = e8m0_half((u8)e0_v), s1 = e8m0_half((u8)e1_v);
-                const u32 st = bi >> 1, kb = bi & 1u;
-                const u16 * __restrict__ qb = (const u16 *)(a_base + (u64)st * q_st_stride + (kb ? ((u64)n * 16ULL) : 0ULL) + r0);
-                float b0 = 0.0f, b1 = 0.0f;
-                while (mm) {
-                    u32 os[8];
-                    int cnt_b = 0;
-                    #pragma unroll
-                    for (int j = 0; j < 8; ++j) if (mm) { os[cnt_b++] = (u32)__builtin_ctz(mm); mm &= mm - 1u; }
-                    u16 qs[8];
-                    #pragma unroll
-                    for (int j = 0; j < 8; ++j) if (j < cnt_b) qs[j] = __builtin_nontemporal_load(&qb[(u64)os[j] * n2]);
-                    #pragma unroll
-                    for (int j = 0; j < 8; ++j) if (j < cnt_b) {
-                        float hv0 = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, v0), (int)os[j]));
-                        float hv1 = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, v1), (int)os[j]));
-                        u32 w = (u32)qs[j];
-                        if (hv0 != 0.0f) {
-                            u32 hi4 = __builtin_amdgcn_perm(0x4a484644u, 0x42403c00u, w & 0x0707u) | ((w & 0x0808u) << 4);
-                            u32 h01 = __builtin_amdgcn_perm(0u, hi4, 0x010c000cu);
-                            b0 = moe_fma_mix_lo_(h01, hv0, b0);
-                            b1 = moe_fma_mix_hi_(h01, hv0, b1);
-                        }
-                        if (hv1 != 0.0f) {
-                            u32 hi4 = __builtin_amdgcn_perm(0x4a484644u, 0x42403c00u, (w >> 4) & 0x0707u) | (w & 0x8080u);
-                            u32 h01 = __builtin_amdgcn_perm(0u, hi4, 0x010c000cu);
-                            b0 = moe_fma_mix_lo_(h01, hv1, b0);
-                            b1 = moe_fma_mix_hi_(h01, hv1, b1);
+                    const u16 * __restrict__ qb = (const u16 *)(a_base + (u64)st * q_st_stride + (kb ? ((u64)n * 16ULL) : 0ULL) + r0);
+                    float b0 = 0.0f, b1 = 0.0f;
+                    while (mm) {
+                        u32 os[8];
+                        int cnt_b = 0;
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j) if (mm) { os[cnt_b++] = (u32)__builtin_ctz(mm); mm &= mm - 1u; }
+                        u16 qs[8];
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j) if (j < cnt_b) qs[j] = __builtin_nontemporal_load(&qb[(u64)os[j] * n2]);
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j) if (j < cnt_b) {
+                            float hv0 = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, v0), (int)os[j]));
+                            float hv1 = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, v1), (int)os[j]));
+                            u32 w = (u32)qs[j];
+                            if (hv0 != 0.0f) {
+                                u32 hi4 = __builtin_amdgcn_perm(0x4a484644u, 0x42403c00u, w & 0x0707u) | ((w & 0x0808u) << 4);
+                                u32 h01 = __builtin_amdgcn_perm(0u, hi4, 0x010c000cu);
+                                b0 = moe_fma_mix_lo_(h01, hv0, b0);
+                                b1 = moe_fma_mix_hi_(h01, hv0, b1);
+                            }
+                            if (hv1 != 0.0f) {
+                                u32 hi4 = __builtin_amdgcn_perm(0x4a484644u, 0x42403c00u, (w >> 4) & 0x0707u) | (w & 0x8080u);
+                                u32 h01 = __builtin_amdgcn_perm(0u, hi4, 0x010c000cu);
+                                b0 = moe_fma_mix_lo_(h01, hv1, b0);
+                                b1 = moe_fma_mix_hi_(h01, hv1, b1);
+                            }
                         }
                     }
+                    a0[0] += s0 * b0;
+                    a1[0] += s1 * b1;
                 }
-                a0[0] += s0 * b0;
-                a1[0] += s1 * b1;
             }
         } else {
             #pragma clang loop unroll(disable)
@@ -11002,96 +11006,98 @@ struct MoeRegWFp4Blk_ { u32x4 q0, q1; u32 e01; };
                     }
                 }
                 if (m_un == 0u) continue;
-                u32 e0_v, e1_v;
-                if (cm_em == 0u) {
+                if (r_ok) {
+                    u32 e0_v, e1_v;
+                    if (cm_em == 0u) {
+                        const u32 st = bi >> 1, kb = bi & 1u;
+                        e0_v = (u32)(*(const __attribute__((address_space(1))) u8 *)(e_base + (u64)st * e_st_stride + (u64)(r0 + 0u) * 2u + kb));
+                        e1_v = (u32)(*(const __attribute__((address_space(1))) u8 *)(e_base + (u64)st * e_st_stride + (u64)(r0 + 1u) * 2u + kb));
+                    } else if (cm_em == 5u) {
+                        u32 gi = bi >> 3, b_in = bi & 7u;
+                        e0_v = (u32)(*(const __attribute__((address_space(1))) u8 *)(e_base + (u64)gi * (e_stride * 2u) + (u64)(r0 + 0u) * 8u + b_in));
+                        e1_v = (u32)(*(const __attribute__((address_space(1))) u8 *)(e_base + (u64)gi * (e_stride * 2u) + (u64)(r0 + 1u) * 8u + b_in));
+                    } else if (cm_em == 2u) {
+                        u32 gi = bi / 12u;
+                        u32 sh = 8u + 2u * (bi - gi * 12u);
+                        const u32 * ep = (const u32 *)(e_base + (u64)gi * e_stride + (u64)r0 * 4u);
+                        u32 pk0 = __builtin_nontemporal_load(ep);
+                        u32 pk1 = __builtin_nontemporal_load(ep + 1);
+                        e0_v = (pk0 & 0xffu) + ((pk0 >> sh) & 3u);
+                        e1_v = (pk1 & 0xffu) + ((pk1 >> sh) & 3u);
+                    } else if (cm_em == 3u) {
+                        u32 gi = bi >> 3;
+                        u32 sh = 8u + 3u * (bi & 7u);
+                        const u32 * ep = (const u32 *)(e_base + (u64)gi * e_stride + (u64)r0 * 4u);
+                        u32 pk0 = __builtin_nontemporal_load(ep);
+                        u32 pk1 = __builtin_nontemporal_load(ep + 1);
+                        e0_v = (pk0 & 0xffu) + ((pk0 >> sh) & 7u);
+                        e1_v = (pk1 & 0xffu) + ((pk1 >> sh) & 7u);
+                    } else {
+                        u32 gi = bi >> 3;
+                        u32 b_in = bi & 7u;
+                        u32 sh = 8u + 3u * b_in;
+                        const u32 * ep = (const u32 *)(e_base + (u64)gi * e_stride + (u64)r0 * 4u);
+                        u32 pk0 = __builtin_nontemporal_load(ep);
+                        u32 pk1 = __builtin_nontemporal_load(ep + 1);
+                        u32 bs0 = pk0 & 0xffu, bs1 = pk1 & 0xffu;
+                        e0_v = __builtin_expect(bs0 == 0xffu, 0) ? (u32)(*(const __attribute__((address_space(1))) u8 *)(esc_base + (u64)(pk0 >> 8) * 8u + b_in)) : (bs0 + ((pk0 >> sh) & 7u));
+                        e1_v = __builtin_expect(bs1 == 0xffu, 0) ? (u32)(*(const __attribute__((address_space(1))) u8 *)(esc_base + (u64)(pk1 >> 8) * 8u + b_in)) : (bs1 + ((pk1 >> sh) & 7u));
+                    }
+                    float s0 = e8m0_half((u8)e0_v), s1 = e8m0_half((u8)e1_v);
                     const u32 st = bi >> 1, kb = bi & 1u;
-                    e0_v = (u32)(*(const __attribute__((address_space(1))) u8 *)(e_base + (u64)st * e_st_stride + (u64)(r0 + 0u) * 2u + kb));
-                    e1_v = (u32)(*(const __attribute__((address_space(1))) u8 *)(e_base + (u64)st * e_st_stride + (u64)(r0 + 1u) * 2u + kb));
-                } else if (cm_em == 5u) {
-                    u32 gi = bi >> 3, b_in = bi & 7u;
-                    e0_v = (u32)(*(const __attribute__((address_space(1))) u8 *)(e_base + (u64)gi * (e_stride * 2u) + (u64)(r0 + 0u) * 8u + b_in));
-                    e1_v = (u32)(*(const __attribute__((address_space(1))) u8 *)(e_base + (u64)gi * (e_stride * 2u) + (u64)(r0 + 1u) * 8u + b_in));
-                } else if (cm_em == 2u) {
-                    u32 gi = bi / 12u;
-                    u32 sh = 8u + 2u * (bi - gi * 12u);
-                    const u32 * ep = (const u32 *)(e_base + (u64)gi * e_stride + (u64)r0 * 4u);
-                    u32 pk0 = __builtin_nontemporal_load(ep);
-                    u32 pk1 = __builtin_nontemporal_load(ep + 1);
-                    e0_v = (pk0 & 0xffu) + ((pk0 >> sh) & 3u);
-                    e1_v = (pk1 & 0xffu) + ((pk1 >> sh) & 3u);
-                } else if (cm_em == 3u) {
-                    u32 gi = bi >> 3;
-                    u32 sh = 8u + 3u * (bi & 7u);
-                    const u32 * ep = (const u32 *)(e_base + (u64)gi * e_stride + (u64)r0 * 4u);
-                    u32 pk0 = __builtin_nontemporal_load(ep);
-                    u32 pk1 = __builtin_nontemporal_load(ep + 1);
-                    e0_v = (pk0 & 0xffu) + ((pk0 >> sh) & 7u);
-                    e1_v = (pk1 & 0xffu) + ((pk1 >> sh) & 7u);
-                } else {
-                    u32 gi = bi >> 3;
-                    u32 b_in = bi & 7u;
-                    u32 sh = 8u + 3u * b_in;
-                    const u32 * ep = (const u32 *)(e_base + (u64)gi * e_stride + (u64)r0 * 4u);
-                    u32 pk0 = __builtin_nontemporal_load(ep);
-                    u32 pk1 = __builtin_nontemporal_load(ep + 1);
-                    u32 bs0 = pk0 & 0xffu, bs1 = pk1 & 0xffu;
-                    e0_v = __builtin_expect(bs0 == 0xffu, 0) ? (u32)(*(const __attribute__((address_space(1))) u8 *)(esc_base + (u64)(pk0 >> 8) * 8u + b_in)) : (bs0 + ((pk0 >> sh) & 7u));
-                    e1_v = __builtin_expect(bs1 == 0xffu, 0) ? (u32)(*(const __attribute__((address_space(1))) u8 *)(esc_base + (u64)(pk1 >> 8) * 8u + b_in)) : (bs1 + ((pk1 >> sh) & 7u));
-                }
-                float s0 = e8m0_half((u8)e0_v), s1 = e8m0_half((u8)e1_v);
-                const u32 st = bi >> 1, kb = bi & 1u;
-                const u16 * __restrict__ qb = (const u16 *)(a_base + (u64)st * q_st_stride + (kb ? ((u64)n * 16ULL) : 0ULL) + r0);
-                float b0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                float b1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                while (m_un) {
-                    u32 os[8];
-                    int cnt_b = 0;
-                    #pragma unroll
-                    for (int j = 0; j < 8; ++j) if (m_un) { os[cnt_b++] = (u32)__builtin_ctz(m_un); m_un &= m_un - 1u; }
-                    u16 qs[8];
-                    #pragma unroll
-                    for (int j = 0; j < 8; ++j) if (j < cnt_b) qs[j] = __builtin_nontemporal_load(&qb[(u64)os[j] * n2]);
-                    #pragma unroll
-                    for (int j = 0; j < 8; ++j) if (j < cnt_b) {
-                        u32 w = (u32)qs[j];
-                        float hv0[4], hv1[4];
-                        bool any0 = false, any1 = false;
+                    const u16 * __restrict__ qb = (const u16 *)(a_base + (u64)st * q_st_stride + (kb ? ((u64)n * 16ULL) : 0ULL) + r0);
+                    float b0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                    float b1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                    while (m_un) {
+                        u32 os[8];
+                        int cnt_b = 0;
                         #pragma unroll
-                        for (u32 t = 0u; t < 4u; ++t) {
-                            if (t < cnt) {
-                                hv0[t] = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, v0[t]), (int)os[j]));
-                                hv1[t] = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, v1[t]), (int)os[j]));
-                                any0 = any0 || (hv0[t] != 0.0f);
-                                any1 = any1 || (hv1[t] != 0.0f);
-                            }
-                        }
-                        if (any0) {
-                            u32 hi4 = __builtin_amdgcn_perm(0x4a484644u, 0x42403c00u, w & 0x0707u) | ((w & 0x0808u) << 4);
-                            u32 h01 = __builtin_amdgcn_perm(0u, hi4, 0x010c000cu);
+                        for (int j = 0; j < 8; ++j) if (m_un) { os[cnt_b++] = (u32)__builtin_ctz(m_un); m_un &= m_un - 1u; }
+                        u16 qs[8];
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j) if (j < cnt_b) qs[j] = __builtin_nontemporal_load(&qb[(u64)os[j] * n2]);
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j) if (j < cnt_b) {
+                            u32 w = (u32)qs[j];
+                            float hv0[4], hv1[4];
+                            bool any0 = false, any1 = false;
                             #pragma unroll
                             for (u32 t = 0u; t < 4u; ++t) {
-                                if (t < cnt && hv0[t] != 0.0f) {
-                                    b0[t] = moe_fma_mix_lo_(h01, hv0[t], b0[t]);
-                                    b1[t] = moe_fma_mix_hi_(h01, hv0[t], b1[t]);
+                                if (t < cnt) {
+                                    hv0[t] = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, v0[t]), (int)os[j]));
+                                    hv1[t] = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, v1[t]), (int)os[j]));
+                                    any0 = any0 || (hv0[t] != 0.0f);
+                                    any1 = any1 || (hv1[t] != 0.0f);
                                 }
                             }
-                        }
-                        if (any1) {
-                            u32 hi4 = __builtin_amdgcn_perm(0x4a484644u, 0x42403c00u, (w >> 4) & 0x0707u) | (w & 0x8080u);
-                            u32 h01 = __builtin_amdgcn_perm(0u, hi4, 0x010c000cu);
-                            #pragma unroll
-                            for (u32 t = 0u; t < 4u; ++t) {
-                                if (t < cnt && hv1[t] != 0.0f) {
-                                    b0[t] = moe_fma_mix_lo_(h01, hv1[t], b0[t]);
-                                    b1[t] = moe_fma_mix_hi_(h01, hv1[t], b1[t]);
+                            if (any0) {
+                                u32 hi4 = __builtin_amdgcn_perm(0x4a484644u, 0x42403c00u, w & 0x0707u) | ((w & 0x0808u) << 4);
+                                u32 h01 = __builtin_amdgcn_perm(0u, hi4, 0x010c000cu);
+                                #pragma unroll
+                                for (u32 t = 0u; t < 4u; ++t) {
+                                    if (t < cnt && hv0[t] != 0.0f) {
+                                        b0[t] = moe_fma_mix_lo_(h01, hv0[t], b0[t]);
+                                        b1[t] = moe_fma_mix_hi_(h01, hv0[t], b1[t]);
+                                    }
+                                }
+                            }
+                            if (any1) {
+                                u32 hi4 = __builtin_amdgcn_perm(0x4a484644u, 0x42403c00u, (w >> 4) & 0x0707u) | (w & 0x8080u);
+                                u32 h01 = __builtin_amdgcn_perm(0u, hi4, 0x010c000cu);
+                                #pragma unroll
+                                for (u32 t = 0u; t < 4u; ++t) {
+                                    if (t < cnt && hv1[t] != 0.0f) {
+                                        b0[t] = moe_fma_mix_lo_(h01, hv1[t], b0[t]);
+                                        b1[t] = moe_fma_mix_hi_(h01, hv1[t], b1[t]);
+                                    }
                                 }
                             }
                         }
                     }
-                }
-                #pragma unroll
-                for (u32 t = 0u; t < 4u; ++t) {
-                    if (t < cnt) { a0[t] += s0 * b0[t]; a1[t] += s1 * b1[t]; }
+                    #pragma unroll
+                    for (u32 t = 0u; t < 4u; ++t) {
+                        if (t < cnt) { a0[t] += s0 * b0[t]; a1[t] += s1 * b1[t]; }
+                    }
                 }
             }
         }
