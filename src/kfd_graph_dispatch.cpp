@@ -3525,7 +3525,9 @@ ggml_status kfd_graph_dispatch(KfdGraphState& st) {
                                 fused_ok = false;
                             }
                         } else {
-                            fused_ok = !use_moe_regw && !use_dn_regw && dn_wmma_ded && kfd_v2::bridge_try_dispatch_moe_down_db64(
+                            fused_ok = !use_moe_regw && !use_dn_regw && dn_wmma_ded &&
+                                ((fl & 128u) == 0u) && (sa_m == 0u) &&
+                                kfd_v2::bridge_try_dispatch_moe_down_db64(
                                 &runtime, static_cast<int>(as->type), wargs.data, wargs.size,
                                 m_tiles * T_max, n, k, tile_bn);
                             if (!fused_ok) {

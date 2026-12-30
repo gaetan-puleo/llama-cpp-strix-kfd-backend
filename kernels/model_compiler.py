@@ -28,12 +28,14 @@ from templates.gemm_wmma import emit_wmma_128x256_dba64  # noqa: E402
 from templates.hc_prefill import emit_hc_post_sig_rms_pack, emit_wmma_hc_pre_pack  # noqa: E402
 from templates.moe_bf16 import emit_moe_bf16  # noqa: E402
 from templates.moe_wmma import emit_moe_wmma_128_down_db64, emit_moe_wmma_128_glu_db64  # noqa: E402
+from templates.moe_fused import emit_moe_glu_m1  # noqa: E402
 from templates.moe_gemv import emit_moe_gemv  # noqa: E402
 
 _EMITTERS = {
     "gemv": emit_gemv,
     "gemv_swiglu": emit_gemv_swiglu,
     "moe_gemv": emit_moe_gemv,
+    "moe_glu": emit_moe_glu_m1,
     "moe_bf16": emit_moe_bf16,
     "fa": emit_fa_decode,
     "elem_copy": emit_elem_copy,
@@ -90,6 +92,9 @@ def generate_model_source(model_spec: dict[str, Any]) -> tuple[str, dict[str, st
     used_syms: dict[str, str] = {}
     for spec in model_spec["specs"]:
         op = spec["op"]
+        if op == "fa":
+            sys.stderr.write("[kfd-v2] model_compiler: skipping unimplemented 'fa' template spec\n")
+            continue
         if op not in _EMITTERS:
             raise ValueError(f"Unknown template op: {op}")
         sym = make_symbol_name(spec)

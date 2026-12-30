@@ -3022,7 +3022,7 @@ void kfd_graph_fuse_passes(KfdGraphState& st) {
                              d_as->type == GGML_TYPE_Q6_K || d_as->type == GGML_TYPE_IQ4_XS ||
                              d_as->type == GGML_TYPE_Q8_0 || d_as->type == GGML_TYPE_MXFP4 ||
                              d_as->type == GGML_TYPE_Q5_1);
-                        if (can_bn128_up != can_bn128_dn) break;
+                        if (can_bn128_up && !can_bn128_dn) break;
                         uu.moe_up_act_op = act_op;
                         uu.moe_up_out = act_out;
                         uu.moe_f16_bridge = true;

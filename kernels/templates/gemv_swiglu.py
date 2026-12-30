@@ -65,11 +65,10 @@ void {symbol}(const kfd_u8 * Wg, const kfd_u8 * Wu, const float * x, float * y, 
     const kfd_u32 row = __builtin_amdgcn_workgroup_id_x() * 4u + wid;
     if (row >= N) return;
 
-    const kfd_u32 row_off = row * {stride_b}u;
-    const kfd_u64 _wb = (kfd_u64)N * {stride_b}ULL;
-    const kfd_u32 _wbs = (_wb > 0xffffffffULL) ? 0xffffffffu : (kfd_u32)_wb;
-    const __amdgpu_buffer_rsrc_t r_g = kfd_mk_rsrc(Wg, _wbs);
-    const __amdgpu_buffer_rsrc_t r_u = kfd_mk_rsrc(Wu, _wbs);
+    const kfd_u32 row_off = 0u;
+    const kfd_u64 _row_off64 = (kfd_u64)row * {stride_b}ULL;
+    const __amdgpu_buffer_rsrc_t r_g = kfd_mk_rsrc(Wg + _row_off64, {n_groups * dec.block_bytes}u);
+    const __amdgpu_buffer_rsrc_t r_u = kfd_mk_rsrc(Wu + _row_off64, {n_groups * dec.block_bytes}u);
 {sub_1w}
     float ag = 0.0f, au = 0.0f;
     for (kfd_u32 g = g0; g < {n_groups}u; g += {groups_per_wave}u) {{
@@ -113,11 +112,10 @@ void {symbol}(const kfd_u8 * Wg, const kfd_u8 * Wu, const float * x, float * y, 
     const kfd_u32 row = __builtin_amdgcn_workgroup_id_x();
     if (row >= N) return;
 
-    const kfd_u32 row_off = row * {stride_b}u;
-    const kfd_u64 _wb = (kfd_u64)N * {stride_b}ULL;
-    const kfd_u32 _wbs = (_wb > 0xffffffffULL) ? 0xffffffffu : (kfd_u32)_wb;
-    const __amdgpu_buffer_rsrc_t r_g = kfd_mk_rsrc(Wg, _wbs);
-    const __amdgpu_buffer_rsrc_t r_u = kfd_mk_rsrc(Wu, _wbs);
+    const kfd_u32 row_off = 0u;
+    const kfd_u64 _row_off64 = (kfd_u64)row * {stride_b}ULL;
+    const __amdgpu_buffer_rsrc_t r_g = kfd_mk_rsrc(Wg + _row_off64, {n_groups * dec.block_bytes}u);
+    const __amdgpu_buffer_rsrc_t r_u = kfd_mk_rsrc(Wu + _row_off64, {n_groups * dec.block_bytes}u);
 {sub_decl}
     float ag = 0.0f, au = 0.0f;
     for (kfd_u32 g = g0; g < {n_groups}u; g += {total_groups}u) {{

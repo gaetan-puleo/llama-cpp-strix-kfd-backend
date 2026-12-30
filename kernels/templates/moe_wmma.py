@@ -55,14 +55,37 @@ static inline kfd_u32 kfd_m_pk_f16(float a, float b) {
 static inline void kfd_m_st_slc_f32(float v, __attribute__((address_space(1))) float * p) {
     __asm__ volatile("global_store_b32 %0, %1, off slc" :: "v"(p), "v"(v) : "memory");
 }
+static inline float kfd_m_tanh_fast(float x) {
+    float a = __builtin_fabsf(x);
+    float e = kfd_m_exp(-2.0f * a);
+    float r = (1.0f - e) * kfd_m_rcp(1.0f + e);
+    return x < 0.0f ? -r : r;
+}
+static inline float kfd_m_erff(float x) {
+    float a = __builtin_fabsf(x);
+    float t = kfd_m_rcp(1.0f + 0.3275911f * a);
+    float poly = ((((1.061405429f * t - 1.453152027f) * t + 1.421413741f) * t - 0.284496736f) * t + 0.254829592f) * t;
+    float e = 1.0f - poly * kfd_m_exp(-a * a);
+    return x < 0.0f ? -e : e;
+}
+static inline float kfd_m_load_sa(const __attribute__((address_space(1))) kfd_u8 * scale_as,
+                                  kfd_u32 sa_mode, kfd_u32 exp_id, kfd_u32 row,
+                                  kfd_u64 sa_nb0, kfd_u64 sa_nb1) {
+    if (!scale_as || sa_mode == 0u) return 1.0f;
+    if (sa_mode == 1u) return *(const __attribute__((address_space(1))) float *)scale_as;
+    if (sa_mode == 2u) return *(const __attribute__((address_space(1))) float *)(scale_as + (kfd_u64)exp_id * sa_nb0);
+    return *(const __attribute__((address_space(1))) float *)(scale_as + (kfd_u64)exp_id * sa_nb1 + (kfd_u64)row * sa_nb0);
+}
 static inline float kfd_m_glu_eval(float x, float g, kfd_u32 glu_op, float alpha, float limit) {
     if (glu_op == 2u) return kfd_m_silu(x) * g;
+    if (glu_op == 1u) return (0.5f * x * (1.0f + kfd_m_tanh_fast(0.7978845608f * (x + 0.044715f * x * x * x)))) * g;
     if (glu_op == 0u) return (x > 0.0f ? x : 0.0f) * g;
     if (glu_op == 3u) {
         float x2 = x < limit ? x : limit;
         float y2 = kfd_m_clamp(g, -limit, limit);
         return (x2 * kfd_m_rcp(1.0f + kfd_m_exp(alpha * (-x2)))) * (y2 + 1.0f);
     }
+    if (glu_op == 4u) return (0.5f * x * (1.0f + kfd_m_erff(x * 0.7071067811865476f))) * g;
     if (glu_op == 5u) {
         return (x * kfd_m_rcp(1.0f + kfd_m_exp(-1.702f * x))) * g;
     }
@@ -448,7 +471,7 @@ void {symbol}(
     kfd_u64 p_nb1, kfd_u64 p_nb2, kfd_u64 c_nb0, kfd_u64 c_nb1,
     kfd_u64 bd_nb1, kfd_u64 sa_nb0, kfd_u64 sa_nb1) {{
     KFD_ASSERT_LDS_BUDGET({lds_bytes});
-    (void)scale_as; (void)sa_mode; (void)sa_nb0; (void)sa_nb1;
+    if (kfd_m_uni_u32(flags & 128u) != 0u) return;
     __attribute__((address_space(3), aligned(16))) static kfd_m_f16 la[2][128 * 64];
     __attribute__((address_space(3), aligned(16))) static kfd_m_f16 lb0[128 * 32];
     __attribute__((address_space(3), aligned(16))) static kfd_m_f16 lb1[128 * 32];
@@ -635,6 +658,7 @@ void {symbol}(
                 const kfd_u32 _r1 = _r0 + 16u;
                 if (_r0 < n) {{
                     const kfd_u64 _roff = (kfd_u64)_r0 * c_nb0;
+                    const float _sv = kfd_m_load_sa(scale_as, sa_mode, exp_id, _r0, sa_nb0, sa_nb1);
                     const float _bd = bd ? *(const __attribute__((address_space(1))) float *)(bd + (kfd_u64)exp_id * bd_nb1 + (kfd_u64)_r0 * 4u) : 0.0f;
                     #pragma unroll
                     for (kfd_u32 ii = 0u; ii < 8u; ++ii) {{
@@ -642,12 +666,13 @@ void {symbol}(
                         if (_tok < m) {{
                             __builtin_amdgcn_global_atomic_fadd_f32(
                                 (__attribute__((address_space(1))) float *)(c + _roff + (kfd_u64)lds_tk[_tok] * c_nb1),
-                                (a0_{ti}[ii] + _bd) * lds_pr[_tok]);
+                                (a0_{ti}[ii] * _sv + _bd) * lds_pr[_tok]);
                         }}
                     }}
                 }}
                 if (_r1 < n) {{
                     const kfd_u64 _roff = (kfd_u64)_r1 * c_nb0;
+                    const float _sv = kfd_m_load_sa(scale_as, sa_mode, exp_id, _r1, sa_nb0, sa_nb1);
                     const float _bd = bd ? *(const __attribute__((address_space(1))) float *)(bd + (kfd_u64)exp_id * bd_nb1 + (kfd_u64)_r1 * 4u) : 0.0f;
                     #pragma unroll
                     for (kfd_u32 ii = 0u; ii < 8u; ++ii) {{
@@ -655,7 +680,7 @@ void {symbol}(
                         if (_tok < m) {{
                             __builtin_amdgcn_global_atomic_fadd_f32(
                                 (__attribute__((address_space(1))) float *)(c + _roff + (kfd_u64)lds_tk[_tok] * c_nb1),
-                                (a1_{ti}[ii] + _bd) * lds_pr[_tok]);
+                                (a1_{ti}[ii] * _sv + _bd) * lds_pr[_tok]);
                         }}
                     }}
                 }}

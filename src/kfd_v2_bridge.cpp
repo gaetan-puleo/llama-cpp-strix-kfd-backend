@@ -1009,17 +1009,7 @@ void bridge_optimize_graph(ggml_backend* backend,
                                  static_cast<uint32_t>(n->src[0]->ne[1]), n_slots);
             }
         } else if (n->op == GGML_OP_FLASH_ATTN_EXT && n->src[1]) {
-            const char* fmt = ggml_type_to_v2_fmt(static_cast<int>(n->src[1]->type));
-            if (fmt[0] != '\0' && n->src[1]->ne[0] > 0 && (n->src[1]->ne[0] % 32 == 0)) {
-                KfdKernelSpec ks;
-                ks.op = "fa";
-                ks.quant_fmt = fmt;
-                ks.K = static_cast<uint32_t>(n->src[1]->ne[0]);
-                ks.row_stride_b = static_cast<uint32_t>(n->src[1]->nb[1]);
-                ks.masked = 0;
-                ks.stride_mode = "sr";
-                ms.add_dual_residency(ks);
-            }
+            // Skip emitting ks.op = "fa" until templates/fa.py emit_fa_decode is implemented.
         }
     }
     const uint64_t mk = ms.model_key();
@@ -1559,6 +1549,7 @@ void bridge_autotune_end_graph(bool graph_ok) {
         g_at_graph_active = false;
         if (g_prof_active) {
             g_prof_active = false;
+            g_prof_dumped = true;
             g_prof_recs.clear();
         }
         return;

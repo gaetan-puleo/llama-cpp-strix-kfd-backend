@@ -144,6 +144,7 @@ def compute_cache_key(
     source: str,
     spec: dict[str, Any],
     contract_hash: str,
+    iq_tables_hash: str = "",
 ) -> str:
     payload = json.dumps(
         {
@@ -151,6 +152,7 @@ def compute_cache_key(
             "clang": clang_version,
             "flags": CLANG_FLAGS,
             "contract": contract_hash,
+            "iq_tables": iq_tables_hash,
             "spec": spec,
             "src_sha256": sha256_text(source),
         },
@@ -182,8 +184,12 @@ def compile_overlay(
 
     contract_h = Path(__file__).resolve().parent / "mem_contract.h"
     contract_hash = sha256_text(contract_h.read_text("utf-8")) if contract_h.is_file() else "none"
+    iq_hash = ""
+    if "iq_tables.inc" in source:
+        iq_inc = Path(__file__).resolve().parent / "iq_tables.inc"
+        iq_hash = sha256_text(iq_inc.read_text("utf-8")) if iq_inc.is_file() else "missing"
 
-    key = compute_cache_key(hw_fingerprint, clang_ver, source, spec, contract_hash)
+    key = compute_cache_key(hw_fingerprint, clang_ver, source, spec, contract_hash, iq_hash)
     cdir = Path(cache_dir) if cache_dir else Path.home() / ".cache" / "ggml-kfd" / "v2_overlays"
     cdir.mkdir(parents=True, exist_ok=True)
     hsaco_path = cdir / f"{name}_{key}.hsaco"

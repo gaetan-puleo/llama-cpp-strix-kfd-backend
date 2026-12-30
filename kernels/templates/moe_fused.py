@@ -20,8 +20,17 @@ static inline float kfd_v2_silu(float x) {
     return x / (1.0f + __builtin_amdgcn_exp2f(-x * 1.4426950408889634f));
 }
 static inline float kfd_v2_tanh_fast(float x) {
-    float e = __builtin_amdgcn_exp2f(2.0f * x * 1.4426950408889634f);
-    return (e - 1.0f) / (e + 1.0f);
+    float a = __builtin_fabsf(x);
+    float e = __builtin_amdgcn_exp2f(-2.0f * a * 1.4426950408889634f);
+    float r = (1.0f - e) / (1.0f + e);
+    return x < 0.0f ? -r : r;
+}
+static inline float kfd_v2_erff(float x) {
+    float a = __builtin_fabsf(x);
+    float t = 1.0f / (1.0f + 0.3275911f * a);
+    float poly = ((((1.061405429f * t - 1.453152027f) * t + 1.421413741f) * t - 0.284496736f) * t + 0.254829592f) * t;
+    float e = 1.0f - poly * __builtin_amdgcn_exp2f(-a * a * 1.4426950408889634f);
+    return x < 0.0f ? -e : e;
 }
 static inline float kfd_v2_moe_glu_eval(float x, float g, kfd_u32 glu_op, float alpha, float limit) {
     if (glu_op == 2u) return kfd_v2_silu(x) * g;
@@ -32,6 +41,7 @@ static inline float kfd_v2_moe_glu_eval(float x, float g, kfd_u32 glu_op, float 
         return (x2 / (1.0f + __builtin_amdgcn_exp2f(alpha * (-x2) * 1.4426950408889634f))) * (y2 + 1.0f);
     }
     if (glu_op == 0u) return (x > 0.0f ? x : 0.0f) * g;
+    if (glu_op == 4u) return (0.5f * x * (1.0f + kfd_v2_erff(x * 0.7071067811865476f))) * g;
     if (glu_op == 5u) return (x / (1.0f + __builtin_amdgcn_exp2f(-1.702f * x * 1.4426950408889634f))) * g;
     float gate = x < limit ? x : limit;
     float up   = g < -limit ? -limit : (g > limit ? limit : g);
@@ -116,12 +126,13 @@ void {symbol}(const kfd_u8 * ag, const kfd_u8 * au, const float * x, float * y,
     const kfd_u32 eid = (kfd_u32)*(const int *)(ids + (kfd_u64)slot * ids_nb0);
     const kfd_u8 * pgb = ag + (kfd_u64)eid * ag_nb2;
     const kfd_u8 * pub = au + (kfd_u64)eid * au_nb2;
-    const kfd_u64 _wb = (kfd_u64)N * {stride_b}ULL;
-    const kfd_u32 _wbs = (_wb > 0xffffffffULL) ? 0xffffffffu : (kfd_u32)_wb;
-    const __amdgpu_buffer_rsrc_t rg0 = kfd_mk_rsrc(pgb, _wbs);
-    const __amdgpu_buffer_rsrc_t ru0 = kfd_mk_rsrc(pub, _wbs);
-    const kfd_u32 roff0 = row0 * {stride_b}u;
-    const kfd_u32 roff1 = row1 * {stride_b}u;
+    const kfd_u64 _row_off64 = (kfd_u64)row0 * {stride_b}ULL;
+    const kfd_u64 _rb = (has1 ? {stride_b}ULL : 0ULL) + {raw_stride}ULL;
+    const kfd_u32 _rbs = (_rb > 0xffffffffULL) ? 0xffffffffu : (kfd_u32)_rb;
+    const __amdgpu_buffer_rsrc_t rg0 = kfd_mk_rsrc(pgb + _row_off64, _rbs);
+    const __amdgpu_buffer_rsrc_t ru0 = kfd_mk_rsrc(pub + _row_off64, _rbs);
+    const kfd_u32 roff0 = 0u;
+    const kfd_u32 roff1 = has1 ? {stride_b}u : 0u;
     const kfd_u32 xs = (slot < x_ne1) ? slot : 0u;
     const float * xp = (const float *)((const kfd_u8 *)x + (kfd_u64)xs * x_nb1);
 {sub_d}
@@ -276,11 +287,17 @@ void {symbol}(const kfd_u8 * as, const float * x, const float * probs, float * y
         for (kfd_u32 s = 0u; s < n_slots; ++s) {{
             const kfd_u32 eid = (kfd_u32)*(const int *)(ids + (kfd_u64)s * ids_nb0);
             const float p_s = probs[s];
+            float sv = 1.0f;
+            if (sa && sa_m != 0u) {{
+                if (sa_m == 1u) sv = *(const float *)sa;
+                else if (sa_m == 2u) sv = *(const float *)((const kfd_u8 *)sa + (kfd_u64)eid * sa_nb0);
+                else sv = *(const float *)((const kfd_u8 *)sa + (kfd_u64)eid * sa_nb1 + (kfd_u64)safe_row * sa_nb0);
+            }}
             const kfd_u8 * pa = as + (kfd_u64)eid * as_nb2 + (kfd_u64)safe_row * {stride_b}u;
             const __amdgpu_buffer_rsrc_t ra = kfd_mk_rsrc(pa, {n_groups * dec.block_bytes}u);
             const kfd_u32 xs = (s < x_ne1) ? s : 0u;
             const float * xp = (const float *)((const kfd_u8 *)x + (kfd_u64)xs * x_nb1);
-            total_acc += p_s * {call_sub};
+            total_acc += (p_s * sv) * {call_sub};
             if ((lane & {row_mask}u) == 0u && bd) {{
                 bias_acc += p_s * *(const float *)((const kfd_u8 *)bd + (kfd_u64)eid * bd_nb1 + (kfd_u64)safe_row * 4u);
             }}
@@ -289,11 +306,6 @@ void {symbol}(const kfd_u8 * as, const float * x, const float * probs, float * y
     float total = {red_fn}(total_acc);
     if ((lane & {row_mask}u) == 0u && valid_row) {{
         total += bias_acc;
-        if (sa) {{
-            for (kfd_u32 j = 0u; j < sa_m; ++j) {{
-                total += *(const float *)((const kfd_u8 *)sa + (kfd_u64)j * sa_nb1 + (kfd_u64)safe_row * sa_nb0);
-            }}
-        }}
         *(float *)((kfd_u8 *)y + (kfd_u64)safe_row * y_nb0) = total;
     }}
 }}
@@ -335,6 +347,12 @@ void {symbol}(const kfd_u8 * as, const float * x, const float * probs, float * y
     for (kfd_u32 s = 0u; s < n_slots; ++s) {{
         const kfd_u32 eid = (kfd_u32)*(const int *)(ids + (kfd_u64)s * ids_nb0);
         const float p_s = probs[s];
+        float sv = 1.0f;
+        if (sa && sa_m != 0u) {{
+            if (sa_m == 1u) sv = *(const float *)sa;
+            else if (sa_m == 2u) sv = *(const float *)((const kfd_u8 *)sa + (kfd_u64)eid * sa_nb0);
+            else sv = *(const float *)((const kfd_u8 *)sa + (kfd_u64)eid * sa_nb1 + (kfd_u64)row * sa_nb0);
+        }}
         const kfd_u8 * pa = as + (kfd_u64)eid * as_nb2 + (kfd_u64)row * {stride_b}u;
         const __amdgpu_buffer_rsrc_t ra = kfd_mk_rsrc(pa, {n_groups * dec.block_bytes}u);
         const kfd_u32 xs = (s < x_ne1) ? s : 0u;
@@ -343,7 +361,7 @@ void {symbol}(const kfd_u8 * as, const float * x, const float * probs, float * y
         for (kfd_u32 g = g0; g < {n_groups}u; g += {groups_per_wave}u) {{
             acc += {call_expr('g')};
         }}
-        total_acc += p_s * acc;
+        total_acc += (p_s * sv) * acc;
         if (lane == 0u && bd) {{
             bias_acc += p_s * *(const float *)((const kfd_u8 *)bd + (kfd_u64)eid * bd_nb1 + (kfd_u64)row * 4u);
         }}
@@ -351,11 +369,6 @@ void {symbol}(const kfd_u8 * as, const float * x, const float * probs, float * y
     float total = kfd_wave_reduce_f32(total_acc, lane);
     if (lane == 0u) {{
         total += bias_acc;
-        if (sa) {{
-            for (kfd_u32 j = 0u; j < sa_m; ++j) {{
-                total += *(const float *)((const kfd_u8 *)sa + (kfd_u64)j * sa_nb1 + (kfd_u64)row * sa_nb0);
-            }}
-        }}
         *(float *)((kfd_u8 *)y + (kfd_u64)row * y_nb0) = total;
     }}
 }}
