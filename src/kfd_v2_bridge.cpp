@@ -6,13 +6,21 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <fcntl.h>
 #include <fstream>
 #include <mutex>
+#include <spawn.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <unordered_map>
 #include <vector>
+
+extern char** environ;
 
 namespace kfd_v2 {
 
@@ -67,13 +75,16 @@ static inline uint32_t v2_fmt_name_id(const std::string& name) noexcept {
 }
 
 static std::mutex g_win_mu;
+static std::mutex g_mm4_mu;
+static std::mutex g_at_mu;
 static std::unordered_map<std::string, ScannedWinner> g_scanned_winners;
 static std::unordered_map<uint64_t, ScannedWinner> g_fast_winners; // zero-alloc, pre-resolved handle!
 static std::unordered_map<uint64_t, ScannedWinner> g_swiglu_winners; // scanned (waves, aux) SwiGLU!
 static std::unordered_map<uint64_t, ScannedWinner> g_moe_glu_winners; // scanned MoE GLU M=1!
 static std::unordered_map<uint64_t, ScannedWinner> g_moe_down_winners; // scanned MoE DOWN+WSUM M=1!
+static std::unordered_map<uint64_t, KfdRuntime::KernelHandle> g_mm4_handles; // optional M=2..8 MTP/DFlash verify!
 static bool g_winners_loaded = false;
-static bool g_has_repack_shadows = false;
+static std::atomic<bool> g_has_repack_shadows{false};
 static std::string g_loaded_model_key;
 
 // Optional hardware timestamp profiler (GGML_KFD_V2_PROF=1, 0 ns overhead when unset!)
@@ -119,21 +130,22 @@ struct AutotuneMode {
     std::string label;
     std::unordered_map<uint64_t, ScannedWinner> gemv_table;
     bool swiglu = false;
-    bool moe = false;
+    int moe_mask = 0; // bit0=MOE_GLU, bit1=MOE_DOWN
     std::vector<double> samples_ms;
     double median_ms = 1e12;
 };
 static std::atomic<bool> g_at_probing{false};
 static std::atomic<uint64_t> g_at_gen{0};
-static bool g_at_done = false;
+static std::atomic<bool> g_at_done{false};
 static bool g_at_inited = false;
-static bool g_at_graph_active = false;
-static bool g_swiglu_active = false;
-static bool g_moe_active = false;
+static thread_local bool g_at_graph_active = false;
+static std::atomic<bool> g_swiglu_active{false};
+static std::atomic<bool> g_moe_glu_active{false};
+static std::atomic<bool> g_moe_down_active{false};
 static int g_at_warmup_left = 2;
 static size_t g_at_mode_idx = 0;
 static int g_at_mode_skip = 1;
-static std::chrono::steady_clock::time_point g_at_t0{};
+static thread_local std::chrono::steady_clock::time_point g_at_t0{};
 static std::vector<AutotuneMode> g_at_modes;
 static KfdRuntime* g_at_rt = nullptr;
 static int g_at_phase = 1; // 1 = global {role, swiglu, moe}, 2 = per-shape live role flip!
@@ -184,27 +196,36 @@ static std::unordered_map<uint64_t, ScannedWinner> build_role_table(
     return out;
 }
 
-static std::string autotune_cache_path() {
+static std::string autotune_cache_path_locked() {
     const auto& wp = bridge_state().loaded_winners_path;
     return wp.empty() ? std::string() : (wp + ".best_cfg");
 }
 
-static void apply_autotune_mode(const AutotuneMode& m) {
+static void apply_autotune_mode_locked(const AutotuneMode& m) {
+    // Caller holds g_at_mu and g_win_mu.
     g_fast_winners = m.gemv_table;
-    g_swiglu_active = m.swiglu;
-    g_moe_active = m.moe;
+    g_swiglu_active.store(m.swiglu, std::memory_order_release);
+    g_moe_glu_active.store((m.moe_mask & 1) != 0, std::memory_order_release);
+    g_moe_down_active.store((m.moe_mask & 2) != 0, std::memory_order_release);
 }
 
-static bool try_load_autotune_cache(KfdRuntime* rt) {
-    const std::string cp = autotune_cache_path();
+static int current_moe_mask() noexcept {
+    return (g_moe_glu_active.load(std::memory_order_relaxed) ? 1 : 0) |
+           (g_moe_down_active.load(std::memory_order_relaxed) ? 2 : 0);
+}
+
+static bool try_load_autotune_cache_locked(KfdRuntime* rt) {
+    // Caller holds g_at_mu and g_win_mu.
+    const std::string cp = autotune_cache_path_locked();
     if (cp.empty()) return false;
     std::ifstream in(cp);
     if (!in) return false;
     std::string fp, mk, hsaco, label;
-    int sw = 0, moe = 0;
+    int sw = 0, moe_raw = 0;
     double med = 0.0;
     if (!(in >> fp >> mk >> hsaco >> label >> sw >> med)) return false;
-    if (in >> moe) {} // optional 7th field for backward-compatible cache read
+    if (in >> moe_raw) {} // optional 7th field: legacy 0/1 or new bitmask 0..3
+    const int moe_mask = (moe_raw == 1 && label.find("+moe_g") == std::string::npos) ? 3 : (moe_raw & 3);
     const auto& st = bridge_state();
     if (fp != st.hw.fingerprint_hex() || mk != g_loaded_model_key || hsaco != st.loaded_overlay_hsaco) {
         return false;
@@ -230,24 +251,34 @@ static bool try_load_autotune_cache(KfdRuntime* rt) {
             }
         }
     }
-    g_swiglu_active = (sw != 0) && !g_swiglu_winners.empty();
-    g_moe_active = (moe != 0) && (!g_moe_glu_winners.empty() || !g_moe_down_winners.empty());
-    g_at_done = true;
+    const bool sw_on = (sw != 0) && !g_swiglu_winners.empty();
+    const bool mg_on = ((moe_mask & 1) != 0) && !g_moe_glu_winners.empty();
+    const bool md_on = ((moe_mask & 2) != 0) && !g_moe_down_winners.empty();
+    g_swiglu_active.store(sw_on, std::memory_order_release);
+    g_moe_glu_active.store(mg_on, std::memory_order_release);
+    g_moe_down_active.store(md_on, std::memory_order_release);
+    g_at_done.store(true, std::memory_order_release);
     g_at_probing.store(false, std::memory_order_release);
-    std::fprintf(stderr, "[kfd-v2-autotune] cache hit model=%s cfg=%s swiglu=%d moe=%d flips=%u (%.3f ms/tok = %.2f t/s)\n",
-                 g_loaded_model_key.c_str(), label.c_str(), int(g_swiglu_active), int(g_moe_active), overrides, med, med > 0.0 ? (1000.0 / med) : 0.0);
+    std::fprintf(stderr, "[kfd-v2-autotune] cache hit model=%s cfg=%s swiglu=%d moe_glu=%d moe_down=%d flips=%u (%.3f ms/tok = %.2f t/s)\n",
+                 g_loaded_model_key.c_str(), label.c_str(), int(sw_on), int(mg_on), int(md_on), overrides, med, med > 0.0 ? (1000.0 / med) : 0.0);
     return true;
 }
 
-static void save_autotune_cache_final() {
-    const std::string cp = autotune_cache_path();
+static bool v2_autotune_readonly() noexcept {
+    return kfd_backend::kfd_autotune_mode() == kfd_backend::KfdAutotuneMode::ReadOnly;
+}
+
+static void save_autotune_cache_final_locked() {
+    // Caller holds g_at_mu and g_win_mu.
+    if (v2_autotune_readonly()) return;
+    const std::string cp = autotune_cache_path_locked();
     if (cp.empty()) return;
     std::ofstream out(cp, std::ios::trunc);
     if (!out) return;
     const auto& st = bridge_state();
     out << st.hw.fingerprint_hex() << "\t" << g_loaded_model_key << "\t" << st.loaded_overlay_hsaco
-        << "\t" << g_at_best_label << "\t" << int(g_swiglu_active) << "\t" << g_at_best_ms
-        << "\t" << int(g_moe_active) << "\n";
+        << "\t" << g_at_best_label << "\t" << int(g_swiglu_active.load(std::memory_order_relaxed)) << "\t" << g_at_best_ms
+        << "\t" << current_moe_mask() << "\n";
     for (const auto& kv : g_fast_winners) {
         char kbuf[20];
         std::snprintf(kbuf, sizeof(kbuf), "%016llx", static_cast<unsigned long long>(kv.first));
@@ -268,24 +299,80 @@ static bool is_decode_m1_graph(const ggml_cgraph* cgraph) noexcept {
 struct RepackShadow {
     KfdRuntime* rt = nullptr;
     KfdAllocation alloc{};
+    uint64_t alloc_bytes = 0;
     uint64_t raw_stride = 0;
     uint64_t padded_stride = 0;
     uint64_t n_rows = 0;
     int type = 0;
+    uint64_t weight_sig = 0;
 };
 static std::unordered_map<uintptr_t, RepackShadow> g_repack_shadows;
 static uint64_t g_repack_total_bytes = 0;
 static constexpr uint64_t kRepackBudgetBytes = 16ULL << 30; // 16 GiB cap on 124 GiB GTT
 
+static uint64_t compute_weight_sig(const void* data, uint64_t raw_stride, uint64_t n_rows) noexcept {
+    if (!data || raw_stride == 0 || n_rows == 0) return 0;
+    if (n_rows > UINT64_MAX / raw_stride) return 0;
+    const uint64_t total = raw_stride * n_rows;
+    const auto* p = static_cast<const uint8_t*>(data);
+    uint64_t h = 14695981039346656037ULL;
+    auto mix_u64 = [&](uint64_t v) {
+        h ^= v;
+        h *= 1099511628211ULL;
+    };
+    mix_u64(raw_stride);
+    mix_u64(n_rows);
+    mix_u64(total);
+    if (total <= 4096ULL) {
+        uint64_t off = 0;
+        for (; off + 8ULL <= total; off += 8ULL) {
+            uint64_t w = 0;
+            std::memcpy(&w, p + off, 8);
+            mix_u64(w);
+        }
+        for (; off < total; ++off) {
+            mix_u64(p[off]);
+        }
+        return h;
+    }
+    constexpr uint64_t kSamples = 256ULL;
+    const uint64_t max_off = total - 16ULL;
+    for (uint64_t s = 0; s < kSamples; ++s) {
+        const uint64_t off = (s * max_off) / (kSamples - 1ULL);
+        uint64_t w0 = 0, w1 = 0;
+        std::memcpy(&w0, p + off, 8);
+        std::memcpy(&w1, p + off + 8, 8);
+        mix_u64(off);
+        mix_u64(w0);
+        mix_u64(w1);
+    }
+    return h;
+}
+
+static void release_shadow_locked(std::unordered_map<uintptr_t, RepackShadow>::iterator it,
+                                  KfdRuntime& rt) {
+    const uint64_t old_bytes = it->second.alloc_bytes;
+    if (it->second.rt == &rt) {
+        rt.release(it->second.alloc);
+    }
+    g_repack_total_bytes = (g_repack_total_bytes >= old_bytes) ? (g_repack_total_bytes - old_bytes) : 0ULL;
+    g_repack_shadows.erase(it);
+    g_has_repack_shadows.store(!g_repack_shadows.empty(), std::memory_order_release);
+}
+
 static void maybe_repack_alias_weights(kfd_backend::KfdBackend* bctx, const ggml_cgraph* cgraph) {
     static const bool repack_on = (std::getenv("GGML_KFD_V2_REPACK") != nullptr);
     if (!repack_on || !bctx || !bctx->registry || !cgraph) return;
     auto& st = bridge_state();
-    if (st.loaded_winners_path.empty()) return;
+    {
+        std::lock_guard<std::mutex> lock(g_win_mu);
+        if (st.loaded_winners_path.empty()) return;
+    }
     if (!bctx->registry->ensure_ready()) return;
     KfdRuntime& rt = bctx->registry->runtime;
 
     std::lock_guard<std::mutex> lock(g_win_mu);
+    if (st.loaded_winners_path.empty()) return;
     uint32_t added = 0;
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         const ggml_tensor* n = cgraph->nodes[i];
@@ -295,25 +382,39 @@ static void maybe_repack_alias_weights(kfd_backend::KfdBackend* bctx, const ggml
         const bool is_weight = (w->flags & GGML_TENSOR_FLAG_PARAM) != 0 ||
                                (w->buffer != nullptr && ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
         if (!is_weight) continue;
+        const uintptr_t va = reinterpret_cast<uintptr_t>(w->data);
         const char* fmt = ggml_type_to_v2_fmt(static_cast<int>(w->type));
-        if (fmt[0] == '\0' || w->ne[0] <= 0 || (w->ne[0] % 32 != 0) || w->ne[0] > 16384) continue;
         const uint64_t raw_s = static_cast<uint64_t>(w->nb[1]);
         const uint64_t n_rows = static_cast<uint64_t>(w->ne[1]);
-        if (n_rows < 4 || !st.hw.is_alias_hazard_stride(raw_s)) continue;
+        auto it = g_repack_shadows.find(va);
+        if (fmt[0] == '\0' || w->ne[0] <= 0 || (w->ne[0] % 32 != 0) || w->ne[0] > 16384 ||
+            n_rows < 4 || !st.hw.is_alias_hazard_stride(raw_s)) {
+            if (it != g_repack_shadows.end()) release_shadow_locked(it, rt);
+            continue;
+        }
         const uint64_t safe_s = st.hw.safe_row_stride(raw_s, 128);
-        if (safe_s <= raw_s || n_rows * safe_s > 0xffffffffULL) continue;
+        if (safe_s <= raw_s || n_rows * safe_s > 0xffffffffULL) {
+            if (it != g_repack_shadows.end()) release_shadow_locked(it, rt);
+            continue;
+        }
 
         char skey[128];
         std::snprintf(skey, sizeof(skey), "gemv|%s|K=%u|S=%u",
                       fmt, static_cast<uint32_t>(w->ne[0]), static_cast<uint32_t>(safe_s));
-        if (g_scanned_winners.find(skey) == g_scanned_winners.end()) continue;
-
-        const uintptr_t va = reinterpret_cast<uintptr_t>(w->data);
-        auto it = g_repack_shadows.find(va);
-        if (it != g_repack_shadows.end() && it->second.rt == &rt &&
-            it->second.raw_stride == raw_s && it->second.n_rows == n_rows &&
-            it->second.type == static_cast<int>(w->type)) {
+        if (g_scanned_winners.find(skey) == g_scanned_winners.end()) {
+            if (it != g_repack_shadows.end()) release_shadow_locked(it, rt);
             continue;
+        }
+
+        const uint64_t wsig = compute_weight_sig(w->data, raw_s, n_rows);
+        if (it != g_repack_shadows.end()) {
+            if (it->second.rt == &rt &&
+                it->second.raw_stride == raw_s && it->second.n_rows == n_rows &&
+                it->second.type == static_cast<int>(w->type) &&
+                it->second.weight_sig == wsig) {
+                continue;
+            }
+            release_shadow_locked(it, rt);
         }
         const KfdTensorLayout L = compute_repack_layout(
             st.hw, raw_s, n_rows, static_cast<uint32_t>(w->type), true, 128);
@@ -326,10 +427,11 @@ static void maybe_repack_alias_weights(kfd_backend::KfdBackend* bctx, const ggml
             continue;
         }
         pack_rows_padded(static_cast<const uint8_t*>(w->data), dst, raw_s, L.padded_row_bytes, n_rows);
-        g_repack_shadows[va] = RepackShadow{&rt, a, raw_s, L.padded_row_bytes, n_rows, static_cast<int>(w->type)};
+        g_repack_shadows[va] = RepackShadow{&rt, a, L.alloc_bytes, raw_s, L.padded_row_bytes, n_rows,
+                                            static_cast<int>(w->type), wsig};
         st.layouts.register_layout(va, L);
         g_repack_total_bytes += L.alloc_bytes;
-        g_has_repack_shadows = true;
+        g_has_repack_shadows.store(true, std::memory_order_release);
         ++added;
     }
     if (added > 0) {
@@ -345,6 +447,8 @@ static void maybe_repack_alias_weights(kfd_backend::KfdBackend* bctx, const ggml
 static void maybe_load_scanned_winners(kfd_backend::KfdBackend* bctx) {
     const char* wpath = std::getenv("GGML_KFD_V2_WINNERS");
     if (!wpath || !wpath[0] || !bctx || !bctx->registry) return;
+    // Lock order: g_at_mu -> g_win_mu -> g_mm4_mu.
+    std::lock_guard<std::mutex> at_lock(g_at_mu);
     std::lock_guard<std::mutex> lock(g_win_mu);
     if (g_winners_loaded && bridge_state().loaded_winners_path == wpath) return;
     g_scanned_winners.clear();
@@ -352,6 +456,10 @@ static void maybe_load_scanned_winners(kfd_backend::KfdBackend* bctx) {
     g_swiglu_winners.clear();
     g_moe_glu_winners.clear();
     g_moe_down_winners.clear();
+    {
+        std::lock_guard<std::mutex> mm4_lock(g_mm4_mu);
+        g_mm4_handles.clear();
+    }
     std::ifstream f(wpath);
     if (!f) return;
     std::string tag, fp, mk, hsaco;
@@ -414,12 +522,13 @@ static void maybe_load_scanned_winners(kfd_backend::KfdBackend* bctx) {
     bridge_state().loaded_winners_path = wpath;
     g_loaded_model_key = mk;
     g_winners_loaded = true;
-    g_at_done = false;
+    g_at_done.store(false, std::memory_order_release);
     g_at_inited = false;
     g_at_modes.clear();
     g_at_probing.store(false, std::memory_order_release);
-    g_swiglu_active = (std::getenv("GGML_KFD_V2_SWIGLU") != nullptr);
-    g_moe_active = (std::getenv("GGML_KFD_V2_MOE") != nullptr);
+    g_swiglu_active.store(std::getenv("GGML_KFD_V2_SWIGLU") != nullptr, std::memory_order_release);
+    g_moe_glu_active.store((std::getenv("GGML_KFD_V2_MOE") != nullptr) || (std::getenv("GGML_KFD_V2_MOE_GLU") != nullptr), std::memory_order_release);
+    g_moe_down_active.store((std::getenv("GGML_KFD_V2_MOE") != nullptr) || (std::getenv("GGML_KFD_V2_MOE_DOWN") != nullptr), std::memory_order_release);
     std::fprintf(stderr, "[kfd-v2] loaded %zu scanned winners from %s (hsaco=%s)\n",
                  g_scanned_winners.size(), wpath, hsaco.c_str());
 }
@@ -486,6 +595,63 @@ static bool is_kv_like_name(const char* name) noexcept {
            std::strstr(name, "v_l") != nullptr;
 }
 
+static bool mkdir_p(const std::string& path) {
+    if (path.empty()) return false;
+    std::string cur;
+    cur.reserve(path.size());
+    size_t i = 0;
+    if (path[0] == '/') {
+        cur.push_back('/');
+        i = 1;
+    }
+    while (i <= path.size()) {
+        const size_t slash = path.find('/', i);
+        const std::string seg = (slash == std::string::npos)
+            ? path.substr(i)
+            : path.substr(i, slash - i);
+        if (!seg.empty()) {
+            if (!cur.empty() && cur.back() != '/') cur.push_back('/');
+            cur += seg;
+            if (::mkdir(cur.c_str(), 0755) != 0) {
+                if (errno != EEXIST) return false;
+                struct stat st{};
+                if (::stat(cur.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return false;
+            }
+        }
+        if (slash == std::string::npos) break;
+        i = slash + 1;
+    }
+    return true;
+}
+
+static bool run_model_compiler(const std::string& compiler_py,
+                               const std::string& spec_path,
+                               const std::string& cache_dir,
+                               const std::string& out_json) {
+    posix_spawn_file_actions_t fa;
+    if (posix_spawn_file_actions_init(&fa) != 0) return false;
+    const int add_rc = posix_spawn_file_actions_addopen(
+        &fa, STDOUT_FILENO, out_json.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (add_rc != 0) {
+        posix_spawn_file_actions_destroy(&fa);
+        return false;
+    }
+    std::string arg0 = "python3";
+    std::string arg1 = compiler_py;
+    std::string arg2 = spec_path;
+    std::string arg3 = cache_dir;
+    char* argv[] = { arg0.data(), arg1.data(), arg2.data(), arg3.data(), nullptr };
+    pid_t pid = -1;
+    const int sp_rc = posix_spawnp(&pid, "python3", &fa, nullptr, argv, environ);
+    posix_spawn_file_actions_destroy(&fa);
+    if (sp_rc != 0 || pid < 0) return false;
+    int status = 0;
+    while (::waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return false;
+    }
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
 static void maybe_compile_and_load_overlay(ggml_backend* backend, const KfdModelSpec& ms) {
     static const bool do_compile = (std::getenv("GGML_KFD_V2_COMPILE") != nullptr);
     if (!do_compile || !backend || !backend->context) return;
@@ -496,8 +662,10 @@ static void maybe_compile_and_load_overlay(ggml_backend* backend, const KfdModel
     const char* env_cache = std::getenv("GGML_KFD_V2_CACHE");
     const std::string cache_dir = (env_cache && env_cache[0]) ? env_cache : "/tmp/kfd_v2_model_cache";
     const std::string spec_path = cache_dir + "/spec_" + mk + ".json";
-    const std::string mkdir_cmd = "mkdir -p '" + cache_dir + "'";
-    (void)std::system(mkdir_cmd.c_str());
+    if (!mkdir_p(cache_dir)) {
+        std::fprintf(stderr, "[kfd-v2] failed to create cache dir %s\n", cache_dir.c_str());
+        return;
+    }
 
     {
         std::ofstream f(spec_path, std::ios::trunc);
@@ -509,8 +677,7 @@ static void maybe_compile_and_load_overlay(ggml_backend* backend, const KfdModel
     const char* env_py = std::getenv("GGML_KFD_V2_COMPILER");
     std::string compiler_py = (env_py && env_py[0]) ? env_py : "kernels/model_compiler.py";
     const std::string out_json = cache_dir + "/out_" + mk + ".json";
-    const std::string cmd = "python3 '" + compiler_py + "' '" + spec_path + "' '" + cache_dir + "' > '" + out_json + "'";
-    if (std::system(cmd.c_str()) != 0) {
+    if (!run_model_compiler(compiler_py, spec_path, cache_dir, out_json)) {
         std::fprintf(stderr, "[kfd-v2] model_compiler failed for key=%s (falling back safely)\n", mk.c_str());
         return;
     }
@@ -527,6 +694,7 @@ static void maybe_compile_and_load_overlay(ggml_backend* backend, const KfdModel
     if (hsaco_path.empty()) return;
 
     if (bctx->registry->runtime.load_hsaco(hsaco_path)) {
+        std::lock_guard<std::mutex> lock(g_win_mu);
         bridge_state().loaded_overlay_hsaco = hsaco_path;
         std::fprintf(stderr, "[kfd-v2] loaded model overlay: %s (key=%s)\n", hsaco_path.c_str(), mk.c_str());
     }
@@ -538,7 +706,7 @@ void bridge_optimize_graph(ggml_backend* backend,
     if (!cgraph || cgraph->n_nodes <= 0) return;
 
     auto& st = bridge_state();
-    ++st.optimize_calls;
+    const uint64_t opt_n = st.optimize_calls.fetch_add(1, std::memory_order_relaxed) + 1;
 
     std::vector<TensorAccessDesc> descs;
     std::unordered_map<const ggml_tensor*, uint32_t> tidx;
@@ -676,7 +844,7 @@ void bridge_optimize_graph(ggml_backend* backend,
         }
     }
     const uint64_t mk = ms.model_key();
-    const bool new_model = (mk != st.last_model_key);
+    const bool new_model = (mk != st.last_model_key.load(std::memory_order_relaxed));
 
     // Optional real-shape spec dump (preserves original model_key() while emitting real N, calls, n_used!).
     static const char* dump_spec_path = std::getenv("GGML_KFD_V2_DUMP_SPEC");
@@ -713,7 +881,7 @@ void bridge_optimize_graph(ggml_backend* backend,
             stderr,
             "[kfd-v2] graph_optimize #%llu nodes=%d tensors=%zu model_key=%s specs=%zu "
             "mall_pinned=%llu MiB stream_bypass=%llu MiB alias_4kb=%u\n",
-            static_cast<unsigned long long>(st.optimize_calls),
+            static_cast<unsigned long long>(opt_n),
             cgraph->n_nodes,
             descs.size(),
             ms.model_key_hex().c_str(),
@@ -724,14 +892,21 @@ void bridge_optimize_graph(ggml_backend* backend,
     }
 
     if (new_model) {
-        st.last_model_key = mk;
+        st.last_model_key.store(mk, std::memory_order_relaxed);
         if (backend && backend->context) {
             maybe_load_scanned_winners(static_cast<kfd_backend::KfdBackend*>(backend->context));
             maybe_repack_alias_weights(static_cast<kfd_backend::KfdBackend*>(backend->context), cgraph);
         }
-        if (st.loaded_winners_path.empty() && !ms.specs().empty()) {
+        bool need_compile = false;
+        {
+            std::lock_guard<std::mutex> lock(g_win_mu);
+            need_compile = st.loaded_winners_path.empty() && !ms.specs().empty();
+        }
+        if (need_compile) {
             maybe_compile_and_load_overlay(backend, ms);
         }
+    } else if (backend && backend->context && g_has_repack_shadows.load(std::memory_order_acquire)) {
+        maybe_repack_alias_weights(static_cast<kfd_backend::KfdBackend*>(backend->context), cgraph);
     }
 }
 
@@ -743,7 +918,10 @@ bool bridge_try_dispatch_gemv(void* runtime_ptr,
     static const bool enabled = (std::getenv("GGML_KFD_V2_DISPATCH") != nullptr);
     if (!enabled || !runtime_ptr || !W || !X || !Y) return false;
     auto& st = bridge_state();
-    if (st.loaded_overlay_hsaco.empty()) return false;
+    {
+        std::lock_guard<std::mutex> lock(g_win_mu);
+        if (st.loaded_overlay_hsaco.empty()) return false;
+    }
     if (X->type != GGML_TYPE_F32 || Y->type != GGML_TYPE_F32) return false;
     if (X->nb[0] != sizeof(float) || Y->nb[0] != sizeof(float)) return false;
     if (W->ne[2] != 1 || W->ne[3] != 1 || X->ne[2] != 1 || X->ne[3] != 1) return false;
@@ -757,38 +935,48 @@ bool bridge_try_dispatch_gemv(void* runtime_ptr,
     uint64_t w_va = reinterpret_cast<uint64_t>(W->data);
     auto* rt = static_cast<KfdRuntime*>(runtime_ptr);
 
-    // Optional KFD_REPACK shadow lookup (1 bool check when empty -> 0 ns!).
     static const bool repack_on = (std::getenv("GGML_KFD_V2_REPACK") != nullptr);
-    if (__builtin_expect(repack_on && g_has_repack_shadows, 0)) {
-        auto rit = g_repack_shadows.find(static_cast<uintptr_t>(w_va));
-        if (rit != g_repack_shadows.end() && rit->second.rt == rt &&
-            rit->second.raw_stride == stride_b && rit->second.n_rows == N &&
-            rit->second.type == static_cast<int>(W->type)) {
-            w_va = rit->second.alloc.va;
-            stride_b = static_cast<uint32_t>(rit->second.padded_stride);
-        }
-    }
+    static const bool log_on = (std::getenv("GGML_KFD_V2_LOG") != nullptr);
+    static const bool prof_on = (std::getenv("GGML_KFD_V2_PROF") != nullptr);
     uint32_t use_waves = 4u;
     uint32_t use_rpw = 1u;
     uint32_t use_coop = 0u;
     KfdRuntime::KernelHandle kh = nullptr;
-    const char* log_sym = nullptr;
-
-    // 1. Zero-alloc O(1) lookup with pre-resolved kernel handle!
-    if (__builtin_expect(!g_fast_winners.empty(), 1)) {
-        const uint64_t skey = pack_shape_id(v2_fmt_id(static_cast<int>(W->type)), K, stride_b);
-        auto it = g_fast_winners.find(skey);
-        if (it != g_fast_winners.end()) {
-            kh = it->second.kh;
-            use_waves = it->second.waves;
-            use_rpw = it->second.rpw;
-            use_coop = it->second.coop;
-            log_sym = it->second.symbol.c_str();
-            if (__builtin_expect(g_at_probing.load(std::memory_order_relaxed) && g_at_phase == 1, 0)) {
-                g_at_live_bytes[skey] += uint64_t(N) * uint64_t(stride_b);
+    uint64_t skey = 0;
+    bool hit_fast = false;
+    std::string sym_copy;
+    {
+        std::lock_guard<std::mutex> lock(g_win_mu);
+        if (__builtin_expect(repack_on && g_has_repack_shadows.load(std::memory_order_acquire), 0)) {
+            auto rit = g_repack_shadows.find(static_cast<uintptr_t>(w_va));
+            if (rit != g_repack_shadows.end() && rit->second.rt == rt &&
+                rit->second.raw_stride == stride_b && rit->second.n_rows == N &&
+                rit->second.type == static_cast<int>(W->type)) {
+                w_va = rit->second.alloc.va;
+                stride_b = static_cast<uint32_t>(rit->second.padded_stride);
+            }
+        }
+        // 1. Zero-alloc O(1) lookup with pre-resolved kernel handle!
+        if (__builtin_expect(!g_fast_winners.empty(), 1)) {
+            skey = pack_shape_id(v2_fmt_id(static_cast<int>(W->type)), K, stride_b);
+            auto it = g_fast_winners.find(skey);
+            if (it != g_fast_winners.end()) {
+                kh = it->second.kh;
+                use_waves = it->second.waves;
+                use_rpw = it->second.rpw;
+                use_coop = it->second.coop;
+                hit_fast = true;
+                if (__builtin_expect(log_on || prof_on, 0)) sym_copy = it->second.symbol;
             }
         }
     }
+    if (__builtin_expect(hit_fast && g_at_probing.load(std::memory_order_relaxed), 0)) {
+        std::lock_guard<std::mutex> at_lock(g_at_mu);
+        if (g_at_phase == 1) {
+            g_at_live_bytes[skey] += uint64_t(N) * uint64_t(stride_b);
+        }
+    }
+    const char* log_sym = sym_copy.empty() ? nullptr : sym_copy.c_str();
     // 2. Fallback to model overlay symbol
     char sym[160];
     if (__builtin_expect(!kh, 0)) {
@@ -825,11 +1013,10 @@ bool bridge_try_dispatch_gemv(void* runtime_ptr,
     const uint32_t bx = use_waves * 32u;
     const uint64_t rbytes = uint64_t(N) * uint64_t(stride_b);
     if (!v2_launch_prof(rt, kh, gx, 1, 1, bx, 1, 1, &args, sizeof(args), log_sym, rbytes)) return false;
-    ++st.dispatched_ops;
-    static const bool log_on = (std::getenv("GGML_KFD_V2_LOG") != nullptr);
-    if (__builtin_expect(log_on && (st.dispatched_ops == 1 || (st.dispatched_ops % 5000) == 0), 0)) {
+    st.dispatched_ops.fetch_add(1, std::memory_order_relaxed);
+    if (__builtin_expect(log_on && (st.dispatched_ops.load(std::memory_order_relaxed) == 1 || (st.dispatched_ops.load(std::memory_order_relaxed) % 5000) == 0), 0)) {
         std::fprintf(stderr, "[kfd-v2] live dispatched %llu ops (latest: %s N=%u)\n",
-                     static_cast<unsigned long long>(st.dispatched_ops), log_sym ? log_sym : "?", N);
+                     static_cast<unsigned long long>(st.dispatched_ops.load(std::memory_order_relaxed)), log_sym ? log_sym : "?", N);
     }
     return true;
 }
@@ -841,9 +1028,9 @@ bool bridge_try_dispatch_swiglu(void* runtime_ptr,
                                 const ggml_tensor* Y) {
     static const bool dispatch_on = (std::getenv("GGML_KFD_V2_DISPATCH") != nullptr);
     static const bool sw_env = (std::getenv("GGML_KFD_V2_SWIGLU") != nullptr);
-    if (!dispatch_on || !(sw_env || g_swiglu_active) || !runtime_ptr || !Wg || !Wu || !X || !Y) return false;
+    static const bool prof_on = (std::getenv("GGML_KFD_V2_PROF") != nullptr);
+    if (!dispatch_on || !(sw_env || g_swiglu_active.load(std::memory_order_acquire)) || !runtime_ptr || !Wg || !Wu || !X || !Y) return false;
     auto& st = bridge_state();
-    if (st.loaded_overlay_hsaco.empty()) return false;
     if (Wg->type != Wu->type || X->type != GGML_TYPE_F32 || Y->type != GGML_TYPE_F32) return false;
     if (Wg->nb[1] != Wu->nb[1] || Wg->ne[0] != Wu->ne[0] || Wg->ne[1] != Wu->ne[1]) return false;
     const uint32_t K = static_cast<uint32_t>(Wg->ne[0]);
@@ -853,8 +1040,18 @@ bool bridge_try_dispatch_swiglu(void* runtime_ptr,
     auto* rt = static_cast<KfdRuntime*>(runtime_ptr);
 
     const uint64_t key = pack_shape_id(v2_fmt_id(static_cast<int>(Wg->type)), K, S);
-    auto swit = g_swiglu_winners.find(key);
-    if (__builtin_expect(swit == g_swiglu_winners.end() || !swit->second.kh, 0)) return false;
+    KfdRuntime::KernelHandle kh = nullptr;
+    uint32_t sw_w = 0;
+    std::string sym_copy;
+    {
+        std::lock_guard<std::mutex> lock(g_win_mu);
+        if (st.loaded_overlay_hsaco.empty()) return false;
+        auto swit = g_swiglu_winners.find(key);
+        if (__builtin_expect(swit == g_swiglu_winners.end() || !swit->second.kh, 0)) return false;
+        kh = swit->second.kh;
+        sw_w = swit->second.waves;
+        if (__builtin_expect(prof_on, 0)) sym_copy = swit->second.symbol;
+    }
     struct __attribute__((packed)) SwArgs {
         uint64_t wg, wu, x, y;
         uint32_t n;
@@ -865,12 +1062,11 @@ bool bridge_try_dispatch_swiglu(void* runtime_ptr,
         reinterpret_cast<uint64_t>(Y->data),
         N
     };
-    const uint32_t sw_w = swit->second.waves;
     const uint32_t sw_gx = (sw_w == 1u) ? ((N + 3u) >> 2) : N;
     const uint32_t sw_bx = (sw_w == 1u) ? 128u : (sw_w * 32u);
     const uint64_t sw_bytes = 2ULL * uint64_t(N) * uint64_t(S);
-    if (!v2_launch_prof(rt, swit->second.kh, sw_gx, 1, 1, sw_bx, 1, 1, &args, sizeof(args), swit->second.symbol.c_str(), sw_bytes)) return false;
-    ++st.dispatched_ops;
+    if (!v2_launch_prof(rt, kh, sw_gx, 1, 1, sw_bx, 1, 1, &args, sizeof(args), sym_copy.c_str(), sw_bytes)) return false;
+    st.dispatched_ops.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
 
@@ -887,9 +1083,21 @@ bool bridge_try_dispatch_moe_glu_m1(void* runtime_ptr,
                                     uint64_t bg_nb1, uint64_t bu_nb1) {
     static const bool env_on = (std::getenv("GGML_KFD_V2_MOE") != nullptr) ||
                                (std::getenv("GGML_KFD_V2_MOE_GLU") != nullptr);
-    if (!(env_on || g_moe_active) || !runtime_ptr || !ag || !au || !x || !y || !ids || g_moe_glu_winners.empty()) return false;
-    auto it = g_moe_glu_winners.find(pack_shape_id(v2_fmt_id(ggml_type_id), K, static_cast<uint32_t>(ag_nb1)));
-    if (__builtin_expect(it == g_moe_glu_winners.end() || !it->second.kh, 0)) return false;
+    static const bool prof_on = (std::getenv("GGML_KFD_V2_PROF") != nullptr);
+    if (!(env_on || g_moe_glu_active.load(std::memory_order_acquire)) || !runtime_ptr || !ag || !au || !x || !y || !ids) return false;
+    KfdRuntime::KernelHandle kh = nullptr;
+    uint32_t w = 0, rpw = 1;
+    std::string sym_copy;
+    {
+        std::lock_guard<std::mutex> lock(g_win_mu);
+        if (g_moe_glu_winners.empty()) return false;
+        auto it = g_moe_glu_winners.find(pack_shape_id(v2_fmt_id(ggml_type_id), K, static_cast<uint32_t>(ag_nb1)));
+        if (__builtin_expect(it == g_moe_glu_winners.end() || !it->second.kh, 0)) return false;
+        kh = it->second.kh;
+        w = it->second.waves;
+        rpw = std::max(1u, it->second.rpw);
+        if (__builtin_expect(prof_on, 0)) sym_copy = it->second.symbol;
+    }
     struct __attribute__((packed)) Args {
         uint64_t ag, au, x, y, ids, bg, bu;
         uint32_t N, n_slots, x_ne1, glu_op;
@@ -903,14 +1111,12 @@ bool bridge_try_dispatch_moe_glu_m1(void* runtime_ptr,
         N, n_slots, x_ne1, glu_op, alpha, limit,
         ids_nb0, ag_nb2, au_nb2, x_nb1, y_nb0, y_nb1, bg_nb1, bu_nb1
     };
-    const uint32_t w = it->second.waves;
-    const uint32_t rpw = std::max(1u, it->second.rpw);
     const uint32_t gx = (N + w * rpw - 1u) / (w * rpw);
-    if (!v2_launch_prof(static_cast<KfdRuntime*>(runtime_ptr), it->second.kh, gx, n_slots, 1, w * 32u, 1, 1, &args, sizeof(args),
-                        it->second.symbol.c_str(), 2ULL * uint64_t(N) * uint64_t(n_slots) * ag_nb1)) {
+    if (!v2_launch_prof(static_cast<KfdRuntime*>(runtime_ptr), kh, gx, n_slots, 1, w * 32u, 1, 1, &args, sizeof(args),
+                        sym_copy.c_str(), 2ULL * uint64_t(N) * uint64_t(n_slots) * ag_nb1)) {
         return false;
     }
-    ++bridge_state().dispatched_ops;
+    bridge_state().dispatched_ops.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
 
@@ -926,9 +1132,21 @@ bool bridge_try_dispatch_moe_down_m1(void* runtime_ptr,
                                      uint64_t bd_nb1, uint64_t sa_nb0, uint64_t sa_nb1) {
     static const bool env_on = (std::getenv("GGML_KFD_V2_MOE") != nullptr) ||
                                (std::getenv("GGML_KFD_V2_MOE_DOWN") != nullptr);
-    if (!(env_on || g_moe_active) || !runtime_ptr || !as || !x || !probs || !y || !ids || g_moe_down_winners.empty()) return false;
-    auto it = g_moe_down_winners.find(pack_shape_id(v2_fmt_id(ggml_type_id), K, static_cast<uint32_t>(as_nb1)));
-    if (__builtin_expect(it == g_moe_down_winners.end() || !it->second.kh, 0)) return false;
+    static const bool prof_on = (std::getenv("GGML_KFD_V2_PROF") != nullptr);
+    if (!(env_on || g_moe_down_active.load(std::memory_order_acquire)) || !runtime_ptr || !as || !x || !probs || !y || !ids) return false;
+    KfdRuntime::KernelHandle kh = nullptr;
+    uint32_t w = 0, rpw = 1;
+    std::string sym_copy;
+    {
+        std::lock_guard<std::mutex> lock(g_win_mu);
+        if (g_moe_down_winners.empty()) return false;
+        auto it = g_moe_down_winners.find(pack_shape_id(v2_fmt_id(ggml_type_id), K, static_cast<uint32_t>(as_nb1)));
+        if (__builtin_expect(it == g_moe_down_winners.end() || !it->second.kh, 0)) return false;
+        kh = it->second.kh;
+        w = it->second.waves;
+        rpw = std::max(1u, it->second.rpw);
+        if (__builtin_expect(prof_on, 0)) sym_copy = it->second.symbol;
+    }
     struct __attribute__((packed)) Args {
         uint64_t as, x, probs, y, ids, bd, sa;
         uint32_t N, n_slots, x_ne1, sa_m;
@@ -941,14 +1159,12 @@ bool bridge_try_dispatch_moe_down_m1(void* runtime_ptr,
         N, n_slots, x_ne1, sa_m,
         ids_nb0, as_nb2, x_nb1, y_nb0, bd_nb1, sa_nb0, sa_nb1
     };
-    const uint32_t w = it->second.waves;
-    const uint32_t rpw = std::max(1u, it->second.rpw);
     const uint32_t gx = (N + w * rpw - 1u) / (w * rpw);
-    if (!v2_launch_prof(static_cast<KfdRuntime*>(runtime_ptr), it->second.kh, gx, 1, 1, w * 32u, 1, 1, &args, sizeof(args),
-                        it->second.symbol.c_str(), uint64_t(N) * uint64_t(n_slots) * as_nb1)) {
+    if (!v2_launch_prof(static_cast<KfdRuntime*>(runtime_ptr), kh, gx, 1, 1, w * 32u, 1, 1, &args, sizeof(args),
+                        sym_copy.c_str(), uint64_t(N) * uint64_t(n_slots) * as_nb1)) {
         return false;
     }
-    ++bridge_state().dispatched_ops;
+    bridge_state().dispatched_ops.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
 
@@ -997,7 +1213,68 @@ bool bridge_try_dispatch_rms_norm(void* runtime_ptr,
     if (!v2_launch_prof(rt, kh, rows, 1, 1, 256u, 1, 1, &args, sizeof(args),
                         use_1024 ? "k2_rms_norm_mul_1024" : "k2_rms_norm_mul_w8",
                         uint64_t(rows) * uint64_t(cols) * 8ULL)) return false;
-    ++bridge_state().dispatched_ops;
+    bridge_state().dispatched_ops.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+bool bridge_try_dispatch_mm(void* runtime_ptr,
+                            const ggml_tensor* W,
+                            const ggml_tensor* X,
+                            const ggml_tensor* Y) {
+    static const bool enabled = (std::getenv("GGML_KFD_V2_MM") != nullptr);
+    if (!enabled || !runtime_ptr || !W || !X || !Y) return false;
+    auto& st = bridge_state();
+    {
+        std::lock_guard<std::mutex> lock(g_win_mu);
+        if (st.loaded_overlay_hsaco.empty()) return false;
+    }
+    if (X->type != GGML_TYPE_F32 || Y->type != GGML_TYPE_F32) return false;
+    if (X->nb[0] != sizeof(float) || Y->nb[0] != sizeof(float)) return false;
+    const uint32_t K = static_cast<uint32_t>(W->ne[0]);
+    const uint32_t N = static_cast<uint32_t>(W->ne[1]);
+    const uint32_t M = static_cast<uint32_t>(X->ne[1]);
+    const uint32_t S = static_cast<uint32_t>(W->nb[1]);
+    if (K == 0 || N == 0 || M < 2u || M > 8u || (K % 32u) != 0u || K > 16384u) return false;
+    if (X->ne[0] != static_cast<int64_t>(K) || Y->ne[0] != static_cast<int64_t>(N) || Y->ne[1] != static_cast<int64_t>(M)) return false;
+    if (W->ne[2] != 1 || W->ne[3] != 1 || X->ne[2] != 1 || X->ne[3] != 1) return false;
+    const char* fmt = ggml_type_to_v2_fmt(static_cast<int>(W->type));
+    if (fmt[0] == '\0') return false;
+    auto* rt = static_cast<KfdRuntime*>(runtime_ptr);
+    const uint64_t key = pack_shape_id(v2_fmt_id(static_cast<int>(W->type)), K, S);
+    KfdRuntime::KernelHandle kh = nullptr;
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> mm4_lock(g_mm4_mu);
+        auto it = g_mm4_handles.find(key);
+        if (it != g_mm4_handles.end()) {
+            kh = it->second;
+            found = true;
+        }
+    }
+    if (!found) {
+        char sym[160];
+        std::snprintf(sym, sizeof(sym), "k2s_mm4_%s_stream_dlc_k%u_s%u_w4", fmt, K, S);
+        kh = rt->find_kernel(sym);
+        std::lock_guard<std::mutex> mm4_lock(g_mm4_mu);
+        g_mm4_handles[key] = kh;
+    }
+    if (!kh) return false;
+    struct __attribute__((packed)) MmArgs {
+        uint64_t w, x, y;
+        uint32_t N, M;
+        uint64_t x_nb1, y_nb1;
+    } args{
+        reinterpret_cast<uint64_t>(W->data),
+        reinterpret_cast<uint64_t>(X->data),
+        reinterpret_cast<uint64_t>(Y->data),
+        N, M,
+        static_cast<uint64_t>(X->nb[1]),
+        static_cast<uint64_t>(Y->nb[1])
+    };
+    const uint32_t gx = (N + 3u) >> 2;
+    const uint32_t gy = (M + 3u) >> 2;
+    if (!rt->launch_handle(kh, gx, gy, 1, 128u, 1, 1, &args, sizeof(args))) return false;
+    st.dispatched_ops.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
 
@@ -1023,51 +1300,57 @@ void bridge_autotune_begin_graph(void* runtime_ptr, const ggml_cgraph* cgraph) {
     static const bool enabled = (std::getenv("GGML_KFD_V2_AUTOTUNE") != nullptr) &&
                                 (std::getenv("GGML_KFD_V2_DISPATCH") != nullptr);
     g_at_graph_active = false;
-    if (!enabled || __builtin_expect(g_at_done, 1) || !runtime_ptr || !cgraph) return;
-    if (!g_winners_loaded || g_fast_winners.empty()) return;
+    if (!enabled || __builtin_expect(g_at_done.load(std::memory_order_acquire), 1) || !runtime_ptr || !cgraph) return;
     if (!is_decode_m1_graph(cgraph)) return;
 
     auto* rt = static_cast<KfdRuntime*>(runtime_ptr);
-    if (!g_at_inited) {
-        g_at_inited = true;
-        if (try_load_autotune_cache(rt)) return;
-        const auto base_tbl = g_fast_winners;
-        const auto mall_tbl = build_role_table(rt, base_tbl, "mall_pin");
-        const auto dlc_tbl = build_role_table(rt, base_tbl, "stream_dlc");
-        const auto stream_tbl = build_role_table(rt, base_tbl, "stream_cold");
-        const bool has_dlc = [&]() {
-            for (const auto& kv : dlc_tbl) {
-                if (kv.second.symbol.find("_stream_dlc_") != std::string::npos) return true;
+    std::lock_guard<std::mutex> at_lock(g_at_mu);
+    if (g_at_done.load(std::memory_order_relaxed)) return;
+    {
+        std::lock_guard<std::mutex> win_lock(g_win_mu);
+        if (!g_winners_loaded || g_fast_winners.empty()) return;
+        if (!g_at_inited) {
+            g_at_inited = true;
+            if (try_load_autotune_cache_locked(rt)) return;
+            if (v2_autotune_readonly()) {
+                g_at_done.store(true, std::memory_order_release);
+                g_at_probing.store(false, std::memory_order_release);
+                return;
             }
-            return false;
-        }();
-        const bool has_sw = !g_swiglu_winners.empty();
-        const bool has_moe = !g_moe_glu_winners.empty() || !g_moe_down_winners.empty();
-        auto add_modes = [&](const char* name, const std::unordered_map<uint64_t, ScannedWinner>& tbl) {
-            g_at_modes.push_back(AutotuneMode{name, tbl, false, false, {}, 1e12});
-            if (has_sw) {
-                g_at_modes.push_back(AutotuneMode{std::string(name) + "+swiglu", tbl, true, false, {}, 1e12});
-            }
-            if (has_moe) {
-                g_at_modes.push_back(AutotuneMode{std::string(name) + (has_sw ? "+sw+moe" : "+moe"), tbl, has_sw, true, {}, 1e12});
-            }
-        };
-        add_modes("base", base_tbl);
-        add_modes("mall_pin", mall_tbl);
-        if (has_dlc) add_modes("stream_dlc", dlc_tbl);
-        add_modes("stream_cold", stream_tbl);
-        g_at_rt = rt;
-        g_at_phase = 1;
-        g_at_live_bytes.clear();
-        g_at_flips.clear();
-        g_at_flip_idx = 0;
-        g_at_flip_samples.clear();
-        g_at_warmup_left = 3;
-        g_at_mode_idx = 0;
-        g_at_mode_skip = 2; // 1 capture + 1 warm replay
-        g_at_probing.store(true, std::memory_order_release);
-        apply_autotune_mode(g_at_modes[0]);
-        g_at_gen.fetch_add(1, std::memory_order_release);
+            const auto base_tbl = g_fast_winners;
+            const auto mall_tbl = build_role_table(rt, base_tbl, "mall_pin");
+            const auto dlc_tbl = build_role_table(rt, base_tbl, "stream_dlc");
+            const auto stream_tbl = build_role_table(rt, base_tbl, "stream_cold");
+            const bool has_dlc = [&]() {
+                for (const auto& kv : dlc_tbl) {
+                    if (kv.second.symbol.find("_stream_dlc_") != std::string::npos) return true;
+                }
+                return false;
+            }();
+            const bool has_sw = !g_swiglu_winners.empty();
+            auto add_modes = [&](const char* name, const std::unordered_map<uint64_t, ScannedWinner>& tbl) {
+                g_at_modes.push_back(AutotuneMode{name, tbl, false, 0, {}, 1e12});
+                if (has_sw) {
+                    g_at_modes.push_back(AutotuneMode{std::string(name) + "+swiglu", tbl, true, 0, {}, 1e12});
+                }
+            };
+            add_modes("base", base_tbl);
+            add_modes("mall_pin", mall_tbl);
+            if (has_dlc) add_modes("stream_dlc", dlc_tbl);
+            add_modes("stream_cold", stream_tbl);
+            g_at_rt = rt;
+            g_at_phase = 1;
+            g_at_live_bytes.clear();
+            g_at_flips.clear();
+            g_at_flip_idx = 0;
+            g_at_flip_samples.clear();
+            g_at_warmup_left = 3;
+            g_at_mode_idx = 0;
+            g_at_mode_skip = 2; // 1 capture + 1 warm replay
+            g_at_probing.store(true, std::memory_order_release);
+            apply_autotune_mode_locked(g_at_modes[0]);
+            g_at_gen.fetch_add(1, std::memory_order_release);
+        }
     }
     if (g_at_warmup_left > 0) {
         --g_at_warmup_left;
@@ -1113,25 +1396,29 @@ void bridge_autotune_end_graph() {
     g_at_graph_active = false;
     const double ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - g_at_t0).count();
+    std::lock_guard<std::mutex> at_lock(g_at_mu);
+    if (g_at_done.load(std::memory_order_relaxed)) return;
     if (g_at_mode_skip > 0) {
         --g_at_mode_skip;
         return;
     }
-    if (g_at_phase == 1) {
+    std::lock_guard<std::mutex> win_lock(g_win_mu);
+    if (g_at_phase == 1 || g_at_phase == 12) {
+        if (g_at_mode_idx >= g_at_modes.size()) return;
         auto& m = g_at_modes[g_at_mode_idx];
         m.samples_ms.push_back(ms);
         if (static_cast<int>(m.samples_ms.size()) < kAtSamplesPerMode) return;
 
         std::sort(m.samples_ms.begin(), m.samples_ms.end());
         m.median_ms = m.samples_ms[m.samples_ms.size() / 2];
-        std::fprintf(stderr, "[kfd-v2-autotune] P1 model=%s cfg=%-18s -> %.3f ms/tok (%.2f t/s)\n",
-                     g_loaded_model_key.c_str(), m.label.c_str(), m.median_ms,
+        std::fprintf(stderr, "[kfd-v2-autotune] %s model=%s cfg=%-24s -> %.3f ms/tok (%.2f t/s)\n",
+                     (g_at_phase == 12) ? "P1b" : "P1", g_loaded_model_key.c_str(), m.label.c_str(), m.median_ms,
                      m.median_ms > 0.0 ? (1000.0 / m.median_ms) : 0.0);
 
         ++g_at_mode_idx;
         if (g_at_mode_idx < g_at_modes.size()) {
             g_at_mode_skip = 2; // 1 capture + 1 warm replay
-            apply_autotune_mode(g_at_modes[g_at_mode_idx]);
+            apply_autotune_mode_locked(g_at_modes[g_at_mode_idx]);
             g_at_gen.fetch_add(1, std::memory_order_release);
             return;
         }
@@ -1140,11 +1427,36 @@ void bridge_autotune_end_graph() {
             if (g_at_modes[i].median_ms < g_at_modes[best_i].median_ms) best_i = i;
         }
         const auto& best = g_at_modes[best_i];
-        apply_autotune_mode(best);
+        apply_autotune_mode_locked(best);
         g_at_gen.fetch_add(1, std::memory_order_release);
         g_at_best_label = best.label;
         g_at_best_ms = best.median_ms;
         g_at_modes.clear();
+
+        // Phase 1b: decouple MOE_GLU and MOE_DOWN on the winning role+swiglu!
+        if (g_at_phase == 1 && (!g_moe_glu_winners.empty() || !g_moe_down_winners.empty())) {
+            const auto wt = g_fast_winners;
+            const bool sw_w = g_swiglu_active.load(std::memory_order_relaxed);
+            g_at_modes.push_back(AutotuneMode{g_at_best_label, wt, sw_w, 0, {}, 1e12});
+            if (!g_moe_glu_winners.empty()) {
+                g_at_modes.push_back(AutotuneMode{g_at_best_label + "+moe_g", wt, sw_w, 1, {}, 1e12});
+            }
+            if (!g_moe_down_winners.empty()) {
+                g_at_modes.push_back(AutotuneMode{g_at_best_label + "+moe_d", wt, sw_w, 2, {}, 1e12});
+            }
+            if (!g_moe_glu_winners.empty() && !g_moe_down_winners.empty()) {
+                g_at_modes.push_back(AutotuneMode{g_at_best_label + "+moe_gd", wt, sw_w, 3, {}, 1e12});
+            }
+            if (g_at_modes.size() > 1) {
+                g_at_phase = 12; // Phase 1b: decoupled MoE sweep
+                g_at_mode_idx = 0;
+                g_at_mode_skip = 2;
+                apply_autotune_mode_locked(g_at_modes[0]);
+                g_at_gen.fetch_add(1, std::memory_order_release);
+                return;
+            }
+            g_at_modes.clear();
+        }
 
         // Build Phase-2 per-shape live role-flip queue (sorted by live bytes descending!)
         std::vector<std::pair<uint64_t, uint64_t>> live(g_at_live_bytes.begin(), g_at_live_bytes.end());
@@ -1169,6 +1481,7 @@ void bridge_autotune_end_graph() {
             return;
         }
     } else {
+        if (g_at_flip_idx >= g_at_flips.size()) return;
         g_at_flip_samples.push_back(ms);
         if (static_cast<int>(g_at_flip_samples.size()) < kAtSamplesPerFlip) return;
         std::sort(g_at_flip_samples.begin(), g_at_flip_samples.end());
@@ -1211,13 +1524,352 @@ void bridge_autotune_end_graph() {
         g_at_gen.fetch_add(1, std::memory_order_release);
     }
 
-    save_autotune_cache_final();
-    std::fprintf(stderr, "[kfd-v2-autotune] WINNER model=%s cfg=%s swiglu=%d moe=%d (%.3f ms/tok = %.2f t/s) saved -> %s\n",
-                 g_loaded_model_key.c_str(), g_at_best_label.c_str(), int(g_swiglu_active), int(g_moe_active),
+    save_autotune_cache_final_locked();
+    std::fprintf(stderr, "[kfd-v2-autotune] WINNER model=%s cfg=%s swiglu=%d moe_glu=%d moe_down=%d (%.3f ms/tok = %.2f t/s) saved -> %s\n",
+                 g_loaded_model_key.c_str(), g_at_best_label.c_str(),
+                 int(g_swiglu_active.load(std::memory_order_relaxed)),
+                 int(g_moe_glu_active.load(std::memory_order_relaxed)),
+                 int(g_moe_down_active.load(std::memory_order_relaxed)),
                  g_at_best_ms, g_at_best_ms > 0.0 ? (1000.0 / g_at_best_ms) : 0.0,
-                 autotune_cache_path().c_str());
-    g_at_done = true;
+                 autotune_cache_path_locked().c_str());
+    g_at_done.store(true, std::memory_order_release);
     g_at_probing.store(false, std::memory_order_release);
+}
+
+// ============================================================================
+// Dynamic kfd-v2 prefill overlay loader & O(1) GPU-autotuned dispatch
+// (GGML_KFD_V2_PREFILL_HSACO=/path/to/prefill_v2_overlay_*.hsaco)
+// ============================================================================
+namespace {
+
+constexpr int kPfGrp[4] = {8, 12, 16, 20};
+constexpr const char* kPfKoff[2] = {"none", "m7"};
+constexpr const char* kPfWmmaFmt[4] = {"f16", "bf16", "q8_0", "mxfp4"};
+constexpr const char* kPfHcFmt[2] = {"q8_0", "bf16"};
+constexpr const char* kPfSlc[3] = {"auto", "cached", "slc"};
+
+struct PrefillOverlay {
+    std::mutex mu;
+    bool tried = false;
+    bool loaded = false;
+    KfdRuntime::KernelHandle wmma[4][4][2] = {}; // [fmt][grp_idx][koff_idx]
+    KfdRuntime::KernelHandle hc_pre[2][2] = {};  // [fmt][tt_idx]
+    KfdRuntime::KernelHandle hc_post[3][3] = {}; // [slc][nt_pad]
+    KfdRuntime::KernelHandle moe_glu[2][2] = {}; // [koff][sb]
+    KfdRuntime::KernelHandle moe_dn[2][2] = {};  // [koff][sb]
+};
+static PrefillOverlay g_pf;
+
+static bool ensure_prefill_overlay(KfdRuntime* rt) {
+    if (!rt) return false;
+    const char* env_hsaco = kfd_config().v2_prefill_hsaco;
+    if (!env_hsaco || !env_hsaco[0]) return false;
+    if (__builtin_expect(g_pf.tried, 1)) return g_pf.loaded;
+    std::lock_guard<std::mutex> lk(g_pf.mu);
+    if (g_pf.tried) return g_pf.loaded;
+    g_pf.tried = true;
+    if (!rt->load_hsaco(env_hsaco)) {
+        std::fprintf(stderr, "[kfd-v2-prefill] failed to load %s\n", env_hsaco);
+        return false;
+    }
+    int n_found = 0;
+    char sym[96];
+    for (int f = 0; f < 4; ++f) {
+        for (int g = 0; g < 4; ++g) {
+            for (int k = 0; k < 2; ++k) {
+                std::snprintf(sym, sizeof(sym), "k2p_wmma128x256_dba64_%s_g%d_%s",
+                              kPfWmmaFmt[f], kPfGrp[g], kPfKoff[k]);
+                g_pf.wmma[f][g][k] = rt->find_kernel(sym);
+                if (g_pf.wmma[f][g][k]) ++n_found;
+            }
+        }
+    }
+    for (int f = 0; f < 2; ++f) {
+        for (int t = 0; t < 2; ++t) {
+            std::snprintf(sym, sizeof(sym), "k2p_hc_pre_%s_tt%d_auto", kPfHcFmt[f], t + 1);
+            g_pf.hc_pre[f][t] = rt->find_kernel(sym);
+            if (g_pf.hc_pre[f][t]) ++n_found;
+        }
+    }
+    for (int s = 0; s < 3; ++s) {
+        for (int p = 0; p < 3; ++p) {
+            std::snprintf(sym, sizeof(sym), "k2p_hc_post_pack_%s_p%s", kPfSlc[s], kPfSlc[p]);
+            g_pf.hc_post[s][p] = rt->find_kernel(sym);
+            if (g_pf.hc_post[s][p]) ++n_found;
+        }
+    }
+    static constexpr const char* kMoeKoff[2] = {"none", "exp11"};
+    for (int ko = 0; ko < 2; ++ko) {
+        for (int sb = 0; sb < 2; ++sb) {
+            std::snprintf(sym, sizeof(sym), "k2p_moe128_glu_db64_q8_0_%s_sb%d", kMoeKoff[ko], sb);
+            g_pf.moe_glu[ko][sb] = rt->find_kernel(sym);
+            if (g_pf.moe_glu[ko][sb]) ++n_found;
+            std::snprintf(sym, sizeof(sym), "k2p_moe128_down_db64_q8_0_%s_sb%d", kMoeKoff[ko], sb);
+            g_pf.moe_dn[ko][sb] = rt->find_kernel(sym);
+            if (g_pf.moe_dn[ko][sb]) ++n_found;
+        }
+    }
+    g_pf.loaded = (n_found > 0);
+    std::fprintf(stderr, "[kfd-v2-prefill] loaded %d/53 dynamic kernels from %s\n", n_found, env_hsaco);
+    return g_pf.loaded;
+}
+
+} // namespace
+
+bool bridge_try_dispatch_wmma_dba64(void* runtime_ptr,
+                                    void* ts_alloc_ptr,
+                                    int ggml_type_id,
+                                    bool is_bf16_eff,
+                                    const void* a_ptr, const void* b_ptr, void* c_ptr,
+                                    uint32_t n, uint32_t m, uint32_t k,
+                                    uint32_t batch2, uint32_t r2, uint32_t r3, uint32_t n_tiles,
+                                    uint64_t a_nb1, uint64_t a_nb2, uint64_t a_nb3,
+                                    uint64_t b_nb1, uint64_t b_nb2, uint64_t b_nb3,
+                                    uint64_t c_nb0, uint64_t c_nb1, uint64_t c_nb2, uint64_t c_nb3,
+                                    const void* sa_ptr,
+                                    uint32_t gx, uint32_t bz) {
+    auto* rt = static_cast<KfdRuntime*>(runtime_ptr);
+    if (!ensure_prefill_overlay(rt)) return false;
+    if (((n & 127u) != 0u) || ((m & 255u) != 0u) || ((k & 63u) != 0u) || k < 128u) return false;
+    if (((reinterpret_cast<uintptr_t>(b_ptr) | b_nb1) & 15u) != 0ULL) return false;
+    int fmt_idx = -1;
+    if (ggml_type_id == GGML_TYPE_F16 && !is_bf16_eff) fmt_idx = 0;
+    else if (ggml_type_id == GGML_TYPE_BF16 || is_bf16_eff) fmt_idx = 1;
+    else if (ggml_type_id == GGML_TYPE_Q8_0) fmt_idx = 2;
+    else if (ggml_type_id == GGML_TYPE_MXFP4) fmt_idx = 3;
+    else return false;
+    if (fmt_idx < 2 && ((reinterpret_cast<uintptr_t>(a_ptr) | a_nb1) & 15u) != 0ULL) return false;
+
+    KfdRuntime::KernelHandle cands[8];
+    bool any = false;
+    for (int i = 0; i < 8; ++i) {
+        cands[i] = g_pf.wmma[fmt_idx][i >> 1][i & 1];
+        if (cands[i]) any = true;
+    }
+    if (!any) return false;
+
+    struct WmmaArgs {
+        const void* a; const void* b; void* c;
+        uint32_t n, m, k, batch2, r2, r3, n_tiles;
+        uint64_t a_nb1, a_nb2, a_nb3;
+        uint64_t b_nb1, b_nb2, b_nb3;
+        uint64_t c_nb0, c_nb1, c_nb2, c_nb3;
+        const void* sa;
+    };
+    const WmmaArgs wa{
+        a_ptr, b_ptr, c_ptr,
+        n, m, k, batch2, r2, r3, n_tiles,
+        a_nb1, a_nb2, a_nb3,
+        b_nb1, b_nb2, b_nb3,
+        c_nb0, c_nb1, c_nb2, c_nb3,
+        sa_ptr,
+    };
+
+    if (const char* ov = std::getenv("GGML_KFD_V2_WMMA_AUX_SFX"); ov && ov[0]) {
+        char sym_ov[128];
+        const char* ko = (fmt_idx < 2) ? "m7" : "none";
+        std::snprintf(sym_ov, sizeof(sym_ov), "k2p_wmma128x256_dba64_%s_g16_%s_%s",
+                      kPfWmmaFmt[fmt_idx], ko, ov);
+        KfdRuntime::KernelHandle kh = rt->find_kernel(sym_ov);
+        if (kh) return rt->launch_handle(kh, gx, 1, bz, 256, 1, 1, &wa, sizeof(wa));
+    }
+    const int def_idx = (fmt_idx < 2) ? (2 * 2 + 1) : (2 * 2 + 0); // grp=16, m7 for fp16/bf16, none for quant
+    const kfd_backend::KfdTuneKey key{
+        kfd_backend::TUNE_V2_WMMA_CFG, static_cast<uint32_t>(fmt_idx), m, n, k};
+    int sel = def_idx;
+    if (!kfd_backend::KfdAutotuneCache::instance().lookup(key, sel) || sel < 0 || sel >= 8 || !cands[sel]) {
+        if (kfd_backend::kfd_autotune_probing() && ts_alloc_ptr) {
+            auto* ts = static_cast<KfdAllocation*>(ts_alloc_ptr);
+            const int win = kfd_backend::kfd_autotune_probe_multi(
+                *rt, *ts, key, 8, def_idx,
+                [&](int ci) {
+                    if (!cands[ci]) return false;
+                    return rt->launch_handle(cands[ci], gx, 1, bz, 256, 1, 1, &wa, sizeof(wa));
+                });
+            if (win >= 0) {
+                std::fprintf(stderr, "[kfd-v2-prefill] WMMA_CFG fmt=%s m=%u n=%u k=%u -> g%d_%s\n",
+                             kPfWmmaFmt[fmt_idx], m, n, k, kPfGrp[win >> 1], kPfKoff[win & 1]);
+                return true;
+            }
+            return false;
+        }
+        sel = def_idx;
+    }
+    if (!cands[sel]) return false;
+    return rt->launch_handle(cands[sel], gx, 1, bz, 256, 1, 1, &wa, sizeof(wa));
+}
+
+bool bridge_try_dispatch_hc_pre_pack(void* runtime_ptr,
+                                     void* ts_alloc_ptr,
+                                     int ggml_type_id,
+                                     const void* w_up, const void* lo, const void* x_hc,
+                                     void* dst, void* pad_bf16, void* pad_f16,
+                                     uint32_t n_embd, uint32_t nt, float scale,
+                                     uint64_t w_nb1, uint64_t lo_nb1, uint64_t x_nb1, uint64_t x_nb2,
+                                     uint64_t d_nb1, uint64_t pad_bf16_nb1, uint64_t pad_f16_nb1) {
+    auto* rt = static_cast<KfdRuntime*>(runtime_ptr);
+    if (!ensure_prefill_overlay(rt)) return false;
+    const int fmt_idx = (ggml_type_id == GGML_TYPE_Q8_0) ? 0 : (ggml_type_id == GGML_TYPE_BF16 ? 1 : -1);
+    if (fmt_idx < 0 || nt < 2u) return false;
+    KfdRuntime::KernelHandle kh0 = g_pf.hc_pre[fmt_idx][0];
+    KfdRuntime::KernelHandle kh1 = g_pf.hc_pre[fmt_idx][1];
+    if (!kh0 && !kh1) return false;
+
+    struct HcPreArgs {
+        const void* w_up; const void* lo; const void* x_hc;
+        void* dst; void* pad_bf16; void* pad_f16;
+        uint32_t n_embd, nt; float scale;
+        uint64_t w_nb1, lo_nb1, x_nb1, x_nb2;
+        uint64_t d_nb1, pad_bf16_nb1, pad_f16_nb1;
+    };
+    const HcPreArgs fa{
+        w_up, lo, x_hc, dst, pad_bf16, pad_f16,
+        n_embd, nt, scale, w_nb1, lo_nb1, x_nb1, x_nb2,
+        d_nb1, pad_bf16_nb1, pad_f16_nb1,
+    };
+    const uint32_t mt = (n_embd + 63u) / 64u;
+    const uint32_t g0 = mt * ((nt + 31u) / 32u);
+    const uint32_t g1 = mt * ((nt + 63u) / 64u);
+    const int def_idx = (nt >= 64u && kh1) ? 1 : 0;
+    const kfd_backend::KfdTuneKey key{
+        kfd_backend::TUNE_V2_HC_PRE_TT, static_cast<uint32_t>(fmt_idx), nt, n_embd, 4u};
+    int sel = def_idx;
+    if (!kfd_backend::KfdAutotuneCache::instance().lookup(key, sel) || sel < 0 || sel > 1) {
+        if (kfd_backend::kfd_autotune_probing() && ts_alloc_ptr && kh0 && kh1 && nt >= 32u) {
+            auto* ts = static_cast<KfdAllocation*>(ts_alloc_ptr);
+            const int win = kfd_backend::kfd_autotune_probe_multi(
+                *rt, *ts, key, 2, 0,
+                [&](int ci) {
+                    return rt->launch_handle(ci == 1 ? kh1 : kh0, ci == 1 ? g1 : g0, 1, 1, 256, 1, 1, &fa, sizeof(fa));
+                });
+            if (win >= 0) {
+                std::fprintf(stderr, "[kfd-v2-prefill] HC_PRE_TT fmt=%s nt=%u n_embd=%u -> tt%d\n",
+                             kPfHcFmt[fmt_idx], nt, n_embd, win + 1);
+                return true;
+            }
+            return false;
+        }
+        sel = def_idx;
+    }
+    KfdRuntime::KernelHandle kh = (sel == 1 && kh1) ? kh1 : kh0;
+    const uint32_t gx = (kh == kh1) ? g1 : g0;
+    return kh ? rt->launch_handle(kh, gx, 1, 1, 256, 1, 1, &fa, sizeof(fa)) : false;
+}
+
+bool bridge_try_dispatch_hc_post_pack(void* runtime_ptr,
+                                      void* ts_alloc_ptr,
+                                      const void* args_ptr, size_t args_sz,
+                                      uint32_t mode, uint32_t n_embd, uint32_t nt,
+                                      bool is_inplace) {
+    if (mode != 3u && mode != 6u) return false;
+    auto* rt = static_cast<KfdRuntime*>(runtime_ptr);
+    if (!ensure_prefill_overlay(rt)) return false;
+    KfdRuntime::KernelHandle cands[9];
+    bool any = false;
+    for (int i = 0; i < 9; ++i) {
+        cands[i] = g_pf.hc_post[i / 3][i % 3];
+        if (cands[i]) any = true;
+    }
+    if (!any) return false;
+
+    if (kfd_config().v2_prefill_hsaco && kfd_config().v2_prefill_hsaco[0]) {
+        // Test override: GGML_KFD_V2_HC_POST_SYM=<sym> GGML_KFD_V2_HC_POST_GRID=<ctas>
+        if (const char* ov = std::getenv("GGML_KFD_V2_HC_POST_SYM"); ov && ov[0]) {
+            KfdRuntime::KernelHandle kh = rt->find_kernel(ov);
+            if (kh) {
+                uint32_t gx = nt;
+                if (const char* gs = std::getenv("GGML_KFD_V2_HC_POST_GRID"); gs && gs[0]) {
+                    const uint32_t g_ov = static_cast<uint32_t>(std::atoi(gs));
+                    if (g_ov > 0u) gx = std::min(g_ov, nt);
+                }
+                return rt->launch_handle(kh, gx, 1, 1, 256, 1, 1, args_ptr, args_sz);
+            }
+        }
+    }
+    const kfd_backend::KfdTuneKey key{kfd_backend::TUNE_V2_HC_POST, mode, nt, n_embd, 4u};
+    int sel = 0;
+    if (!kfd_backend::KfdAutotuneCache::instance().lookup(key, sel) || sel < 0 || sel >= 9 || !cands[sel]) {
+        if (kfd_backend::kfd_autotune_probing() && ts_alloc_ptr && !is_inplace && nt >= 64u) {
+            auto* ts = static_cast<KfdAllocation*>(ts_alloc_ptr);
+            const int win = kfd_backend::kfd_autotune_probe_multi(
+                *rt, *ts, key, 9, 0,
+                [&](int ci) {
+                    if (!cands[ci]) return false;
+                    return rt->launch_handle(cands[ci], nt, 1, 1, 256, 1, 1, args_ptr, args_sz);
+                });
+            if (win >= 0) {
+                std::fprintf(stderr, "[kfd-v2-prefill] HC_POST mode=%u nt=%u n_embd=%u -> %s_p%s\n",
+                             mode, nt, n_embd, kPfSlc[win / 3], kPfSlc[win % 3]);
+                return true;
+            }
+            return false;
+        }
+        sel = 0;
+    }
+    if (!cands[sel]) return false;
+    return rt->launch_handle(cands[sel], nt, 1, 1, 256, 1, 1, args_ptr, args_sz);
+}
+
+bool bridge_try_dispatch_moe_glu_db64(void* runtime_ptr,
+                                      void* ts_alloc_ptr,
+                                      int ggml_type_id,
+                                      const void* args_ptr, size_t args_sz,
+                                      uint32_t gx, uint32_t n, uint32_t k, uint32_t tile_bn,
+                                      const char* static_fallback_sym) {
+    if (ggml_type_id != GGML_TYPE_Q8_0 || tile_bn != 128u || (k & 63u) != 0u || k < 64u) return false;
+    auto* rt = static_cast<KfdRuntime*>(runtime_ptr);
+    if (!ensure_prefill_overlay(rt)) return false;
+    KfdRuntime::KernelHandle cands[5];
+    for (int i = 0; i < 4; ++i) cands[i] = g_pf.moe_glu[i >> 1][i & 1];
+    cands[4] = static_fallback_sym ? rt->find_kernel(static_fallback_sym) : nullptr;
+    if (!cands[0] && !cands[1] && !cands[2] && !cands[3]) return false;
+
+    const kfd_backend::KfdTuneKey key{
+        kfd_backend::TUNE_V2_MOE_GLU_DB64, static_cast<uint32_t>(ggml_type_id), gx, n, k};
+    int sel = -1;
+    if (!kfd_backend::KfdAutotuneCache::instance().lookup(key, sel) || sel < 0 || sel >= 5 || !cands[sel]) {
+        if (kfd_backend::kfd_autotune_probing() && ts_alloc_ptr && cands[4]) {
+            auto* ts = static_cast<KfdAllocation*>(ts_alloc_ptr);
+            const int win = kfd_backend::kfd_autotune_probe_multi(
+                *rt, *ts, key, 5, 4,
+                [&](int ci) {
+                    if (!cands[ci]) return false;
+                    return rt->launch_handle(cands[ci], gx, 1, 1, 256, 1, 1, args_ptr, args_sz);
+                });
+            if (win >= 0) {
+                std::fprintf(stderr, "[kfd-v2-prefill] MOE_GLU_DB64 n=%u k=%u -> %s\n",
+                             n, k, win == 4 ? "static_bk32" :
+                             (win == 0 ? "none_sb0" : (win == 1 ? "none_sb1" : (win == 2 ? "exp11_sb0" : "exp11_sb1"))));
+                return true;
+            }
+            return false;
+        }
+        return false; // default to static bk32 when unprobed
+    }
+    if (sel == 4) return false;
+    return rt->launch_handle(cands[sel], gx, 1, 1, 256, 1, 1, args_ptr, args_sz);
+}
+
+bool bridge_try_dispatch_moe_down_db64(void* runtime_ptr,
+                                       int ggml_type_id,
+                                       const void* args_ptr, size_t args_sz,
+                                       uint32_t gx, uint32_t n, uint32_t k, uint32_t tile_bn) {
+    if (ggml_type_id != GGML_TYPE_Q8_0 || tile_bn != 128u || (k & 63u) != 0u || k < 64u) return false;
+    auto* rt = static_cast<KfdRuntime*>(runtime_ptr);
+    if (!ensure_prefill_overlay(rt)) return false;
+    static const char* env_dn = std::getenv("GGML_KFD_V2_MOE_DOWN_CFG");
+    int sel = -1;
+    if (env_dn && env_dn[0]) {
+        sel = std::atoi(env_dn);
+    } else {
+        const kfd_backend::KfdTuneKey key{
+            kfd_backend::TUNE_V2_MOE_DOWN_DB64, static_cast<uint32_t>(ggml_type_id), 0u, n, k};
+        if (!kfd_backend::KfdAutotuneCache::instance().lookup(key, sel)) return false;
+    }
+    if (sel < 0 || sel >= 4) return false;
+    KfdRuntime::KernelHandle kh = g_pf.moe_dn[sel >> 1][sel & 1];
+    if (!kh) return false;
+    return rt->launch_handle(kh, gx, 1, 1, 256, 1, 1, args_ptr, args_sz);
 }
 
 } // namespace kfd_v2

@@ -236,7 +236,7 @@ void {symbol}(const kfd_u8 * W, const float * x, float * y, const float * add_p,
     }}
     float acc = kfd_wave_reduce_f32({acc_sum}, lane);
     if (lane == 0u) s_part[wid] = acc;
-    __builtin_amdgcn_s_barrier();
+    KFD_LDS_BARRIER();
     if (tid == 0u) {{
         float tot = 0.0f;
         #pragma unroll

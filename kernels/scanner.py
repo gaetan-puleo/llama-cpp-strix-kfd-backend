@@ -22,6 +22,7 @@ import compiler as kc  # noqa: E402
 from quant_decoders import IQ_TABLE_FMTS, emit_common_quant_helpers, emit_iq_quant_helpers, get_decoder  # noqa: E402
 from templates.gemv import _DEFAULT_LANES, emit_gemv  # noqa: E402
 from templates.gemv_swiglu import emit_gemv_swiglu  # noqa: E402
+from templates.gemm_wmma import emit_gemm_multi_m  # noqa: E402
 from templates.moe_fused import emit_moe_down_wsum_m1, emit_moe_glu_m1  # noqa: E402
 
 SCAN_WAVES = (1, 2, 4, 8)
@@ -198,6 +199,24 @@ def build_scan_overlay(
                 "probe_N": probe_n,
                 "candidates": cands,
             })
+        # Also emit 1 branch-free multi-M (M_tile=4, STREAM_DLC, w=4) kernel per shape
+        # for MTP / DFlash speculative verification (single weight read per 4 tokens).
+        mm_sym = f"k2s_mm4_{fmt}_stream_dlc_k{K}_s{stride_b}_w4"
+        mm_spec = dict(base, mem_role="STREAM_DLC", tile=4, batch_m=4)
+        try:
+            mm_code = emit_gemm_multi_m(mm_sym, mm_spec)
+            kc.compile_overlay(
+                name=mm_sym,
+                source='#include "mem_contract.h"\n' + emit_common_quant_helpers() + cand_iq + "\n" + mm_code,
+                spec=mm_spec,
+                hw_fingerprint=hw_fp,
+                cache_dir=cache_dir / "cands",
+                clang_path=clang,
+                readelf_path=readelf,
+            )
+            chunks.append(mm_code)
+        except (kc.GateError, kc.ContractError, RuntimeError, ValueError):
+            pass
 
     # Also emit fused MoE M=1 kernels (moe_glu + moe_down) for every MoE shape in spec
     # using the winning (role, waves) from zero-branch moe_fused.py (all 30 GGUF decoders!).
@@ -205,7 +224,13 @@ def build_scan_overlay(
         cand_iq = emit_iq_quant_helpers() if fmt in IQ_TABLE_FMTS else ""
         for mop, mfn in (("moe_glu", emit_moe_glu_m1), ("moe_down", emit_moe_down_wsum_m1)):
             mcands: list[dict[str, Any]] = []
-            rpws = (1, 2) if mop == "moe_glu" else (1,)
+            if mop == "moe_glu":
+                rpws = (1, 2)
+            else:
+                dec_m = get_decoder(fmt)
+                lpg_m, _ = _DEFAULT_LANES.get(fmt, (1, ""))
+                lpr_m = (K // dec_m.block_elems) * lpg_m
+                rpws = (1, 32 // lpr_m) if lpr_m in (8, 16) else (1,)
             for mrole in SCAN_ROLES:
                 for mw in (2, 4, 8):
                     for mrpw in rpws:

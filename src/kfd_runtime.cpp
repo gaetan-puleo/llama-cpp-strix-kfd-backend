@@ -1,8 +1,10 @@
+#include "kfd_config.h"
 #include "kfd_runtime.h"
 
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -53,10 +55,14 @@ constexpr uint32_t FLAG_COHERENT = 0x04000000;
 constexpr uint32_t FLAG_UNCACHED = 0x02000000;
 
 constexpr uint32_t PKT3_EVENT_WRITE = 0x46;
+constexpr uint32_t PKT3_WAIT_REG_MEM = 0x3C;
 constexpr uint32_t PKT3_DISPATCH_DIRECT = 0x15;
 constexpr uint32_t PKT3_RELEASE_MEM = 0x49;
 constexpr uint32_t PKT3_ACQUIRE_MEM = 0x58;
 constexpr uint32_t PKT3_SET_SH_REG = 0x76;
+// GFX11 WAIT_REG_MEM word 1: FUNC=5(>=), MEM_SPACE=1(memory), CACHE_POLICY=3(BYPASS) at bits [26:25].
+constexpr uint32_t WRM_GE_MEM_BYP = 5u | (1u << 4) | (3u << 25);
+constexpr uint32_t WRM_POLL_INT   = 16u;
 constexpr uint32_t SH_REG_BASE = 0x2c00;
 constexpr uint32_t R_COMPUTE_START_X = 0x2e04;
 constexpr uint32_t R_COMPUTE_NUM_THREAD_X = 0x2e07;
@@ -160,6 +166,18 @@ inline void store_value(void* destination, const T& value) {
     std::memcpy(destination, &value, sizeof(value));
 }
 
+static inline bool kfd_simd_dest_cntl_enabled() {
+    static const bool on = []() {
+        const char* e = std::getenv("GGML_KFD_NO_SIMD_DEST_CNTL");
+        return !(e && e[0] && std::strcmp(e, "0") != 0);
+    }();
+    return on;
+}
+static inline bool kfd_sync_each_enabled() {
+    static const bool on = (std::getenv("GGML_KFD_SYNC_EACH") != nullptr);
+    return on;
+}
+
 } // namespace
 
 struct KfdRuntime::Impl {
@@ -236,6 +254,48 @@ struct KfdRuntime::Impl {
         const KfdKernelInfo* info = nullptr;
     };
     StaticPtrSlot static_ptr_cache[2048];
+
+    // Lazy second KFD hardware queue (side_stream) for overlapping independent GPU work.
+    static constexpr size_t SIDE_RING_BYTES = 1u << 18;
+    static constexpr size_t SIDE_KARG_BYTES = 1u << 20;
+    struct SideQueue {
+        int queue_id = -1;
+        uint64_t ring_va = 0, gart_va = 0, eop_va = 0, cwsr_va = 0, karg_va = 0, sig_va = 0;
+        uint32_t* ring = nullptr;
+        volatile uint64_t* rptr = nullptr;
+        volatile uint64_t* wptr = nullptr;
+        volatile uint64_t* doorbell = nullptr;
+        volatile uint64_t* fence_mem = nullptr;
+        void* db_page = nullptr;
+        uint64_t put = 0, committed = 0, cached_rptr = 0, fence = 0, fence_put = 0;
+        size_t koff = 0;
+        bool stream_is_open = false;
+        bool code_dirty = false;
+        QueueState state;
+    } side_q;
+    uint64_t xq_sig_va = 0;
+    uint64_t xq_main_val = 0;
+    uint64_t xq_side_val = 0;
+    bool side_ro_joined = true;
+    bool side_init_failed = false;
+    bool side_capturing = false;
+    bool side_capture_failed = false;
+    std::vector<uint32_t> side_capture_words;
+    std::vector<uint32_t> side_q0_fork_offs;
+    std::vector<uint32_t> side_s1_fork_offs;
+    uint32_t side_s1_join_off = UINT32_MAX;
+    uint32_t side_q0_join_off = UINT32_MAX;
+    uint32_t side_fork_count = 0u;
+    uint32_t side_open_forks = 0u;
+    const char* side_wait_tag = "none";
+
+    static bool side_queue_disabled() {
+        static const bool dis = []() {
+            const char* e = std::getenv("GGML_KFD_NO_SIDE_QUEUE");
+            return e && e[0] && std::strcmp(e, "0") != 0;
+        }();
+        return dis;
+    }
 
     inline const KfdKernelInfo* find_kernel_static(const char* lit) {
         const size_t idx = (reinterpret_cast<uintptr_t>(lit) >> 3) & 2047u;
@@ -489,6 +549,10 @@ struct KfdRuntime::Impl {
             if (capturing) capture_overflow = true;
             wait(submit());
         }
+        if (side_q.queue_id >= 0 && side_q.put != side_q.fence_put) {
+            side_wait_tag = "free_raw";
+            wait_side(submit_side());
+        }
 
         uint32_t gpu_ids = gpu_id;
         MapMemoryArgs unmap{};
@@ -572,6 +636,885 @@ struct KfdRuntime::Impl {
         return true;
     }
 
+    void kick_side() {
+        if (side_q.queue_id < 0 || side_q.committed == side_q.put) return;
+#if defined(__x86_64__) || defined(_M_X64)
+        __builtin_ia32_sfence();
+        *side_q.wptr = side_q.put;
+        __builtin_ia32_sfence();
+        *side_q.doorbell = side_q.put;
+#else
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        *side_q.wptr = side_q.put;
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        *side_q.doorbell = side_q.put;
+#endif
+        side_q.committed = side_q.put;
+    }
+
+    bool emit_side_raw(const uint32_t* words, size_t count) {
+        constexpr size_t capacity = SIDE_RING_BYTES / sizeof(uint32_t);
+        constexpr size_t mask = capacity - 1;
+        if (count > capacity - 64) {
+            return fail("side PM4 packet stream exceeds ring capacity");
+        }
+        if ((((side_q.put - side_q.cached_rptr) & mask) + count) > capacity - 64) {
+            side_q.cached_rptr = *side_q.rptr;
+            while ((((side_q.put - side_q.cached_rptr) & mask) + count) > capacity - 64) {
+                if (side_q.committed != side_q.put) kick_side();
+                const auto start = std::chrono::steady_clock::now();
+                while ((((side_q.put - side_q.cached_rptr) & mask) + count) > capacity - 64) {
+                    side_q.cached_rptr = *side_q.rptr;
+                    if ((((side_q.put - side_q.cached_rptr) & mask) + count) <= capacity - 64) break;
+                    if (std::chrono::steady_clock::now() - start > std::chrono::seconds(30)) {
+                        return fail("side GPU ring buffer stuck");
+                    }
+                    std::this_thread::yield();
+                }
+            }
+        }
+        const size_t index = side_q.put & mask;
+        if (index + count <= capacity) {
+            std::memcpy(side_q.ring + index, words, count * sizeof(uint32_t));
+        } else {
+            const size_t first = capacity - index;
+            std::memcpy(side_q.ring + index, words, first * sizeof(uint32_t));
+            std::memcpy(side_q.ring, words + first, (count - first) * sizeof(uint32_t));
+        }
+        side_q.put += count;
+        if (side_capturing && !side_capture_failed) {
+            side_capture_words.insert(side_capture_words.end(), words, words + count);
+        }
+        return true;
+    }
+
+    void open_side_stream() {
+        if (side_q.stream_is_open && !side_q.code_dirty) return;
+        const uint32_t gcr = side_q.stream_is_open
+            ? AM_CODE_INV
+            : (AM_READ_INV | AM_GL2_INV | (side_q.code_dirty ? AM_CODE_INV : 0u));
+        side_q.stream_is_open = true;
+        side_q.code_dirty = false;
+        const uint32_t w[8] = {pkt3(PKT3_ACQUIRE_MEM, 6), 0, 0xffffffff, 0xffffff, 0, 0, 0, gcr};
+        emit_side_raw(w, 8);
+    }
+
+    bool barrier_side() {
+        if (!ensure_side_queue()) return false;
+        open_side_stream();
+        const uint32_t w[10] = {
+            pkt3(PKT3_EVENT_WRITE, 0),
+            EV_CS_PARTIAL_FLUSH | (EV_INDEX_PARTIAL_FLUSH << 8),
+            pkt3(PKT3_ACQUIRE_MEM, 6), 0, 0xffffffff, 0xffffff, 0, 0, 0, AM_BARRIER_INV
+        };
+        return emit_side_raw(w, 10);
+    }
+
+    uint64_t submit_side() {
+        if (side_q.queue_id < 0 || side_q.put == side_q.fence_put) return side_q.fence;
+        if (side_q.stream_is_open && !barrier_side()) return side_q.fence;
+        const uint64_t current = side_q.fence + 1;
+        const uint64_t address = side_q.sig_va;
+        const uint32_t event = EV_CACHE_FLUSH_AND_INV_TS | (EV_INDEX_END_OF_PIPE << 8) | RM_GCR_ALL;
+        const uint32_t w[8] = {pkt3(PKT3_RELEASE_MEM, 6), event, 2u << 29,
+                               static_cast<uint32_t>(address), static_cast<uint32_t>(address >> 32),
+                               static_cast<uint32_t>(current), static_cast<uint32_t>(current >> 32), 0};
+        if (!emit_side_raw(w, 8)) return side_q.fence;
+        side_q.fence = current;
+        side_q.fence_put = side_q.put;
+        kick_side();
+        side_q.stream_is_open = false;
+        side_q.state.valid = false;
+        return current;
+    }
+
+    bool is_gpu_mapped_locked(uint64_t va, size_t bytes) const {
+        if (!va || bytes == 0u || va > UINT64_MAX - bytes) return false;
+        const uint64_t end = va + bytes;
+        for (const auto& a : allocations) {
+            if (va >= a.va && end <= a.va + a.size) return true;
+        }
+        return false;
+    }
+
+    bool wait_side(uint64_t target) {
+        if (side_q.queue_id < 0) return true;
+        const auto start = std::chrono::steady_clock::now();
+        uint32_t spins = 0u;
+        while (*side_q.fence_mem < target) {
+            ++spins;
+#if defined(__x86_64__) || defined(_M_X64)
+            __builtin_ia32_pause();
+#else
+            std::this_thread::yield();
+#endif
+            if ((spins & 16383u) == 0u &&
+                std::chrono::steady_clock::now() - start > std::chrono::seconds(15)) {
+                const uint64_t r = *side_q.rptr;
+                const uint64_t xq0 = xq_sig_va ? *reinterpret_cast<volatile uint64_t*>(xq_sig_va) : 0ULL;
+                const uint64_t xq1 = xq_sig_va ? *reinterpret_cast<volatile uint64_t*>(xq_sig_va + 64u) : 0ULL;
+                std::fprintf(stderr, "ggml-kfd: wait_side timeout tag=%s q0_id=%d s1_id=%d target=%llu fm=%llu xq=(%llu/%llu vs %llu/%llu) s1(r=%llu w=%llu p=%llu f=%llu fp=%llu open=%d koff=%zu)\n",
+                             side_wait_tag, queue_id, side_q.queue_id,
+                             (unsigned long long)target, (unsigned long long)*side_q.fence_mem,
+                             (unsigned long long)xq0, (unsigned long long)xq_main_val,
+                             (unsigned long long)xq1, (unsigned long long)xq_side_val,
+                             (unsigned long long)r, (unsigned long long)*side_q.wptr,
+                             (unsigned long long)side_q.put, (unsigned long long)side_q.fence,
+                             (unsigned long long)side_q.fence_put, side_q.stream_is_open ? 1 : 0, side_q.koff);
+                constexpr size_t cap = SIDE_RING_BYTES / sizeof(uint32_t);
+                constexpr size_t mask = cap - 1;
+                std::fprintf(stderr, "ggml-kfd: s1@r-44..r+17:");
+                for (int d = -44; d < 18; ++d) {
+                    const uint64_t idx = (r + static_cast<uint64_t>(static_cast<int64_t>(d))) & mask;
+                    std::fprintf(stderr, " %08x", side_q.ring[idx]);
+                }
+                std::fprintf(stderr, "\n");
+                if (const KfdKernelInfo* pk = find_kernel_info("k_prefetch_64b")) {
+                    std::fprintf(stderr, "ggml-kfd: pf_ki pgm=0x%llx r1=0x%x r2=0x%x r3=0x%x kcp=0x%x lds=%u\n",
+                                 (unsigned long long)pk->pgm, pk->rsrc1, pk->rsrc2_eff, pk->rsrc3, pk->kcp, pk->lds);
+                }
+                uint64_t a_min = UINT64_MAX, a_max = 0u;
+                for (const auto& al : allocations) {
+                    a_min = std::min(a_min, al.va);
+                    a_max = std::max(a_max, al.va + al.size);
+                }
+                std::fprintf(stderr, "ggml-kfd: allocs=%zu span=[0x%llx..0x%llx) s1_karg_va=0x%llx\n",
+                             allocations.size(), (unsigned long long)a_min, (unsigned long long)a_max,
+                             (unsigned long long)side_q.karg_va);
+                if (side_q.karg_va && side_q.koff >= 128u) {
+                    const size_t n_k = std::min<size_t>(side_q.koff / 128u, 16u);
+                    std::fprintf(stderr, "ggml-kfd: s1 kargs(%zu):", n_k);
+                    for (size_t ki = 0u; ki < n_k; ++ki) {
+                        const uint8_t* kp = reinterpret_cast<const uint8_t*>(side_q.karg_va + ki * 128u);
+                        const uint64_t p_va = *reinterpret_cast<const uint64_t*>(kp);
+                        const uint32_t nl = *reinterpret_cast<const uint32_t*>(kp + 8);
+                        const uint32_t nw = *reinterpret_cast<const uint32_t*>(kp + 12);
+                        const int ok_m = is_gpu_mapped_locked(p_va, static_cast<size_t>(nl) * 64u) ? 1 : 0;
+                        std::fprintf(stderr, " [%zu]=(0x%llx,%u,%u,m=%d)", ki,
+                                     (unsigned long long)p_va, nl, nw, ok_m);
+                    }
+                    std::fprintf(stderr, "\n");
+                }
+                std::fflush(stderr);
+                return fail("side GPU hang while waiting for fence");
+            }
+        }
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (target >= side_q.fence && side_q.put == side_q.fence_put) {
+            side_q.cached_rptr = side_q.put;
+            side_q.koff = 0;
+        }
+        return true;
+    }
+
+    bool ensure_side_queue() {
+        if (side_q.queue_id >= 0) return true;
+        if (side_init_failed || side_queue_disabled() || kfd < 0 || queue_id < 0) return false;
+        side_q.ring_va = alloc_raw(SIDE_RING_BYTES, true, false, true);
+        side_q.gart_va = alloc_raw(PAGE_SIZE, true);
+        side_q.eop_va  = alloc_raw(PAGE_SIZE, false);
+        side_q.cwsr_va = alloc_raw(rup(cwsr_size + debug_mem, PAGE_SIZE), false, false, true);
+        // Coherent uncached GTT for side_q kernargs/dispatch packets so ro=true forks
+        // (which skip AM_READ_INV|AM_GL2_INV) never read stale n_wg==0 or ptr!
+        side_q.karg_va = alloc_raw(SIDE_KARG_BYTES, true);
+        side_q.sig_va  = alloc_raw(PAGE_SIZE, true);
+        xq_sig_va      = alloc_raw(PAGE_SIZE, true);
+        if (!side_q.ring_va || !side_q.gart_va || !side_q.eop_va || !side_q.cwsr_va ||
+            !side_q.karg_va || !side_q.sig_va || !xq_sig_va) {
+            side_init_failed = true;
+            return false;
+        }
+        std::memset(reinterpret_cast<void*>(side_q.ring_va), 0, SIDE_RING_BYTES);
+        std::memset(reinterpret_cast<void*>(side_q.gart_va), 0, PAGE_SIZE);
+        std::memset(reinterpret_cast<void*>(side_q.sig_va), 0, PAGE_SIZE);
+        std::memset(reinterpret_cast<void*>(xq_sig_va), 0, PAGE_SIZE);
+        side_q.ring = reinterpret_cast<uint32_t*>(side_q.ring_va);
+        side_q.rptr = reinterpret_cast<volatile uint64_t*>(side_q.gart_va);
+        side_q.wptr = reinterpret_cast<volatile uint64_t*>(side_q.gart_va + 64);
+        side_q.fence_mem = reinterpret_cast<volatile uint64_t*>(side_q.sig_va);
+
+        CreateQueueArgs args{};
+        args.ring_base = side_q.ring_va;
+        args.write_pointer_address = side_q.gart_va + 64;
+        args.read_pointer_address = side_q.gart_va;
+        args.ring_size = SIDE_RING_BYTES;
+        args.gpu_id = gpu_id;
+        args.field7 = 100;
+        args.field8 = 15;
+        args.eop_address = side_q.eop_va;
+        args.eop_size = PAGE_SIZE;
+        args.cwsr_address = side_q.cwsr_va;
+        args.cwsr_size = cwsr_size;
+        args.ctl_stack_size = ctl_stack_size;
+        if (xioctl(IOC_CREATE_QUEUE, &args) < 0) {
+            side_init_failed = true;
+            return false;
+        }
+        side_q.queue_id = static_cast<int>(args.queue_id);
+        const uint64_t db_base = args.doorbell_offset & ~0x1fffULL;
+        side_q.db_page = ::mmap(nullptr, 0x2000, PROT_READ | PROT_WRITE, MAP_SHARED,
+                                kfd, static_cast<off_t>(db_base));
+        if (side_q.db_page == MAP_FAILED) {
+            side_q.db_page = nullptr;
+            uint32_t destroy[2] = {static_cast<uint32_t>(side_q.queue_id), 0};
+            xioctl(IOC_DESTROY_QUEUE, destroy);
+            side_q.queue_id = -1;
+            side_init_failed = true;
+            return false;
+        }
+        side_q.doorbell = reinterpret_cast<volatile uint64_t*>(
+            static_cast<uint8_t*>(side_q.db_page) + (args.doorbell_offset - db_base));
+        barrier_side();
+        const uint64_t probe = submit_side();
+        const auto start = std::chrono::steady_clock::now();
+        while (*side_q.fence_mem < probe) {
+            if (std::chrono::steady_clock::now() - start > std::chrono::milliseconds(500)) {
+                uint32_t destroy[2] = {static_cast<uint32_t>(side_q.queue_id), 0};
+                xioctl(IOC_DESTROY_QUEUE, destroy);
+                side_q.queue_id = -1;
+                side_init_failed = true;
+                return false;
+            }
+#if defined(__x86_64__) || defined(_M_X64)
+            __builtin_ia32_pause();
+#else
+            std::this_thread::yield();
+#endif
+        }
+        side_q.koff = 0;
+        side_q.stream_is_open = false;
+        side_q.code_dirty = false;
+        side_q.state.valid = false;
+        return true;
+    }
+
+    bool fork_side(uint64_t* token, bool ro = false) {
+        if (token) *token = 0;
+        if (patching || !ensure_side_queue()) return false;
+        if (capturing) {
+            if (!ro || capture_overflow || side_capture_failed || side_s1_join_off != UINT32_MAX) return false;
+            if (!side_capturing) {
+                if (side_q.put != side_q.committed || side_q.koff != 0 || side_q.stream_is_open) return false;
+                side_capturing = true;
+                side_capture_words.clear();
+                side_q0_fork_offs.clear();
+                side_s1_fork_offs.clear();
+                side_s1_join_off = UINT32_MAX;
+                side_q0_join_off = UINT32_MAX;
+                side_fork_count = 0u;
+                side_open_forks = 0u;
+            }
+        }
+        // Monotonic 64-bit signal on dedicated cacheline xq_sig_va + 0 (never wraps per pass).
+        const uint64_t val = ++xq_main_val;
+        const uint64_t va  = xq_sig_va;
+        // Always emit full GCR on RELEASE_MEM + ACQUIRE_MEM(AM_READ_INV|AM_GL2_INV) across
+        // q0 <-> s1 sync: gfx1151 MEC hangs when ro=true skips GCR around back-to-back dispatches.
+        const uint32_t event = EV_CACHE_FLUSH_AND_INV_TS | (EV_INDEX_END_OF_PIPE << 8) | RM_GCR_ALL;
+        open_stream();
+        const uint32_t q0_off = (capturing && !capture_overflow)
+            ? static_cast<uint32_t>(capture_words.size() + 5u) : UINT32_MAX;
+        const uint32_t sig_w[8] = {pkt3(PKT3_RELEASE_MEM, 6), event, 2u << 29,
+                                   static_cast<uint32_t>(va), static_cast<uint32_t>(va >> 32),
+                                   static_cast<uint32_t>(val), static_cast<uint32_t>(val >> 32), 0u};
+        if (!emit_raw(sig_w, 8)) return false;
+        kick();
+        const uint32_t side_gcr = AM_READ_INV | AM_GL2_INV | (side_q.code_dirty ? AM_CODE_INV : 0u);
+        side_q.code_dirty = false;
+        const uint32_t s1_off = (side_capturing && !side_capture_failed)
+            ? static_cast<uint32_t>(side_capture_words.size() + 4u) : UINT32_MAX;
+        (void)ro;
+        if (side_gcr) {
+            const uint32_t wait_w[15] = {
+                pkt3(PKT3_WAIT_REG_MEM, 5), WRM_GE_MEM_BYP,
+                static_cast<uint32_t>(va), static_cast<uint32_t>(va >> 32),
+                static_cast<uint32_t>(val), 0xffffffffu, WRM_POLL_INT,
+                pkt3(PKT3_ACQUIRE_MEM, 6), 0, 0xffffffff, 0xffffff, 0, 0, 0,
+                side_gcr
+            };
+            if (!emit_side_raw(wait_w, 15)) return false;
+        } else {
+            const uint32_t wait_w[7] = {
+                pkt3(PKT3_WAIT_REG_MEM, 5), WRM_GE_MEM_BYP,
+                static_cast<uint32_t>(va), static_cast<uint32_t>(va >> 32),
+                static_cast<uint32_t>(val), 0xffffffffu, WRM_POLL_INT
+            };
+            if (!emit_side_raw(wait_w, 7)) return false;
+        }
+        if (side_capturing && !side_capture_failed) {
+            if (q0_off == UINT32_MAX || s1_off == UINT32_MAX) {
+                side_capture_failed = true;
+            } else {
+                side_q0_fork_offs.push_back(q0_off);
+                side_s1_fork_offs.push_back(s1_off);
+                ++side_fork_count;
+            }
+        }
+        ++side_open_forks;
+        side_ro_joined = false;
+        side_q.stream_is_open = true;
+        if (token) *token = val;
+        return true;
+    }
+
+    bool join_side(uint64_t token, bool ro = false) {
+        if (token == 0) return true;
+        if (side_q.queue_id < 0) return true;
+        // Monotonic 64-bit signal on dedicated cacheline xq_sig_va + 64 (single end-of-pass join).
+        const uint64_t val = ++xq_side_val;
+        const uint64_t va  = xq_sig_va + 64u;
+        // Flush in-flight side dispatches (CS_PARTIAL_FLUSH + AM_BARRIER_INV + RM_GCR_ALL) before signaling q0.
+        if (side_q.stream_is_open && !barrier_side()) return false;
+        const uint32_t event = EV_CACHE_FLUSH_AND_INV_TS | (EV_INDEX_END_OF_PIPE << 8) | RM_GCR_ALL;
+        const uint32_t s1_off = (side_capturing && !side_capture_failed)
+            ? static_cast<uint32_t>(side_capture_words.size() + 5u) : UINT32_MAX;
+        const uint32_t sig_w[8] = {pkt3(PKT3_RELEASE_MEM, 6), event, 2u << 29,
+                                   static_cast<uint32_t>(va), static_cast<uint32_t>(va >> 32),
+                                   static_cast<uint32_t>(val), static_cast<uint32_t>(val >> 32), 0u};
+        if (!emit_side_raw(sig_w, 8)) return false;
+        kick_side();
+        side_q.stream_is_open = false;
+        side_q.state.valid = false;
+        const uint32_t main_gcr = AM_READ_INV | AM_GL2_INV | (code_dirty ? AM_CODE_INV : 0u);
+        code_dirty = false;
+        (void)ro;
+        const uint32_t q0_off = (capturing && !capture_overflow)
+            ? static_cast<uint32_t>(capture_words.size() + 4u) : UINT32_MAX;
+        if (main_gcr) {
+            const uint32_t wait_w[15] = {
+                pkt3(PKT3_WAIT_REG_MEM, 5), WRM_GE_MEM_BYP,
+                static_cast<uint32_t>(va), static_cast<uint32_t>(va >> 32),
+                static_cast<uint32_t>(val), 0xffffffffu, WRM_POLL_INT,
+                pkt3(PKT3_ACQUIRE_MEM, 6), 0, 0xffffffff, 0xffffff, 0, 0, 0,
+                main_gcr
+            };
+            if (!emit_raw(wait_w, 15)) return false;
+        } else {
+            const uint32_t wait_w[7] = {
+                pkt3(PKT3_WAIT_REG_MEM, 5), WRM_GE_MEM_BYP,
+                static_cast<uint32_t>(va), static_cast<uint32_t>(va >> 32),
+                static_cast<uint32_t>(val), 0xffffffffu, WRM_POLL_INT
+            };
+            if (!emit_raw(wait_w, 7)) return false;
+        }
+        if (side_capturing && !side_capture_failed) {
+            if (q0_off == UINT32_MAX || s1_off == UINT32_MAX) {
+                side_capture_failed = true;
+            } else {
+                side_s1_join_off = s1_off;
+                side_q0_join_off = q0_off;
+            }
+        }
+        side_open_forks = 0u;
+        side_ro_joined = true;
+        stream_is_open = true;
+        gl2_clean = false;
+        return true;
+    }
+
+    bool launch_side(const char* name,
+                     uint32_t gx, uint32_t gy, uint32_t gz,
+                     uint32_t bx, uint32_t by, uint32_t bz,
+                     const void* args_ptr, size_t args_size) {
+        if (!ensure_side_queue()) return fail("side queue unavailable");
+        const KfdKernelInfo* kernel = find_kernel_info(name);
+        if (!kernel) return fail(std::string("kernel not found in HSACO: ") + name);
+        const bool dispatch_ptr = (kernel->kcp & KCP_DISPATCH_PTR) != 0;
+        const size_t kernel_args_size = std::max<size_t>(kernel->kernarg_size, args_size);
+        open_side_stream();
+        const size_t allocation_size = rup(rup(kernel_args_size, 64) + (dispatch_ptr ? 64 : 0), 128);
+        if (side_q.koff + allocation_size > SIDE_KARG_BYTES) {
+            if (side_capturing) side_capture_failed = true;
+            if (!wait_side(submit_side())) return false;
+            side_q.koff = 0;
+            open_side_stream();
+        }
+        const uint64_t kernel_args = side_q.karg_va + side_q.koff;
+        side_q.koff += allocation_size;
+        uint8_t* kernarg = reinterpret_cast<uint8_t*>(kernel_args);
+        if (args_size > 0 && args_ptr != nullptr) std::memcpy(kernarg, args_ptr, args_size);
+        if (kernel_args_size > args_size) std::memset(kernarg + args_size, 0, kernel_args_size - args_size);
+        const bool side_dbg = (kfd_config().side_pf_limit <= 4u);
+        if (__builtin_expect(side_dbg && args_size >= 16u, 0)) {
+            const volatile uint32_t* kv = reinterpret_cast<const volatile uint32_t*>(kernel_args);
+            std::fprintf(stderr, "[side-launch] %s g=(%u,%u,%u) b=(%u,%u,%u) karg_va=0x%llx k=[%08x %08x %08x %08x] pgm=0x%llx r1=0x%x r2=0x%x kcp=0x%x\n",
+                         name, gx, gy, gz, bx, by, bz, (unsigned long long)kernel_args,
+                         kv[0], kv[1], kv[2], kv[3], (unsigned long long)kernel->pgm,
+                         kernel->rsrc1, kernel->rsrc2_eff, kernel->kcp);
+        }
+        uint32_t user_data[4];
+        size_t n_ud = 0;
+        if (dispatch_ptr) {
+            const uint64_t packet = kernel_args + rup(kernel_args_size, 64);
+            std::memset(reinterpret_cast<void*>(packet), 0, 64);
+            uint8_t* p = reinterpret_cast<uint8_t*>(packet);
+            const uint16_t header[6] = {0, 3, static_cast<uint16_t>(bx),
+                                        static_cast<uint16_t>(by), static_cast<uint16_t>(bz), 0};
+            std::memcpy(p, header, sizeof(header));
+            const uint32_t grid[3] = {gx * bx, gy * by, gz * bz};
+            std::memcpy(p + 12, grid, sizeof(grid));
+            store_value(p + 28, kernel->lds);
+            store_value(p + 40, kernel_args);
+            user_data[n_ud++] = static_cast<uint32_t>(packet);
+            user_data[n_ud++] = static_cast<uint32_t>(packet >> 32);
+        }
+        if ((kernel->kcp & KCP_KERNARG_PTR) != 0) {
+            user_data[n_ud++] = static_cast<uint32_t>(kernel_args);
+            user_data[n_ud++] = static_cast<uint32_t>(kernel_args >> 32);
+        }
+        const bool simd_dest_cntl = kfd_simd_dest_cntl_enabled();
+        const uint32_t rlimits = (simd_dest_cntl && (bx * by * bz >= 128u)) ? (1u << 22) : 0u;
+        uint32_t words[48];
+        size_t nw = 0;
+        const bool first = !side_q.state.valid;
+        if (first || side_q.state.pgm != kernel->pgm) {
+            words[nw++] = pkt3(PKT3_SET_SH_REG, 2);
+            words[nw++] = R_COMPUTE_PGM_LO - SH_REG_BASE;
+            words[nw++] = kernel->pgm_lo; words[nw++] = kernel->pgm_hi;
+        }
+        if (first || side_q.state.rsrc1 != kernel->rsrc1 || side_q.state.rsrc2 != kernel->rsrc2_eff) {
+            words[nw++] = pkt3(PKT3_SET_SH_REG, 2);
+            words[nw++] = R_COMPUTE_PGM_RSRC1 - SH_REG_BASE;
+            words[nw++] = kernel->rsrc1; words[nw++] = kernel->rsrc2_eff;
+        }
+        if (first || side_q.state.rsrc3 != kernel->rsrc3) {
+            words[nw++] = pkt3(PKT3_SET_SH_REG, 1);
+            words[nw++] = R_COMPUTE_PGM_RSRC3 - SH_REG_BASE;
+            words[nw++] = kernel->rsrc3;
+        }
+        if (first || side_q.state.rlimits != rlimits) {
+            words[nw++] = pkt3(PKT3_SET_SH_REG, 1);
+            words[nw++] = R_COMPUTE_RESOURCE_LIMITS - SH_REG_BASE;
+            words[nw++] = rlimits;
+        }
+        if (first) {
+            words[nw++] = pkt3(PKT3_SET_SH_REG, 3);
+            words[nw++] = R_COMPUTE_RESTART_X - SH_REG_BASE;
+            words[nw++] = 0; words[nw++] = 0; words[nw++] = 0;
+        }
+        if (n_ud > 0) {
+            words[nw++] = pkt3(PKT3_SET_SH_REG, static_cast<uint32_t>(n_ud));
+            words[nw++] = R_COMPUTE_USER_DATA_0 - SH_REG_BASE;
+            for (size_t i = 0; i < n_ud; ++i) words[nw++] = user_data[i];
+        }
+        if (first) {
+            words[nw++] = pkt3(PKT3_SET_SH_REG, 6);
+            words[nw++] = R_COMPUTE_START_X - SH_REG_BASE;
+            words[nw++] = 0; words[nw++] = 0; words[nw++] = 0;
+            words[nw++] = bx; words[nw++] = by; words[nw++] = bz;
+        } else if (side_q.state.bx != bx || side_q.state.by != by || side_q.state.bz != bz) {
+            words[nw++] = pkt3(PKT3_SET_SH_REG, 3);
+            words[nw++] = R_COMPUTE_NUM_THREAD_X - SH_REG_BASE;
+            words[nw++] = bx; words[nw++] = by; words[nw++] = bz;
+        }
+        words[nw++] = pkt3(PKT3_DISPATCH_DIRECT, 3);
+        words[nw++] = gx; words[nw++] = gy; words[nw++] = gz;
+        words[nw++] = DISPATCH_INIT_W32;
+#if defined(__x86_64__) || defined(_M_X64)
+        __builtin_ia32_sfence();
+#else
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+#endif
+        if (!emit_side_raw(words, nw)) return false;
+        side_q.state.pgm = kernel->pgm;
+        side_q.state.rsrc1 = kernel->rsrc1;
+        side_q.state.rsrc2 = kernel->rsrc2_eff;
+        side_q.state.rsrc3 = kernel->rsrc3;
+        side_q.state.rlimits = rlimits;
+        side_q.state.bx = bx; side_q.state.by = by; side_q.state.bz = bz;
+        side_q.state.valid = true;
+        return true;
+    }
+    void clear_side_capture() {
+        side_capturing = false;
+        side_capture_failed = false;
+        side_capture_words.clear();
+        side_q0_fork_offs.clear();
+        side_s1_fork_offs.clear();
+        side_s1_join_off = UINT32_MAX;
+        side_q0_join_off = UINT32_MAX;
+        side_fork_count = 0u;
+        side_open_forks = 0u;
+    }
+
+    bool emit_replay_stream(const std::vector<uint32_t>& pm4_words, const KfdSideCapture* side_cap) {
+        if (!side_cap || side_cap->pm4.empty()) {
+            return emit_raw(pm4_words.data(), pm4_words.size());
+        }
+        if (!side_cap->valid() || side_q.code_dirty || side_cap->karg.size() > SIDE_KARG_BYTES ||
+            side_cap->pm4.size() > (SIDE_RING_BYTES / sizeof(uint32_t)) - 128u ||
+            !ensure_side_queue()) {
+            return false;
+        }
+        static thread_local std::vector<uint32_t> tl_q0, tl_s1;
+        tl_q0 = pm4_words;
+        tl_s1 = side_cap->pm4;
+        const uint64_t base_main = xq_main_val;
+        xq_main_val += side_cap->fork_count;
+        const uint64_t join_val = ++xq_side_val;
+        for (uint32_t fi = 0u; fi < side_cap->fork_count; ++fi) {
+            const uint32_t qo = side_cap->q0_fork_offs[fi];
+            const uint32_t so = side_cap->s1_fork_offs[fi];
+            if (qo + 1u >= tl_q0.size() || so >= tl_s1.size()) return false;
+            const uint64_t fv = base_main + fi + 1u;
+            tl_q0[qo]      = static_cast<uint32_t>(fv);
+            tl_q0[qo + 1u] = static_cast<uint32_t>(fv >> 32);
+            tl_s1[so]      = static_cast<uint32_t>(fv);
+        }
+        if (side_cap->s1_join_off + 1u >= tl_s1.size() || side_cap->q0_join_off >= tl_q0.size()) {
+            return false;
+        }
+        tl_s1[side_cap->s1_join_off]      = static_cast<uint32_t>(join_val);
+        tl_s1[side_cap->s1_join_off + 1u] = static_cast<uint32_t>(join_val >> 32);
+        tl_q0[side_cap->q0_join_off]      = static_cast<uint32_t>(join_val);
+        if (!side_cap->karg.empty()) {
+            std::memcpy(reinterpret_cast<void*>(side_q.karg_va), side_cap->karg.data(), side_cap->karg.size());
+        }
+#if defined(__x86_64__) || defined(_M_X64)
+        __builtin_ia32_sfence();
+#else
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+#endif
+        const auto saved_s1_put = side_q.put;
+        if (!emit_side_raw(tl_s1.data(), tl_s1.size())) return false;
+        if (!emit_raw(tl_q0.data(), tl_q0.size())) {
+            side_q.put = saved_s1_put;
+            return false;
+        }
+        kick_side();
+        side_q.koff = side_cap->karg.size();
+        side_q.stream_is_open = false;
+        side_q.state.valid = false;
+        side_ro_joined = true;
+        kick();
+        return true;
+    }
+
+    bool begin_capture_check_side() {
+        clear_side_capture();
+        return true;
+    }
+
+    bool wait_mem_u64_timeout(volatile uint64_t* p, uint64_t target, int ms) const {
+        const auto start = std::chrono::steady_clock::now();
+        while (*p < target) {
+            if (std::chrono::steady_clock::now() - start > std::chrono::milliseconds(ms)) {
+                return false;
+            }
+#if defined(__x86_64__) || defined(_M_X64)
+            __builtin_ia32_pause();
+#else
+            std::this_thread::yield();
+#endif
+        }
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        return true;
+    }
+
+    void dump_side_state(const char* tag, int iter, uint64_t exp_m, uint64_t exp_s) const {
+        const uint64_t ms = xq_sig_va ? *reinterpret_cast<volatile uint64_t*>(xq_sig_va) : 0;
+        const uint64_t ss = xq_sig_va ? *reinterpret_cast<volatile uint64_t*>(xq_sig_va + 64u) : 0;
+        std::fprintf(stderr,
+            "[side-smoke] %s iter=%d exp_m=%llu got_m=%llu exp_s=%llu got_s=%llu "
+            "q0(r=%llu w=%llu p=%llu f=%llu) s1(r=%llu w=%llu p=%llu f=%llu) err=%s\n",
+            tag, iter, (unsigned long long)exp_m, (unsigned long long)ms,
+            (unsigned long long)exp_s, (unsigned long long)ss,
+            rptr ? (unsigned long long)*rptr : 0ULL, wptr ? (unsigned long long)*wptr : 0ULL,
+            (unsigned long long)put, (unsigned long long)(fence_mem ? *fence_mem : 0ULL),
+            side_q.rptr ? (unsigned long long)*side_q.rptr : 0ULL,
+            side_q.wptr ? (unsigned long long)*side_q.wptr : 0ULL,
+            (unsigned long long)side_q.put,
+            (unsigned long long)(side_q.fence_mem ? *side_q.fence_mem : 0ULL),
+            error.c_str());
+        if (side_q.ring && side_q.rptr) {
+            constexpr size_t smask = (SIDE_RING_BYTES / sizeof(uint32_t)) - 1u;
+            const size_t sr = static_cast<size_t>(*side_q.rptr);
+            std::fprintf(stderr, "[side-smoke] s1@r-8:");
+            for (int i = -8; i < 0; ++i) std::fprintf(stderr, " %08x", side_q.ring[(sr + static_cast<size_t>(i)) & smask]);
+            std::fprintf(stderr, " | s1@r:");
+            for (size_t i = 0; i < 8; ++i) std::fprintf(stderr, " %08x", side_q.ring[(sr + i) & smask]);
+            std::fprintf(stderr, "\n");
+        }
+        std::fflush(stderr);
+    }
+
+    bool run_side_smoke(KfdRuntime& rt) {
+        if (!ensure_side_queue()) {
+            std::fprintf(stderr, "[side-smoke] ensure_side_queue FAIL err=%s\n", error.c_str());
+            return false;
+        }
+        const KfdKernelInfo* ki = find_kernel_info("k_prefetch_64b");
+        std::fprintf(stderr, "[side-smoke] init q0=%d s1=%d xq_sig=0x%llx s1_karg=0x%llx pf=%s",
+                     queue_id, side_q.queue_id, (unsigned long long)xq_sig_va,
+                     (unsigned long long)side_q.karg_va, ki ? "OK" : "MISSING");
+        if (ki) {
+            std::fprintf(stderr, " kcp=0x%x lds=%u karg=%u r1=0x%x r2=0x%x r3=0x%x",
+                         ki->kcp, ki->lds, ki->kernarg_size, ki->rsrc1, ki->rsrc2_eff, ki->rsrc3);
+        }
+        std::fprintf(stderr, "\n");
+        std::fflush(stderr);
+        if (!ki) return false;
+
+        bool all_ok = true;
+        // Stage A: side_q empty fence x10
+        for (int it = 0; it < 10; ++it) {
+            barrier_side();
+            const uint64_t f = submit_side();
+            if (!wait_mem_u64_timeout(side_q.fence_mem, f, 500)) {
+                dump_side_state("A_EMPTY_TIMEOUT", it, 0, f);
+                return false;
+            }
+        }
+        side_q.koff = 0;
+        std::fprintf(stderr, "[side-smoke] A_EMPTY PASS (10/10)\n");
+        std::fflush(stderr);
+
+        // Stage B: side_q k_prefetch_64b standalone x10
+        const uint64_t buf_va = alloc_raw(1u << 20, false);
+        if (!buf_va) return false;
+        std::memset(reinterpret_cast<void*>(buf_va), 0x5a, 1u << 20);
+        uint8_t pfa[16];
+        std::memcpy(pfa + 0, &buf_va, 8);
+        const uint32_t n_lines = (1u << 20) >> 6;
+        const uint32_t n_wg = 6u;
+        std::memcpy(pfa + 8, &n_lines, 4);
+        std::memcpy(pfa + 12, &n_wg, 4);
+        for (int it = 0; it < 10; ++it) {
+            if (!launch_side("k_prefetch_64b", n_wg, 1, 1, 256, 1, 1, pfa, sizeof(pfa))) {
+                dump_side_state("B_LAUNCH_FAIL", it, 0, 0);
+                free_raw(buf_va);
+                return false;
+            }
+            const uint64_t f = submit_side();
+            if (!wait_mem_u64_timeout(side_q.fence_mem, f, 500)) {
+                dump_side_state("B_PREFETCH_TIMEOUT", it, 0, f);
+                free_raw(buf_va);
+                return false;
+            }
+            side_q.koff = 0;
+        }
+        std::fprintf(stderr, "[side-smoke] B_PREFETCH PASS (10/10)\n");
+        std::fflush(stderr);
+
+        // Stage B2: 500x (4x back-to-back k_prefetch_64b on s1 ONLY, no q0 cross-sync, no barrier_side)
+        for (int it = 0; it < 500; ++it) {
+            for (int k = 0; k < 4; ++k) {
+                if (!launch_side("k_prefetch_64b", n_wg, 1, 1, 256, 1, 1, pfa, sizeof(pfa))) {
+                    dump_side_state("B2_LAUNCH_FAIL", it, 0, 0);
+                    free_raw(buf_va);
+                    return false;
+                }
+            }
+            const uint64_t f = submit_side();
+            if (!wait_mem_u64_timeout(side_q.fence_mem, f, 500)) {
+                dump_side_state("B2_4DISP_SOLO_TIMEOUT", it, 0, f);
+                free_raw(buf_va);
+                return false;
+            }
+            side_q.koff = 0;
+        }
+        std::fprintf(stderr, "[side-smoke] B2_4DISP_SOLO PASS (500/500)\n");
+        std::fflush(stderr);
+
+        // Stage C: q0 RELEASE_MEM -> side_q WAIT_REG_MEM (variants C1=ro/LRU, C2=GCR/BYPASS, C3=GCR/EQ)
+        auto run_c = [&](const char* name, uint32_t rm_flags, uint32_t wrm_flags, int iters) -> bool {
+            for (int it = 0; it < iters; ++it) {
+                const uint64_t v = ++xq_main_val;
+                const uint32_t sig_w[8] = {
+                    pkt3(PKT3_RELEASE_MEM, 6),
+                    EV_CACHE_FLUSH_AND_INV_TS | (EV_INDEX_END_OF_PIPE << 8) | rm_flags,
+                    2u << 29,
+                    static_cast<uint32_t>(xq_sig_va), static_cast<uint32_t>(xq_sig_va >> 32),
+                    static_cast<uint32_t>(v), static_cast<uint32_t>(v >> 32), 0u
+                };
+                const uint32_t wait_w[7] = {
+                    pkt3(PKT3_WAIT_REG_MEM, 5), wrm_flags,
+                    static_cast<uint32_t>(xq_sig_va), static_cast<uint32_t>(xq_sig_va >> 32),
+                    static_cast<uint32_t>(v), 0xffffffffu, 4u
+                };
+                emit_side_raw(wait_w, 7);
+                const uint64_t sf = submit_side();
+                emit_raw(sig_w, 8);
+                const uint64_t qf = submit();
+                const bool q_ok = wait_mem_u64_timeout(fence_mem, qf, 500);
+                const bool s_ok = q_ok && wait_mem_u64_timeout(side_q.fence_mem, sf, 500);
+                if (!q_ok || !s_ok) {
+                    dump_side_state(name, it, v, sf);
+                    return false;
+                }
+            }
+            std::fprintf(stderr, "[side-smoke] %s PASS (%d/%d)\n", name, iters, iters);
+            std::fflush(stderr);
+            return true;
+        };
+        const bool c1 = run_c("C1_RO_GE_BYP", 0u, WRM_GE_MEM_BYP, 200);
+        all_ok = all_ok && c1;
+        if (!c1) {
+            const bool c2 = run_c("C2_GCR_GE_BYP", RM_GCR_ALL, WRM_GE_MEM_BYP, 20);
+            if (!c2) run_c("C3_GCR_EQ_BYP", RM_GCR_ALL, 3u | (1u << 4) | (3u << 25), 10);
+            free_raw(buf_va);
+            return false;
+        }
+
+        // Stage D: fork_side(ro=true) -> k_prefetch_64b -> kick_side -> join_side(ro=true) x100
+        for (int it = 0; it < 100; ++it) {
+            uint64_t tok = 0;
+            if (!fork_side(&tok, true)) {
+                dump_side_state("D_FORK_FAIL", it, xq_main_val, xq_side_val);
+                free_raw(buf_va);
+                return false;
+            }
+            if (!launch_side("k_prefetch_64b", n_wg, 1, 1, 256, 1, 1, pfa, sizeof(pfa))) {
+                dump_side_state("D_LAUNCH_FAIL", it, xq_main_val, xq_side_val);
+                free_raw(buf_va);
+                return false;
+            }
+            kick_side();
+            if (!join_side(tok, true)) {
+                dump_side_state("D_JOIN_FAIL", it, xq_main_val, xq_side_val);
+                free_raw(buf_va);
+                return false;
+            }
+            const uint64_t qf = submit();
+            if (!wait_mem_u64_timeout(fence_mem, qf, 500)) {
+                dump_side_state("D_PINGPONG_TIMEOUT", it, xq_main_val, xq_side_val);
+                free_raw(buf_va);
+                return false;
+            }
+            side_q.koff = 0;
+        }
+        std::fprintf(stderr, "[side-smoke] D_PINGPONG PASS (100/100)\n");
+        std::fflush(stderr);
+
+        // Stage E0: isolate 4x fork+join (no dispatch) vs 1x fork + 4x dispatch vs 4x fork + 4x dispatch + barrier/RM_GCR
+        auto run_e_variant = [&](const char* tag, bool do_forks, bool do_disp, bool do_bar, bool use_ro, int iters) -> bool {
+            for (int it = 0; it < iters; ++it) {
+                uint64_t tok = 0;
+                for (int k = 0; k < 4; ++k) {
+                    if (do_forks || k == 0) {
+                        if (!fork_side(&tok, use_ro)) {
+                            dump_side_state(tag, it, xq_main_val, xq_side_val);
+                            return false;
+                        }
+                    }
+                    if (do_disp) {
+                        if (!launch_side("k_prefetch_64b", n_wg, 1, 1, 256, 1, 1, pfa, sizeof(pfa))) {
+                            dump_side_state(tag, it, xq_main_val, xq_side_val);
+                            return false;
+                        }
+                    }
+                    kick_side();
+                }
+                if (do_bar) barrier_side();
+                if (!join_side(tok, use_ro)) {
+                    dump_side_state(tag, it, xq_main_val, xq_side_val);
+                    return false;
+                }
+                const uint64_t qf = submit();
+                if (!wait_mem_u64_timeout(fence_mem, qf, 500)) {
+                    dump_side_state(tag, it, xq_main_val, xq_side_val);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    const uint64_t sf_chk = submit_side();
+                    const bool s_un = wait_mem_u64_timeout(side_q.fence_mem, sf_chk, 500);
+                    dump_side_state(s_un ? "E_VAR_AFTER_SUB_OK" : "E_VAR_AFTER_SUB_TIMEOUT", it, xq_main_val, xq_side_val);
+                    return false;
+                }
+                side_q.koff = 0;
+            }
+            std::fprintf(stderr, "[side-smoke] %s PASS (%d/%d)\n", tag, iters, iters);
+            std::fflush(stderr);
+            return true;
+        };
+        if (!run_e_variant("E1_4FORK_NODISP_RO", true, false, false, true, 200)) {
+            free_raw(buf_va);
+            return false;
+        }
+        if (!run_e_variant("E2B_1FORK_4DISP_BAR_GCR", false, true, true, false, 500)) {
+            free_raw(buf_va);
+            return false;
+        }
+        if (!run_e_variant("E3_4FORK_4DISP_BAR_GCR", true, true, true, false, 500)) {
+            free_raw(buf_va);
+            return false;
+        }
+
+        // Stage E: KfdSideCapture (4x fork+prefetch -> join -> end_capture -> 20x replay)
+        stream_is_open = false;
+        code_dirty = false;
+        koff = 0;
+        if (!rt.begin_capture()) {
+            std::fprintf(stderr, "[side-smoke] E_BEGIN_CAPTURE FAIL\n");
+            free_raw(buf_va);
+            return false;
+        }
+        uint64_t last_tok = 0;
+        for (int k = 0; k < 4; ++k) {
+            uint64_t tok = 0;
+            if (!fork_side(&tok, true) ||
+                !launch_side("k_prefetch_64b", n_wg, 1, 1, 256, 1, 1, pfa, sizeof(pfa))) {
+                rt.abort_capture();
+                dump_side_state("E_CAP_FAIL", k, xq_main_val, xq_side_val);
+                free_raw(buf_va);
+                return false;
+            }
+            kick_side();
+            last_tok = tok;
+        }
+        barrier_side();
+        join_side(last_tok, false);
+        std::vector<uint32_t> pm4;
+        std::vector<uint8_t> karg;
+        KfdSideCapture sc;
+        uint64_t kgen = 0;
+        if (!rt.end_capture(pm4, karg, kgen, nullptr, &sc) || !sc.valid()) {
+            std::fprintf(stderr, "[side-smoke] E_END_CAPTURE FAIL valid=%d s1_words=%zu\n",
+                         sc.valid() ? 1 : 0, sc.pm4.size());
+            free_raw(buf_va);
+            return false;
+        }
+        std::fprintf(stderr, "[side-smoke] E_CAP shape q0_w=%zu s1_w=%zu s1_karg=%zu forks=%u s1_join_off=%u q0_join_off=%u\n",
+                     pm4.size(), sc.pm4.size(), sc.karg.size(), sc.fork_count, sc.s1_join_off, sc.q0_join_off);
+        std::fflush(stderr);
+        const uint64_t cap_f = submit();
+        if (!wait_mem_u64_timeout(fence_mem, cap_f, 500)) {
+            dump_side_state("E_CAP_RUN_TIMEOUT", 0, xq_main_val, xq_side_val);
+            free_raw(buf_va);
+            return false;
+        }
+        side_q.koff = 0;
+        for (int it = 0; it < 500; ++it) {
+            uint64_t ngen = 0;
+            if (!rt.replay(pm4, karg, kgen, ngen, &sc)) {
+                dump_side_state("E_REPLAY_FAIL", it, xq_main_val, xq_side_val);
+                free_raw(buf_va);
+                return false;
+            }
+            kgen = ngen;
+            const uint64_t rf = submit();
+            if (!wait_mem_u64_timeout(fence_mem, rf, 500)) {
+                dump_side_state("E_REPLAY_TIMEOUT", it, xq_main_val, xq_side_val);
+                // Re-sample after 50ms + dump s1 join packet words + test submit_side() unstick
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                const uint32_t j = sc.s1_join_off;
+                if (j >= 5u && j + 2u < sc.pm4.size()) {
+                    std::fprintf(stderr,
+                        "[side-smoke] E_JOIN_PKT hdr=0x%x ev=0x%x dsel=0x%x lo=0x%x hi=0x%x v_lo=%u v_hi=%u\n",
+                        sc.pm4[j - 5u], sc.pm4[j - 4u], sc.pm4[j - 3u],
+                        sc.pm4[j - 2u], sc.pm4[j - 1u], sc.pm4[j], sc.pm4[j + 1u]);
+                }
+                const uint64_t sf_chk = submit_side();
+                const bool s_un = wait_mem_u64_timeout(side_q.fence_mem, sf_chk, 500);
+                dump_side_state(s_un ? "E_AFTER_SUB_SIDE_OK" : "E_AFTER_SUB_SIDE_TIMEOUT", it, xq_main_val, xq_side_val);
+                free_raw(buf_va);
+                return false;
+            }
+            side_q.koff = 0;
+        }
+        std::fprintf(stderr, "[side-smoke] E_REPLAY PASS (500/500)\n");
+        std::fflush(stderr);
+        free_raw(buf_va);
+        return all_ok;
+    }
     void kick() {
 #if defined(__x86_64__) || defined(_M_X64)
         __builtin_ia32_sfence();
@@ -772,6 +1715,9 @@ struct KfdRuntime::Impl {
             cached_rptr = put;
             koff = 0;
             gl2_clean = true;
+            if (side_q.queue_id >= 0 && side_ro_joined && side_q.put == side_q.committed && !side_capturing) {
+                side_q.koff = 0;
+            }
         }
         return true;
     }
@@ -816,6 +1762,12 @@ struct KfdRuntime::Impl {
         uint64_t span = 0;
         for (const auto& ph : phdrs) {
             if (ph.p_type == PT_LOAD) {
+                if (ph.p_memsz > UINT64_MAX - ph.p_vaddr) {
+                    return fail("HSACO segment virtual range overflow");
+                }
+                if (ph.p_filesz > ph.p_memsz) {
+                    return fail("HSACO segment filesz exceeds memsz");
+                }
                 span = std::max(span, ph.p_vaddr + ph.p_memsz);
             }
         }
@@ -836,7 +1788,8 @@ struct KfdRuntime::Impl {
 
         for (const auto& ph : phdrs) {
             if (ph.p_type == PT_LOAD && ph.p_filesz) {
-                if (ph.p_offset + ph.p_filesz > data.size()) {
+                if (ph.p_offset > data.size() || ph.p_filesz > data.size() - ph.p_offset ||
+                    ph.p_vaddr > span || ph.p_filesz > span - ph.p_vaddr) {
                     return fail_hsaco("invalid HSACO segment");
                 }
                 std::memcpy(code + ph.p_vaddr, data.data() + ph.p_offset, ph.p_filesz);
@@ -846,12 +1799,15 @@ struct KfdRuntime::Impl {
         const Elf64_Shdr* symbol_section = nullptr;
         for (const auto& section : shdrs) {
             if (section.sh_type == SHT_RELA) {
-                if (section.sh_entsize == 0 || section.sh_offset + section.sh_size > data.size()) {
+                if (section.sh_entsize < sizeof(Elf64_Rela) ||
+                    section.sh_offset > data.size() ||
+                    section.sh_size > data.size() - section.sh_offset) {
                     return fail_hsaco("invalid HSACO relocation section");
                 }
-                for (size_t offset = section.sh_offset;
-                     offset < section.sh_offset + section.sh_size;
-                     offset += section.sh_entsize) {
+                const size_t rela_end = static_cast<size_t>(section.sh_offset + section.sh_size);
+                for (size_t offset = static_cast<size_t>(section.sh_offset);
+                     rela_end - offset >= sizeof(Elf64_Rela);
+                     offset += static_cast<size_t>(section.sh_entsize)) {
                     Elf64_Rela rela{};
                     std::memcpy(&rela, data.data() + offset, sizeof(rela));
                     if (ELF64_R_TYPE(rela.r_info) != 13) { // R_AMDGPU_RELATIVE64
@@ -861,7 +1817,10 @@ struct KfdRuntime::Impl {
                         return fail_hsaco("HSACO relocation offset out of bounds");
                     }
                     store_value(code + rela.r_offset,
-                                static_cast<uint64_t>(base + rela.r_addend));
+                                static_cast<uint64_t>(base + static_cast<uint64_t>(rela.r_addend)));
+                    if (rela_end - offset < static_cast<size_t>(section.sh_entsize)) {
+                        break;
+                    }
                 }
             } else if ((section.sh_type == SHT_SYMTAB || section.sh_type == SHT_DYNSYM) &&
                        (!symbol_section || section.sh_size > symbol_section->sh_size)) {
@@ -870,14 +1829,16 @@ struct KfdRuntime::Impl {
             }
         }
         if (!symbol_section || symbol_section->sh_entsize < sizeof(Elf64_Sym) ||
-            symbol_section->sh_offset + symbol_section->sh_size > data.size() ||
+            symbol_section->sh_offset > data.size() ||
+            symbol_section->sh_size > data.size() - symbol_section->sh_offset ||
             symbol_section->sh_link >= shdrs.size()) {
             return fail_hsaco("HSACO has invalid or missing symbol table");
         }
 
-        const size_t symbol_count = symbol_section->sh_size / symbol_section->sh_entsize;
+        const size_t symbol_count = static_cast<size_t>(symbol_section->sh_size / symbol_section->sh_entsize);
         const Elf64_Shdr& strings = shdrs[symbol_section->sh_link];
-        if (strings.sh_offset + strings.sh_size > data.size()) {
+        if (strings.sh_offset > data.size() ||
+            strings.sh_size > data.size() - strings.sh_offset) {
             return fail_hsaco("HSACO has invalid string table");
         }
         const uint8_t* strtab = data.data() + strings.sh_offset;
@@ -905,6 +1866,7 @@ struct KfdRuntime::Impl {
             }
 
             const uint64_t kd_address = base + symbol.st_value;
+            (void)kd_address;
             uint8_t* kd = code + symbol.st_value;
             uint32_t lds = 0, priv = 0, kernarg_size = 0;
             int64_t entry_offset = 0;
@@ -919,8 +1881,23 @@ struct KfdRuntime::Impl {
             std::memcpy(&rsrc2, kd + 52, sizeof(rsrc2));
             std::memcpy(&kcp, kd + 56, sizeof(kcp));
 
-            const uint64_t pgm = kd_address + entry_offset;
-            if (priv || (kcp & KCP_BAD) || !(kcp & KCP_WAVE32) ||
+            uint64_t pgm_off = 0;
+            bool pgm_ok = false;
+            if (entry_offset >= 0) {
+                const uint64_t eo = static_cast<uint64_t>(entry_offset);
+                if (eo < span - symbol.st_value) {
+                    pgm_off = symbol.st_value + eo;
+                    pgm_ok = true;
+                }
+            } else {
+                const uint64_t mag = static_cast<uint64_t>(-(entry_offset + 1)) + 1u;
+                if (mag <= symbol.st_value) {
+                    pgm_off = symbol.st_value - mag;
+                    pgm_ok = (pgm_off < span);
+                }
+            }
+            const uint64_t pgm = pgm_ok ? (base + pgm_off) : 0u;
+            if (!pgm_ok || priv || (kcp & KCP_BAD) || !(kcp & KCP_WAVE32) ||
                 lds > GFX1151_LDS_BYTES || (pgm & 0xff)) {
                 std::fprintf(stderr, "kfd-runtime: WARNING skipped kernel %s (priv=%u lds=%u kcp=0x%x pgm=0x%llx)\n",
                              kernel_name.c_str(), priv, lds, static_cast<unsigned>(kcp),
@@ -945,6 +1922,7 @@ struct KfdRuntime::Impl {
 
         rebuild_flat_table();
         code_dirty = true;
+        side_q.code_dirty = true;
         karg_gen = 0;
         return true;
     }
@@ -1030,10 +2008,7 @@ struct KfdRuntime::Impl {
             user_data[n_ud++] = static_cast<uint32_t>(kernel_args >> 32);
         }
 
-        static const bool simd_dest_cntl = []() {
-            const char* e = std::getenv("GGML_KFD_NO_SIMD_DEST_CNTL");
-            return !(e && e[0] && std::strcmp(e, "0") != 0);
-        }();
+        const bool simd_dest_cntl = kfd_simd_dest_cntl_enabled();
         const uint32_t rlimits = (simd_dest_cntl && (bx * by * bz >= 128u)) ? (1u << 22) : 0u;
 
         uint32_t words[48];
@@ -1139,6 +2114,20 @@ struct KfdRuntime::Impl {
     }
 
     void shutdown() {
+        if (queue_id >= 0 && kfd >= 0 && put != fence_put) {
+            wait(submit());
+        }
+        if (side_q.queue_id >= 0 && kfd >= 0) {
+            if (side_q.put != side_q.fence_put) wait_side(submit_side());
+            uint32_t destroy[2] = {static_cast<uint32_t>(side_q.queue_id), 0};
+            xioctl(IOC_DESTROY_QUEUE, destroy);
+            side_q.queue_id = -1;
+        }
+        if (side_q.db_page) {
+            ::munmap(side_q.db_page, 0x2000);
+            side_q.db_page = nullptr;
+            side_q.doorbell = nullptr;
+        }
         if (queue_id >= 0 && kfd >= 0) {
             const uint64_t current = submit();
             wait(current);
@@ -1304,6 +2293,30 @@ void* KfdRuntime::address(const KfdAllocation& allocation) const {
     return reinterpret_cast<void*>(static_cast<uintptr_t>(allocation.va));
 }
 
+bool KfdRuntime::is_gpu_mapped(const void* ptr, size_t bytes) const {
+    const uint64_t va = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ptr));
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    return impl_ && impl_->is_gpu_mapped_locked(va, bytes);
+}
+
+void KfdRuntime::dump_gpu_ptr_info(const void* ptr, size_t bytes, const char* tag) const {
+    const uint64_t va = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ptr));
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (!impl_) return;
+    uint64_t ava = 0u, asz = 0u;
+    int hit = 0;
+    for (const auto& a : impl_->allocations) {
+        if (va >= a.va && bytes <= a.size && va - a.va <= a.size - bytes) {
+            ava = a.va; asz = a.size; hit = 1; break;
+        }
+    }
+    std::fprintf(stderr, "[side-sync] %s ptr=0x%llx bytes=%zu mapped=%d alloc=[0x%llx..0x%llx) q0_karg_va=0x%llx s1_karg_va=0x%llx\n",
+                 tag ? tag : "", (unsigned long long)va, bytes, hit,
+                 (unsigned long long)ava, (unsigned long long)(ava + asz),
+                 (unsigned long long)impl_->karg_va, (unsigned long long)impl_->side_q.karg_va);
+    std::fflush(stderr);
+}
+
 bool KfdRuntime::load_hsaco(const std::string& path) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (!impl_) {
@@ -1313,6 +2326,11 @@ bool KfdRuntime::load_hsaco(const std::string& path) {
     const bool result = impl_->load_hsaco(path);
     if (!result) {
         last_error_ = impl_->error;
+    } else if (const char* sm = std::getenv("GGML_KFD_SIDE_SMOKE"); sm && sm[0] && std::strcmp(sm, "0") != 0) {
+        const bool ok = impl_->run_side_smoke(*this);
+        if (std::strcmp(sm, "exit") == 0) {
+            std::_Exit(ok ? 0 : 2);
+        }
     }
     return result;
 }
@@ -1380,7 +2398,7 @@ bool KfdRuntime::launch_static(const char* static_name,
         }
         const bool result = impl_->launch_info(*kernel, gx, gy, gz, bx, by, bz, args, args_size);
         if (__builtin_expect(!result, 0)) last_error_ = impl_->error;
-        static const bool sync_each = (std::getenv("GGML_KFD_SYNC_EACH") != nullptr);
+        const bool sync_each = kfd_sync_each_enabled();
         if (__builtin_expect(sync_each && result, 0)) {
             std::fprintf(stderr, "[SYNC] %s g=(%u,%u,%u) b=(%u,%u,%u)\n", static_name, gx, gy, gz, bx, by, bz);
             std::fflush(stderr);
@@ -1402,7 +2420,7 @@ bool KfdRuntime::launch(const char* name,
         }
         const bool result = impl_->launch(name, gx, gy, gz, bx, by, bz, args, args_size);
         if (__builtin_expect(!result, 0)) last_error_ = impl_->error;
-        static const bool sync_each = (std::getenv("GGML_KFD_SYNC_EACH") != nullptr);
+        const bool sync_each = kfd_sync_each_enabled();
         if (__builtin_expect(sync_each && result, 0)) {
             std::fprintf(stderr, "[SYNC] %s g=(%u,%u,%u) b=(%u,%u,%u)\n", name, gx, gy, gz, bx, by, bz);
             std::fflush(stderr);
@@ -1523,7 +2541,15 @@ bool KfdRuntime::finish() {
             last_error_ = "KFD runtime is not initialized";
             return false;
         }
-        const bool result = impl_->wait(impl_->submit());
+        // Always submit & wait q0 BEFORE wait_side(): s1 may be waiting on a q0 RELEASE_MEM!
+        // (When join_side() is in q0, join_side() already called kick_side() so s1 is live.)
+        const bool ok_main = impl_->wait(impl_->submit());
+        bool ok_side = true;
+        if (__builtin_expect(impl_->side_q.queue_id >= 0 && impl_->side_q.put != impl_->side_q.fence_put, 0)) {
+            impl_->side_wait_tag = "finish_tl";
+            ok_side = impl_->wait_side(impl_->submit_side());
+        }
+        const bool result = ok_main && ok_side;
         if (__builtin_expect(!result, 0)) last_error_ = impl_->error;
         return result;
     }
@@ -1532,11 +2558,92 @@ bool KfdRuntime::finish() {
         last_error_ = "KFD runtime is not initialized";
         return false;
     }
-    const bool result = impl_->wait(impl_->submit());
+    const bool ok_main = impl_->wait(impl_->submit());
+    bool ok_side = true;
+    if (impl_->side_q.queue_id >= 0 && impl_->side_q.put != impl_->side_q.fence_put) {
+        impl_->side_wait_tag = "finish_lk";
+        ok_side = impl_->wait_side(impl_->submit_side());
+    }
+    const bool result = ok_main && ok_side;
     if (!result) {
         last_error_ = impl_->error;
     }
     return result;
+}
+
+bool KfdRuntime::has_side_queue() {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    return impl_ && impl_->ensure_side_queue();
+}
+
+bool KfdRuntime::fork_side(uint64_t* token, bool ro) {
+    if (__builtin_expect(g_tl_batch_rt == this, 1)) {
+        return impl_ && impl_->fork_side(token, ro);
+    }
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    return impl_ && impl_->fork_side(token, ro);
+}
+
+bool KfdRuntime::join_side(uint64_t token, bool ro) {
+    if (__builtin_expect(g_tl_batch_rt == this, 1)) {
+        if (!impl_) return false;
+        const bool ok = impl_->join_side(token, ro);
+        if (!ok) last_error_ = impl_->error;
+        return ok;
+    }
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (!impl_) return false;
+    const bool ok = impl_->join_side(token, ro);
+    if (!ok) last_error_ = impl_->error;
+    return ok;
+}
+
+void KfdRuntime::kick_side() {
+    if (__builtin_expect(g_tl_batch_rt == this, 1)) {
+        if (impl_) impl_->kick_side();
+        return;
+    }
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (impl_) impl_->kick_side();
+}
+
+bool KfdRuntime::launch_on(int qid, const char* name,
+                           uint32_t gx, uint32_t gy, uint32_t gz,
+                           uint32_t bx, uint32_t by, uint32_t bz,
+                           const void* args, size_t args_size) {
+    if (qid == 0) return launch(name, gx, gy, gz, bx, by, bz, args, args_size);
+    if (__builtin_expect(g_tl_batch_rt == this, 1)) {
+        if (!impl_) {
+            last_error_ = "KFD runtime is not initialized";
+            return false;
+        }
+        const bool ok = impl_->launch_side(name, gx, gy, gz, bx, by, bz, args, args_size);
+        if (!ok) last_error_ = impl_->error;
+        return ok;
+    }
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (!impl_) {
+        last_error_ = "KFD runtime is not initialized";
+        return false;
+    }
+    const bool ok = impl_->launch_side(name, gx, gy, gz, bx, by, bz, args, args_size);
+    if (!ok) last_error_ = impl_->error;
+    return ok;
+}
+
+bool KfdRuntime::barrier_on(int qid) {
+    if (qid == 0) return barrier();
+    if (__builtin_expect(g_tl_batch_rt == this, 1)) {
+        if (!impl_) return false;
+        const bool ok = impl_->barrier_side();
+        if (!ok) last_error_ = impl_->error;
+        return ok;
+    }
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (!impl_) return false;
+    const bool ok = impl_->barrier_side();
+    if (!ok) last_error_ = impl_->error;
+    return ok;
 }
 
 bool KfdRuntime::mark_host_written() {
@@ -1546,12 +2653,22 @@ bool KfdRuntime::mark_host_written() {
             return false;
         }
         if (__builtin_expect(impl_->put != impl_->fence_put, 0)) {
-            if (impl_->capturing) impl_->capture_overflow = true;
+            if (impl_->capturing) {
+                impl_->capture_overflow = true;
+                impl_->side_capture_failed = true;
+            }
             if (!impl_->wait(impl_->submit())) {
                 last_error_ = impl_->error;
                 return false;
             }
         }
+        if (__builtin_expect(impl_->side_q.queue_id >= 0 && impl_->side_q.put != impl_->side_q.fence_put, 0)) {
+            if (!impl_->wait_side(impl_->submit_side())) {
+                last_error_ = impl_->error;
+                return false;
+            }
+        }
+        impl_->side_q.stream_is_open = false;
         impl_->stream_is_open = false;
         impl_->host_dirty = true;
         return true;
@@ -1562,18 +2679,36 @@ bool KfdRuntime::mark_host_written() {
         return false;
     }
     if (impl_->put != impl_->fence_put) {
-        if (impl_->capturing) impl_->capture_overflow = true;
+        if (impl_->capturing) {
+            impl_->capture_overflow = true;
+            impl_->side_capture_failed = true;
+        }
         if (!impl_->wait(impl_->submit())) {
             last_error_ = impl_->error;
             return false;
         }
     }
+    if (impl_->side_q.queue_id >= 0 && impl_->side_q.put != impl_->side_q.fence_put) {
+        if (!impl_->wait_side(impl_->submit_side())) {
+            last_error_ = impl_->error;
+            return false;
+        }
+    }
     // Force open_stream() to emit ACQUIRE_MEM/AM_READ_INV before the next launch.
+    impl_->side_q.stream_is_open = false;
     impl_->stream_is_open = false;
     impl_->host_dirty = true;
     return true;
 }
 
+
+bool KfdRuntime::is_capturing() const {
+    if (__builtin_expect(g_tl_batch_rt == this, 1)) {
+        return impl_ && (impl_->capturing || impl_->patching);
+    }
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    return impl_ && (impl_->capturing || impl_->patching);
+}
 
 bool KfdRuntime::begin_capture() {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
@@ -1587,6 +2722,7 @@ bool KfdRuntime::begin_capture() {
     impl_->capture_words.reserve(16384);
     impl_->capture_events.clear();
     impl_->capture_events.reserve(1024);
+    impl_->clear_side_capture();
     impl_->karg_gen = 0;
     return true;
 }
@@ -1594,18 +2730,43 @@ bool KfdRuntime::begin_capture() {
 bool KfdRuntime::end_capture(std::vector<uint32_t>& out_pm4,
                              std::vector<uint8_t>& out_karg,
                              uint64_t& out_karg_gen,
-                             std::vector<KfdCaptureEvent>* out_events) {
+                             std::vector<KfdCaptureEvent>* out_events,
+                             KfdSideCapture* out_side) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (!impl_ || !impl_->capturing) return false;
     impl_->capturing = false;
+    if (out_side) out_side->clear();
+    const bool had_side = impl_->side_capturing;
     const size_t max_ring_words = (RING_BYTES / sizeof(uint32_t)) - 128u;
-    if (impl_->capture_overflow || impl_->capture_words.empty() ||
+    const size_t max_side_words = (Impl::SIDE_RING_BYTES / sizeof(uint32_t)) - 128u;
+    const bool side_bad = had_side && (
+        !out_side || impl_->side_capture_failed || !impl_->side_ro_joined ||
+        impl_->side_s1_join_off == UINT32_MAX || impl_->side_q0_join_off == UINT32_MAX ||
+        impl_->side_capture_words.empty() || impl_->side_capture_words.size() > max_side_words ||
+        impl_->side_q.koff > Impl::SIDE_KARG_BYTES ||
+        impl_->side_q0_fork_offs.size() != impl_->side_fork_count ||
+        impl_->side_s1_fork_offs.size() != impl_->side_fork_count);
+    if (impl_->capture_overflow || side_bad || impl_->capture_words.empty() ||
         impl_->capture_words.size() > max_ring_words || impl_->koff > impl_->karg_size) {
         impl_->capture_words.clear();
         impl_->capture_events.clear();
+        impl_->clear_side_capture();
         impl_->karg_gen = 0;
         return false;
     }
+    if (had_side && out_side) {
+        out_side->pm4 = std::move(impl_->side_capture_words);
+        out_side->karg.resize(impl_->side_q.koff);
+        if (impl_->side_q.koff > 0) {
+            std::memcpy(out_side->karg.data(), reinterpret_cast<const void*>(impl_->side_q.karg_va), impl_->side_q.koff);
+        }
+        out_side->q0_fork_offs = std::move(impl_->side_q0_fork_offs);
+        out_side->s1_fork_offs = std::move(impl_->side_s1_fork_offs);
+        out_side->s1_join_off  = impl_->side_s1_join_off;
+        out_side->q0_join_off  = impl_->side_q0_join_off;
+        out_side->fork_count   = impl_->side_fork_count;
+    }
+    impl_->clear_side_capture();
     out_pm4 = std::move(impl_->capture_words);
     if (out_events) {
         *out_events = std::move(impl_->capture_events);
@@ -1628,6 +2789,7 @@ void KfdRuntime::abort_capture() {
     impl_->capture_overflow = false;
     impl_->capture_words.clear();
     impl_->capture_events.clear();
+    impl_->clear_side_capture();
     impl_->karg_gen = 0;
 }
 
@@ -1721,7 +2883,8 @@ bool KfdRuntime::replay_patched(const std::vector<uint32_t>& pm4_words,
                                 const std::vector<KfdKargPatch>& patches,
                                 const std::vector<uint8_t>& patch_bytes,
                                 uint64_t expected_karg_gen,
-                                uint64_t& out_karg_gen) {
+                                uint64_t& out_karg_gen,
+                                const KfdSideCapture* side_cap) {
     std::unique_lock<std::recursive_mutex> lock(mutex_, std::defer_lock);
     if (__builtin_expect(g_tl_batch_rt != this, 0)) {
         lock.lock();
@@ -1733,6 +2896,9 @@ bool KfdRuntime::replay_patched(const std::vector<uint32_t>& pm4_words,
     constexpr size_t max_ring_words = (RING_BYTES / sizeof(uint32_t)) - 128u;
     if (impl_->code_dirty || pm4_words.empty() || pm4_words.size() > max_ring_words ||
         karg_backup.size() > impl_->karg_size) {
+        return false;
+    }
+    if (side_cap && !side_cap->pm4.empty() && !side_cap->valid()) {
         return false;
     }
     for (const auto& p : patches) {
@@ -1787,8 +2953,7 @@ bool KfdRuntime::replay_patched(const std::vector<uint32_t>& pm4_words,
     }
 
     impl_->gl2_clean = false;
-    impl_->emit_raw(pm4_words.data(), pm4_words.size());
-    if (!impl_->error.empty()) {
+    if (!impl_->emit_replay_stream(pm4_words, side_cap) || !impl_->error.empty()) {
         impl_->koff = 0;
         impl_->stream_is_open = false;
         impl_->karg_gen = 0;
@@ -1801,7 +2966,8 @@ bool KfdRuntime::replay_patched(const std::vector<uint32_t>& pm4_words,
 bool KfdRuntime::replay(const std::vector<uint32_t>& pm4_words,
                         const std::vector<uint8_t>& karg_backup,
                         uint64_t expected_karg_gen,
-                        uint64_t& out_karg_gen) {
+                        uint64_t& out_karg_gen,
+                        const KfdSideCapture* side_cap) {
     std::unique_lock<std::recursive_mutex> lock(mutex_, std::defer_lock);
     if (__builtin_expect(g_tl_batch_rt != this, 0)) {
         lock.lock();
@@ -1813,6 +2979,9 @@ bool KfdRuntime::replay(const std::vector<uint32_t>& pm4_words,
     constexpr size_t max_ring_words = (RING_BYTES / sizeof(uint32_t)) - 128u;
     if (impl_->code_dirty || pm4_words.empty() || pm4_words.size() > max_ring_words ||
         karg_backup.size() > impl_->karg_size) {
+        return false;
+    }
+    if (side_cap && !side_cap->pm4.empty() && !side_cap->valid()) {
         return false;
     }
     if (impl_->put != impl_->fence_put) {
@@ -1849,8 +3018,7 @@ bool KfdRuntime::replay(const std::vector<uint32_t>& pm4_words,
 
     // Single-shot packet-boundary-safe WC memcpy of entire cached PM4 stream (fits in 1 MiB ring).
     impl_->gl2_clean = false;
-    impl_->emit_raw(pm4_words.data(), pm4_words.size());
-    if (!impl_->error.empty()) {
+    if (!impl_->emit_replay_stream(pm4_words, side_cap) || !impl_->error.empty()) {
         impl_->koff = 0;
         impl_->stream_is_open = false;
         impl_->karg_gen = 0;

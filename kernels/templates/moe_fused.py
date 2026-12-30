@@ -197,7 +197,6 @@ void {symbol}(const kfd_u8 * ag, const kfd_u8 * au, const float * x, float * y,
 {sub_decl}
     const kfd_u32 roff = 0u;
     float accg = 0.0f, accu = 0.0f;
-    #pragma clang loop unroll(disable)
     for (kfd_u32 g = g0; g < {n_groups}u; g += {groups_per_wave}u) {{
 {loop_body}
     }}
@@ -228,11 +227,75 @@ def emit_moe_down_wsum_m1(symbol: str, spec: dict[str, Any]) -> str:
     role_macro = ROLE_TO_MACRO[role]
     aux_sfx = role_aux_suffix(role)
     wg_waves = max(1, min(8, int(spec.get("tile") or 4)))
+    rpw = int(spec.get("rpw") or 1)
+    if rpw not in (1, 2, 4):
+        rpw = 1
     bx = wg_waves * 32
 
     lanes_per_grp, sb_base = _DEFAULT_LANES.get(fmt, (1, ""))
     groups_per_wave = 32 // lanes_per_grp
     fn = f"{sb_base}_{aux_sfx}" if lanes_per_grp > 1 else f"{dec.dot_group_helper}_{aux_sfx}"
+
+    # Pure-geometry sub-wave packing for moe_down (100% lane util when row < 32 lanes,
+    # e.g. q4_k K=512 -> 16 lanes/row => 2 rows/wave, 0 LDS, 0 barrier, zero format branches!).
+    lanes_per_row = n_groups * lanes_per_grp
+    if rpw in (2, 4) and lanes_per_row * rpw == 32 and lanes_per_row in (8, 16):
+        red_fn = "kfd_subwave_reduce_16_f32" if lanes_per_row == 16 else "kfd_subwave_reduce_8_f32"
+        row_shift = lanes_per_row.bit_length() - 1
+        row_mask = lanes_per_row - 1
+        if lanes_per_grp > 1:
+            g_expr = f"((lane & {row_mask}u) >> {lanes_per_grp.bit_length() - 1}u)"
+            sub_decl = f"    const kfd_u32 sub = lane & {lanes_per_grp - 1}u;\n    const kfd_u32 g0  = {g_expr};"
+            call_sub = f"{fn}(ra, g0 * {dec.block_bytes}u, sub, xp + g0 * {dec.block_elems}u)"
+        else:
+            sub_decl = f"    const kfd_u32 g0  = lane & {row_mask}u;"
+            call_sub = f"{fn}(ra, g0 * {dec.block_bytes}u, xp + g0 * {dec.block_elems}u)"
+        return f"""
+/* kfd-v2 fused MoE DOWN+WSUM M=1 (subwave {rpw}r/wave, {lanes_per_row}L/row, 100% util): fmt={fmt} K={K} stride={stride_b}B role={role} w={wg_waves} */
+{_WAVE_REDUCE_HELPER}
+__attribute__((amdgpu_kernel, amdgpu_flat_work_group_size({bx}, {bx})))
+void {symbol}(const kfd_u8 * as, const float * x, const float * probs, float * y,
+              const kfd_u8 * ids, const float * bd, const float * sa,
+              kfd_u32 N, kfd_u32 n_slots, kfd_u32 x_ne1, kfd_u32 sa_m,
+              kfd_u64 ids_nb0, kfd_u64 as_nb2, kfd_u64 x_nb1,
+              kfd_u64 y_nb0, kfd_u64 bd_nb1, kfd_u64 sa_nb0, kfd_u64 sa_nb1) {{
+    KFD_ASSERT_MALL_AUX_SAFE({role_macro}, KFD_AUX_FOR_ROLE({role_macro}));
+    KFD_ASSERT_NO_BARE_DLC(KFD_AUX_FOR_ROLE({role_macro}));
+    const kfd_u32 tid = __builtin_amdgcn_workitem_id_x();
+    const kfd_u32 wid = tid >> 5;
+    const kfd_u32 lane = tid & 31u;
+    const kfd_u32 row = (__builtin_amdgcn_workgroup_id_x() * {wg_waves}u + wid) * {rpw}u + (lane >> {row_shift}u);
+    const int valid_row = (row < N);
+    const kfd_u32 safe_row = valid_row ? row : 0u;
+{sub_decl}
+    float total_acc = 0.0f;
+    float bias_acc  = 0.0f;
+    if (valid_row) {{
+        for (kfd_u32 s = 0u; s < n_slots; ++s) {{
+            const kfd_u32 eid = (kfd_u32)*(const int *)(ids + (kfd_u64)s * ids_nb0);
+            const float p_s = probs[s];
+            const kfd_u8 * pa = as + (kfd_u64)eid * as_nb2 + (kfd_u64)safe_row * {stride_b}u;
+            const __amdgpu_buffer_rsrc_t ra = kfd_mk_rsrc(pa, {n_groups * dec.block_bytes}u);
+            const kfd_u32 xs = (s < x_ne1) ? s : 0u;
+            const float * xp = (const float *)((const kfd_u8 *)x + (kfd_u64)xs * x_nb1);
+            total_acc += p_s * {call_sub};
+            if ((lane & {row_mask}u) == 0u && bd) {{
+                bias_acc += p_s * *(const float *)((const kfd_u8 *)bd + (kfd_u64)eid * bd_nb1 + (kfd_u64)safe_row * 4u);
+            }}
+        }}
+    }}
+    float total = {red_fn}(total_acc);
+    if ((lane & {row_mask}u) == 0u && valid_row) {{
+        total += bias_acc;
+        if (sa) {{
+            for (kfd_u32 j = 0u; j < sa_m; ++j) {{
+                total += *(const float *)((const kfd_u8 *)sa + (kfd_u64)j * sa_nb1 + (kfd_u64)safe_row * sa_nb0);
+            }}
+        }}
+        *(float *)((kfd_u8 *)y + (kfd_u64)safe_row * y_nb0) = total;
+    }}
+}}
+"""
 
     def call_expr(ge: str) -> str:
         if lanes_per_grp > 1:

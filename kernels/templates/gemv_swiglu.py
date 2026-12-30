@@ -123,7 +123,7 @@ void {symbol}(const kfd_u8 * Wg, const kfd_u8 * Wu, const float * x, float * y, 
     ag = kfd_wave_reduce_f32(ag, lane);
     au = kfd_wave_reduce_f32(au, lane);
     if (lane == 0u) {{ s_pg[wid] = ag; s_pu[wid] = au; }}
-    __builtin_amdgcn_s_barrier();
+    KFD_LDS_BARRIER();
     if (tid == 0u) {{
         float tg = 0.0f, tu = 0.0f;
         #pragma unroll

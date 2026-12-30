@@ -24,7 +24,10 @@ from templates.elem import emit_elem_copy, emit_elem_read_bw  # noqa: E402
 from templates.fa import emit_fa_decode  # noqa: E402
 from templates.gemv import emit_gemv  # noqa: E402
 from templates.gemv_swiglu import emit_gemv_swiglu  # noqa: E402
+from templates.gemm_wmma import emit_wmma_128x256_dba64  # noqa: E402
+from templates.hc_prefill import emit_hc_post_sig_rms_pack, emit_wmma_hc_pre_pack  # noqa: E402
 from templates.moe_bf16 import emit_moe_bf16  # noqa: E402
+from templates.moe_wmma import emit_moe_wmma_128_down_db64, emit_moe_wmma_128_glu_db64  # noqa: E402
 from templates.moe_gemv import emit_moe_gemv  # noqa: E402
 
 _EMITTERS = {
@@ -35,6 +38,11 @@ _EMITTERS = {
     "fa": emit_fa_decode,
     "elem_copy": emit_elem_copy,
     "elem_read_bw": emit_elem_read_bw,
+    "wmma_dba64": emit_wmma_128x256_dba64,
+    "hc_pre_pack": emit_wmma_hc_pre_pack,
+    "hc_post_pack": emit_hc_post_sig_rms_pack,
+    "moe_glu_db64": emit_moe_wmma_128_glu_db64,
+    "moe_down_db64": emit_moe_wmma_128_down_db64,
 }
 
 

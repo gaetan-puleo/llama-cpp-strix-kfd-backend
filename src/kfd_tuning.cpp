@@ -37,24 +37,6 @@ void apply_value(KfdTuning& tuning, const std::string& key, const std::string& r
         } else if (value == "auto") {
             tuning.elem_mode = KfdTuning::ElemMode::Auto;
         }
-    } else if (key == "matmul" || key == "matmul_mode") {
-        if (value == "lane0" || value == "scalar") {
-            tuning.matmul_mode = KfdTuning::MatmulMode::Lane0;
-        } else if (value == "wave32" || value == "wave" || value == "t32") {
-            tuning.matmul_mode = KfdTuning::MatmulMode::Wave32;
-        } else if (value == "auto") {
-            tuning.matmul_mode = KfdTuning::MatmulMode::Auto;
-        }
-    } else if (key == "bench_warmup") {
-        try {
-            tuning.bench_warmup = std::max(0, std::stoi(value));
-        } catch (...) {
-        }
-    } else if (key == "bench_iters") {
-        try {
-            tuning.bench_iters = std::max(1, std::stoi(value));
-        } catch (...) {
-        }
     }
 }
 
@@ -87,9 +69,6 @@ KfdTuning KfdTuning::load() {
         const char* key;
     } env_overrides[] = {
         {"GGML_KFD_ELEM", "elem"},
-        {"GGML_KFD_MATMUL", "matmul"},
-        {"GGML_KFD_BENCH_WARMUP", "bench_warmup"},
-        {"GGML_KFD_BENCH_ITERS", "bench_iters"},
     };
     for (const auto& entry : env_overrides) {
         const char* value = std::getenv(entry.env_name);

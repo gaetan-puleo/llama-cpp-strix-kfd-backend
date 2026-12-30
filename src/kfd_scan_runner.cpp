@@ -173,13 +173,18 @@ int main(int argc, char** argv) {
         const uint32_t y_ne1 = (sh.kind == K_MOE_GLU) ? n_slots : 1u;
         KfdAllocation aX = rt.alloc(uint64_t(sh.K) * x_ne1 * 4u, false);
         KfdAllocation aY = rt.alloc(uint64_t(N) * y_ne1 * 4u, false);
+        KfdAllocation aAdd = (sh.kind == K_GEMV) ? rt.alloc(uint64_t(N) * 4u, false) : KfdAllocation{};
         KfdAllocation aIds = is_moe ? rt.alloc(uint64_t(n_slots) * 4u, false) : KfdAllocation{};
         KfdAllocation aProbs = (sh.kind == K_MOE_DOWN) ? rt.alloc(uint64_t(n_slots) * 4u, false) : KfdAllocation{};
 
         fill_bytes(static_cast<uint8_t*>(rt.address(aW)), ring_bytes, 17u, 3u);
         if (is_dual) fill_bytes(static_cast<uint8_t*>(rt.address(aWu)), ring_bytes, 13u, 5u);
         auto* hx = static_cast<float*>(rt.address(aX));
-        for (uint32_t i = 0; i < sh.K * x_ne1; ++i) hx[i] = float(int(i % 7) - 3) * 0.125f;
+        for (uint32_t i = 0; i < sh.K * x_ne1; ++i) hx[i] = float(int((i * 5u + 1u) % 13u) - 6) * 0.25f;
+        if (sh.kind == K_GEMV) {
+            auto* ha = static_cast<float*>(rt.address(aAdd));
+            for (uint32_t i = 0; i < N; ++i) ha[i] = float(int((i * 3u + 2u) % 11u) - 5) * 0.125f;
+        }
         if (is_moe) {
             auto* hi = static_cast<int32_t*>(rt.address(aIds));
             for (uint32_t s = 0; s < n_slots; ++s) hi[s] = int32_t(s);
@@ -205,7 +210,7 @@ int main(int argc, char** argv) {
         };
 
         uint32_t iter_ctr = 0;
-        auto encode_launch = [&](KfdRuntime::KernelHandle kh, const Cand& c, uint32_t sl) -> bool {
+        auto encode_launch = [&](KfdRuntime::KernelHandle kh, const Cand& c, uint32_t sl, bool test_add) -> bool {
             const uint64_t off = uint64_t(sl) * slice_bytes;
             const uint64_t w_va = aW.va + off;
             const uint64_t wu_va = aWu.va + off;
@@ -213,7 +218,7 @@ int main(int argc, char** argv) {
             GemvArgs ga{}; SwArgs sa{}; MoeGluArgs mga{}; MoeDownArgs mda{};
             const void* ap = nullptr; size_t asz = 0;
             if (sh.kind == K_GEMV) {
-                ga = GemvArgs{w_va, aX.va, aY.va, 0ULL, N};
+                ga = GemvArgs{w_va, aX.va, aY.va, test_add ? aAdd.va : 0ULL, N};
                 gx = c.coop ? N : ((N + c.waves * c.rpw - 1u) / (c.waves * c.rpw));
                 ap = &ga; asz = sizeof(ga);
             } else if (sh.kind == K_SWIGLU) {
@@ -242,7 +247,7 @@ int main(int argc, char** argv) {
             }
             return rt.launch_handle(kh, gx, gy, 1, bx, 1, 1, ap, asz);
         };
-        auto launch_timed = [&](const Cand& c, bool use_slice0) -> double {
+        auto launch_timed = [&](const Cand& c, bool use_slice0, bool test_add = false) -> double {
             auto kh = rt.find_kernel(c.symbol.c_str());
             if (!kh) return 1e12;
             const uint32_t reps = use_slice0 ? 1u : burst;
@@ -251,7 +256,7 @@ int main(int argc, char** argv) {
             rt.record_timestamp(ts.va);
             for (uint32_t b = 0; b < reps; ++b) {
                 const uint32_t sl = use_slice0 ? 0u : (iter_ctr++ % n_slices);
-                if (!encode_launch(kh, c, sl)) return 1e12;
+                if (!encode_launch(kh, c, sl, test_add)) return 1e12;
                 if (reps > 1u && b + 1u < reps) rt.barrier();
             }
             rt.barrier();
@@ -261,19 +266,43 @@ int main(int argc, char** argv) {
         };
 
         const size_t nc = sh.cands.size();
-        for (int w = 0; w < 6; ++w) (void)launch_timed(sh.cands[0], false);
+        // Choose a non-cooperative, single-wave reference (never trust coop=1 as ground truth).
+        size_t ref_idx = 0;
+        for (size_t i = 0; i < nc; ++i) {
+            if (sh.cands[i].coop == 0 && sh.cands[i].waves == 1 && sh.cands[i].rpw == 1) {
+                ref_idx = i;
+                break;
+            }
+        }
+        if (sh.cands[ref_idx].coop != 0) {
+            for (size_t i = 0; i < nc; ++i) {
+                if (sh.cands[i].coop == 0) { ref_idx = i; break; }
+            }
+        }
+        for (int w = 0; w < 6; ++w) (void)launch_timed(sh.cands[ref_idx], false);
 
         const uint32_t out_elems = N * y_ne1;
+        const bool check_add = (sh.kind == K_GEMV);
+        auto poison_y = [&]() {
+            auto* py = static_cast<uint32_t*>(rt.address(aY));
+            for (uint32_t k = 0; k < out_elems; ++k) py[k] = 0x7fc00000u; // quiet NaN
+            rt.mark_host_written();
+        };
         std::vector<float> ref(out_elems, 0.0f);
-        (void)launch_timed(sh.cands[0], true);
+        poison_y();
+        (void)launch_timed(sh.cands[ref_idx], true, check_add);
         std::memcpy(ref.data(), rt.address(aY), size_t(out_elems) * 4u);
         std::vector<uint8_t> cand_ok(nc, 1);
-        for (size_t i = 1; i < nc; ++i) {
-            // Clear aY before each candidate so a silent no-op/failed launch cannot pass via stale data!
-            std::memset(rt.address(aY), 0, size_t(out_elems) * 4u);
-            rt.mark_host_written();
-            double tu = launch_timed(sh.cands[i], true);
-            if (tu >= 1e11) { cand_ok[i] = 0; continue; }
+        for (uint32_t k = 0; k < out_elems; ++k) {
+            if (!std::isfinite(ref[k])) { cand_ok[ref_idx] = 0; break; }
+        }
+        uint32_t n_fail = 0;
+        for (size_t i = 0; i < nc; ++i) {
+            if (i == ref_idx) continue;
+            // Poison aY with NaN before each candidate so partial/skipped writes cannot pass!
+            poison_y();
+            double tu = launch_timed(sh.cands[i], true, check_add);
+            if (tu >= 1e11) { cand_ok[i] = 0; ++n_fail; continue; }
             auto* hy = static_cast<const float*>(rt.address(aY));
             bool finite_ok = true;
             float max_diff = 0.0f;
@@ -283,7 +312,18 @@ int main(int argc, char** argv) {
                 scale = std::max(scale, std::fabs(ref[k]));
                 max_diff = std::max(max_diff, std::fabs(hy[k] - ref[k]));
             }
-            if (!finite_ok || max_diff > 1e-2f * scale) cand_ok[i] = 0;
+            if (!finite_ok || max_diff > 1e-4f * scale) {
+                cand_ok[i] = 0;
+                ++n_fail;
+                if (n_fail <= 5) {
+                    std::fprintf(stderr, "[scan-parity-FAIL] %s: finite=%d max_diff=%.3e scale=%.3e\n",
+                                 sh.cands[i].symbol.c_str(), int(finite_ok), double(max_diff), double(scale));
+                }
+            }
+        }
+        if (n_fail > 0) {
+            std::fprintf(stderr, "[scan-parity] %s: rejected %u/%zu candidates (tol=1e-4, add_p=%d)\n",
+                         sh.shape_key.c_str(), n_fail, nc, int(check_add));
         }
         // Reject impossible >800 GB/s phantom timings (e.g., silent driver skip or bad timestamp)
         const double min_sane_us = double(is_dual ? 2ULL * slice_bytes : slice_bytes) / 1e12 * 1e6; // 1000 GB/s ceiling
@@ -306,13 +346,17 @@ int main(int argc, char** argv) {
             std::sort(v.begin(), v.end());
             return v[v.size() / 2];
         };
-        double base_us = med_of(times[0]);
-        size_t best_i = 0;
+        double base_us = med_of(times[ref_idx]);
+        size_t best_i = ref_idx;
         double best_us = base_us;
-        for (size_t i = 1; i < nc; ++i) {
+        for (size_t i = 0; i < nc; ++i) {
             if (!cand_ok[i]) continue;
             double u = med_of(times[i]);
             if (u < best_us) { best_us = u; best_i = i; }
+        }
+        if (!cand_ok[best_i]) {
+            std::fprintf(stderr, "[scan-parity] ERROR: no valid candidate for %s!\n", sh.shape_key.c_str());
+            return 3;
         }
         const auto& w = sh.cands[best_i];
         const double active_b = double(is_dual ? 2ULL * slice_bytes : slice_bytes);
@@ -325,6 +369,7 @@ int main(int argc, char** argv) {
 
         if (sh.kind == K_MOE_DOWN) rt.release(aProbs);
         if (is_moe) rt.release(aIds);
+        if (sh.kind == K_GEMV) rt.release(aAdd);
         rt.release(aY); rt.release(aX); if (is_dual) rt.release(aWu); rt.release(aW);
     }
     rt.release(ts);

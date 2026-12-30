@@ -5,6 +5,7 @@
 #include "kfd_model_spec.h"
 #include "kfd_planner.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -19,9 +20,9 @@ namespace kfd_v2 {
 struct KfdV2BridgeState {
     KfdHwProfile hw = KfdHwProfile::strix_halo_default();
     KfdLayoutRegistry layouts;
-    uint64_t last_model_key = 0;
-    uint64_t optimize_calls = 0;
-    uint64_t dispatched_ops = 0;
+    std::atomic<uint64_t> last_model_key{0};
+    std::atomic<uint64_t> optimize_calls{0};
+    std::atomic<uint64_t> dispatched_ops{0};
     std::string loaded_overlay_hsaco;
     std::string loaded_winners_path;
     GraphPlanSummary last_summary{};
@@ -89,6 +90,12 @@ bool bridge_try_dispatch_rms_norm(void* runtime_ptr,
                                   float eps, float inv_cols,
                                   uint64_t x_nb1, uint64_t y_nb1);
 
+// Fast O(1) live dispatch hook for kfd-v2 multi-M batched GEMV (M in [2, 8], MTP/DFlash verify).
+bool bridge_try_dispatch_mm(void* runtime_ptr,
+                            const ggml_tensor* W,
+                            const ggml_tensor* X,
+                            const ggml_tensor* Y);
+
 // Zero-external-tool in-process whole-graph autotuner (GGML_KFD_V2_AUTOTUNE=1).
 // Sweeps {base, mall_pin, stream_cold} x {swiglu=0,1} directly on live M=1 decode
 // graphs, caches the winner next to winners.tsv keyed by (hw_fp, model_key, hsaco),
@@ -97,5 +104,49 @@ bool bridge_autotune_probing() noexcept;
 uint64_t bridge_autotune_gen() noexcept;
 void bridge_autotune_begin_graph(void* runtime_ptr, const ggml_cgraph* cgraph);
 void bridge_autotune_end_graph();
+
+// Dynamic kfd-v2 prefill overlay dispatch & GPU-timestamp autotuning.
+// Enabled when GGML_KFD_V2_PREFILL_HSACO points to a prefill_v2_overlay_*.hsaco
+// built by kernels/prefill_scanner.py. Zero cost when unset; falls back cleanly
+// to static kfd_kernels.hsaco whenever a shape is unaligned or not covered.
+bool bridge_try_dispatch_wmma_dba64(void* runtime_ptr,
+                                    void* ts_alloc_ptr,
+                                    int ggml_type_id,
+                                    bool is_bf16_eff,
+                                    const void* a_ptr, const void* b_ptr, void* c_ptr,
+                                    uint32_t n, uint32_t m, uint32_t k,
+                                    uint32_t batch2, uint32_t r2, uint32_t r3, uint32_t n_tiles,
+                                    uint64_t a_nb1, uint64_t a_nb2, uint64_t a_nb3,
+                                    uint64_t b_nb1, uint64_t b_nb2, uint64_t b_nb3,
+                                    uint64_t c_nb0, uint64_t c_nb1, uint64_t c_nb2, uint64_t c_nb3,
+                                    const void* sa_ptr,
+                                    uint32_t gx, uint32_t bz);
+
+bool bridge_try_dispatch_hc_pre_pack(void* runtime_ptr,
+                                     void* ts_alloc_ptr,
+                                     int ggml_type_id,
+                                     const void* w_up, const void* lo, const void* x_hc,
+                                     void* dst, void* pad_bf16, void* pad_f16,
+                                     uint32_t n_embd, uint32_t nt, float scale,
+                                     uint64_t w_nb1, uint64_t lo_nb1, uint64_t x_nb1, uint64_t x_nb2,
+                                     uint64_t d_nb1, uint64_t pad_bf16_nb1, uint64_t pad_f16_nb1);
+
+bool bridge_try_dispatch_hc_post_pack(void* runtime_ptr,
+                                      void* ts_alloc_ptr,
+                                      const void* args_ptr, size_t args_sz,
+                                      uint32_t mode, uint32_t n_embd, uint32_t nt,
+                                      bool is_inplace);
+
+bool bridge_try_dispatch_moe_glu_db64(void* runtime_ptr,
+                                      void* ts_alloc_ptr,
+                                      int ggml_type_id,
+                                      const void* args_ptr, size_t args_sz,
+                                      uint32_t gx, uint32_t n, uint32_t k, uint32_t tile_bn,
+                                      const char* static_fallback_sym);
+
+bool bridge_try_dispatch_moe_down_db64(void* runtime_ptr,
+                                       int ggml_type_id,
+                                       const void* args_ptr, size_t args_sz,
+                                       uint32_t gx, uint32_t n, uint32_t k, uint32_t tile_bn);
 
 } // namespace kfd_v2

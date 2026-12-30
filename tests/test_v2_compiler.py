@@ -61,6 +61,15 @@ def main() -> int:
     except kc.ContractError:
         print("  [OK] static reject: MALL_PIN + aux=6")
 
+    # 1b. Forbid bare __builtin_amdgcn_s_barrier in templates (gfx1151 needs s_waitcnt lgkmcnt(0) first!)
+    tpl_dir = KERNELS_DIR / "templates"
+    for pyf in sorted(tpl_dir.glob("*.py")):
+        txt = pyf.read_text(encoding="utf-8")
+        assert "__builtin_amdgcn_s_barrier(" not in txt, (
+            f"{pyf.name} uses bare __builtin_amdgcn_s_barrier(); use KFD_LDS_BARRIER()!"
+        )
+    print("  [OK] static reject: zero bare __builtin_amdgcn_s_barrier in templates")
+
     # 2. C _Static_assert contract checks via real AMDGPU clang
     expect_clang_fail("mall_pin_with_dlc", '#include "mem_contract.h"\nKFD_ASSERT_MALL_AUX_SAFE(KFD_ROLE_MALL_PIN, 6u);\n')
     expect_clang_fail("mall_pin_with_aux4", '#include "mem_contract.h"\nKFD_ASSERT_MALL_AUX_SAFE(KFD_ROLE_MALL_PIN, 4u);\n')

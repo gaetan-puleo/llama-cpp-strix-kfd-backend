@@ -98,4 +98,8 @@ static inline void kfd_store_stream_b128(kfd_u32x4 * dst, kfd_u32x4 val) {
     *dst = val;
 }
 
+/* 6. Workgroup LDS barrier on gfx1151 (RDNA3): wait for this wave's LDS stores
+ *    to commit BEFORE s_barrier so other waves cannot read stale s_part/tile data. */
+#define KFD_LDS_BARRIER() __asm__ volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory")
+
 #endif /* KFD_MEM_HOST_ONLY */

@@ -1,4 +1,5 @@
 #include "kfd_internal.h"
+#include "kfd_kernel_abi.h"
 
 namespace kfd_backend {
 
@@ -163,8 +164,12 @@ bool moe_dispatch_mul_mat_id(
     };
     if (!out_sorted_f16 && act_op == 0u && n_tokens == 1u && moe_std_m1_ok(as->type, k) && f32_b_al16 && n_slots <= 65535u) {
         const bool slc = kfd_use_nt_for(static_cast<size_t>(n) * as->nb[1] * n_slots, as->data);
-        const bool as_soa = moe_m14_soa_ok(as->type) && registry && registry->find_soa_exact(as, n, k);
-        if (!as_soa && registry && registry->has_soa_overlap(as)) {
+        uint8_t as_cm_em = 0u;
+        const bool as_cm64 = (as->type == GGML_TYPE_MXFP4) && ((k & 63u) == 0u) && registry &&
+                             registry->find_cm64_exact(as, n, k, &as_cm_em) &&
+                             (as_cm_em == 0u || as_cm_em == 2u || as_cm_em == 3u || as_cm_em == 4u || as_cm_em == 5u);
+        const bool as_soa = !as_cm64 && moe_m14_soa_ok(as->type) && registry && registry->find_soa_exact(as, n, k);
+        if (!as_cm64 && !as_soa && registry && registry->has_soa_overlap(as)) {
             const uintptr_t alo = reinterpret_cast<uintptr_t>(as->data);
             registry->restore_aos_range(alo, alo + ggml_nbytes(as), false);
         }
@@ -175,9 +180,11 @@ bool moe_dispatch_mul_mat_id(
         a.u64(ids->nb[0]); a.u64(as->nb[1]); a.u64(as->nb[2]);
         a.u64(b->nb[1]); a.u64(out->nb[0]); a.u64(out->nb[1]);
         a.u64(sa ? sa->nb[0] : 0u); a.u64(sa ? sa->nb[1] : 0u);
-        a.u32((slc ? 1u : 0u) | (as_soa ? 2u : 0u));
+        a.u32((slc ? 1u : 0u) | (as_cm64 ? (static_cast<uint32_t>(as_cm_em) << 1) : (as_soa ? 2u : 0u)));
         char kn[64];
-        if (moe_has_ded_dn_m1_wmma(as->type)) {
+        if (as_cm64) {
+            std::snprintf(kn, sizeof(kn), "k_moe_down_wsum_m1_cm_mxfp4");
+        } else if (moe_has_ded_dn_m1_wmma(as->type)) {
             std::snprintf(kn, sizeof(kn), "k_moe_down_wsum_m1_%s", type_suffix(as->type));
         } else {
             a.u32(static_cast<uint32_t>(kv_type_id(as->type)));
@@ -195,8 +202,7 @@ bool moe_dispatch_mul_mat_id(
     if (!out_sorted_f16 && act_op <= 5u && m4_up_type_ok && moe_std_m4_ok(as->type, k) &&
         n_tokens >= 8u && n_tokens <= 16u && n_slots >= 1u && n_slots <= 16u && P_tot64 <= 256ULL) {
         const KfdTuneKey mkey{TUNE_MOE_PATH, static_cast<uint32_t>(as->type), n_tokens, n, k};
-        int mknob = 0;
-        if (KfdAutotuneCache::instance().lookup(mkey, mknob) && mknob == 1) {
+        if (kfd_autotune_select(mkey, 0, 2) == 1) {
             moe_up_use_m4 = !moe_up_use_m4;
         }
     }
@@ -206,13 +212,19 @@ bool moe_dispatch_mul_mat_id(
         void* tbuf = w9a_ensure_moe_tasks(runtime, registry, ids);
         if (tbuf) {
             const bool slc = kfd_use_nt_for(static_cast<size_t>(n) * as->nb[1] * n_slots, as->data);
-            const bool as_soa = moe_m14_soa_ok(as->type) && registry->find_soa_exact(as, n, k);
-            if (!as_soa && registry->has_soa_overlap(as)) {
+            uint8_t as_cm_em = 0u;
+            const bool as_cm64 = (as->type == GGML_TYPE_MXFP4) && ((k & 63u) == 0u) &&
+                                 ((out->nb[0] | out->nb[1] | out->nb[2]) & 3u) == 0u &&
+                                 registry->find_cm64_exact(as, n, k, &as_cm_em) &&
+                                 (as_cm_em == 0u || as_cm_em == 2u || as_cm_em == 3u || as_cm_em == 4u || as_cm_em == 5u);
+            const bool as_soa = !as_cm64 && moe_m14_soa_ok(as->type) && registry->find_soa_exact(as, n, k);
+            if (!as_cm64 && !as_soa && registry->has_soa_overlap(as)) {
                 const uintptr_t alo = reinterpret_cast<uintptr_t>(as->data);
                 registry->restore_aos_range(alo, alo + ggml_nbytes(as), false);
             }
             char kn[64];
-            std::snprintf(kn, sizeof(kn), "k_moe_down_wsum_m4_%s", type_suffix(as->type));
+            if (as_cm64) std::snprintf(kn, sizeof(kn), "k_moe_down_wsum_m4_cm_mxfp4");
+            else std::snprintf(kn, sizeof(kn), "k_moe_down_wsum_m4_%s", type_suffix(as->type));
             ArgBuf a;
             a.ptr(as->data); a.ptr(b->data); a.ptr(nullptr); a.ptr(out->data);
             a.ptr(tbuf); a.ptr(nullptr); a.ptr(sa ? sa->data : nullptr);
@@ -223,9 +235,9 @@ bool moe_dispatch_mul_mat_id(
             a.u64(out->nb[0]); a.u64(0u);
             a.u64(0u);
             a.u64(sa ? sa->nb[0] : 0u); a.u64(sa ? sa->nb[1] : 0u);
-            a.u32((slc ? 1u : 0u) | (as_soa ? 2u : 0u) | ((act_op & 7u) << 8u));
+            a.u32((slc ? 1u : 0u) | (as_cm64 ? (static_cast<uint32_t>(as_cm_em) << 1) : (as_soa ? 2u : 0u)) | ((act_op & 7u) << 8u));
             *handled = true;
-            const bool ok = launch_args(runtime, kn, grid_for(n, 4u), static_cast<uint32_t>(P_tot64), 1, 64, 1, 1, a);
+            const bool ok = launch_args(runtime, kn, grid_for(n, as_cm64 ? 8u : 4u), static_cast<uint32_t>(P_tot64), 1, 64, 1, 1, a);
             if (ok) registry->moe_buf_in_use = true;
             return ok;
         }
@@ -235,14 +247,19 @@ bool moe_dispatch_mul_mat_id(
     if (!out_sorted_f16 && act_op == 0u && n_tokens >= 2u && n_tokens <= 8u && !prefer_wmma_m8 && moe_std_m4_ok(as->type, k) &&
         f32_b_al16 && n_slots <= 65535u) {
         const bool slc = kfd_use_nt_for(static_cast<size_t>(n) * as->nb[1] * n_slots, as->data);
-        const bool as_soa = moe_m14_soa_ok(as->type) && registry && registry->find_soa_exact(as, n, k);
-        if (!as_soa && registry && registry->has_soa_overlap(as)) {
+        uint8_t as_cm_em = 0u;
+        const bool as_cm64 = (as->type == GGML_TYPE_MXFP4) && ((k & 63u) == 0u) && registry &&
+                             registry->find_cm64_exact(as, n, k, &as_cm_em) &&
+                             (as_cm_em == 0u || as_cm_em == 2u || as_cm_em == 3u || as_cm_em == 4u || as_cm_em == 5u);
+        const bool as_soa = !as_cm64 && moe_m14_soa_ok(as->type) && registry && registry->find_soa_exact(as, n, k);
+        if (!as_cm64 && !as_soa && registry && registry->has_soa_overlap(as)) {
             const uintptr_t alo = reinterpret_cast<uintptr_t>(as->data);
             registry->restore_aos_range(alo, alo + ggml_nbytes(as), false);
         }
         const bool is_ded = moe_has_ded_dn_m1_wmma(as->type);
         char kn[64];
-        if (is_ded) std::snprintf(kn, sizeof(kn), "k_moe_down_wsum_m1_%s", type_suffix(as->type));
+        if (as_cm64) std::snprintf(kn, sizeof(kn), "k_moe_down_wsum_m1_cm_mxfp4");
+        else if (is_ded) std::snprintf(kn, sizeof(kn), "k_moe_down_wsum_m1_%s", type_suffix(as->type));
         else std::snprintf(kn, sizeof(kn), "k_moe_down_wsum_m1_rare");
         *handled = true;
         for (uint32_t tok = 0u; tok < n_tokens; ++tok) {
@@ -258,8 +275,8 @@ bool moe_dispatch_mul_mat_id(
             a.u64(ids->nb[0]); a.u64(as->nb[1]); a.u64(as->nb[2]);
             a.u64(b->nb[1]); a.u64(out->nb[0]); a.u64(out->nb[1]);
             a.u64(sa ? sa->nb[0] : 0u); a.u64(sa ? sa->nb[1] : 0u);
-            a.u32((slc ? 1u : 0u) | (as_soa ? 2u : 0u));
-            if (!is_ded) a.u32(static_cast<uint32_t>(kv_type_id(as->type)));
+            a.u32((slc ? 1u : 0u) | (as_cm64 ? (static_cast<uint32_t>(as_cm_em) << 1) : (as_soa ? 2u : 0u)));
+            if (!is_ded && !as_cm64) a.u32(static_cast<uint32_t>(kv_type_id(as->type)));
             if (!launch_args(runtime, kn, grid_for(n, 8u), n_slots, 1, 64, 1, 1, a)) return false;
         }
         return true;
@@ -272,14 +289,33 @@ bool moe_dispatch_mul_mat_id(
         b->type == GGML_TYPE_F32 && b->nb[0] == 4u) {
         const uint32_t P_tot    = static_cast<uint32_t>(P_tot64);
         const bool ded_wmma     = moe_has_ded_dn_m1_wmma(as->type);
-        const uint32_t tile_bn  = 64u;
+        const bool env_no_moe_bn128 = kfd_config().no_moe_bn128;
+        const bool env_force_moe_bn128 = kfd_config().moe_bn128;
+        const bool can_bn128_up = ded_wmma &&
+            (as->type == GGML_TYPE_MXFP4 ||
+             (as->type == GGML_TYPE_Q4_K && out_sorted_f16 && ((k & 255u) == 0u))) &&
+            ((k & 63u) == 0u) && (k >= 64u) &&
+            (static_cast<uint64_t>(as->nb[1]) * n <= 0xffffffffULL) &&
+            ((static_cast<uint64_t>(as->nb[1]) * 4ULL) * ((n + 3u) >> 2) <= 0xffffffffULL);
+        uint32_t tile_bn = 64u;
+        if (can_bn128_up && !env_no_moe_bn128) {
+            if (env_force_moe_bn128) {
+                tile_bn = 128u;
+            } else if (as->type == GGML_TYPE_Q4_K && out_sorted_f16 && avg_tok >= 40u) {
+                const KfdTuneKey mbn_key{TUNE_MOE_BN, 0u, n_tokens, n_experts, n_slots};
+                tile_bn = (kfd_autotune_select(mbn_key, 0, 2) == 1) ? 128u : 64u;
+            } else if (as->type == GGML_TYPE_MXFP4 && avg_tok >= 56u) {
+                tile_bn = 128u;
+            }
+        }
         const uint32_t T_max    = (P_tot / tile_bn) + std::min(P_tot, n_experts + 1u);
         const uint32_t n_groups = (P_tot >= 1024u) ? std::min<uint32_t>(32u, (P_tot + 1023u) / 1024u) : 1u;
         const uint64_t meta_sz  = 256ULL;
         const uint64_t pairs_sz = (static_cast<uint64_t>(P_tot) * 4u + 255ULL) & ~255ULL;
         const uint64_t desc_sz  = (static_cast<uint64_t>(T_max) * 12u + 255ULL) & ~255ULL;
         const uint64_t hist_sz  = (n_groups > 1u) ? ((static_cast<uint64_t>(n_groups) * 516u * 4u + 255ULL) & ~255ULL) : 0ULL;
-        const uint64_t tot_sz   = meta_sz + pairs_sz + desc_sz + hist_sz;
+        const uint64_t probs_sz = out_sorted_f16 ? ((static_cast<uint64_t>(P_tot) * 4u + 255ULL) & ~255ULL) : 0ULL;
+        const uint64_t tot_sz   = meta_sz + pairs_sz + desc_sz + hist_sz + probs_sz;
         if (tot_sz <= (1024ULL << 20)) {
             auto& mc = registry->moe_cache;
             const bool ids_hit = mc.valid && mc.has_w12_meta && mc.p_tokpos == nullptr &&
@@ -337,14 +373,34 @@ bool moe_dispatch_mul_mat_id(
                     }
                 }
                 if (!ok_p) { *handled = true; return false; }
-                const uint32_t m_tiles = (n + 127u) / 128u;
+                const bool env_no_moe_regw_up = kfd_config().no_moe_regw;
+                const bool use_moe_regw_up = !env_no_moe_regw_up && ded_wmma &&
+                    (tile_bn == 64u || tile_bn == 128u) &&
+                    as->type == GGML_TYPE_MXFP4 &&
+                    ((k & 63u) == 0u) && (k >= 64u) &&
+                    (static_cast<uint64_t>(as->nb[1]) * n <= 0xffffffffULL) &&
+                    ((static_cast<uint64_t>(as->nb[1]) * 4ULL) * ((n + 3u) >> 2) <= 0xffffffffULL);
+                const bool up_regw_q4_elig = !kfd_config().no_moe_dn_regw && !use_moe_regw_up &&
+                    ded_wmma && (tile_bn == 64u || tile_bn == 128u) &&
+                    as->type == GGML_TYPE_Q4_K && out_sorted_f16 &&
+                    ((k & 255u) == 0u) &&
+                    (((reinterpret_cast<uintptr_t>(b->data) | b->nb[1] | b->nb[2]) & 15u) == 0u);
+                bool use_up_regw_q4 = false;
+                if (up_regw_q4_elig) {
+                    const KfdTuneKey uk{TUNE_MOE_UP_REGW, static_cast<uint32_t>(as->type), n_tokens, n_experts, n_slots};
+                    use_up_regw_q4 = (kfd_autotune_select(uk, 0, 2) == 1);
+                }
+                const uint32_t bm_w = use_moe_regw_up ? 256u : 128u;
+                const uint32_t m_tiles = (n + bm_w - 1u) / bm_w;
                 const uint64_t exp_bytes_a = static_cast<uint64_t>(n) * as->nb[1];
                 const uint64_t wbytes_a = static_cast<uint64_t>(n_experts) * exp_bytes_a;
                 const bool multi_tile_a = ((avg_tok * 4u >= tile_bn * 3u) && (exp_bytes_a <= (12ULL << 20))) ||
                                           ((avg_tok >= 24u) && (exp_bytes_a <= (4ULL << 20)));
-                const bool as_soa = ded_wmma && KfdRegistry::soa_type_ok(as->type) &&
-                                    registry && registry->find_soa_exact(as, n, k);
-                if (!as_soa) kfd_ensure_aos(registry, as, false);
+                uint8_t as_em = 0u;
+                const bool as_cm64 = use_moe_regw_up && registry && registry->find_cm64_exact(as, n, k, &as_em) && as_em != 4u && as_em != 5u;
+                const bool as_soa  = !as_cm64 && ded_wmma && KfdRegistry::soa_type_ok(as->type) &&
+                                     registry && registry->find_soa_exact(as, n, k);
+                if (!as_cm64 && !as_soa) kfd_ensure_aos(registry, as, false);
                 const uint32_t fl_w = ((kfd_nt_enabled() && !multi_tile_a && wbytes_a > (16ULL << 20) && !kfd_is_mall_pinned(as->data)) ? 1u : 0u)
                                     | (as_soa ? 16u : 0u)
                                     | (out_sorted_f16 ? 64u : 0u)
@@ -362,8 +418,18 @@ bool moe_dispatch_mul_mat_id(
                 wargs.u64(0u);
                 wargs.u64(sa ? sa->nb[0] : 0u); wargs.u64(sa ? sa->nb[1] : 0u);
                 char kn[64];
-                if (moe_has_ded_dn_m1_wmma(as->type)) {
-                    std::snprintf(kn, sizeof(kn), "k_moe_wmma_64_down_wsum_%s", type_suffix(as->type));
+                if (use_moe_regw_up) {
+                    const char* fmt_r = (as_em == 2u) ? "k_moe_regw_%u_cm_e2_mxfp4"
+                        : ((as_em == 3u) ? "k_moe_regw_%u_cm_e3_mxfp4"
+                        : (as_cm64 ? "k_moe_regw_%u_cm_mxfp4"
+                                   : "k_moe_regw_%u_down_wsum_mxfp4"));
+                    std::snprintf(kn, sizeof(kn), fmt_r, tile_bn);
+                } else if (use_up_regw_q4) {
+                    static_assert(kfd_abi::k_moe_wmma_64_down_regw_q4_k_bytes == kfd_abi::k_moe_wmma_64_down_wsum_q4_k_bytes &&
+                                  kfd_abi::k_moe_wmma_128_down_regw_q4_k_bytes == kfd_abi::k_moe_wmma_128_down_wsum_q4_k_bytes);
+                    std::snprintf(kn, sizeof(kn), "k_moe_wmma_%u_down_regw_q4_k", tile_bn);
+                } else if (moe_has_ded_dn_m1_wmma(as->type)) {
+                    std::snprintf(kn, sizeof(kn), "k_moe_wmma_%u_down_wsum_%s", tile_bn, type_suffix(as->type));
                 } else {
                     wargs.u32(static_cast<uint32_t>(kv_type_id(as->type)));
                     std::snprintf(kn, sizeof(kn), "k_moe_wmma_64_down_wsum_rare");
@@ -404,7 +470,7 @@ bool dispatch_mul_mat_id_op(KfdRuntime& runtime, KfdRegistry* registry, const gg
                 else if (ggml_nelements(sa) == as->ne[2]) sa_mode = 2;
                 else sa_mode = 1;
             }
-            static const bool no_wmma_moe = std::getenv("GGML_KFD_NO_WMMA") != nullptr;
+            const bool no_wmma_moe = kfd_config().no_wmma;
             (void)as->ne[2];
             const enum ggml_prec mp0 = ggml_prec_get_src(node, 0);
             const enum ggml_prec mp1 = ggml_prec_get_src(node, 1);
