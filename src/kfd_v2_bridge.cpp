@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <fcntl.h>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <spawn.h>
@@ -351,9 +352,12 @@ static uint64_t compute_weight_sig(const void* data, uint64_t raw_stride, uint64
     return h;
 }
 
-static void release_shadow_locked(std::unordered_map<uintptr_t, RepackShadow>::iterator it,
+static bool release_shadow_locked(std::unordered_map<uintptr_t, RepackShadow>::iterator it,
                                   KfdRuntime& rt,
                                   std::vector<KfdAllocation>& pending_release) {
+    if (it->second.rt != nullptr && it->second.rt != &rt) {
+        return false;
+    }
     const uint64_t old_bytes = it->second.alloc_bytes;
     if (it->second.rt == &rt) {
         pending_release.push_back(it->second.alloc);
@@ -361,6 +365,7 @@ static void release_shadow_locked(std::unordered_map<uintptr_t, RepackShadow>::i
     g_repack_total_bytes = (g_repack_total_bytes >= old_bytes) ? (g_repack_total_bytes - old_bytes) : 0ULL;
     g_repack_shadows.erase(it);
     g_has_repack_shadows.store(!g_repack_shadows.empty(), std::memory_order_release);
+    return true;
 }
 
 static void maybe_repack_alias_weights(kfd_backend::KfdBackend* bctx, const ggml_cgraph* cgraph) {
@@ -374,11 +379,21 @@ static void maybe_repack_alias_weights(kfd_backend::KfdBackend* bctx, const ggml
     if (!bctx->registry->ensure_ready()) return;
     KfdRuntime& rt = bctx->registry->runtime;
 
+    struct RepackCandidate {
+        uintptr_t va = 0;
+        const void* src = nullptr;
+        uint64_t raw_stride = 0;
+        uint64_t n_rows = 0;
+        int type = 0;
+        uint64_t weight_sig = 0;
+        KfdTensorLayout layout{};
+    };
     std::vector<KfdAllocation> pending_release;
-    uint32_t added = 0;
+    std::vector<RepackCandidate> to_create;
     {
         std::lock_guard<std::mutex> lock(g_win_mu);
         if (st.loaded_winners_path.empty()) return;
+        uint64_t projected_bytes = g_repack_total_bytes;
         for (int i = 0; i < cgraph->n_nodes; ++i) {
             const ggml_tensor* n = cgraph->nodes[i];
             if (!n || n->op != GGML_OP_MUL_MAT || !n->src[0]) continue;
@@ -393,18 +408,18 @@ static void maybe_repack_alias_weights(kfd_backend::KfdBackend* bctx, const ggml
             if (fmt[0] == '\0' || w->ne[0] <= 0 || (w->ne[0] % 32 != 0) || w->ne[0] > 16384 ||
                 w->ne[1] < 4 || static_cast<uint64_t>(w->ne[1]) > UINT32_MAX ||
                 w->nb[1] <= 0 || static_cast<uint64_t>(w->nb[1]) > UINT32_MAX) {
-                if (it != g_repack_shadows.end()) release_shadow_locked(it, rt, pending_release);
+                if (it != g_repack_shadows.end()) (void)release_shadow_locked(it, rt, pending_release);
                 continue;
             }
             const uint64_t raw_s = static_cast<uint64_t>(w->nb[1]);
             const uint64_t n_rows = static_cast<uint64_t>(w->ne[1]);
             if (!st.hw.is_alias_hazard_stride(raw_s)) {
-                if (it != g_repack_shadows.end()) release_shadow_locked(it, rt, pending_release);
+                if (it != g_repack_shadows.end()) (void)release_shadow_locked(it, rt, pending_release);
                 continue;
             }
             const uint64_t safe_s = st.hw.safe_row_stride(raw_s, 128);
             if (safe_s <= raw_s || safe_s > UINT32_MAX || n_rows > (0xffffffffULL / safe_s)) {
-                if (it != g_repack_shadows.end()) release_shadow_locked(it, rt, pending_release);
+                if (it != g_repack_shadows.end()) (void)release_shadow_locked(it, rt, pending_release);
                 continue;
             }
 
@@ -412,7 +427,7 @@ static void maybe_repack_alias_weights(kfd_backend::KfdBackend* bctx, const ggml
             std::snprintf(skey, sizeof(skey), "gemv|%s|K=%u|S=%u",
                           fmt, static_cast<uint32_t>(w->ne[0]), static_cast<uint32_t>(safe_s));
             if (g_scanned_winners.find(skey) == g_scanned_winners.end()) {
-                if (it != g_repack_shadows.end()) release_shadow_locked(it, rt, pending_release);
+                if (it != g_repack_shadows.end()) (void)release_shadow_locked(it, rt, pending_release);
                 continue;
             }
 
@@ -424,43 +439,75 @@ static void maybe_repack_alias_weights(kfd_backend::KfdBackend* bctx, const ggml
                     it->second.weight_sig == wsig) {
                     continue;
                 }
-                release_shadow_locked(it, rt, pending_release);
+                if (!release_shadow_locked(it, rt, pending_release)) {
+                    continue;
+                }
+                projected_bytes = g_repack_total_bytes;
             }
+            bool dup = false;
+            for (const auto& c : to_create) {
+                if (c.va == va) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
             const KfdTensorLayout L = compute_repack_layout(
                 st.hw, raw_s, n_rows, static_cast<uint32_t>(w->type), true, 128);
             if (!L.is_padded() || L.alloc_bytes > kRepackBudgetBytes ||
-                g_repack_total_bytes > kRepackBudgetBytes - L.alloc_bytes) {
+                projected_bytes > kRepackBudgetBytes - L.alloc_bytes) {
                 continue;
             }
-            KfdAllocation a = rt.alloc(L.alloc_bytes, false);
-            if (!a.va) continue;
-            auto* dst = static_cast<uint8_t*>(rt.address(a));
-            if (!dst) {
-                rt.release(a);
-                continue;
-            }
-            pack_rows_padded(static_cast<const uint8_t*>(w->data), dst, raw_s, L.padded_row_bytes, n_rows);
-            g_repack_shadows[va] = RepackShadow{&rt, a, L.alloc_bytes, raw_s, L.padded_row_bytes, n_rows,
-                                                static_cast<int>(w->type), wsig};
-            st.layouts.register_layout(va, L);
-            g_repack_total_bytes += L.alloc_bytes;
-            g_has_repack_shadows.store(true, std::memory_order_release);
-            ++added;
+            projected_bytes += L.alloc_bytes;
+            to_create.push_back(RepackCandidate{va, w->data, raw_s, n_rows, static_cast<int>(w->type), wsig, L});
+        }
+        if (!pending_release.empty()) {
+            // Invalidate PM4 replay caches before releasing shadow VAs so captured kargs never replay freed buffers.
+            bctx->registry->zip_epoch.fetch_add(1u, std::memory_order_acq_rel);
         }
     }
     if (!pending_release.empty()) {
-        // Invalidate PM4 replay caches before releasing shadow VAs so captured kargs never replay freed buffers.
-        bctx->registry->zip_epoch.fetch_add(1u, std::memory_order_acq_rel);
-        // Wait for any in-flight repack dispatch holding a shadow VA to finish launching
-        // before draining the GPU and releasing the allocation (lock order: never hold g_win_mu here).
+        // Global lock order: rt.mutex_ -> g_shadow_rw -> g_win_mu.
+        KfdRuntime::BatchGuard rt_guard(rt);
         std::unique_lock<std::shared_mutex> shadow_lk(g_shadow_rw);
         rt.finish();
         for (const auto& al : pending_release) {
             rt.release(al);
         }
     }
-    if (added > 0) {
+    uint32_t added = 0;
+    for (const auto& c : to_create) {
+        // Perform rt.alloc/rt.address/pack/rt.release outside g_win_mu and g_shadow_rw.
+        KfdAllocation a = rt.alloc(c.layout.alloc_bytes, false);
+        if (!a.va) continue;
+        auto* dst = static_cast<uint8_t*>(rt.address(a));
+        if (!dst) {
+            rt.release(a);
+            continue;
+        }
+        pack_rows_padded(static_cast<const uint8_t*>(c.src), dst, c.raw_stride, c.layout.padded_row_bytes, c.n_rows);
         rt.mark_host_written();
+        bool installed = false;
+        {
+            std::lock_guard<std::mutex> lock(g_win_mu);
+            if (!st.loaded_winners_path.empty() &&
+                g_repack_shadows.find(c.va) == g_repack_shadows.end() &&
+                c.layout.alloc_bytes <= kRepackBudgetBytes &&
+                g_repack_total_bytes <= kRepackBudgetBytes - c.layout.alloc_bytes) {
+                g_repack_shadows[c.va] = RepackShadow{&rt, a, c.layout.alloc_bytes, c.raw_stride,
+                                                      c.layout.padded_row_bytes, c.n_rows, c.type, c.weight_sig};
+                st.layouts.register_layout(c.va, c.layout);
+                g_repack_total_bytes += c.layout.alloc_bytes;
+                g_has_repack_shadows.store(true, std::memory_order_release);
+                installed = true;
+                ++added;
+            }
+        }
+        if (!installed) {
+            rt.release(a);
+        }
+    }
+    if (added > 0) {
         static const bool log_on = (std::getenv("GGML_KFD_V2_LOG") != nullptr);
         if (log_on) {
             std::lock_guard<std::mutex> lock(g_win_mu);
@@ -470,7 +517,8 @@ static void maybe_repack_alias_weights(kfd_backend::KfdBackend* bctx, const ggml
     }
 }
 
-static bool release_shadow_entries(void* runtime_ptr, bool clear_all, uintptr_t lo, uintptr_t hi) {
+static bool release_shadow_entries(void* runtime_ptr, bool clear_all, uintptr_t lo, uintptr_t hi,
+                                   std::atomic<uint64_t>* zip_epoch) {
     if (!g_has_repack_shadows.load(std::memory_order_acquire)) return false;
     if (!clear_all && lo >= hi) return false;
     bool removed = false;
@@ -512,29 +560,50 @@ static bool release_shadow_entries(void* runtime_ptr, bool clear_all, uintptr_t 
             removed = true;
         }
         g_has_repack_shadows.store(!g_repack_shadows.empty(), std::memory_order_release);
+        if (removed && zip_epoch != nullptr) {
+            zip_epoch->fetch_add(1u, std::memory_order_acq_rel);
+        }
     }
     if (!pending_release.empty()) {
-        // Lock order: never hold g_win_mu while acquiring g_shadow_rw exclusively.
-        std::unique_lock<std::shared_mutex> shadow_lk(g_shadow_rw);
-        std::vector<KfdRuntime*> finished_rts;
+        // Acquire distinct KfdRuntime::BatchGuards sorted by address before unique_lock(g_shadow_rw).
+        // Global lock order: rt.mutex_ -> g_shadow_rw -> g_win_mu.
+        std::vector<KfdRuntime*> distinct_rts;
+        distinct_rts.reserve(pending_release.size());
         for (const auto& entry : pending_release) {
-            KfdRuntime* rt = entry.first;
-            if (std::find(finished_rts.begin(), finished_rts.end(), rt) == finished_rts.end()) {
-                rt->finish();
-                finished_rts.push_back(rt);
+            if (entry.first != nullptr) distinct_rts.push_back(entry.first);
+        }
+        std::sort(distinct_rts.begin(), distinct_rts.end());
+        distinct_rts.erase(std::unique(distinct_rts.begin(), distinct_rts.end()), distinct_rts.end());
+
+        std::vector<std::unique_ptr<KfdRuntime::BatchGuard>> rt_guards;
+        rt_guards.reserve(distinct_rts.size());
+        for (KfdRuntime* rt : distinct_rts) {
+            rt_guards.push_back(std::make_unique<KfdRuntime::BatchGuard>(*rt));
+        }
+        std::unique_lock<std::shared_mutex> shadow_lk(g_shadow_rw);
+        for (KfdRuntime* rt : distinct_rts) {
+            rt->finish();
+        }
+        for (const auto& entry : pending_release) {
+            if (entry.first != nullptr) {
+                entry.first->release(entry.second);
             }
-            rt->release(entry.second);
+        }
+        shadow_lk.unlock();
+        while (!rt_guards.empty()) {
+            rt_guards.pop_back();
         }
     }
     return removed;
 }
 
-bool bridge_invalidate_shadow_range(void* runtime_ptr, uintptr_t lo, uintptr_t hi) {
-    return release_shadow_entries(runtime_ptr, false, lo, hi);
+bool bridge_invalidate_shadow_range(void* runtime_ptr, uintptr_t lo, uintptr_t hi,
+                                    std::atomic<uint64_t>* zip_epoch) {
+    return release_shadow_entries(runtime_ptr, false, lo, hi, zip_epoch);
 }
 
-void bridge_clear_shadows(void* runtime_ptr) {
-    (void)release_shadow_entries(runtime_ptr, true, 0u, 0u);
+void bridge_clear_shadows(void* runtime_ptr, std::atomic<uint64_t>* zip_epoch) {
+    (void)release_shadow_entries(runtime_ptr, true, 0u, 0u, zip_epoch);
 }
 
 static void maybe_load_scanned_winners(kfd_backend::KfdBackend* bctx) {

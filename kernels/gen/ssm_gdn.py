@@ -1007,7 +1007,7 @@ static inline float gdn_twy_quad_sum_(float v) {
         f32x4 kl = {kp[0], kp[1], kp[2], kp[3]};
         if (has_k_l2) {
             const float ksq = kl[0]*kl[0] + kl[1]*kl[1] + kl[2]*kl[2] + kl[3]*kl[3];
-            kl *= ssm_uni_f32_(k_sc * fast_rsqrtf_(ssm_warp_sum_dpp_(ksq) * (1.0f / 128.0f) + k_eps));
+            kl *= ssm_uni_f32_(ssm_norm_scale_(ssm_warp_sum_dpp_(ksq), k_sc, k_eps));
         }
         *(__attribute__((address_space(3))) f32x4 *)(&s.k_f[i][c4]) = kl;
         if (write_kn) {
@@ -1043,7 +1043,7 @@ static inline float gdn_twy_quad_sum_(float v) {
         f32x4 ql = {qp[0], qp[1], qp[2], qp[3]};
         if (has_q_l2) {
             const float qsq = ql[0]*ql[0] + ql[1]*ql[1] + ql[2]*ql[2] + ql[3]*ql[3];
-            ql *= ssm_uni_f32_(q_sc * q_scale * fast_rsqrtf_(ssm_warp_sum_dpp_(qsq) * (1.0f / 128.0f) + q_eps));
+            ql *= ssm_uni_f32_(ssm_norm_scale_(ssm_warp_sum_dpp_(qsq), q_sc * q_scale, q_eps));
         } else {
             ql *= q_scale;
         }
@@ -1096,7 +1096,7 @@ static inline float gdn_twy_quad_sum_(float v) {
         float sq = gdn_twy_quad_sum_(sq_p);
         if (has_q_l2) {
             const float qsq = gdn_twy_quad_sum_(qsq_p);
-            sq *= q_sc * q_scale * fast_rsqrtf_(qsq * (1.0f / 128.0f) + q_eps);
+            sq *= ssm_norm_scale_(qsq, q_sc * q_scale, q_eps);
         } else {
             sq *= q_scale;
         }
@@ -1286,7 +1286,7 @@ def _gdp_r3_v64_s128_body():
 
     #define GDP_L2_NORM_(V_, EP_, SC_) do { \
         float _sq = (V_)[0]*(V_)[0] + (V_)[1]*(V_)[1] + (V_)[2]*(V_)[2] + (V_)[3]*(V_)[3]; \
-        float _m = ssm_uni_f32_((SC_) * fast_rsqrtf_(ssm_warp_sum_dpp_(_sq) * (1.0f / 128.0f) + (EP_))); \
+        float _m = ssm_uni_f32_(ssm_norm_scale_(ssm_warp_sum_dpp_(_sq), (SC_), (EP_))); \
         (V_) *= _m; \
     } while (0)
 
@@ -1549,7 +1549,7 @@ def _gdp_r3_v64_s128_asm_body():
 
     #define GDP_ASM_L2_NORM_(V_, EP_, SC_) do { \
         float _sq = (V_)[0]*(V_)[0] + (V_)[1]*(V_)[1] + (V_)[2]*(V_)[2] + (V_)[3]*(V_)[3]; \
-        float _m = ssm_uni_f32_((SC_) * fast_rsqrtf_(ssm_warp_sum_dpp_(_sq) * (1.0f / 128.0f) + (EP_))); \
+        float _m = ssm_uni_f32_(ssm_norm_scale_(ssm_warp_sum_dpp_(_sq), (SC_), (EP_))); \
         (V_) *= _m; \
     } while (0)
 
@@ -1984,7 +1984,7 @@ static inline void gdn_w_kkt_tile_(u32 ti, u32 * mt, u32 * nt) {
             f32x4 kv = *(const f32x4 *)(kp + lane * 16u);
             if (has_k_l2) {
                 float ksq = kv[0]*kv[0] + kv[1]*kv[1] + kv[2]*kv[2] + kv[3]*kv[3];
-                const float km = ssm_uni_f32_(k_sc * fast_rsqrtf_(ssm_warp_sum_dpp_(ksq) * (1.0f / 128.0f) + k_eps));
+                const float km = ssm_uni_f32_(ssm_norm_scale_(ssm_warp_sum_dpp_(ksq), k_sc, k_eps));
                 kv *= km;
             }
             pk = (u32x2){gdn_w_f2h2_(kv[0], kv[1]), gdn_w_f2h2_(kv[2], kv[3])};
@@ -2305,14 +2305,14 @@ static inline void gdn_w_kkt_tile_(u32 ti, u32 * mt, u32 * nt) {
                     f32x4 ql = *(const f32x4 *)(q_base + (u64)t * q_s2);
                     if (has_q_l2) {
                         const float qsq = ql[0]*ql[0] + ql[1]*ql[1] + ql[2]*ql[2] + ql[3]*ql[3];
-                        ql *= ssm_uni_f32_(q_sc * scale * fast_rsqrtf_(ssm_warp_sum_dpp_(qsq) * (1.0f / 128.0f) + q_eps));
+                        ql *= ssm_uni_f32_(ssm_norm_scale_(ssm_warp_sum_dpp_(qsq), q_sc * scale, q_eps));
                     } else {
                         ql *= scale;
                     }
                     f32x4 kl = *(const f32x4 *)(k_base + (u64)t * k_s2);
                     if (has_k_l2) {
                         const float ksq = kl[0]*kl[0] + kl[1]*kl[1] + kl[2]*kl[2] + kl[3]*kl[3];
-                        kl *= ssm_uni_f32_(k_sc * fast_rsqrtf_(ssm_warp_sum_dpp_(ksq) * (1.0f / 128.0f) + k_eps));
+                        kl *= ssm_uni_f32_(ssm_norm_scale_(ssm_warp_sum_dpp_(ksq), k_sc, k_eps));
                     }
                     qv[u] = ql;
                     kv[u] = kl;
@@ -2534,7 +2534,7 @@ static inline void gdn_w_kkt_tile_(u32 ti, u32 * mt, u32 * nt) {
                         f32x4 qv = *(const __attribute__((address_space(1))) f32x4 *)(q_base + (u64)qt * q_s2);
                         if (has_q_l2) {
                             float qsq = qv[0]*qv[0] + qv[1]*qv[1] + qv[2]*qv[2] + qv[3]*qv[3];
-                            const float qm = ssm_uni_f32_(q_sc * fast_rsqrtf_(ssm_warp_sum_dpp_(qsq) * (1.0f / 128.0f) + q_eps));
+                            const float qm = ssm_uni_f32_(ssm_norm_scale_(ssm_warp_sum_dpp_(qsq), q_sc, q_eps));
                             qv *= qm;
                         }
                         pq = (u32x2){gdn_w_f2h2_(qv[0], qv[1]), gdn_w_f2h2_(qv[2], qv[3])};
@@ -2545,7 +2545,7 @@ static inline void gdn_w_kkt_tile_(u32 ti, u32 * mt, u32 * nt) {
                     f32x4 kv = *(const __attribute__((address_space(1))) f32x4 *)kp;
                     if (has_k_l2) {
                         float ksq = kv[0]*kv[0] + kv[1]*kv[1] + kv[2]*kv[2] + kv[3]*kv[3];
-                        const float km = ssm_uni_f32_(k_sc * fast_rsqrtf_(ssm_warp_sum_dpp_(ksq) * (1.0f / 128.0f) + k_eps));
+                        const float km = ssm_uni_f32_(ssm_norm_scale_(ssm_warp_sum_dpp_(ksq), k_sc, k_eps));
                         kv *= km;
                     }
                     pk = (u32x2){gdn_w_f2h2_(kv[0], kv[1]), gdn_w_f2h2_(kv[2], kv[3])};
@@ -2924,13 +2924,13 @@ static inline void gdn_w_kkt_tile_(u32 ti, u32 * mt, u32 * nt) {
                 if (r < nval) {
                     if (has_q_l2) {
                         const float qsq = ql[0]*ql[0] + ql[1]*ql[1] + ql[2]*ql[2] + ql[3]*ql[3];
-                        ql *= ssm_uni_f32_(q_sc * scale * fast_rsqrtf_(ssm_warp_sum_dpp_(qsq) * (1.0f / 128.0f) + q_eps));
+                        ql *= ssm_uni_f32_(ssm_norm_scale_(ssm_warp_sum_dpp_(qsq), q_sc * scale, q_eps));
                     } else {
                         ql *= scale;
                     }
                     if (has_k_l2) {
                         const float ksq = kl[0]*kl[0] + kl[1]*kl[1] + kl[2]*kl[2] + kl[3]*kl[3];
-                        kl *= ssm_uni_f32_(k_sc * fast_rsqrtf_(ssm_warp_sum_dpp_(ksq) * (1.0f / 128.0f) + k_eps));
+                        kl *= ssm_uni_f32_(ssm_norm_scale_(ssm_warp_sum_dpp_(ksq), k_sc, k_eps));
                     }
                 }
                 const float bv = b16->bt_s[buf][r];
@@ -3228,12 +3228,12 @@ def _gdn_fast_s128_branch():
                 const float gsc_ld = ssm_uni_f32_(fast_expf_(gv_ld));
                 if (has_q_l2 && q_live_w) {
                     float qsq = q_ld[0]*q_ld[0] + q_ld[1]*q_ld[1] + q_ld[2]*q_ld[2] + q_ld[3]*q_ld[3];
-                    const float qm = ssm_uni_f32_(q_sc * fast_rsqrtf_(ssm_warp_sum_dpp_(qsq) * (1.0f / 128.0f) + q_eps));
+                    const float qm = ssm_uni_f32_(ssm_norm_scale_(ssm_warp_sum_dpp_(qsq), q_sc, q_eps));
                     q_ld *= qm;
                 }
                 if (has_k_l2) {
                     float ksq = k_ld[0]*k_ld[0] + k_ld[1]*k_ld[1] + k_ld[2]*k_ld[2] + k_ld[3]*k_ld[3];
-                    const float km = ssm_uni_f32_(k_sc * fast_rsqrtf_(ssm_warp_sum_dpp_(ksq) * (1.0f / 128.0f) + k_eps));
+                    const float km = ssm_uni_f32_(ssm_norm_scale_(ssm_warp_sum_dpp_(ksq), k_sc, k_eps));
                     k_ld *= km;
                 }
                 if (q_live_w) lds_q[wid * 32u + lane] = q_ld;
@@ -3306,12 +3306,12 @@ def _gdn_fast_s128_branch():
             const float gsc = ssm_uni_f32_(fast_expf_(gv));
             if (has_q_l2 && q_live_t) {
                 float qsq = qv[0]*qv[0] + qv[1]*qv[1] + qv[2]*qv[2] + qv[3]*qv[3];
-                const float qm = ssm_uni_f32_(q_sc * fast_rsqrtf_(ssm_warp_sum_dpp_(qsq) * (1.0f / 128.0f) + q_eps));
+                const float qm = ssm_uni_f32_(ssm_norm_scale_(ssm_warp_sum_dpp_(qsq), q_sc, q_eps));
                 qv *= qm;
             }
             if (has_k_l2) {
                 float ksq = kv[0]*kv[0] + kv[1]*kv[1] + kv[2]*kv[2] + kv[3]*kv[3];
-                const float km = ssm_uni_f32_(k_sc * fast_rsqrtf_(ssm_warp_sum_dpp_(ksq) * (1.0f / 128.0f) + k_eps));
+                const float km = ssm_uni_f32_(ssm_norm_scale_(ssm_warp_sum_dpp_(ksq), k_sc, k_eps));
                 kv *= km;
             }
             s0 *= gsc; s1 *= gsc; s2 *= gsc; s3 *= gsc;
@@ -3423,7 +3423,7 @@ def _gdn_fast_branch(S_val, kda_val):
         lines.append(f"            float pk{r} = {terms};")
     lines.append("            float sk0, sk1, sk2, sk3;")
     lines.append("            ssm_warp_sum4_dpp_(&sk0, &sk1, &sk2, &sk3, pk0, pk1, pk2, pk3);")
-    lines.append("            const f32x4 vv = *(const f32x4 *) (v_t + jbase);")
+    lines.append("            const f32x4 vv = *(const ssm_gdn_f32x4_u *) (v_t + jbase);")
     for r in range(R):
         lines.append(f"            const float d{r} = (vv[{r}] - sk{r}) * bv;")
     for r in range(R):
@@ -3436,7 +3436,7 @@ def _gdn_fast_branch(S_val, kda_val):
     lines.append("            ssm_warp_sum4_dpp_(&sq0, &sq1, &sq2, &sq3, pq0, pq1, pq2, pq3);")
     lines.append("            if (lane == 0u) {")
     lines.append(f"                float * y_t = out_p + (((u64) seq * nt + t) * H + h) * {S_val}u + jbase;")
-    lines.append("                *(f32x4 *) y_t = (f32x4){sq0 * scale, sq1 * scale, sq2 * scale, sq3 * scale};")
+    lines.append("                *(ssm_gdn_f32x4_u *) y_t = (f32x4){sq0 * scale, sq1 * scale, sq2 * scale, sq3 * scale};")
     lines.append("            }")
     lines.append("        }")
     for r in range(R):
@@ -3449,7 +3449,6 @@ def _gdn_fast_branch(S_val, kda_val):
 
 def emit_gdn_kernel():
     out = []
-    out.append("typedef float ssm_gdn_f32x4_u __attribute__((ext_vector_type(4), aligned(4)));\n")
     out.append(emit_kernel("k_gated_delta_net",
         ["const u8 * q", "const u8 * k", "const u8 * v",
          "const u8 * g", "const u8 * beta", "const u8 * state_in",
@@ -3735,6 +3734,19 @@ static inline __attribute__((always_inline)) float ssm_uni_f32_(float x) {
     a.u = (u32)__builtin_amdgcn_readfirstlane((int)a.u);
     return a.f;
 }
+typedef float ssm_gdn_f32x4_u __attribute__((ext_vector_type(4), aligned(4)));
+static inline __attribute__((always_inline)) float ssm_norm_scale_(float sum_sq, float sc, float eps) {
+    /* eps >= 0: RMS_NORM (sc / sqrt(sum_sq/128 + eps)).
+       eps <  0: L2_NORM  (eps = -raw_eps; sc / fmax(sqrt(sum_sq/128), raw_eps/sqrt(128))). */
+    const float ms = sum_sq * (1.0f / 128.0f);
+    if (__builtin_expect(eps < 0.0f, 0)) {
+        const float da = sqrtf(ms);
+        const float db = (-eps) * 0.08838834764831845f;
+        const float d = (da > db) ? da : db;
+        return (d > 0.0f) ? (sc / d) : 0.0f;
+    }
+    return sc * fast_rsqrtf_(ms + eps);
+}
 static inline __attribute__((always_inline)) float ssm_warp_sum_dpp_(float v) {
     float t;
     __asm__("v_add_f32_dpp %0, %1, %1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf" : "=v"(t) : "v"(v));
@@ -3949,7 +3961,7 @@ static inline void wait_vscnt0_(void) {
         float ep_ = is_k ? k_eps : q_eps;
         if (sc_ != 0.0f) {{
             float sq_ = vec[0]*vec[0] + vec[1]*vec[1] + vec[2]*vec[2] + vec[3]*vec[3];
-            vec *= sc_ * fast_rsqrtf_(ssm_warp_sum_dpp_(sq_) * (1.0f / 128.0f) + ep_);
+            vec *= ssm_norm_scale_(ssm_warp_sum_dpp_(sq_), sc_, ep_);
         }}
         if (is_k) lds_k[lane] = vec;
         else      lds_q[lane] = vec;
@@ -4106,7 +4118,7 @@ static inline void wait_vscnt0_(void) {
         float ep_ = is_k ? k_eps : q_eps;
         const float q_mul = is_k ? 1.0f : 0.08838834764831845f;
         if (sc_ != 0.0f) {{
-            float mult = (sc_ * q_mul) * fast_rsqrtf_(ssm_warp_sum_dpp_(sq_) * (1.0f / 128.0f) + ep_);
+            float mult = ssm_norm_scale_(ssm_warp_sum_dpp_(sq_), sc_ * q_mul, ep_);
             __attribute__((address_space(3))) f32x4 * lp = (__attribute__((address_space(3))) f32x4 *)(lds_qk + lbase + c4);
             *lp = (*lp) * mult;
         }} else if (!is_k) {{

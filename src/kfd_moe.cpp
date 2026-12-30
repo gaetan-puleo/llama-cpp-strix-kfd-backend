@@ -117,8 +117,10 @@ bool w12_launch_moe_pack_b(
     bargs.u32(static_cast<uint32_t>(type_code(b->type)));
     bargs.u64(b->nb[1]); bargs.u64(b->nb[2]); bargs.u64(d_nb1);
     bargs.u32((moe_bf16 ? 4u : 0u) | 8u);
+    const uint32_t gy_pack = grid_for(P_tot, 8u);
+    if (gy_pack > 65535u) return false;
     return launch_args(runtime, "k_moe_pack_b_pad",
-                       grid_for(k_pad / 8u, 32), grid_for(P_tot, 8), 1, 256, 1, 1, bargs);
+                       grid_for(k_pad / 8u, 32), gy_pack, 1, 256, 1, 1, bargs);
 }
 
 // Universal All-Quants Standalone MUL_MAT_ID dispatcher
@@ -400,7 +402,8 @@ bool moe_dispatch_mul_mat_id(
                 const bool multi_tile_a = ((avg_tok * 4u >= tile_bn * 3u) && (exp_bytes_a <= (12ULL << 20))) ||
                                           ((avg_tok >= 24u) && (exp_bytes_a <= (4ULL << 20)));
                 uint8_t as_em = 0u;
-                const bool as_cm64 = use_moe_regw_up && registry && registry->find_cm64_exact(as, n, k, &as_em) && as_em != 4u && as_em != 5u;
+                const bool as_cm64 = use_moe_regw_up && registry && registry->find_cm64_exact(as, n, k, &as_em) &&
+                                     (as_em == 0u || as_em == 2u || as_em == 3u);
                 const bool as_soa  = !as_cm64 && ded_wmma && KfdRegistry::soa_type_ok(as->type) &&
                                      registry && registry->find_soa_exact(as, n, k);
                 if (!as_cm64 && !as_soa) kfd_ensure_aos(registry, as, false);

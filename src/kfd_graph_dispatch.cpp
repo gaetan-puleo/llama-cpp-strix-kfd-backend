@@ -2070,16 +2070,21 @@ ggml_status kfd_graph_dispatch(KfdGraphState& st) {
                 const uint64_t s_nb2 = src_t->nb[2];
                 const uintptr_t d_lo = reinterpret_cast<uintptr_t>(fuse_out->data);
                 const uintptr_t x_lo = reinterpret_cast<uintptr_t>(src_t->data);
+                const uint64_t n_tiles_t64 = (static_cast<uint64_t>(nt) + 63ULL) / 64ULL;
                 const bool phased_ip = fused_cat && !x_tc && ns == 1u && !(unit.mc_flags & 8u) &&
-                                       !unit.mc_bounce_ptr && (d_lo < x_lo) &&
+                                       !unit.mc_bounce_ptr && !kfd_config().no_ssm_phased &&
+                                       (d_lo < x_lo) &&
+                                       ranges_overlap(tensor_range(fuse_out), tensor_range(src_t)) &&
                                        (fuse_out->nb[1] == src_t->nb[0]) && (src_t->nb[0] > 0u) &&
-                                       ((x_lo - d_lo) >= 67ULL * src_t->nb[0]);
+                                       ((x_lo - d_lo) >= 67ULL * src_t->nb[0]) &&
+                                       (n_tiles_t64 > 0ULL && n_tiles_t64 <= 65535ULL);
                 if (phased_ip) {
-                    const uint64_t row_b  = src_t->nb[0];
-                    const uint64_t gap_b  = static_cast<uint64_t>(x_lo - d_lo);
-                    const uint32_t t_step = static_cast<uint32_t>(((gap_b - 3ULL * row_b) / row_b) & ~63ULL);
-                    const uint32_t n_tiles_t = (nt + 63u) / 64u;
-                    const uint32_t step_tiles = t_step / 64u;
+                    const uint64_t row_b      = src_t->nb[0];
+                    const uint64_t gap_b      = static_cast<uint64_t>(x_lo - d_lo);
+                    const uint64_t t_step64   = ((gap_b - 3ULL * row_b) / row_b) & ~63ULL;
+                    const uint32_t n_tiles_t  = static_cast<uint32_t>(n_tiles_t64);
+                    const uint32_t step_tiles = static_cast<uint32_t>(
+                        std::min<uint64_t>(std::max<uint64_t>(t_step64 / 64ULL, 1ULL), n_tiles_t));
                     fused_ok = true;
                     for (uint32_t t_off = 0u; t_off < n_tiles_t && fused_ok; t_off += step_tiles) {
                         if (t_off > 0u) fused_ok = runtime.barrier();
@@ -2914,7 +2919,8 @@ ggml_status kfd_graph_dispatch(KfdGraphState& st) {
                         return false;
                     };
                     if (is_relu2_d(is_relu2_d, b, 0) && ctx->registry->ensure_soa_tensor(as, true, true, true)) {
-                        down_k2 = ctx->registry->find_k2_exact(as, n, k, &dn_cm_em);
+                        down_k2 = ctx->registry->find_k2_exact(as, n, k, &dn_cm_em) &&
+                                  (dn_cm_em == 0u || dn_cm_em == 2u || dn_cm_em == 3u || dn_cm_em == 4u || dn_cm_em == 5u);
                     }
                 }
                 const bool down_cm64 = !down_k2 && (as->type == GGML_TYPE_MXFP4) && (n > 0u) && ((k & 63u) == 0u) &&
@@ -3318,6 +3324,8 @@ ggml_status kfd_graph_dispatch(KfdGraphState& st) {
                         (tile_bn == 64u || tile_bn == 128u) &&
                         as->type == GGML_TYPE_MXFP4 &&
                         ((k & 63u) == 0u) && (k >= 64u) &&
+                        ((unit.moe_f16_bridge && ids_hit) ||
+                         (((reinterpret_cast<uintptr_t>(b->data) | b->nb[1] | b->nb[2]) & 15u) == 0u)) &&
                         (static_cast<uint64_t>(as->nb[1]) * n <= 0xffffffffULL) &&
                         ((static_cast<uint64_t>(as->nb[1]) * 4ULL) * ((n + 3u) >> 2) <= 0xffffffffULL);
                     if (unit.moe_f16_bridge && !unit.moe_grp4 && !ids_hit) {
@@ -3344,7 +3352,7 @@ ggml_status kfd_graph_dispatch(KfdGraphState& st) {
                           as->type == GGML_TYPE_Q6_K || as->type == GGML_TYPE_IQ4_XS) && (k & 255u) == 0u);
                     const bool dn_regw_b_al = (dn_panel64 || ((fl_pre & 32u) != 0u))
                         ? (((reinterpret_cast<uintptr_t>(b->data) | (static_cast<uint64_t>(k) * 2u)) & 15u) == 0u)
-                        : (((b->nb[1] | b->nb[2]) & 15u) == 0u);
+                        : (((reinterpret_cast<uintptr_t>(b->data) | b->nb[1] | b->nb[2]) & 15u) == 0u);
                     const bool use_dn_regw = !no_dn_regw && !use_moe_regw && dn_wmma_ded &&
                                              (tile_bn == 128u || tile_bn == 64u) &&
                                              dn_regw_type_ok && dn_regw_b_al;
@@ -3823,7 +3831,8 @@ ggml_status kfd_graph_dispatch(KfdGraphState& st) {
                     o.u[4] = static_cast<uint32_t>(fuse_umode);
                     o.s[0] = x->nb[1]; o.s[1] = x->nb[2]; o.s[2] = x->nb[3];
                     o.s[3] = fuse_out->nb[1]; o.s[4] = fuse_out->nb[2]; o.s[5] = fuse_out->nb[3];
-                    fused_ok = launch_decode_fused_op(runtime, grid_for(ne0_ >> 2, 128u), grid_for(rows, 4u), 1, 128, o);
+                    fused_ok = (rows <= 65535ULL * 4ULL) &&
+                               launch_decode_fused_op(runtime, grid_for(ne0_ >> 2, 128u), static_cast<uint32_t>((rows + 3ULL) / 4ULL), 1, 128, o);
                 }
             } else {
                 const ggml_tensor* res = extra_srcs[2];
@@ -3834,7 +3843,8 @@ ggml_status kfd_graph_dispatch(KfdGraphState& st) {
                 o.s[0] = x->nb[1]; o.s[1] = x->nb[2]; o.s[2] = x->nb[3];
                 o.s[3] = res->nb[1]; o.s[4] = res->nb[2]; o.s[5] = res->nb[3];
                 o.s[6] = fuse_out->nb[1]; o.s[7] = fuse_out->nb[2]; o.s[8] = fuse_out->nb[3];
-                fused_ok = launch_decode_fused_op(runtime, grid_for(ne0_ >> 2, 128u), grid_for(rows, 4u), 1, 128, o);
+                fused_ok = (rows <= 65535ULL * 4ULL) &&
+                           launch_decode_fused_op(runtime, grid_for(ne0_ >> 2, 128u), static_cast<uint32_t>((rows + 3ULL) / 4ULL), 1, 128, o);
             }
         } else if (fuse_kind == 55) {
             // Wave-14A: Universal CONCAT(3+nt, dim=0) + CPY(conv_state) + SSM_CONV(nc=4) [+ ADD(bias1d)] [+ SILU]

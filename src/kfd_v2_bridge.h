@@ -48,8 +48,9 @@ void bridge_optimize_graph(ggml_backend* backend,
 // (or all shadows for runtime_ptr when using bridge_clear_shadows). No-op fast path when
 // no repack shadows exist.
 // Returns true when at least one repack shadow entry was removed.
-bool bridge_invalidate_shadow_range(void* runtime_ptr, uintptr_t lo, uintptr_t hi);
-void bridge_clear_shadows(void* runtime_ptr);
+bool bridge_invalidate_shadow_range(void* runtime_ptr, uintptr_t lo, uintptr_t hi,
+                                    std::atomic<uint64_t>* zip_epoch = nullptr);
+void bridge_clear_shadows(void* runtime_ptr, std::atomic<uint64_t>* zip_epoch = nullptr);
 
 // Fast O(1) live dispatch hook for M=1 GEMV (enabled when GGML_KFD_V2_DISPATCH=1).
 // Returns true if the op was dispatched to a loaded ultra-specialized k2_gemv_* overlay kernel.

@@ -415,6 +415,7 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
             if (conv_raw_buf.va) retired_scratch.push_back(conv_raw_buf);
             conv_raw_buf = next;
             conv_raw_bytes = next.size;
+            zip_epoch.fetch_add(1u, std::memory_order_acq_rel);
         }
         return runtime.address(conv_raw_buf);
     }
@@ -449,6 +450,7 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
             if (gr_tmp_buf.va) retired_scratch.push_back(gr_tmp_buf);
             gr_tmp_buf = next;
             gr_tmp_bytes = next.size;
+            zip_epoch.fetch_add(1u, std::memory_order_acq_rel);
         }
         return runtime.address(gr_tmp_buf);
     }
@@ -466,6 +468,7 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
             if (moe_grp_buf.va) retired_scratch.push_back(moe_grp_buf);
             moe_grp_buf = next;
             moe_grp_bytes = next.size;
+            zip_epoch.fetch_add(1u, std::memory_order_acq_rel);
         }
         return runtime.address(moe_grp_buf);
     }
@@ -481,6 +484,7 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
             if (gdn_state_mid_buf.va) retired_scratch.push_back(gdn_state_mid_buf);
             gdn_state_mid_buf = next;
             gdn_state_mid_bytes = next.size;
+            zip_epoch.fetch_add(1u, std::memory_order_acq_rel);
         }
         return runtime.address(gdn_state_mid_buf);
     }
@@ -593,6 +597,7 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
         return runtime.address(zero_f32_buf);
     }
     KfdAllocation vocab_trim_buf{};
+    const void* vocab_trim_w_ptr = nullptr;
     uint64_t vocab_trim_gen = 0u;
     uint32_t vocab_trim_n   = 0u;
     struct TreeGdnPoolSlot { KfdAllocation u{}, kn{}, g{}; };
@@ -1163,10 +1168,10 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
         invalidate_lmh_rq_range(lo, hi);
         invalidate_c11_range(lo, hi);
         const bool inv_layout = layout_reg.invalidate_range(lo, hi);
-        const bool inv_shadow = kfd_v2::bridge_invalidate_shadow_range(&runtime, lo, hi);
-        if (inv_layout || inv_shadow) {
+        if (inv_layout) {
             zip_epoch.fetch_add(1u, std::memory_order_acq_rel);
         }
+        (void)kfd_v2::bridge_invalidate_shadow_range(&runtime, lo, hi, &zip_epoch);
     }
 
     void invalidate_c11_range(uintptr_t lo, uintptr_t hi) {

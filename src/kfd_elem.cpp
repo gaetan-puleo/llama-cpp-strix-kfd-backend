@@ -315,7 +315,7 @@ bool launch_rms_norm_mul_v4(KfdRuntime& rt, uint32_t gx, const RmsNormMulArgs& r
         return true;
     }
     static const bool no_rn_bx768 = (std::getenv("GGML_KFD_NO_RN_BX768") != nullptr);
-    if (!no_rn_bx768 && (r.mode == 0u || r.mode == 2u || (r.mode == 4u && r.aux)) && r.flags == 0u &&
+    if (!no_rn_bx768 && (r.mode == 0u || r.mode == 2u || (r.mode == 4u && r.aux)) && (!r.aux || r.mode != 0u) && r.flags == 0u &&
         (!r.aux_dst || r.mode == 4u) && r.w &&
         r.ne1 == 1u && r.ne2 == 1u && r.ne3 == 1u && r.ne0 > 2048u && r.ne0 <= 3072u && (r.ne0 & 3u) == 0u &&
         r.bias == 0.0f && r.w_nb1 == 0u && r.kfd_slc == 0u &&
@@ -1495,8 +1495,10 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                 const uint64_t bytes_per_iy = static_cast<uint64_t>(sw) * (d_nb1 + static_cast<uint64_t>(n_dir) * 4u);
                 uint32_t iy_budget = bytes_per_iy > 0 ? static_cast<uint32_t>((14ULL << 20) / bytes_per_iy) : 1u;
                 const uint32_t halo_iy = (kh + s_u - 1u) / s_u;
-                uint32_t oy_chunk = (iy_budget > halo_iy + 2u) ? (iy_budget - halo_iy) * s_u : s_u * 4u;
-                if (oy_chunk > oh) oy_chunk = oh;
+                const uint64_t oy_chunk64 = (static_cast<uint64_t>(iy_budget) > static_cast<uint64_t>(halo_iy) + 2ULL)
+                    ? (static_cast<uint64_t>(iy_budget - halo_iy) * static_cast<uint64_t>(s_u))
+                    : (static_cast<uint64_t>(s_u) * 4ULL);
+                uint32_t oy_chunk = static_cast<uint32_t>(std::max<uint64_t>(1ULL, std::min<uint64_t>(oy_chunk64, static_cast<uint64_t>(oh))));
                 const uint32_t max_iy_cnt = std::min(sh, (oy_chunk + kh + s_u - 1u) / s_u + 1u);
                 const uint64_t b_bytes = (static_cast<uint64_t>(max_iy_cnt) * sw * d_nb1 + 255ULL) & ~255ULL;
                 const uint64_t t_bytes = (static_cast<uint64_t>(max_iy_cnt) * sw * n_dir * 4u + 255ULL) & ~255ULL;

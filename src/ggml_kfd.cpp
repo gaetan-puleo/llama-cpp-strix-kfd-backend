@@ -216,9 +216,9 @@ void buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
         }
         const uintptr_t lo = reinterpret_cast<uintptr_t>(base);
         ctx->registry->invalidate_zip_range(lo, lo + ctx->size);
-        kfd_v2::bridge_clear_shadows(&ctx->registry->runtime);
-        ctx->registry->drop_soa_range(lo, lo + ctx->size);
         ctx->registry->zip_epoch.fetch_add(1u, std::memory_order_acq_rel);
+        kfd_v2::bridge_clear_shadows(&ctx->registry->runtime, &ctx->registry->zip_epoch);
+        ctx->registry->drop_soa_range(lo, lo + ctx->size);
         std::memset(base, value, ctx->size);
         if (!ctx->registry->runtime.mark_host_written()) {
             std::fprintf(stderr, "ggml-kfd: buffer_clear mark_host_written failed\n");
@@ -666,12 +666,13 @@ bool supports_op(const ggml_tensor* op) {
                 }
                 if (ggml_blck_size(src0->type) > 1 && src0->ne[0] % ggml_blck_size(src0->type) != 0) return false;
             }
+            if (!dims_fit_u32(src0) || !dims_fit_u32(src1) || !dims_fit_u32(op)) return false;
             if (!mul_fits_u32(src1->ne[0], src1->ne[1], src1->ne[2])) return false;
             {
                 const int64_t col_tiles = (src0->ne[0] + 255) / 256;
                 if (!mul_fits_u32(src1->ne[0], src1->ne[1], src1->ne[2], col_tiles)) return false;
             }
-            return dims_fit_u32(src0) && dims_fit_u32(src1) && dims_fit_u32(op);
+            return true;
         }
         case GGML_OP_SET_ROWS: {
             const ggml_tensor* c = op->src[1];
@@ -738,6 +739,7 @@ bool supports_op(const ggml_tensor* op) {
             }
             const int64_t npairs = (mode == GGML_ROPE_TYPE_VISION) ? n_dims : n_dims / 2;
             if (npairs * 2 > 1280) return false;
+            if (n_dims > 0 && op_f32(op, 7) != 0.0f && (op_f32(op, 5) <= 0.0f || op_f32(op, 5) == 1.0f)) return false;
             if (freq && freq->ne[0] < npairs) return false;
             if (src0->nb[0] != ggml_type_size(src0->type) || op->nb[0] != ggml_type_size(op->type)) return false;
             return dims_fit_u32(src0) && dims_fit_u32(op) &&
@@ -1137,12 +1139,13 @@ bool supports_op(const ggml_tensor* op) {
             if (src0->ne[2] != src1->ne[2] || src0->ne[3] != src1->ne[3]) return false;
             if (op->ne[0] != src1->ne[0] || op->ne[1] != src1->ne[1] ||
                 op->ne[2] != src1->ne[2] || op->ne[3] != src1->ne[3]) return false;
+            if (tensors_may_overlap(src0, op)) return false;
             return dims_fit_u32(src0) && dims_fit_u32(src1) && dims_fit_u32(op);
         }
         case GGML_OP_WIN_PART: {
             if (!src0 || src0->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 || src0->ne[3] != 1) return false;
             if (!ggml_is_contiguous(op)) return false;
-            if (op_i32(op, 0) <= 0) return false;
+            if (op_i32(op, 0) <= 0 || op_i32(op, 2) <= 0) return false;
             return dims_fit_u32(src0) && dims_fit_u32(op);
         }
         case GGML_OP_WIN_UNPART: {
@@ -1215,6 +1218,9 @@ bool supports_op(const ggml_tensor* op) {
                 (op->type == GGML_TYPE_F16 && (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16)) ||
                 (op->type == GGML_TYPE_BF16 && src1->type == GGML_TYPE_F32);
             if (!ok_type) return false;
+            const bool is_2d = (op_i32(op, 6) == 1);
+            if (src0->ne[0] <= 0 || op_i32(op, 0) <= 0 || op_i32(op, 4) <= 0) return false;
+            if (is_2d && (src0->ne[1] <= 0 || op_i32(op, 1) <= 0 || op_i32(op, 5) <= 0)) return false;
             return dims_fit_u32(src0) && dims_fit_u32(src1) && dims_fit_u32(op);
         }
         case GGML_OP_IM2COL_BACK: {
@@ -1224,6 +1230,9 @@ bool supports_op(const ggml_tensor* op) {
             if (op->type != GGML_TYPE_F32) return false;
             if (src0->nb[0] != sizeof(float) || op->nb[0] != sizeof(float)) return false;
             if (!ggml_is_contiguous(src0)) return false;
+            const bool is_2d = (op_i32(op, 6) == 1);
+            if (src1->ne[0] <= 0 || op_i32(op, 0) <= 0 || op_i32(op, 4) <= 0) return false;
+            if (is_2d && (src1->ne[1] <= 0 || op_i32(op, 1) <= 0 || op_i32(op, 5) <= 0)) return false;
             return dims_fit_u32(src0) && dims_fit_u32(src1) && dims_fit_u32(op);
         }
         case GGML_OP_IM2COL_3D: {
@@ -1232,6 +1241,9 @@ bool supports_op(const ggml_tensor* op) {
             if (ggml_nelements(op) != 0) {
                 const int32_t ic = op_i32(op, 9);
                 if (ic <= 0 || src1->ne[3] < ic || (src1->ne[3] % ic) != 0) return false;
+                if (src0->ne[0] <= 0 || src0->ne[1] <= 0 || src0->ne[2] <= 0 ||
+                    op_i32(op, 0) <= 0 || op_i32(op, 1) <= 0 || op_i32(op, 2) <= 0 ||
+                    op_i32(op, 6) <= 0 || op_i32(op, 7) <= 0 || op_i32(op, 8) <= 0) return false;
             }
             return dims_fit_u32(src0) && dims_fit_u32(src1) && dims_fit_u32(op);
         }
@@ -1240,6 +1252,9 @@ bool supports_op(const ggml_tensor* op) {
             if (!ggml_is_contiguous(src0)) return false;
             if (!(src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16) ||
                 src1->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) return false;
+            if (src0->ne[0] <= 0 || src0->ne[1] <= 0 ||
+                op_i32(op, 0) <= 0 || op_i32(op, 1) <= 0 ||
+                op_i32(op, 4) <= 0 || op_i32(op, 5) <= 0) return false;
             if (!mul_fits_u32(src0->ne[0], src0->ne[1], src0->ne[2]) ||
                 !mul_fits_u32(op->ne[0], op->ne[1])) return false;
             return dims_fit_u32(src0) && dims_fit_u32(src1) && dims_fit_u32(op);
@@ -1248,6 +1263,10 @@ bool supports_op(const ggml_tensor* op) {
             if (!src0 || !src1) return false;
             if (!(src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16) ||
                 src1->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) return false;
+            if (src0->nb[0] != ggml_type_size(src0->type) ||
+                src0->ne[0] <= 0 || src0->ne[1] <= 0 ||
+                op_i32(op, 0) <= 0 || op_i32(op, 1) <= 0 ||
+                op_i32(op, 4) <= 0 || op_i32(op, 5) <= 0) return false;
             return dims_fit_u32(src0) && dims_fit_u32(src1) && dims_fit_u32(op);
         }
         case GGML_OP_CONV_3D: {
@@ -1433,7 +1452,9 @@ bool supports_op(const ggml_tensor* op) {
             if (blocks) {
                 if (blocks->type != GGML_TYPE_I32 || blocks->ne[2] != 1 || blocks->ne[3] != 1) return false;
                 if (score && blocks->ne[1] != score->ne[0]) return false;
+                if (!mul_fits_u32(top_k->ne[0], blocks->ne[0])) return false;
             }
+            if ((score && !dims_fit_u32(score)) || (blocks && !dims_fit_u32(blocks)) || (extra && !dims_fit_u32(extra))) return false;
             if (extra) {
                 if (extra->type != GGML_TYPE_I32 || extra->ne[1] != top_k->ne[1] ||
                     extra->ne[2] != top_k->ne[2] || extra->ne[3] != top_k->ne[3]) return false;
@@ -1452,7 +1473,7 @@ bool supports_op(const ggml_tensor* op) {
         case GGML_OP_CROSS_ENTROPY_LOSS: {
             if (!src0 || !src1) return false;
             if (src0->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) return false;
-            if (src0->ne[1] <= 0 || src0->ne[2] <= 0 || src0->ne[3] <= 0) return false;
+            if (src0->ne[0] <= 0 || src0->ne[1] <= 0 || src0->ne[2] <= 0 || src0->ne[3] <= 0) return false;
             if (!ggml_are_same_shape(src0, src1) || !ggml_is_scalar(op)) return false;
             if (src0->nb[0] != sizeof(float) || src1->nb[0] != sizeof(float)) return false;
             return dims_fit_u32(src0) && dims_fit_u32(src1) &&
@@ -1707,8 +1728,8 @@ ggml_backend_reg_t make_registry() {
 namespace {
 std::atomic<bool>     g_vtrim_on{false};
 std::atomic<uint64_t> g_vtrim_gen{0u};
-std::atomic<KfdRegistry*> g_vtrim_reg{nullptr};
 std::mutex            g_vtrim_mu;
+std::vector<KfdRegistry*> g_vtrim_regs;
 const void*           g_vtrim_w_ptr = nullptr;
 std::vector<uint32_t> g_vtrim_ids;
 kfd_tree_ctx::KfdTreeState g_tree_state;
@@ -1724,11 +1745,21 @@ uint64_t kfd_vocab_trim_gen() noexcept {
     return g_vtrim_gen.load(std::memory_order_acquire);
 }
 
+void register_vtrim_reg_locked(KfdRegistry* reg) {
+    if (std::find(g_vtrim_regs.begin(), g_vtrim_regs.end(), reg) == g_vtrim_regs.end()) {
+        g_vtrim_regs.push_back(reg);
+    }
+}
+
+void bump_vtrim_regs_locked() {
+    for (KfdRegistry* reg : g_vtrim_regs) {
+        if (reg) reg->zip_epoch.fetch_add(1u, std::memory_order_acq_rel);
+    }
+}
+
 void kfd_vtrim_detach_registry(KfdRegistry* reg) noexcept {
     std::lock_guard<std::mutex> lk(g_vtrim_mu);
-    if (g_vtrim_reg.load(std::memory_order_relaxed) == reg) {
-        g_vtrim_reg.store(nullptr, std::memory_order_release);
-    }
+    g_vtrim_regs.erase(std::remove(g_vtrim_regs.begin(), g_vtrim_regs.end(), reg), g_vtrim_regs.end());
 }
 
 bool kfd_vocab_trim_sync_gpu(KfdRuntime& rt, KfdRegistry* reg, const void* w_ptr,
@@ -1737,7 +1768,7 @@ bool kfd_vocab_trim_sync_gpu(KfdRuntime& rt, KfdRegistry* reg, const void* w_ptr
     const uint64_t cur_gen = g_vtrim_gen.load(std::memory_order_acquire);
     if (cur_gen == 0u) return false;
     std::lock_guard<std::mutex> lk(g_vtrim_mu);
-    g_vtrim_reg.store(reg, std::memory_order_release);
+    register_vtrim_reg_locked(reg);
     if (g_vtrim_ids.empty() || (g_vtrim_w_ptr != nullptr && g_vtrim_w_ptr != w_ptr)) return false;
     const uint32_t n_sub = static_cast<uint32_t>(g_vtrim_ids.size());
     if (reg->vocab_trim_gen != cur_gen || !reg->vocab_trim_buf.va) {
@@ -1756,6 +1787,7 @@ bool kfd_vocab_trim_sync_gpu(KfdRuntime& rt, KfdRegistry* reg, const void* w_ptr
         _mm_sfence();
 #endif
         rt.mark_host_written();
+        reg->vocab_trim_w_ptr = g_vtrim_w_ptr;
         reg->vocab_trim_gen = cur_gen;
         reg->vocab_trim_n = n_sub;
         reg->zip_epoch.fetch_add(1u, std::memory_order_acq_rel);
@@ -1771,8 +1803,9 @@ bool kfd_vocab_trim_resync_if_dirty(KfdRuntime& rt, KfdRegistry* reg) {
     if (cur_gen == 0u) return false;
     if (reg->vocab_trim_buf.va && reg->vocab_trim_gen == cur_gen) return true;
     std::lock_guard<std::mutex> lk(g_vtrim_mu);
-    g_vtrim_reg.store(reg, std::memory_order_release);
+    register_vtrim_reg_locked(reg);
     if (g_vtrim_ids.empty() || !reg->vocab_trim_buf.va) return false;
+    if (g_vtrim_w_ptr != nullptr && g_vtrim_w_ptr != reg->vocab_trim_w_ptr) return false;
     const uint32_t n_sub = static_cast<uint32_t>(g_vtrim_ids.size());
     if (n_sub != reg->vocab_trim_n) return false;
     const size_t bytes = static_cast<size_t>(n_sub) * sizeof(uint32_t);
@@ -2282,16 +2315,24 @@ extern "C" KFD_EXPORT int ggml_backend_score(void) {
 extern "C" KFD_EXPORT int kfd_drafter_set_vocab_trim(const void* w_ptr, const uint32_t* ids_u32, uint32_t n_sub) {
     std::lock_guard<std::mutex> lk(kfd_backend::g_vtrim_mu);
     if (n_sub == 0u || !ids_u32) {
-        kfd_backend::g_vtrim_on.store(false, std::memory_order_release);
+        const bool prev_on = kfd_backend::g_vtrim_on.exchange(false, std::memory_order_acq_rel);
+        const bool changed = prev_on || kfd_backend::g_vtrim_w_ptr != nullptr || !kfd_backend::g_vtrim_ids.empty();
         kfd_backend::g_vtrim_w_ptr = nullptr;
         kfd_backend::g_vtrim_ids.clear();
         kfd_backend::g_vtrim_gen.fetch_add(1u, std::memory_order_release);
+        if (changed) kfd_backend::bump_vtrim_regs_locked();
         return 1;
     }
+    const bool prev_on = kfd_backend::g_vtrim_on.load(std::memory_order_acquire);
+    const bool changed = (!prev_on) || kfd_backend::g_vtrim_w_ptr != w_ptr ||
+                         kfd_backend::g_vtrim_ids.size() != n_sub ||
+                         std::memcmp(kfd_backend::g_vtrim_ids.data(), ids_u32,
+                                     static_cast<size_t>(n_sub) * sizeof(uint32_t)) != 0;
     kfd_backend::g_vtrim_w_ptr = w_ptr;
     kfd_backend::g_vtrim_ids.assign(ids_u32, ids_u32 + n_sub);
     kfd_backend::g_vtrim_gen.fetch_add(1u, std::memory_order_release);
     kfd_backend::g_vtrim_on.store(true, std::memory_order_release);
+    if (changed) kfd_backend::bump_vtrim_regs_locked();
     return 1;
 }
 extern "C" KFD_EXPORT int kfd_drafter_set_vocab_trim_enabled(int on) {
@@ -2299,9 +2340,7 @@ extern "C" KFD_EXPORT int kfd_drafter_set_vocab_trim_enabled(int on) {
     const bool prev = kfd_backend::g_vtrim_on.exchange(want, std::memory_order_acq_rel);
     if (prev != want) {
         std::lock_guard<std::mutex> lk(kfd_backend::g_vtrim_mu);
-        if (auto* reg = kfd_backend::g_vtrim_reg.load(std::memory_order_relaxed)) {
-            reg->zip_epoch.fetch_add(1u, std::memory_order_acq_rel);
-        }
+        kfd_backend::bump_vtrim_regs_locked();
     }
     return 1;
 }

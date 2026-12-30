@@ -592,7 +592,7 @@ bool dispatch_fa_ext_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_t
                         k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 &&
                         dk_fa == 256u && dv_fa == 256u &&
                         n_h == 16u && k_h == 1u && rk2 == 16u &&
-                        eff_n_batch >= 1u && eff_n_batch <= 16u && eff_n_cols <= 2048u &&
+                        eff_n_batch == 1u && eff_n_cols <= 2048u &&
                         q->nb[0] == 4u && k->nb[0] == 2u && v->nb[0] == 2u &&
                         ((reinterpret_cast<uintptr_t>(q->data) | q->nb[1] | q->nb[2] |
                           reinterpret_cast<uintptr_t>(k->data) | k->nb[1] |
@@ -2456,7 +2456,8 @@ bool dispatch_ssm_gdn_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_
             const uint32_t keep = (has_replay && op_i32(node, 2) != 0) ? 1u : 0u;
             const uint32_t qkv_type = static_cast<uint32_t>(type_code(q->type));
             const bool gdn_al16 = aligned16(q->data) && aligned16(k->data) && aligned16(v->data) && aligned16(state->data) &&
-                ((q->nb[1] | q->nb[2] | q->nb[3] | k->nb[1] | k->nb[2] | k->nb[3] | v->nb[1] | v->nb[2] | v->nb[3]) & 15u) == 0u;
+                ((q->nb[1] | q->nb[2] | q->nb[3] | k->nb[1] | k->nb[2] | k->nb[3] | v->nb[1] | v->nb[2] | v->nb[3] |
+                  (ns > 1u ? state->nb[3] : 0u)) & 15u) == 0u;
             if (__builtin_expect(kfd_tree_state().active, 0) && registry &&
                 !has_replay && keep == 0u && K >= 1u && S == 128u && !kda && qkv_type == 0u &&
                 nt == kfd_tree_state().B && ns == 1u &&
@@ -2823,17 +2824,21 @@ bool dispatch_top_k_mask_op(KfdRuntime& runtime, KfdRegistry* registry, const gg
             else if (score) n_pick = static_cast<uint32_t>(score->ne[0]);
             else n_pick = static_cast<uint32_t>(mask->ne[0]);
             const uint32_t n_kv_u = static_cast<uint32_t>(mask->ne[0]);
+            if (n_kv_u == 0u) return false;
             const uint64_t n_rows_tk = static_cast<uint64_t>(ne1) * ne2 * ne3;
             const bool fast_tkm = !blocks && !extra && top_k->nb[0] == 4u &&
                 (!score || (score->nb[0] == 4u && aligned16(score->data) && ((score->nb[1] | score->nb[2] | score->nb[3]) & 15u) == 0)) &&
                 (mask->type == GGML_TYPE_F16 || (aligned16(node->data) && ((node->nb[1] | node->nb[2] | node->nb[3]) & 15u) == 0));
             if (fast_tkm) {
+                auto ceil_div_u32 = [](uint32_t a, uint32_t b) -> uint32_t {
+                    return (a == 0u) ? 0u : ((a - 1u) / b + 1u);
+                };
                 uint32_t kv_splits = 1u;
                 if (n_rows_tk <= 4u && n_kv_u >= 2048u) kv_splits = 8u;
                 else if (n_rows_tk <= 16u && n_kv_u >= 2048u) kv_splits = 4u;
-                while ((n_kv_u + kv_splits - 1u) / kv_splits > 32768u) kv_splits *= 2u;
-                const uint32_t chunk_kv = (((n_kv_u + kv_splits - 1u) / kv_splits) + 31u) & ~31u;
-                const uint32_t gy = (n_kv_u + chunk_kv - 1u) / chunk_kv;
+                while (ceil_div_u32(n_kv_u, kv_splits) > 32768u) kv_splits *= 2u;
+                const uint32_t chunk_kv = (ceil_div_u32(n_kv_u, kv_splits) + 31u) & ~31u;
+                const uint32_t gy = ceil_div_u32(n_kv_u, chunk_kv);
                 const uint64_t elem_b = (mask->type == GGML_TYPE_F16) ? 2ULL : 4ULL;
                 const uint64_t m_rows = static_cast<uint64_t>(mask->ne[1]) * mask->ne[2] * mask->ne[3];
                 const uint64_t foot_b = (m_rows * n_kv_u * elem_b)

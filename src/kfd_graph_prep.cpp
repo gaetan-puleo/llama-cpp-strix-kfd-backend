@@ -423,6 +423,7 @@ bool kfd_graph_prep(KfdGraphState& st, ggml_status& early_ret) {
         !kfd_vocab_trim_resync_if_dirty(runtime, ctx->registry)) {
         allow_replay = false;
     }
+    cur_zip_epoch = ctx->registry->zip_epoch.load(std::memory_order_acquire);
 
     if (allow_replay && cgraph->n_nodes >= 4) {
         int cand_slots[kReplayMaxSlots];
@@ -491,6 +492,7 @@ bool kfd_graph_prep(KfdGraphState& st, ggml_status& early_ret) {
                         const ggml_tensor* fk = ft->src[1];
                         const ggml_tensor* fv = ft->src[2];
                         const ggml_tensor* kv_rows = ft->src[5];
+                        if (kv_rows && kv_rows->ne[0] <= 0) { kv_regime_ok = false; break; }
                         const size_t n_cols = static_cast<size_t>(kv_rows ? kv_rows->ne[0] : fk->ne[1]);
                         const size_t layer_b = n_cols * ggml_row_size(fk->type, fk->ne[0]) * static_cast<size_t>(fk->ne[2] * fk->ne[3])
                                              + n_cols * ggml_row_size(fv->type, fv->ne[0]) * static_cast<size_t>(fv->ne[2] * fv->ne[3]);
@@ -751,16 +753,7 @@ bool kfd_graph_prep(KfdGraphState& st, ggml_status& early_ret) {
                                 uok = launch_decode_fused_op(runtime, grid_for(nr_, 64u), ns_, 1, 64, o);
                             } else {
                                 if (pu.fuse_umode != 0) {
-                                    DecodeFusedOpArgs o;
-                                    o.p[0] = si_->data; o.p[1] = qv_->data; o.p[2] = cf->data; o.p[3] = nullptr;
-                                    o.d[0] = fo2->data; o.d[1] = fo->data;
-                                    o.op = 16u;
-                                    o.u[0] = nr_; o.u[1] = nt_c; o.u[2] = ns_; o.u[3] = 1u;
-                                    o.s[0] = si_->nb[1]; o.s[1] = si_->nb[2];
-                                    o.s[2] = qv_->nb[0]; o.s[3] = qv_->nb[2];
-                                    o.s[4] = cf->nb[1]; o.s[5] = sd_nb2_;
-                                    o.s[6] = fo->nb[1]; o.s[7] = fo->nb[2];
-                                    uok = launch_decode_fused_op(runtime, grid_for(nr_, 64u), ns_, 1, 64, o);
+                                    uok = false;
                                 } else {
                                     ArgBuf ca;
                                     ca.ptr(si_->data); ca.ptr(qv_->data); ca.ptr(cf->data); ca.ptr(nullptr);
@@ -1095,6 +1088,7 @@ bool kfd_graph_prep(KfdGraphState& st, ggml_status& early_ret) {
                 const ggml_tensor* fk = t->src[1];
                 const ggml_tensor* fv = t->src[2];
                 const ggml_tensor* kv_rows = t->src[5];
+                if (kv_rows && kv_rows->ne[0] <= 0) continue;
                 const size_t n_cols = static_cast<size_t>(kv_rows ? kv_rows->ne[0] : fk->ne[1]);
                 const size_t k_row_b = ggml_row_size(fk->type, fk->ne[0]);
                 const size_t v_row_b = ggml_row_size(fv->type, fv->ne[0]);
@@ -1253,39 +1247,39 @@ bool kfd_graph_prep(KfdGraphState& st, ggml_status& early_ret) {
 
     // Build sorted + merged written byte-ranges for O(log K) read-only weight detection
     const bool no_mega_moe_pre = kfd_config().no_mega_moe;
+    graph_written_ranges.reserve(real_nodes.size());
+    for (int idx_r : real_nodes) {
+        const ggml_tensor* t = cgraph->nodes[idx_r];
+        if (!t) continue;
+        const MemRange wr = tensor_range(t);
+        if (wr.lo < wr.hi) graph_written_ranges.push_back(wr);
+        if (t->op == GGML_OP_SET_ROWS && t->src[2]) {
+            const MemRange wr2 = tensor_range(t->src[2]);
+            if (wr2.lo < wr2.hi) graph_written_ranges.push_back(wr2);
+        } else if (t->op == GGML_OP_SET || t->op == GGML_OP_ACC ||
+                   t->op == GGML_OP_OPT_STEP_ADAMW || t->op == GGML_OP_OPT_STEP_SGD) {
+            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                if (t->src[s]) {
+                    const MemRange wr2 = tensor_range(t->src[s]);
+                    if (wr2.lo < wr2.hi) graph_written_ranges.push_back(wr2);
+                }
+            }
+        }
+    }
+    if (graph_written_ranges.size() > 1u) {
+        std::sort(graph_written_ranges.begin(), graph_written_ranges.end(),
+                  [](const MemRange& a, const MemRange& b) { return a.lo < b.lo; });
+        size_t out_n = 0u;
+        for (const auto& r : graph_written_ranges) {
+            if (out_n > 0u && r.lo <= graph_written_ranges[out_n - 1u].hi) {
+                if (r.hi > graph_written_ranges[out_n - 1u].hi) graph_written_ranges[out_n - 1u].hi = r.hi;
+            } else {
+                graph_written_ranges[out_n++] = r;
+            }
+        }
+        graph_written_ranges.resize(out_n);
+    }
     if (!kfd_zip_disabled() || KfdRegistry::soa_enabled() || ctx->registry->has_soa_overlap(0, UINTPTR_MAX)) {
-        graph_written_ranges.reserve(real_nodes.size());
-        for (int idx_r : real_nodes) {
-            const ggml_tensor* t = cgraph->nodes[idx_r];
-            if (!t) continue;
-            const MemRange wr = tensor_range(t);
-            if (wr.lo < wr.hi) graph_written_ranges.push_back(wr);
-            if (t->op == GGML_OP_SET_ROWS && t->src[2]) {
-                const MemRange wr2 = tensor_range(t->src[2]);
-                if (wr2.lo < wr2.hi) graph_written_ranges.push_back(wr2);
-            } else if (t->op == GGML_OP_SET || t->op == GGML_OP_ACC ||
-                       t->op == GGML_OP_OPT_STEP_ADAMW || t->op == GGML_OP_OPT_STEP_SGD) {
-                for (int s = 0; s < GGML_MAX_SRC; ++s) {
-                    if (t->src[s]) {
-                        const MemRange wr2 = tensor_range(t->src[s]);
-                        if (wr2.lo < wr2.hi) graph_written_ranges.push_back(wr2);
-                    }
-                }
-            }
-        }
-        if (graph_written_ranges.size() > 1u) {
-            std::sort(graph_written_ranges.begin(), graph_written_ranges.end(),
-                      [](const MemRange& a, const MemRange& b) { return a.lo < b.lo; });
-            size_t out_n = 0u;
-            for (const auto& r : graph_written_ranges) {
-                if (out_n > 0u && r.lo <= graph_written_ranges[out_n - 1u].hi) {
-                    if (r.hi > graph_written_ranges[out_n - 1u].hi) graph_written_ranges[out_n - 1u].hi = r.hi;
-                } else {
-                    graph_written_ranges[out_n++] = r;
-                }
-            }
-            graph_written_ranges.resize(out_n);
-        }
         for (const auto& wr : graph_written_ranges) {
             ctx->registry->drop_soa_range(wr.lo, wr.hi);
         }
@@ -1672,10 +1666,14 @@ bool kfd_graph_prep(KfdGraphState& st, ggml_status& early_ret) {
                 strided_4d_out = cand_strided_4d;
                 raw_out = raw;
                 if (rms->op == GGML_OP_L2_NORM) {
-                    eps_out = op_f32(rms, 0) * (1.0f / 128.0f);
+                    const float raw_eps = op_f32(rms, 0);
+                    if (!(raw_eps > 0.0f)) return false;
+                    eps_out = -raw_eps;
                     sc_out  = sc * 0.08838834764831845f; // 1 / sqrt(128)
                 } else {
-                    eps_out = op_f32(rms, 0);
+                    const float raw_eps = op_f32(rms, 0);
+                    if (!(raw_eps >= 0.0f)) return false;
+                    eps_out = raw_eps;
                     sc_out  = sc;
                 }
                 return true;
@@ -1732,7 +1730,9 @@ bool kfd_graph_prep(KfdGraphState& st, ggml_status& early_ret) {
                             q_rms = q_pre; idx_qrms = idx_qpre;
                             cand_qa = idx_qrms; cand_qb = -1;
                         }
-                        if (q_rms && q_rms->src[0] && q_rms->src[0]->type == GGML_TYPE_F32 &&
+                        const float raw_q_eps = q_rms ? op_f32(q_rms, 0) : 0.0f;
+                        const bool q_eps_ok = q_rms && ((q_rms->op == GGML_OP_L2_NORM) ? (raw_q_eps > 0.0f) : (raw_q_eps >= 0.0f));
+                        if (q_eps_ok && q_rms->src[0] && q_rms->src[0]->type == GGML_TYPE_F32 &&
                             q_rms->src[0]->nb[0] == 4u && ggml_are_same_shape(q_rms->src[0], q_pre) &&
                             aligned16(q_rms->src[0]->data) &&
                             ((q_rms->src[0]->nb[1] | q_rms->src[0]->nb[3]) & 15u) == 0u &&
@@ -1740,10 +1740,10 @@ bool kfd_graph_prep(KfdGraphState& st, ggml_status& early_ret) {
                             const ggml_tensor* q_r = q_rms->src[0];
                             info.q_raw = q_r;
                             if (q_rms->op == GGML_OP_L2_NORM) {
-                                info.q_eps = op_f32(q_rms, 0) * (1.0f / 128.0f);
+                                info.q_eps = -raw_q_eps;
                                 info.q_sc  = q_sc_v * 0.08838834764831845f;
                             } else {
-                                info.q_eps = op_f32(q_rms, 0);
+                                info.q_eps = raw_q_eps;
                                 info.q_sc  = q_sc_v;
                             }
                             info.q_nb[0] = 4u; info.q_nb[1] = q_r->nb[1];
@@ -1778,7 +1778,9 @@ bool kfd_graph_prep(KfdGraphState& st, ggml_status& early_ret) {
                 ok_k = try_l2(g->src[1], info.k_raw, info.k_eps, info.k_sc, info.k_nb, info.k_use_nb,
                               ka, kb, info.q_pad_r, info.k_strided_4d);
             }
-            if (ok_q && ok_k && ((qa >= 0 && qa == ka) || (qb >= 0 && qb == kb))) {
+            if (ok_q && ok_k &&
+                ((qa >= 0 && (qa == ka || qa == kb)) ||
+                 (qb >= 0 && (qb == ka || qb == kb)))) {
                 ok_k = false; info.k_raw = nullptr; info.k_eps = 0.0f; info.k_sc = 0.0f;
                 info.k_use_nb = false; info.k_strided_4d = false; ka = -1; kb = -1;
             }
@@ -1824,6 +1826,33 @@ bool kfd_graph_prep(KfdGraphState& st, ggml_status& early_ret) {
                 }
             }
 
+            if (ok_q || ok_k || ok_v) {
+                const ggml_tensor* raws_chk[3] = {
+                    ok_q ? info.q_raw : nullptr,
+                    ok_k ? info.k_raw : nullptr,
+                    ok_v ? info.v_raw : nullptr
+                };
+                const int abs_chk[6] = {
+                    ok_q ? qa : -1, ok_q ? qb : -1, ok_q ? q_pad_idx : -1,
+                    ok_k ? ka : -1, ok_k ? kb : -1, ok_v ? v_pad_idx : -1
+                };
+                bool cross_hazard = false;
+                for (int ri_h = 0; ri_h < 3 && !cross_hazard; ++ri_h) {
+                    const ggml_tensor* rt = raws_chk[ri_h];
+                    if (!rt) continue;
+                    const MemRange rr = tensor_range(rt);
+                    for (int ai_h = 0; ai_h < 6; ++ai_h) {
+                        const int ai = abs_chk[ai_h];
+                        if (ai < 0) continue;
+                        const ggml_tensor* at = cgraph->nodes[ai];
+                        if (at && (rt == at || ranges_overlap(rr, tensor_range(at)))) {
+                            cross_hazard = true;
+                            break;
+                        }
+                    }
+                }
+                if (cross_hazard) { ok_q = false; ok_k = false; ok_v = false; }
+            }
             if ((ok_q || ok_k || ok_v) && (allow_pure_l2 || info.v_valid > 0u || info.q_pad_r >= 2u)) {
                 // Verify all 3 inputs are aligned16 for k_gated_delta_net_fast
                 const ggml_tensor* qe = ok_q ? info.q_raw : g->src[0];
@@ -1854,8 +1883,9 @@ bool kfd_graph_prep(KfdGraphState& st, ggml_status& early_ret) {
                             if ((ct->flags & GGML_TENSOR_FLAG_OUTPUT) && ct->view_src) {
                                 const ggml_tensor* anc = ct->view_src;
                                 int hops = 0;
-                                while (anc && anc != g && anc->view_src && hops < 8) { anc = anc->view_src; ++hops; }
-                                if (anc == g) {
+                                while (anc && anc != g && anc->view_src && hops < 64) { anc = anc->view_src; ++hops; }
+                                if (anc != g && anc && anc->view_src) { ov_ok = false; oq_ok = false; }
+                                else if (anc == g) {
                                     const MemRange rc = tensor_range(ct);
                                     if (rc.lo < out_end && g_base < rc.hi) { ov_ok = false; oq_ok = false; }
                                 }
@@ -1871,7 +1901,8 @@ bool kfd_graph_prep(KfdGraphState& st, ggml_status& early_ret) {
                                 if (!st) continue;
                                 const ggml_tensor* anc = st;
                                 int hops = 0;
-                                while (anc && anc != g && anc->view_src && hops < 8) { anc = anc->view_src; ++hops; }
+                                while (anc && anc != g && anc->view_src && hops < 64) { anc = anc->view_src; ++hops; }
+                                if (anc != g && anc && anc->view_src) { ov_ok = false; oq_ok = false; continue; }
                                 if (anc != g) continue;
                                 const MemRange rs = tensor_range(st);
                                 if (!(rs.lo < out_end && g_base < rs.hi)) continue; // e.g. new_state view
