@@ -83,7 +83,7 @@ public:
         cur_lit_.clear();
         cur_key_.clear();
         next_field_idx_ = 0;
-        seen_mask_ = 0;
+        seen_.assign(schema_.fields.size(), 0u);
     }
 
     // Stream decoded UTF-8 text emitted so far (prompt tail + accepted tokens).
@@ -221,22 +221,26 @@ private:
         return c == ' ' || c == '\t' || c == '\r' || c == '\n';
     }
 
-    void mark_field_seen(std::string_view key) noexcept {
+    void mark_field_seen(std::string_view key) {
         const int fi = schema_.find_field(key);
-        if (fi >= 0 && fi < 64) {
-            seen_mask_ |= (1ULL << static_cast<uint32_t>(fi));
-            next_field_idx_ = std::max(next_field_idx_, static_cast<size_t>(fi + 1));
+        if (fi >= 0) {
+            const size_t idx = static_cast<size_t>(fi);
+            if (seen_.size() < schema_.fields.size()) seen_.resize(schema_.fields.size(), 0u);
+            if (idx < seen_.size()) {
+                seen_[idx] = 1u;
+                next_field_idx_ = std::max(next_field_idx_, idx + 1u);
+            }
         }
     }
 
     int next_unseen_required(size_t from) const noexcept {
         for (size_t i = from; i < schema_.fields.size(); ++i) {
-            if (schema_.fields[i].required && (i >= 64u || !((seen_mask_ >> i) & 1ULL))) {
+            if (schema_.fields[i].required && (i >= seen_.size() || !seen_[i])) {
                 return static_cast<int>(i);
             }
         }
         for (size_t i = 0; i < from && i < schema_.fields.size(); ++i) {
-            if (schema_.fields[i].required && (i >= 64u || !((seen_mask_ >> i) & 1ULL))) {
+            if (schema_.fields[i].required && (i >= seen_.size() || !seen_[i])) {
                 return static_cast<int>(i);
             }
         }
@@ -244,8 +248,8 @@ private:
     }
 
     bool all_required_seen() const noexcept {
-        for (size_t i = 0; i < schema_.fields.size() && i < 64u; ++i) {
-            if (schema_.fields[i].required && !((seen_mask_ >> i) & 1ULL)) return false;
+        for (size_t i = 0; i < schema_.fields.size(); ++i) {
+            if (schema_.fields[i].required && (i >= seen_.size() || !seen_[i])) return false;
         }
         return true;
     }
@@ -362,7 +366,7 @@ private:
     std::string cur_lit_;
     std::string cur_key_;
     size_t      next_field_idx_ = 0;
-    uint64_t    seen_mask_      = 0;
+    std::vector<uint8_t> seen_;
 };
 
 // ---------------------------------------------------------------------------

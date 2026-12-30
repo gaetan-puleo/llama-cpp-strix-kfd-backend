@@ -323,6 +323,7 @@ public:
         ensure_loaded();
         std::lock_guard<std::mutex> lk(mu_);
         map_[key] = knob;
+        dirty_keys_.insert(key);
         save_locked();
     }
 
@@ -332,10 +333,13 @@ public:
         ensure_loaded();
         std::lock_guard<std::mutex> lk(mu_);
         map_[key] = knob;
+        dirty_keys_.insert(key);
         if (key.m >= 32u) {
             const uint32_t bm = kfd_tune_m_bucket(key.m);
             if (bm != key.m) {
-                map_[KfdTuneKey{key.op, key.dtype, bm, key.n, key.k}] = knob;
+                const KfdTuneKey bkey{key.op, key.dtype, bm, key.n, key.k};
+                map_[bkey] = knob;
+                dirty_keys_.insert(bkey);
             }
         }
         save_locked();
@@ -553,7 +557,14 @@ private:
         const std::string lock_path = path_ + ".lock";
         int lock_fd = ::open(lock_path.c_str(), O_CREAT | O_RDWR, 0644);
         if (lock_fd >= 0) {
-            (void)::flock(lock_fd, LOCK_EX);
+            int frc = 0;
+            do {
+                frc = ::flock(lock_fd, LOCK_EX);
+            } while (frc < 0 && errno == EINTR);
+            if (frc < 0) {
+                ::close(lock_fd);
+                return;
+            }
         }
         // Re-read and merge on-disk state so concurrent processes do not drop each other's wins/sigs.
         std::unordered_map<KfdTuneKey, int, KfdTuneKeyHash> disk_map;
@@ -561,7 +572,9 @@ private:
         std::unordered_map<uint64_t, ProgressEntry> disk_prog;
         if (parse_cache_file(path_, so_id, disk_map, disk_done, disk_prog)) {
             for (const auto& kv : disk_map) {
-                if (map_.find(kv.first) == map_.end()) map_[kv.first] = kv.second;
+                if (dirty_keys_.count(kv.first) == 0u) {
+                    map_[kv.first] = kv.second;
+                }
             }
             for (uint64_t sig : disk_done) done_sigs_.insert(sig);
             for (const auto& kv : disk_prog) {
@@ -635,6 +648,7 @@ private:
     std::mutex mu_;
     std::string path_;
     std::unordered_map<KfdTuneKey, int, KfdTuneKeyHash> map_;
+    std::unordered_set<KfdTuneKey, KfdTuneKeyHash> dirty_keys_;
     std::unordered_set<uint64_t> done_sigs_;
     std::unordered_map<uint64_t, ProgressEntry> progress_;
 };

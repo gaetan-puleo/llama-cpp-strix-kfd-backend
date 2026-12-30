@@ -180,8 +180,13 @@ bool kfd_graph_fuse_core(KfdGraphState& st) {
             for (size_t rk = ri + 2; rk < r_conv; ++rk) {
                 if (node_absorbed[real_nodes[rk]]) continue;
                 ggml_tensor* mn = cgraph->nodes[real_nodes[rk]];
+                if (mn->op == GGML_OP_OPT_STEP_ADAMW || mn->op == GGML_OP_OPT_STEP_SGD) { ok_mid = false; break; }
                 bool touches = ranges_ov(mn, cat->src[0]) || ranges_ov(mn, cat->src[1]) ||
                                ranges_ov(mn, cpy) || ranges_ov(mn, conv->src[1]) || ranges_ov(mn, silu);
+                if (mn->op == GGML_OP_SET_ROWS && mn->src[2]) {
+                    touches = touches || ranges_ov(mn->src[2], cat->src[0]) || ranges_ov(mn->src[2], cat->src[1]) ||
+                              ranges_ov(mn->src[2], cpy) || ranges_ov(mn->src[2], conv->src[1]) || ranges_ov(mn->src[2], silu);
+                }
                 for (int ms = 0; ms < GGML_MAX_SRC && !touches; ++ms) {
                     if (!mn->src[ms]) continue;
                     if (ranges_ov(mn->src[ms], cpy) || ranges_ov(mn->src[ms], silu) || ranges_ov(mn->src[ms], cat)) touches = true;
@@ -189,6 +194,8 @@ bool kfd_graph_fuse_core(KfdGraphState& st) {
                 if (touches) {
                     if (!need_mid_redirect && rk + 1 == r_conv - 1 &&
                         mn->op == GGML_OP_GET_ROWS && mn->type == GGML_TYPE_F32 &&
+                        mn->src[0] && mn->src[1] &&
+                        kv_type_id(mn->src[0]->type) >= 0 && mn->src[1]->type == GGML_TYPE_I32 &&
                         ggml_is_contiguous(mn) && ggml_nbytes(mn) <= (16ULL << 20) &&
                         !(mn->flags & GGML_TENSOR_FLAG_OUTPUT)) {
                         ggml_tensor* mc = cgraph->nodes[real_nodes[rk + 1]];
@@ -1109,7 +1116,11 @@ bool kfd_graph_fuse_core(KfdGraphState& st) {
                     const bool y_ok_contig = y && ggml_is_contiguous(y);
                     const bool y_ok_strided_silu = !reshaped && (uop == GGML_UNARY_OP_SILU) && y && !y_ok_contig &&
                                                    y->nb[0] == 4u && (y->ne[0] & 3u) == 0 &&
-                                                   ((y->nb[1] | y->nb[2] | y->nb[3]) & 15u) == 0;
+                                                   ((y->nb[1] | y->nb[2] | y->nb[3]) & 15u) == 0 &&
+                                                   y->ne[1] > 0 && y->ne[2] > 0 && y->ne[3] > 0 &&
+                                                   static_cast<uint64_t>(y->ne[1]) <= 65535ULL &&
+                                                   static_cast<uint64_t>(y->ne[2]) <= 65535ULL / static_cast<uint64_t>(y->ne[1]) &&
+                                                   static_cast<uint64_t>(y->ne[3]) <= 65535ULL / (static_cast<uint64_t>(y->ne[1]) * static_cast<uint64_t>(y->ne[2]));
                     const bool shape_ok = reshaped
                         ? (ggml_are_same_shape(u_view, y) && ggml_are_same_shape(u_view, next_node) &&
                            static_cast<uint64_t>(ggml_nelements(x)) == tot)
@@ -1710,6 +1721,10 @@ bool kfd_graph_fuse_core(KfdGraphState& st) {
             next_node->src[1]->ne[0] == node->ne[2] &&
             next_node->src[1]->ne[1] == 1 && next_node->src[1]->ne[2] == 1 &&
             !ranges_overlap(tensor_range(next_node->src[2]), tensor_range(node->src[0])) &&
+            !ranges_overlap(tensor_range(next_node->src[2]), tensor_range(next_node->src[1])) &&
+            (node->op != GGML_OP_ROPE ||
+             (!ranges_overlap(tensor_range(next_node->src[2]), tensor_range(node->src[1])) &&
+              (!node->src[2] || !ranges_overlap(tensor_range(next_node->src[2]), tensor_range(node->src[2]))))) &&
             st.is_dead_outside(node, i + 1, i1)) {
             fuse_kind = 24;
             fuse_end_idx = i1;
@@ -1937,11 +1952,13 @@ bool kfd_graph_fuse_core(KfdGraphState& st) {
                                      !(n_as->flags & GGML_TENSOR_FLAG_OUTPUT);
                         if (ok16b && n_gr->ne[1] < n_as->ne[0]) {
                             const int64_t k_written = n_gr->ne[1];
-                            for (int c_ = i_sm + 1; c_ < n_nodes_g && ok16b; ++c_) {
+                            for (int c_ = i_as + 1; c_ < n_nodes_g && ok16b; ++c_) {
+                                if (c_ == i_gr) continue;
                                 const ggml_tensor* ct = cgraph->nodes[c_];
-                                if (!ct || (ct->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) continue;
+                                if (!ct) continue;
                                 if (ct->view_src == n_as) {
-                                    if (ct->data != n_as->data || ct->ne[0] > k_written ||
+                                    if (ct->data != n_as->data || ct->type != n_as->type ||
+                                        ct->nb[0] != n_as->nb[0] || ct->ne[0] > k_written ||
                                         ct->ne[1] > n_as->ne[1] || ct->ne[2] != 1 || ct->ne[3] != 1 ||
                                         ct->nb[1] != n_as->nb[1]) {
                                         ok16b = false;
@@ -2017,6 +2034,8 @@ bool kfd_graph_fuse_core(KfdGraphState& st) {
               aligned16(node->src[1]->data) && ((node->src[1]->nb[0] | node->src[1]->nb[2]) & 15u) == 0)) &&
             next_node->type == GGML_TYPE_F32 && next_node->src[0] && next_node->src[0]->type == GGML_TYPE_F32 &&
             next_node->src[0]->view_src == node &&
+            !(next_node->src[0]->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+            st.get_use_cnt(next_node->src[0]) <= 1u &&
             next_node->src[0]->ne[0] == 3 && next_node->src[0]->ne[1] == node->ne[1] && next_node->src[0]->ne[2] == node->ne[2] &&
             next_node->src[0]->nb[0] == 4u && next_node->src[0]->nb[1] == node->nb[1] &&
             reinterpret_cast<uintptr_t>(next_node->src[0]->data) == reinterpret_cast<uintptr_t>(node->data) + static_cast<uintptr_t>(node->src[1]->ne[0]) * 4u &&
@@ -3081,7 +3100,13 @@ bool kfd_graph_fuse_core(KfdGraphState& st) {
             const bool gdn_wmma_scr = (node->op == GGML_OP_GATED_DELTA_NET && (fuse_kind == 0 || fuse_kind == 11) &&
                                        node->src[2] && node->src[3] && node->src[2]->ne[0] == 128 &&
                                        node->src[3]->ne[0] != 128 && node->src[2]->ne[2] >= 128);
-            u.uses_scratch = uses_scratch || gdn_wmma_scr || node->op == GGML_OP_FLASH_ATTN_BACK || w8b_gdn_scratch || f37_scr ||
+            const bool down_k2_scr = (fuse_kind == FK_MOE_DOWN && node->src[0] && node->src[2] &&
+                                      node->src[0]->type == GGML_TYPE_MXFP4 && KfdRegistry::mxfp4_k2_enabled() &&
+                                      node->src[0]->ne[1] >= 256 && (node->src[0]->ne[1] & 255) == 0 &&
+                                      (node->src[0]->ne[0] & 63) == 0 &&
+                                      node->src[2]->ne[1] >= 1 && node->src[2]->ne[1] <= 16 &&
+                                      node->src[2]->ne[0] * node->src[2]->ne[1] <= 256);
+            u.uses_scratch = uses_scratch || gdn_wmma_scr || down_k2_scr || node->op == GGML_OP_FLASH_ATTN_BACK || w8b_gdn_scratch || f37_scr ||
                              fuse_kind == 30 || fuse_kind == 31 || fuse_kind == 32;
             u.uses_moe_buf = uses_moe_buf_base ||
                              ((fuse_kind == FK_MOE_GLU || fuse_kind == FK_MOE_DOWN) && moe_use_wmma_) ||

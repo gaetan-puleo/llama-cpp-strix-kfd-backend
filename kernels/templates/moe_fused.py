@@ -116,8 +116,10 @@ void {symbol}(const kfd_u8 * ag, const kfd_u8 * au, const float * x, float * y,
     const kfd_u32 eid = (kfd_u32)*(const int *)(ids + (kfd_u64)slot * ids_nb0);
     const kfd_u8 * pgb = ag + (kfd_u64)eid * ag_nb2;
     const kfd_u8 * pub = au + (kfd_u64)eid * au_nb2;
-    const __amdgpu_buffer_rsrc_t rg0 = kfd_mk_rsrc(pgb, N * {stride_b}u);
-    const __amdgpu_buffer_rsrc_t ru0 = kfd_mk_rsrc(pub, N * {stride_b}u);
+    const kfd_u64 _wb = (kfd_u64)N * {stride_b}ULL;
+    const kfd_u32 _wbs = (_wb > 0xffffffffULL) ? 0xffffffffu : (kfd_u32)_wb;
+    const __amdgpu_buffer_rsrc_t rg0 = kfd_mk_rsrc(pgb, _wbs);
+    const __amdgpu_buffer_rsrc_t ru0 = kfd_mk_rsrc(pub, _wbs);
     const kfd_u32 roff0 = row0 * {stride_b}u;
     const kfd_u32 roff1 = row1 * {stride_b}u;
     const kfd_u32 xs = (slot < x_ne1) ? slot : 0u;

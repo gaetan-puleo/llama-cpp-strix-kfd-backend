@@ -220,6 +220,8 @@ bool encode_bf16(const uint8_t* base, uint32_t n, uint32_t k, size_t nb1, HostDa
     const bool small_k = (k == 256u || k == 512u || k == 1024u);
     if (!small_k && k != kChunkK && k != 2u * kChunkK) return false;
     if (n < (small_k ? kMinRowsSmallK : kMinRows)) return false;
+    if (nb1 < static_cast<size_t>(k) * 2u ||
+        ((reinterpret_cast<uintptr_t>(base) | nb1) & 1u) != 0u) return false;
     const size_t m = n;
     const size_t cols = k;
     const size_t rows_per_chunk = small_k ? (kChunkK / cols) : size_t{1};

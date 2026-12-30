@@ -2369,6 +2369,9 @@ void kfd_graph_fuse_passes(KfdGraphState& st) {
                             for (const auto& sp : gr_tmp_spans) {
                                 if (mid <= sp.second && sp.first <= cp_ui) { redir_ok = false; break; }
                             }
+                            for (const auto& sp : redir_gr_cpy) {
+                                if (mid <= sp.second && sp.first <= cp_ui) { redir_ok = false; break; }
+                            }
                         } else {
                             redir_ok = false;
                         }

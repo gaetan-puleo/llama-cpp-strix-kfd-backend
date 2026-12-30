@@ -226,7 +226,9 @@ public:
 
     // Returns valid continuation start index in tokens_ (i.e. endpos + 1 < tokens_.size()),
     // preferring the most recent occurrence and never falling below `min_len`.
-    uint32_t best_next_pos(uint32_t min_len = 1u) const noexcept {
+    // If `matched_len` is non-null, writes the actual matched length of the hit state (`min(cursor_.len, st.len)`).
+    uint32_t best_next_pos(uint32_t min_len = 1u, uint32_t* matched_len = nullptr) const noexcept {
+        if (matched_len) *matched_len = 0u;
         if (cursor_.state == 0u || cursor_.len < min_len || cursor_.state >= states_.size()) {
             return kNoPos;
         }
@@ -236,9 +238,11 @@ public:
             const State& st = states_[s];
             if (st.len < min_len) break;
             if (st.last_pos != kNoPos && st.last_pos + 1u < n && tokens_[st.last_pos + 1u] >= 0) {
+                if (matched_len) *matched_len = std::min(cursor_.len, st.len);
                 return st.last_pos + 1u;
             }
             if (st.prev_pos != kNoPos && st.prev_pos + 1u < n && tokens_[st.prev_pos + 1u] >= 0) {
+                if (matched_len) *matched_len = std::min(cursor_.len, st.len);
                 return st.prev_pos + 1u;
             }
             const int32_t lnk = st.link;
@@ -430,10 +434,14 @@ public:
         const uint32_t min_u = static_cast<uint32_t>(min_m);
 
         struct Cand { Source src; const SuffixAutomaton* sam; uint32_t mlen; uint32_t pos; };
+        uint32_t s_len = 0u, w_len = 0u, st_len = 0u;
+        const uint32_t s_pos  = session_.best_next_pos(min_u, &s_len);
+        const uint32_t w_pos  = workspace_.best_next_pos(min_u, &w_len);
+        const uint32_t st_pos = stripped_.best_next_pos(min_u, &st_len);
         const Cand cands[3] = {
-            {Source::Session,   &session_,   session_.match_len(),   session_.best_next_pos(min_u)},
-            {Source::Workspace, &workspace_, workspace_.match_len(), workspace_.best_next_pos(min_u)},
-            {Source::Stripped,  &stripped_,  stripped_.match_len(),  stripped_.best_next_pos(min_u)},
+            {Source::Session,   &session_,   s_len,  s_pos},
+            {Source::Workspace, &workspace_, w_len,  w_pos},
+            {Source::Stripped,  &stripped_,  st_len, st_pos},
         };
 
         const Cand* best = nullptr;

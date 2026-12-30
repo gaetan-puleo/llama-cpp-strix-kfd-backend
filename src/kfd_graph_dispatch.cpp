@@ -471,7 +471,6 @@ ggml_status kfd_graph_dispatch(KfdGraphState& st) {
                     const int sp = kfd_alloc_prepack_slot(runtime, ctx->registry, b_cons, is_bf, -1,
                                                           elide_f32 ? p_uses : 0u, &lay_p, &p_pad);
                     if (sp >= 0) {
-                        prepacked_slots[0] = sp;
                         ArgBuf rpa;
                         rpa.ptr(unit.sk_hmid_ptr ? unit.sk_hmid_ptr : x->data); rpa.ptr(w->data);
                         rpa.ptr(elide_f32 ? nullptr : fuse_out->data); rpa.ptr(p_pad);
@@ -480,6 +479,12 @@ ggml_status kfd_graph_dispatch(KfdGraphState& st) {
                         rpa.u64(x->nb[1]); rpa.u64(w->ne[1] > 1 ? w->nb[1] : 0u);
                         rpa.u64(fuse_out->nb[1]); rpa.u64(lay_p.d_nb1);
                         fused_ok = launch_args_static(runtime, "k_rms_norm_mul_pack_f32_v4_256", ne1_, 1, 1, 256u, 1, 1, rpa);
+                        if (fused_ok) {
+                            prepacked_slots[0] = sp;
+                        } else {
+                            ctx->registry->pack_slots[sp].cache.valid = false;
+                            ctx->registry->pack_slots[sp].pin_uses = 0u;
+                        }
                     }
                 }
                 if (!fused_ok) {
@@ -519,7 +524,6 @@ ggml_status kfd_graph_dispatch(KfdGraphState& st) {
                 const int sp = kfd_alloc_prepack_slot(runtime, ctx->registry, b_cons, is_bf, -1,
                                                       elide_2 ? p_uses : 0u, &lay_g, &p_pad);
                 if (sp >= 0) {
-                    prepacked_slots[0] = sp;
                     const ggml_tensor* ga = node->src[0];
                     const ggml_tensor* gb = extra_srcs[0];
                     const uint32_t nc_g = static_cast<uint32_t>(fuse_out->ne[0]);
@@ -533,6 +537,12 @@ ggml_status kfd_graph_dispatch(KfdGraphState& st) {
                     fa.u32(is_bf ? 1u : 0u);
                     fused_ok = launch_args_static(runtime, "k_glu_swiglu_pack",
                                                   grid_for(lay_g.k_pad >> 2, 64u), grid_for(m_g, 4u), 1, 256, 1, 1, fa);
+                    if (fused_ok) {
+                        prepacked_slots[0] = sp;
+                    } else {
+                        ctx->registry->pack_slots[sp].cache.valid = false;
+                        ctx->registry->pack_slots[sp].pin_uses = 0u;
+                    }
                 }
             }
             if (!fused_ok) {
@@ -1218,13 +1228,15 @@ ggml_status kfd_graph_dispatch(KfdGraphState& st) {
                         const auto& pc = ctx->registry->pack_slots[s].cache;
                         if (pc.valid && !pc.is_bf16 && pc.src_type == GGML_TYPE_F32 &&
                             pc.src_ptr == extra_srcs[0]->data &&
+                            extra_srcs[0]->nb[0] == 4u &&
+                            extra_srcs[0]->nb[1] == static_cast<size_t>(n_embd) * 4u &&
+                            pc.s_nb1 == extra_srcs[0]->nb[2] &&
                             pc.m == nt_hc && pc.k == n_embd * 4u &&
                             pc.batch2 == 1u && pc.batch3 == 1u &&
                             pc.d_nb1 >= static_cast<uint64_t>(n_embd) * 8u &&
                             (pc.d_nb1 & 15u) == 0u) {
                             auto& sl = ctx->registry->pack_slots[s];
                             sl.cache.lru = ++ctx->registry->pack_lru_clock;
-                            if (sl.pin_uses > 0u) --sl.pin_uses;
                             sl.in_use = true;
                             hc17_x_ptr = pc.dst_ptr;
                             hc17_x_nb1 = (static_cast<uint64_t>(n_embd) * 2ULL) | (1ULL << 63);
@@ -1275,6 +1287,17 @@ ggml_status kfd_graph_dispatch(KfdGraphState& st) {
                         fa.u64(fuse_out->nb[1]); fa.u64(p_bf16 ? lb_lay.d_nb1 : 0u); fa.u64(p_f16 ? lf_lay.d_nb1 : 0u);
                         fused_ok = run_hc17(fa, elide_17 ? nullptr : fuse_out->data, p_bf16, p_f16,
                                             p_bf16 ? lb_lay.d_nb1 : 0u, p_f16 ? lf_lay.d_nb1 : 0u);
+                        if (!fused_ok) {
+                            if (s_bf16 >= 0) {
+                                ctx->registry->pack_slots[s_bf16].cache.valid = false;
+                                ctx->registry->pack_slots[s_bf16].pin_uses = 0u;
+                            }
+                            if (s_f16 >= 0) {
+                                ctx->registry->pack_slots[s_f16].cache.valid = false;
+                                ctx->registry->pack_slots[s_f16].pin_uses = 0u;
+                            }
+                            prepacked_slots[0] = -1; prepacked_slots[1] = -1;
+                        }
                     }
                 }
                 if (!fused_ok) {
@@ -1287,6 +1310,9 @@ ggml_status kfd_graph_dispatch(KfdGraphState& st) {
                 fa.u64(hc17_x_nb1); fa.u64(hc17_x_nb2);
                 fa.u64(fuse_out->nb[1]); fa.u64(0u); fa.u64(0u);
                 fused_ok = run_hc17(fa, fuse_out->data, nullptr, nullptr, 0u, 0u);
+                }
+                if (hc17_x_slot >= 0 && ctx->registry->pack_slots[hc17_x_slot].pin_uses > 0u) {
+                    --ctx->registry->pack_slots[hc17_x_slot].pin_uses;
                 }
             } else {
             const void* h_ptr17 = node->src[1]->data;
@@ -1414,6 +1440,11 @@ ggml_status kfd_graph_dispatch(KfdGraphState& st) {
                         }
                         fused_ok = launch_hc_post_op(runtime, nt_p, 1, 256, h, false, ksel,
                                                      ctx->registry ? &ctx->registry->autotune_ts_buf : nullptr);
+                        if (!fused_ok) {
+                            ctx->registry->pack_slots[s_f16].cache.valid = false;
+                            ctx->registry->pack_slots[s_f16].pin_uses = 0u;
+                            prepacked_slots[0] = -1;
+                        }
                     }
                 }
             }
@@ -1552,6 +1583,11 @@ ggml_status kfd_graph_dispatch(KfdGraphState& st) {
                         }
                         fused_ok = launch_hc_post_op(runtime, nt_p, 1, 256, h, false, ksel,
                                                      ctx->registry ? &ctx->registry->autotune_ts_buf : nullptr);
+                        if (!fused_ok) {
+                            ctx->registry->pack_slots[s_f16].cache.valid = false;
+                            ctx->registry->pack_slots[s_f16].pin_uses = 0u;
+                            prepacked_slots[0] = -1;
+                        }
                     }
                 } else {
                     HcPostOpArgs h;
@@ -1687,7 +1723,7 @@ ggml_status kfd_graph_dispatch(KfdGraphState& st) {
                         fused_ok = false;
                     } else {
                     const uint32_t g_nr = static_cast<uint32_t>(g_nr64);
-                    const bool g_v4 = ((g_nc & 3u) == 0 && aligned16(gr->src[0]->data) && aligned16(tmp_gr) &&
+                    const bool g_v4 = (gr->src[0]->type == GGML_TYPE_F32 && (g_nc & 3u) == 0 && aligned16(gr->src[0]->data) && aligned16(tmp_gr) &&
                                        ((gr->src[0]->nb[1] | gr->src[0]->nb[2] | gr->src[0]->nb[3] |
                                          gr->nb[1] | gr->nb[2] | gr->nb[3]) & 15u) == 0);
                     const uint32_t col_tiles = g_v4 ? (((g_nc >> 2) + 255u) / 256u) : ((g_nc + 255u) / 256u);
@@ -1843,7 +1879,6 @@ ggml_status kfd_graph_dispatch(KfdGraphState& st) {
                     const int s_pad = kfd_alloc_prepack_slot(runtime, ctx->registry, b_cons, is_bf, -1,
                                                              elide_28 ? p_uses : 0u, &lb_lay, &p_pad);
                     if (s_pad >= 0) {
-                        prepacked_slots[0] = s_pad;
                         ArgBuf ga;
                         ga.ptr(x->data); ga.ptr(w->data); ga.ptr(z->data);
                         ga.ptr(elide_28 ? nullptr : fuse_out->data); ga.ptr(p_pad);
@@ -1859,6 +1894,12 @@ ggml_status kfd_graph_dispatch(KfdGraphState& st) {
                         ga.u64(lb_lay.d_nb1);
                         fused_ok = launch_args_static(runtime, "k_rms_norm_mul_gate_pack_bf16",
                                                       grid_for(rows, 8), 1, 1, 256, 1, 1, ga);
+                        if (fused_ok) {
+                            prepacked_slots[0] = s_pad;
+                        } else {
+                            ctx->registry->pack_slots[s_pad].cache.valid = false;
+                            ctx->registry->pack_slots[s_pad].pin_uses = 0u;
+                        }
                     }
                 }
                 if (!fused_ok) {
@@ -1928,6 +1969,17 @@ ggml_status kfd_graph_dispatch(KfdGraphState& st) {
                     h.flag = gated | (hknob ? 2u : 4u);
                 }
                 fused_ok = launch_dsv4_hc_op(runtime, grid_for(n_embd >> 2, 256u), nt, 1, 256u, h);
+                if (!fused_ok) {
+                    if (s_bf16 >= 0) {
+                        ctx->registry->pack_slots[s_bf16].cache.valid = false;
+                        ctx->registry->pack_slots[s_bf16].pin_uses = 0u;
+                    }
+                    if (s_f16 >= 0) {
+                        ctx->registry->pack_slots[s_f16].cache.valid = false;
+                        ctx->registry->pack_slots[s_f16].pin_uses = 0u;
+                    }
+                    prepacked_slots[0] = -1; prepacked_slots[1] = -1;
+                }
             }
             if (!fused_ok) {
                 fused_ok = dispatch_op(runtime, ctx->registry, node, false, nullptr, false, false, nullptr, nullptr);
@@ -1946,7 +1998,6 @@ ggml_status kfd_graph_dispatch(KfdGraphState& st) {
             const int sp = kfd_alloc_prepack_slot(runtime, ctx->registry, b_cons, is_bf, -1,
                                                   elide_g ? p_uses : 0u, &lay_g, &p_pad);
             if (sp >= 0) {
-                prepacked_slots[0] = sp;
                 const ggml_tensor* ga = node->src[0];
                 const ggml_tensor* gb = node->src[1];
                 const uint32_t nc_g = static_cast<uint32_t>(node->ne[0]);
@@ -1960,6 +2011,12 @@ ggml_status kfd_graph_dispatch(KfdGraphState& st) {
                 fa.u32(is_bf ? 1u : 0u);
                 fused_ok = launch_args(runtime, "k_glu_swiglu_pack",
                                        grid_for(lay_g.k_pad >> 2, 64), grid_for(m_g, 4), 1, 256, 1, 1, fa);
+                if (fused_ok) {
+                    prepacked_slots[0] = sp;
+                } else {
+                    ctx->registry->pack_slots[sp].cache.valid = false;
+                    ctx->registry->pack_slots[sp].pin_uses = 0u;
+                }
             }
         } else if (fuse_kind == 30) {
             fused_ok = dispatch_conv2d_wmma_direct(runtime, ctx->registry,
@@ -2123,7 +2180,7 @@ ggml_status kfd_graph_dispatch(KfdGraphState& st) {
                             fused_ok = false;
                         } else {
                             const uint32_t g_nr = static_cast<uint32_t>(g_nr64);
-                            const bool g_v4 = ((g_nc & 3u) == 0 && aligned16(gr->src[0]->data) && aligned16(tmp_gr) &&
+                            const bool g_v4 = (gr->src[0]->type == GGML_TYPE_F32 && (g_nc & 3u) == 0 && aligned16(gr->src[0]->data) && aligned16(tmp_gr) &&
                                                ((gr->src[0]->nb[1] | gr->src[0]->nb[2] | gr->src[0]->nb[3] |
                                                  gr->nb[1] | gr->nb[2] | gr->nb[3]) & 15u) == 0);
                             const uint32_t col_tiles = g_v4 ? (((g_nc >> 2) + 255u) / 256u) : ((g_nc + 255u) / 256u);
@@ -2239,6 +2296,11 @@ ggml_status kfd_graph_dispatch(KfdGraphState& st) {
             rna.u64(rn_out->nb[1]); rna.u64(p_pad ? lay_p.d_nb1 : 0u);
             fused_ok = launch_args_static(runtime, "k_mm_smallk_hc_pair_rn_f32",
                                           ne1_, 1, 1, 256u, 1, 1, rna);
+            if (!fused_ok && prepacked_slots[0] >= 0) {
+                ctx->registry->pack_slots[prepacked_slots[0]].cache.valid = false;
+                ctx->registry->pack_slots[prepacked_slots[0]].pin_uses = 0u;
+                prepacked_slots[0] = -1;
+            }
         } else if (fuse_kind == 62) {
             const ggml_tensor* a1 = node->src[0];
             const ggml_tensor* b1 = node->src[1];
@@ -3092,7 +3154,8 @@ ggml_status kfd_graph_dispatch(KfdGraphState& st) {
                     bool ok_fb = true;
                     if (probs_alias || ids_alias) {
                         const uint32_t P = ns * nt;
-                        void* cbuf = (P <= 128u) ? ctx->registry->ensure_moe_buf(2048u) : nullptr;
+                        const size_t half_b = (static_cast<size_t>(P) * sizeof(float) + 255u) & ~size_t(255u);
+                        void* cbuf = (P <= 256u) ? ctx->registry->ensure_moe_buf(half_b * 2u) : nullptr;
                         if (!cbuf) {
                             ok_fb = false;
                         } else if (ctx->registry->moe_buf_in_use) {
@@ -3110,7 +3173,7 @@ ggml_status kfd_graph_dispatch(KfdGraphState& st) {
                                 probs_nb2 = static_cast<uint64_t>(ns) * sizeof(float);
                             }
                             if (ok_fb && ids_alias) {
-                                void* p_ids = static_cast<uint8_t*>(cbuf) + 1024u;
+                                void* p_ids = static_cast<uint8_t*>(cbuf) + half_b;
                                 ok_fb = (ids->nb[0] == 4u && ids->nb[1] == static_cast<size_t>(ns) * 4u) &&
                                         launch_copy(runtime, ids->data, p_ids, P);
                                 ids_ptr = p_ids;
@@ -3303,8 +3366,14 @@ ggml_status kfd_graph_dispatch(KfdGraphState& st) {
                         const bool multi_tile_dn = ((avg_t_dn * 4u >= tile_bn * 3u) && (exp_bytes_dn <= (12ULL << 20))) ||
                                                    ((avg_t_dn >= 24u) && (exp_bytes_dn <= (4ULL << 20)));
                         uint8_t as_em = 0u;
-                        const bool as_k2   = use_moe_regw && ctx->registry->find_k2_exact(as, n, k, &as_em);
-                        const bool as_cm64 = !as_k2 && use_moe_regw && ctx->registry->find_cm64_exact(as, n, k, &as_em);
+                        bool as_k2   = use_moe_regw && ctx->registry->find_k2_exact(as, n, k, &as_em);
+                        bool as_cm64 = !as_k2 && use_moe_regw && ctx->registry->find_cm64_exact(as, n, k, &as_em);
+                        if ((!unit.moe_grp4 || tile_bn != 64u) &&
+                            (as_k2 || (as_cm64 && (as_em == 4u || as_em == 5u)))) {
+                            const uintptr_t alo = reinterpret_cast<uintptr_t>(as->data);
+                            ctx->registry->restore_aos_range(alo, alo + ggml_nbytes(as), false);
+                            as_k2 = false; as_cm64 = false; as_em = 0u;
+                        }
                         const bool as_soa  = !as_k2 && !as_cm64 && dn_wmma_ded && KfdRegistry::soa_type_ok(as->type) && ctx->registry->find_soa_exact(as, n, k);
                         if (!as_k2 && !as_cm64 && !as_soa && ctx->registry->has_soa_overlap(as)) {
                             const uintptr_t alo = reinterpret_cast<uintptr_t>(as->data);
@@ -3590,7 +3659,6 @@ ggml_status kfd_graph_dispatch(KfdGraphState& st) {
                     const int sp = kfd_alloc_prepack_slot(runtime, ctx->registry, b_cons, is_bf, -1,
                                                           elide_50 ? p_uses : 0u, &lay_p, &p_pad);
                     if (sp >= 0) {
-                        prepacked_slots[0] = sp;
                         ArgBuf apa;
                         apa.ptr(a->data); apa.ptr(b->data); apa.ptr(w->data);
                         apa.ptr(fuse_out2 ? fuse_out2->data : nullptr);
@@ -3604,6 +3672,12 @@ ggml_status kfd_graph_dispatch(KfdGraphState& st) {
                         apa.u64(fuse_out->nb[1]); apa.u64(lay_p.d_nb1);
                         fused_ok = launch_args_static(runtime, "k_add_rms_norm_mul_pack_f32_v4_256",
                                                       ne1_, 1, 1, 256u, 1, 1, apa);
+                        if (fused_ok) {
+                            prepacked_slots[0] = sp;
+                        } else {
+                            ctx->registry->pack_slots[sp].cache.valid = false;
+                            ctx->registry->pack_slots[sp].pin_uses = 0u;
+                        }
                     }
                 }
                 if (!fused_ok) {
@@ -3659,7 +3733,6 @@ ggml_status kfd_graph_dispatch(KfdGraphState& st) {
                     const int sp = kfd_alloc_prepack_slot(runtime, ctx->registry, b_cons, is_bf, -1,
                                                           elide_52 ? p_uses : 0u, &lay_p, &p_pad);
                     if (sp >= 0) {
-                        prepacked_slots[0] = sp;
                         DecodeFusedOpArgs o;
                         o.p[0] = x->data; o.p[1] = w->data; o.p[2] = b ? b->data : nullptr;
                         o.d[0] = elide_52 ? nullptr : fuse_out->data; o.d[1] = p_pad;
@@ -3670,6 +3743,12 @@ ggml_status kfd_graph_dispatch(KfdGraphState& st) {
                         o.s[2] = (b && b->ne[1] > 1 ? b->nb[1] : 0u);
                         o.s[3] = fuse_out->nb[1]; o.s[4] = lay_p.d_nb1;
                         fused_ok = launch_decode_fused_op(runtime, ne1_, 1, 1, 256u, o);
+                        if (fused_ok) {
+                            prepacked_slots[0] = sp;
+                        } else {
+                            ctx->registry->pack_slots[sp].cache.valid = false;
+                            ctx->registry->pack_slots[sp].pin_uses = 0u;
+                        }
                     }
                 }
                 if (!fused_ok) {
@@ -3720,7 +3799,6 @@ ggml_status kfd_graph_dispatch(KfdGraphState& st) {
                     const int sp = kfd_alloc_prepack_slot(runtime, ctx->registry, b_cons, is_bf, -1,
                                                           elide_54 ? p_uses : 0u, &lay_p, &p_pad);
                     if (sp >= 0) {
-                        prepacked_slots[0] = sp;
                         DecodeFusedOpArgs o;
                         o.p[0] = x->data; o.p[1] = bias->data;
                         o.d[0] = elide_54 ? nullptr : fuse_out->data; o.d[1] = p_pad;
@@ -3729,6 +3807,12 @@ ggml_status kfd_graph_dispatch(KfdGraphState& st) {
                         o.u[3] = static_cast<uint32_t>(fuse_umode); o.u[4] = is_bf ? 2u : 1u;
                         o.s[0] = x->nb[1]; o.s[1] = fuse_out->nb[1]; o.s[2] = lay_p.d_nb1;
                         fused_ok = launch_decode_fused_op(runtime, grid_for(lay_p.k_pad >> 2, 128u), grid_for(ne1_, 4u), 1, 128, o);
+                        if (fused_ok) {
+                            prepacked_slots[0] = sp;
+                        } else {
+                            ctx->registry->pack_slots[sp].cache.valid = false;
+                            ctx->registry->pack_slots[sp].pin_uses = 0u;
+                        }
                     }
                 }
                 if (!fused_ok) {

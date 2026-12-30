@@ -386,7 +386,9 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
             const bool dst_q = ggml_is_quantized(node->type);
             if (src_q && !dst_q) {
                 const uint32_t blk = static_cast<uint32_t>(ggml_blck_size(src0->type));
-                const uint32_t total_blocks = static_cast<uint32_t>(ggml_nelements(src0) / blk);
+                const uint64_t total_blocks_64 = static_cast<uint64_t>(ggml_nelements(src0) / blk);
+                if (total_blocks_64 > 0xffffffffULL) return false;
+                const uint32_t total_blocks = static_cast<uint32_t>(total_blocks_64);
                 const bool d_contig = ggml_is_contiguous(node);
                 const int stype = kv_type_id(src0->type);
                 if (stype < 0) return false;
@@ -407,7 +409,9 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
             }
             if (!src_q && dst_q) {
                 const uint32_t blk = static_cast<uint32_t>(ggml_blck_size(node->type));
-                const uint32_t total_blocks = static_cast<uint32_t>(ggml_nelements(node) / blk);
+                const uint64_t total_blocks_64 = static_cast<uint64_t>(ggml_nelements(node) / blk);
+                if (total_blocks_64 > 0xffffffffULL) return false;
+                const uint32_t total_blocks = static_cast<uint32_t>(total_blocks_64);
                 const bool has_warp_q = (src0->type == GGML_TYPE_F32 && src0->nb[0] == 4u &&
                                          (node->type == GGML_TYPE_Q8_0 || node->type == GGML_TYPE_Q4_0 ||
                                           node->type == GGML_TYPE_Q4_K || node->type == GGML_TYPE_Q5_K ||
@@ -705,7 +709,9 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
             if (gop < 0 || gop >= GGML_GLU_OP_COUNT) return false;
             const uint32_t glu_op = static_cast<uint32_t>(gop);
             const uint32_t nc = static_cast<uint32_t>(node->ne[0]);
-            const uint32_t rows = static_cast<uint32_t>(node->ne[1] * node->ne[2] * node->ne[3]);
+            const uint64_t rows64_glu = static_cast<uint64_t>(node->ne[1]) * static_cast<uint64_t>(node->ne[2]);
+            if (rows64_glu > 0xffffffffULL || (rows64_glu * static_cast<uint64_t>(node->ne[3])) > 0xffffffffULL) return false;
+            const uint32_t rows = static_cast<uint32_t>(rows64_glu * static_cast<uint64_t>(node->ne[3]));
             const uint32_t swapped = static_cast<uint32_t>(op_i32(node, 1));
             const uint32_t split = src1 ? 1u : 0u;
             const float alpha = op_f32(node, 2);
@@ -761,7 +767,9 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
             const uint32_t nc = static_cast<uint32_t>(src0->ne[0]);
             const uint32_t ne10 = static_cast<uint32_t>(src1->ne[0]);
             const uint32_t ne11 = static_cast<uint32_t>(src1->ne[1]);
-            const uint32_t nr_total = static_cast<uint32_t>(src1->ne[0] * src1->ne[1] * src1->ne[2]);
+            const uint64_t nr64_gr = static_cast<uint64_t>(src1->ne[0]) * static_cast<uint64_t>(src1->ne[1]);
+            if (nr64_gr > 0xffffffffULL || (nr64_gr * static_cast<uint64_t>(src1->ne[2])) > 0xffffffffULL) return false;
+            const uint32_t nr_total = static_cast<uint32_t>(nr64_gr * static_cast<uint64_t>(src1->ne[2]));
             if (nc == 0 || nr_total == 0) return true;
             const bool f32_v4 = (src0->type == GGML_TYPE_F32 && (nc & 3u) == 0 &&
                                  aligned16(src0->data) && aligned16(node->data) &&
@@ -811,7 +819,9 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
             const ggml_tensor* c = src1;
             const ggml_tensor* a = node->src[2];
             const uint32_t nc = static_cast<uint32_t>(src0->ne[0]);
-            const uint32_t nr_total = static_cast<uint32_t>(src0->ne[1] * src0->ne[2] * src0->ne[3]);
+            const uint64_t nr64_sr = static_cast<uint64_t>(src0->ne[1]) * static_cast<uint64_t>(src0->ne[2]);
+            if (nr64_sr > 0xffffffffULL || (nr64_sr * static_cast<uint64_t>(src0->ne[3])) > 0xffffffffULL) return false;
+            const uint32_t nr_total = static_cast<uint32_t>(nr64_sr * static_cast<uint64_t>(src0->ne[3]));
             const bool aq = ggml_is_quantized(a->type);
             int tc = aq ? kv_type_id(a->type) : type_code(a->type);
             if (tc < 0) tc = 0;
@@ -874,7 +884,9 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
             const ggml_tensor* mask = src1;
             const ggml_tensor* sinks = node->src[2];
             const uint32_t mask_type = mask ? (mask->type == GGML_TYPE_F16 ? 1u : 2u) : 0u;
-            const uint32_t n_rows = ne1 * ne2 * ne3;
+            const uint64_t nr64_sm = static_cast<uint64_t>(ne1) * static_cast<uint64_t>(ne2);
+            if (nr64_sm > 0xffffffffULL || (nr64_sm * static_cast<uint64_t>(ne3)) > 0xffffffffULL) return false;
+            const uint32_t n_rows = static_cast<uint32_t>(nr64_sm * static_cast<uint64_t>(ne3));
             ArgBuf args;
             args.ptr(src0->data); args.ptr(mask ? mask->data : nullptr);
             args.ptr(sinks ? sinks->data : nullptr); args.ptr(node->data);
@@ -967,7 +979,9 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
             if (ext_factor != 0.0f) {
                 mscale *= 1.0f + 0.1f * std::log(1.0f / freq_scale);
             }
-            const uint32_t rows = ne1 * ne2 * ne3;
+            const uint64_t r64_rp = static_cast<uint64_t>(ne1) * static_cast<uint64_t>(ne2);
+            if (r64_rp > 0xffffffffULL || (r64_rp * static_cast<uint64_t>(ne3)) > 0xffffffffULL) return false;
+            const uint32_t rows = static_cast<uint32_t>(r64_rp * static_cast<uint64_t>(ne3));
             if (rows == 0) return true;
             const bool is_vision = (mode == 24);
             const float log2_ts = std::log2(theta_scale);
@@ -1015,7 +1029,9 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
         case GGML_OP_FLASH_ATTN_EXT: return dispatch_fa_ext_op(runtime, registry, node, fa_gate, fa_sparse);
         case GGML_OP_RMS_NORM:
         case GGML_OP_NORM: {
-            const uint32_t rows = ne1 * ne2 * ne3;
+            const uint64_t r64_nm = static_cast<uint64_t>(ne1) * static_cast<uint64_t>(ne2);
+            if (r64_nm > 0xffffffffULL || (r64_nm * static_cast<uint64_t>(ne3)) > 0xffffffffULL) return false;
+            const uint32_t rows = static_cast<uint32_t>(r64_nm * static_cast<uint64_t>(ne3));
             uint32_t nmode = 0u;
             uint32_t ngx = rows;
             uint32_t nbx = 32u;
@@ -1051,7 +1067,9 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
         }
         case GGML_OP_SUM_ROWS:
         case GGML_OP_MEAN: {
-            const uint32_t rows = ne1 * ne2 * ne3;
+            const uint64_t r64_mn = static_cast<uint64_t>(ne1) * static_cast<uint64_t>(ne2);
+            if (r64_mn > 0xffffffffULL || (r64_mn * static_cast<uint64_t>(ne3)) > 0xffffffffULL) return false;
+            const uint32_t rows = static_cast<uint32_t>(r64_mn * static_cast<uint64_t>(ne3));
             const uint32_t s_ne0 = static_cast<uint32_t>(src0->ne[0]);
             const bool use256 = (s_ne0 >= 256u);
             TboMathOpArgs m;
@@ -1086,7 +1104,9 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
         case GGML_OP_SIGMOID_BACK:
             return dispatch_top_k_op(runtime, registry, node);
         case GGML_OP_RMS_NORM_BACK: {
-            const uint32_t rows = ne1 * ne2 * ne3;
+            const uint64_t r64_rb = static_cast<uint64_t>(ne1) * static_cast<uint64_t>(ne2);
+            if (r64_rb > 0xffffffffULL || (r64_rb * static_cast<uint64_t>(ne3)) > 0xffffffffULL) return false;
+            const uint32_t rows = static_cast<uint32_t>(r64_rb * static_cast<uint64_t>(ne3));
             TboMathOpArgs m;
             m.p0 = node->data; m.p1 = src0->data; m.p4 = src1->data;
             m.u[0] = ne0; m.u[1] = ne1; m.u[2] = ne2; m.u[3] = ne3;
@@ -1106,10 +1126,14 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
             m.s[3] = node->nb[1]; m.s[4] = node->nb[2]; m.s[5] = node->nb[3];
             m.f0 = op_f32(node, 1);
             m.opcode = 9u;
-            return launch_tbo_math_op(runtime, n_groups * ne3, 256, m);
+            const uint64_t gn_gx = static_cast<uint64_t>(n_groups) * static_cast<uint64_t>(ne3);
+            if (gn_gx > 0xffffffffULL) return false;
+            return launch_tbo_math_op(runtime, static_cast<uint32_t>(gn_gx), 256, m);
         }
         case GGML_OP_L2_NORM: {
-            const uint32_t rows = ne1 * ne2 * ne3;
+            const uint64_t r64_l2 = static_cast<uint64_t>(ne1) * static_cast<uint64_t>(ne2);
+            if (r64_l2 > 0xffffffffULL || (r64_l2 * static_cast<uint64_t>(ne3)) > 0xffffffffULL) return false;
+            const uint32_t rows = static_cast<uint32_t>(r64_l2 * static_cast<uint64_t>(ne3));
             TboMathOpArgs m;
             m.p0 = node->data; m.p1 = src0->data;
             m.u[0] = ne0; m.u[1] = ne1; m.u[2] = ne2; m.u[3] = ne3;
@@ -1148,7 +1172,9 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
             return launch_tbo_layout_op(runtime, grid_for(ototal, 256), 1, 1, 256, o);
         }
         case GGML_OP_GET_ROWS_BACK: {
-            const uint32_t nr_total = static_cast<uint32_t>(src1->ne[0] * src1->ne[1]);
+            const uint64_t nr64_gb = static_cast<uint64_t>(src1->ne[0]) * static_cast<uint64_t>(src1->ne[1]);
+            if (nr64_gb > 0xffffffffULL) return false;
+            const uint32_t nr_total = static_cast<uint32_t>(nr64_gb);
             const uint32_t nc = static_cast<uint32_t>(src0->ne[0]);
             const uint32_t nm = static_cast<uint32_t>(node->ne[1]);
             TboMathOpArgs m;
@@ -1171,7 +1197,9 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
             return launch_tbo_layout_op(runtime, grid_for(total, 256), 1, 1, 256, o);
         }
         case GGML_OP_SOFT_MAX_BACK: {
-            const uint32_t rows = ne1 * ne2 * ne3;
+            const uint64_t r64_sb = static_cast<uint64_t>(ne1) * static_cast<uint64_t>(ne2);
+            if (r64_sb > 0xffffffffULL || (r64_sb * static_cast<uint64_t>(ne3)) > 0xffffffffULL) return false;
+            const uint32_t rows = static_cast<uint32_t>(r64_sb * static_cast<uint64_t>(ne3));
             TboMathOpArgs m;
             m.p0 = node->data; m.p1 = src0->data; m.p4 = src1->data;
             m.u[0] = ne0; m.u[1] = ne1; m.u[2] = ne2; m.u[3] = ne3;
@@ -1387,14 +1415,19 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
             const uint32_t kw = static_cast<uint32_t>(src0->ne[0]);
             const uint32_t kh = static_cast<uint32_t>(src0->ne[1]);
             const int32_t stride_i = op_i32(node, 0);
-            const uint32_t M_ct = ow * oh;
-            const uint32_t K_ct = cin * kh * kw;
+            const uint64_t m_ct64 = static_cast<uint64_t>(ow) * static_cast<uint64_t>(oh);
+            const uint64_t k_ct64 = static_cast<uint64_t>(cin) * static_cast<uint64_t>(kh);
+            if (m_ct64 > 0xffffffffULL || k_ct64 > 0xffffffffULL || (k_ct64 * static_cast<uint64_t>(kw)) > 0xffffffffULL) return false;
+            const uint32_t M_ct = static_cast<uint32_t>(m_ct64);
+            const uint32_t K_ct = static_cast<uint32_t>(k_ct64 * static_cast<uint64_t>(kw));
             if (!no_wmma_ct2 && stride_i > 1 && kw == static_cast<uint32_t>(stride_i) && kh == static_cast<uint32_t>(stride_i) &&
                 ow == sw * kw && oh == sh * kh &&
                 (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16) &&
                 src1->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32 && ggml_is_contiguous(node)) {
                 const uint32_t s_u = kw;
-                const uint32_t n_dir = cout * s_u * s_u;
+                const uint64_t nd64 = static_cast<uint64_t>(cout) * static_cast<uint64_t>(s_u);
+                if (nd64 > 0xffffffffULL || (nd64 * static_cast<uint64_t>(s_u)) > 0xffffffffULL) return false;
+                const uint32_t n_dir = static_cast<uint32_t>(nd64 * static_cast<uint64_t>(s_u));
                 const uint32_t m_dir = sw * sh;
                 const uint32_t k_pad = (cin + 63u) & ~63u;
                 const uint32_t k_stride = k_pad + 64u;
@@ -1452,7 +1485,9 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
                 (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16) &&
                 src1->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32 && ggml_is_contiguous(node)) {
                 const uint32_t s_u = static_cast<uint32_t>(stride_i);
-                const uint32_t n_dir = cout * kh * kw;
+                const uint64_t nd64_2 = static_cast<uint64_t>(cout) * static_cast<uint64_t>(kh);
+                if (nd64_2 > 0xffffffffULL || (nd64_2 * static_cast<uint64_t>(kw)) > 0xffffffffULL) return false;
+                const uint32_t n_dir = static_cast<uint32_t>(nd64_2 * static_cast<uint64_t>(kw));
                 const uint32_t k_pad = (cin + 63u) & ~63u;
                 const uint32_t k_stride = k_pad + 64u;
                 const uint64_t d_nb1 = static_cast<uint64_t>(k_stride) * 2u;
@@ -1740,8 +1775,11 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
             const uint32_t kh = static_cast<uint32_t>(src0->ne[1]);
             const uint32_t cin = static_cast<uint32_t>(src0->ne[2]);
             const uint32_t cout = static_cast<uint32_t>(src0->ne[3]);
-            const uint32_t K = kw * kh * cin;
-            const uint32_t M = ne0 * ne1; // OW * OH
+            const uint64_t k64_c2 = static_cast<uint64_t>(kw) * static_cast<uint64_t>(kh);
+            const uint64_t m64_c2 = static_cast<uint64_t>(ne0) * static_cast<uint64_t>(ne1);
+            if (k64_c2 > 0xffffffffULL || (k64_c2 * static_cast<uint64_t>(cin)) > 0xffffffffULL || m64_c2 > 0xffffffffULL) return false;
+            const uint32_t K = static_cast<uint32_t>(k64_c2 * static_cast<uint64_t>(cin));
+            const uint32_t M = static_cast<uint32_t>(m64_c2); // OW * OH
             const uint32_t N = ne3;
             const bool k_contig = ggml_is_contiguous(src0);
             const bool d_contig = ggml_is_contiguous(node);
@@ -1878,8 +1916,11 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
             const uint32_t IW = static_cast<uint32_t>(src1->ne[0]);
             const uint32_t IH = static_cast<uint32_t>(src1->ne[1]);
             const uint32_t ID = static_cast<uint32_t>(src1->ne[2]);
-            const uint32_t K = KW * KH * KD * IC;
-            const uint32_t M = ne0 * ne1 * ne2;
+            const __uint128_t k128_c3 = static_cast<__uint128_t>(KW) * KH * KD * IC;
+            const __uint128_t m128_c3 = static_cast<__uint128_t>(ne0) * ne1 * ne2;
+            if (k128_c3 > 0xffffffffULL || m128_c3 > 0xffffffffULL) return false;
+            const uint32_t K = static_cast<uint32_t>(k128_c3);
+            const uint32_t M = static_cast<uint32_t>(m128_c3);
             const uint32_t N = (OC > 0u) ? (ne3 / OC) : 0u;
             const uint64_t a_row_bytes = static_cast<uint64_t>(K) * ggml_type_size(src0->type);
             if (!no_wmma_c3d && N > 0u && KW <= 3u && KH <= 3u && KD <= 3u &&
@@ -1971,7 +2012,9 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
         case GGML_OP_POOL_1D: {
             const uint32_t IW = static_cast<uint32_t>(src0->ne[0]);
             const uint32_t OW = ne0;
-            const uint32_t rows = ne1 * ne2 * ne3;
+            const uint64_t r64_p1 = static_cast<uint64_t>(ne1) * static_cast<uint64_t>(ne2);
+            if (r64_p1 > 0xffffffffULL || (r64_p1 * static_cast<uint64_t>(ne3)) > 0xffffffffULL) return false;
+            const uint32_t rows = static_cast<uint32_t>(r64_p1 * static_cast<uint64_t>(ne3));
             PoolOpArgs po;
             po.src = src0->data; po.dst = node->data;
             po.mode = 0u; po.stype = static_cast<uint32_t>(type_code(src0->type));
@@ -2166,6 +2209,7 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
             if (cp.fun != nullptr || cp.userdata == nullptr) return false;
             const char* id = static_cast<const char*>(cp.userdata);
             if (std::strcmp(id, "ggml_internal_saxpy") == 0) {
+                if (total > 0xffffffffULL) return false;
                 const uint32_t n = static_cast<uint32_t>(total);
                 ArgBuf args;
                 args.ptr(src0->data); args.ptr(src1->data); args.ptr(node->data);
@@ -2269,7 +2313,9 @@ bool dispatch_op(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* 
         case GGML_OP_CROSS_ENTROPY_LOSS_BACK: {
             const ggml_tensor* logits = src1;
             const ggml_tensor* labels = node->src[2];
-            const uint32_t rows = ne1 * ne2 * ne3;
+            const uint64_t r64_ce = static_cast<uint64_t>(ne1) * static_cast<uint64_t>(ne2);
+            if (r64_ce > 0xffffffffULL || (r64_ce * static_cast<uint64_t>(ne3)) > 0xffffffffULL) return false;
+            const uint32_t rows = static_cast<uint32_t>(r64_ce * static_cast<uint64_t>(ne3));
             if (rows == 0) return true;
             TboMathOpArgs m;
             m.p0 = node->data; m.p1 = src0->data; m.p2 = logits->data; m.p4 = labels->data;

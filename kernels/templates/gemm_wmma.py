@@ -157,7 +157,7 @@ void {symbol}(const kfd_f16 * A, const kfd_f16 * B, float * C,
             fa[t] = sA[(wn + sub_r) * 24u + (kfd_u32)t];
             fb[t] = sB[(wm + sub_r) * 24u + (kfd_u32)t];
         }}
-        acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fa, fb, acc);
+        acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fb, fa, acc);
         KFD_LDS_BARRIER();
     }}
     #pragma unroll
@@ -474,11 +474,13 @@ def emit_wmma_128x256_dba64(symbol: str, spec: dict[str, Any]) -> str:
             *(__attribute__((address_space(3))) kfd_w_u32x4 *)(la + s_off_a + 32u*64u) = ta1;
             *(__attribute__((address_space(3))) kfd_w_u32x4 *)(la + s_off_a + 64u*64u) = ta2;
             *(__attribute__((address_space(3))) kfd_w_u32x4 *)(la + s_off_a + 96u*64u) = ta3;
-            const __attribute__((address_space(1))) kfd_u8 * bp_k = b_row_base + (kfd_u64)(kb0 + g4 * 8u) * 2u;
-            *(__attribute__((address_space(3))) kfd_w_u32x4 *)(lb0 + s_off_b +   0u*32u) = *(const __attribute__((address_space(1))) kfd_w_u32x4 *)(bp_k);
-            *(__attribute__((address_space(3))) kfd_w_u32x4 *)(lb0 + s_off_b +  64u*32u) = *(const __attribute__((address_space(1))) kfd_w_u32x4 *)(bp_k +  64u * b_nb1);
-            *(__attribute__((address_space(3))) kfd_w_u32x4 *)(lb0 + s_off_b + 128u*32u) = *(const __attribute__((address_space(1))) kfd_w_u32x4 *)(bp_k + 128u * b_nb1);
-            *(__attribute__((address_space(3))) kfd_w_u32x4 *)(lb0 + s_off_b + 192u*32u) = *(const __attribute__((address_space(1))) kfd_w_u32x4 *)(bp_k + 192u * b_nb1);
+            {{
+{_ld_b4("kb0")}
+                *(__attribute__((address_space(3))) kfd_w_u32x4 *)(lb0 + s_off_b +   0u*32u) = tb0;
+                *(__attribute__((address_space(3))) kfd_w_u32x4 *)(lb0 + s_off_b +  64u*32u) = tb1;
+                *(__attribute__((address_space(3))) kfd_w_u32x4 *)(lb0 + s_off_b + 128u*32u) = tb2;
+                *(__attribute__((address_space(3))) kfd_w_u32x4 *)(lb0 + s_off_b + 192u*32u) = tb3;
+            }}
         }}
         KFD_LDS_BARRIER();
         kfd_u32 kc = k_off, cur_buf = 0u;
@@ -584,11 +586,13 @@ void {symbol}(
     const kfd_u32 s_off_a = sr8 * 64u + (g8 ^ (sr8 & 7u)) * 8u;
     const kfd_u32 s_off_b = sr4 * 32u + (g4 ^ ((sr4 >> 1) & 3u)) * 8u;
     const kfd_u32 wg = kfd_w_uni_u32(__builtin_amdgcn_workgroup_id_x());
+    if (n == 0u || m == 0u || k == 0u || n_tiles == 0u || batch2 == 0u || r2 == 0u || r3 == 0u) return;
     const kfd_u32 m_tiles = kfd_w_uni_u32((n + 127u) / 128u);
     const kfd_u32 grp_sz = (n_tiles <= 2u) ? {grp_sz_le2}u : {grp_sz}u;
     const kfd_u32 grp_wgs = grp_sz * n_tiles;
     const kfd_u32 grp_id = wg / grp_wgs;
     const kfd_u32 first_m = grp_id * grp_sz;
+    if (first_m >= m_tiles) return;
     const kfd_u32 grp_m = (m_tiles - first_m < grp_sz) ? (m_tiles - first_m) : grp_sz;
     const kfd_u32 in_grp = wg - grp_id * grp_wgs;
     const kfd_u32 m_tile = kfd_w_uni_u32(first_m + (in_grp % grp_m));

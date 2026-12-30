@@ -278,6 +278,7 @@ struct KfdRuntime::Impl {
     uint64_t xq_side_val = 0;
     bool side_ro_joined = true;
     bool side_init_failed = false;
+    bool gpu_hung = false;
     bool side_capturing = false;
     bool side_capture_failed = false;
     std::vector<uint32_t> side_capture_words;
@@ -621,6 +622,7 @@ struct KfdRuntime::Impl {
         const auto start = std::chrono::steady_clock::now();
         while (*fence_mem < probe) {
             if (std::chrono::steady_clock::now() - start > std::chrono::milliseconds(500)) {
+                gpu_hung = true;
                 return fail("GPU queue did not answer startup probe");
             }
 #if defined(__x86_64__) || defined(_M_X64)
@@ -667,6 +669,7 @@ struct KfdRuntime::Impl {
                     side_q.cached_rptr = *side_q.rptr;
                     if ((((side_q.put - side_q.cached_rptr) & mask) + count) <= capacity - 64) break;
                     if (std::chrono::steady_clock::now() - start > std::chrono::seconds(30)) {
+                        gpu_hung = true;
                         return fail("side GPU ring buffer stuck");
                     }
                     std::this_thread::yield();
@@ -739,6 +742,7 @@ struct KfdRuntime::Impl {
 
     bool wait_side(uint64_t target) {
         if (side_q.queue_id < 0) return true;
+        if (gpu_hung) return false;
         const auto start = std::chrono::steady_clock::now();
         uint32_t spins = 0u;
         while (*side_q.fence_mem < target) {
@@ -796,6 +800,7 @@ struct KfdRuntime::Impl {
                     std::fprintf(stderr, "\n");
                 }
                 std::fflush(stderr);
+                gpu_hung = true;
                 return fail("side GPU hang while waiting for fence");
             }
         }
@@ -869,6 +874,9 @@ struct KfdRuntime::Impl {
         const auto start = std::chrono::steady_clock::now();
         while (*side_q.fence_mem < probe) {
             if (std::chrono::steady_clock::now() - start > std::chrono::milliseconds(500)) {
+                ::munmap(side_q.db_page, 0x2000);
+                side_q.db_page = nullptr;
+                side_q.doorbell = nullptr;
                 uint32_t destroy[2] = {static_cast<uint32_t>(side_q.queue_id), 0};
                 xioctl(IOC_DESTROY_QUEUE, destroy);
                 side_q.queue_id = -1;
@@ -885,6 +893,54 @@ struct KfdRuntime::Impl {
         side_q.stream_is_open = false;
         side_q.code_dirty = false;
         side_q.state.valid = false;
+        return true;
+    }
+
+    bool ensure_ring_space(size_t count) {
+        constexpr size_t capacity = RING_BYTES / sizeof(uint32_t);
+        constexpr size_t mask = capacity - 1;
+        if (count > capacity - 64) {
+            return fail("PM4 packet stream exceeds ring capacity");
+        }
+        if ((((put - cached_rptr) & mask) + count) <= capacity - 64) return true;
+        cached_rptr = *rptr;
+        while ((((put - cached_rptr) & mask) + count) > capacity - 64) {
+            if (committed != put) kick();
+            const auto start = std::chrono::steady_clock::now();
+            while ((((put - cached_rptr) & mask) + count) > capacity - 64) {
+                cached_rptr = *rptr;
+                if ((((put - cached_rptr) & mask) + count) <= capacity - 64) break;
+                if (std::chrono::steady_clock::now() - start > std::chrono::seconds(30)) {
+                    gpu_hung = true;
+                    return fail("GPU ring buffer stuck");
+                }
+                std::this_thread::yield();
+            }
+        }
+        return true;
+    }
+
+    bool ensure_side_ring_space(size_t count) {
+        constexpr size_t capacity = SIDE_RING_BYTES / sizeof(uint32_t);
+        constexpr size_t mask = capacity - 1;
+        if (count > capacity - 64) {
+            return fail("side PM4 packet stream exceeds ring capacity");
+        }
+        if ((((side_q.put - side_q.cached_rptr) & mask) + count) <= capacity - 64) return true;
+        side_q.cached_rptr = *side_q.rptr;
+        while ((((side_q.put - side_q.cached_rptr) & mask) + count) > capacity - 64) {
+            if (side_q.committed != side_q.put) kick_side();
+            const auto start = std::chrono::steady_clock::now();
+            while ((((side_q.put - side_q.cached_rptr) & mask) + count) > capacity - 64) {
+                side_q.cached_rptr = *side_q.rptr;
+                if ((((side_q.put - side_q.cached_rptr) & mask) + count) <= capacity - 64) break;
+                if (std::chrono::steady_clock::now() - start > std::chrono::seconds(30)) {
+                    gpu_hung = true;
+                    return fail("side GPU ring buffer stuck");
+                }
+                std::this_thread::yield();
+            }
+        }
         return true;
     }
 
@@ -905,25 +961,33 @@ struct KfdRuntime::Impl {
                 side_open_forks = 0u;
             }
         }
-        // Monotonic 64-bit signal on dedicated cacheline xq_sig_va + 0 (never wraps per pass).
-        const uint64_t val = ++xq_main_val;
-        const uint64_t va  = xq_sig_va;
         // Always emit full GCR on RELEASE_MEM + ACQUIRE_MEM(AM_READ_INV|AM_GL2_INV) across
         // q0 <-> s1 sync: gfx1151 MEC hangs when ro=true skips GCR around back-to-back dispatches.
         const uint32_t event = EV_CACHE_FLUSH_AND_INV_TS | (EV_INDEX_END_OF_PIPE << 8) | RM_GCR_ALL;
         open_stream();
+        const uint32_t side_gcr = AM_READ_INV | AM_GL2_INV | (side_q.code_dirty ? AM_CODE_INV : 0u);
+        const size_t side_need = side_gcr ? 15u : 7u;
+        if (!ensure_ring_space(8u) || !ensure_side_ring_space(side_need)) return false;
+
+        // Monotonic 64-bit signal on dedicated cacheline xq_sig_va + 0 (never wraps per pass).
+        const uint64_t saved_q0_put = put;
+        const size_t saved_cap_sz = capture_words.size();
+        const uint64_t saved_xq_main = xq_main_val;
+        const uint64_t val = ++xq_main_val;
+        const uint64_t va  = xq_sig_va;
         const uint32_t q0_off = (capturing && !capture_overflow)
             ? static_cast<uint32_t>(capture_words.size() + 5u) : UINT32_MAX;
         const uint32_t sig_w[8] = {pkt3(PKT3_RELEASE_MEM, 6), event, 2u << 29,
                                    static_cast<uint32_t>(va), static_cast<uint32_t>(va >> 32),
                                    static_cast<uint32_t>(val), static_cast<uint32_t>(val >> 32), 0u};
-        if (!emit_raw(sig_w, 8)) return false;
-        kick();
-        const uint32_t side_gcr = AM_READ_INV | AM_GL2_INV | (side_q.code_dirty ? AM_CODE_INV : 0u);
-        side_q.code_dirty = false;
+        if (!emit_raw(sig_w, 8)) {
+            xq_main_val = saved_xq_main;
+            return false;
+        }
         const uint32_t s1_off = (side_capturing && !side_capture_failed)
             ? static_cast<uint32_t>(side_capture_words.size() + 4u) : UINT32_MAX;
         (void)ro;
+        bool side_ok = false;
         if (side_gcr) {
             const uint32_t wait_w[15] = {
                 pkt3(PKT3_WAIT_REG_MEM, 5), WRM_GE_MEM_BYP,
@@ -932,15 +996,23 @@ struct KfdRuntime::Impl {
                 pkt3(PKT3_ACQUIRE_MEM, 6), 0, 0xffffffff, 0xffffff, 0, 0, 0,
                 side_gcr
             };
-            if (!emit_side_raw(wait_w, 15)) return false;
+            side_ok = emit_side_raw(wait_w, 15);
         } else {
             const uint32_t wait_w[7] = {
                 pkt3(PKT3_WAIT_REG_MEM, 5), WRM_GE_MEM_BYP,
                 static_cast<uint32_t>(va), static_cast<uint32_t>(va >> 32),
                 static_cast<uint32_t>(val), 0xffffffffu, WRM_POLL_INT
             };
-            if (!emit_side_raw(wait_w, 7)) return false;
+            side_ok = emit_side_raw(wait_w, 7);
         }
+        if (!side_ok) {
+            put = saved_q0_put;
+            if (capturing && capture_words.size() > saved_cap_sz) capture_words.resize(saved_cap_sz);
+            xq_main_val = saved_xq_main;
+            return false;
+        }
+        kick();
+        side_q.code_dirty = false;
         if (side_capturing && !side_capture_failed) {
             if (q0_off == UINT32_MAX || s1_off == UINT32_MAX) {
                 side_capture_failed = true;
@@ -960,26 +1032,44 @@ struct KfdRuntime::Impl {
     bool join_side(uint64_t token, bool ro = false) {
         if (token == 0) return true;
         if (side_q.queue_id < 0) return true;
+        const uint32_t main_gcr = AM_READ_INV | AM_GL2_INV | (code_dirty ? AM_CODE_INV : 0u);
+        const size_t main_need = main_gcr ? 15u : 7u;
+        const size_t side_need = (side_q.stream_is_open ? 10u : 0u) + 8u;
+        if (!ensure_side_ring_space(side_need) || !ensure_ring_space(main_need)) return false;
+
         // Monotonic 64-bit signal on dedicated cacheline xq_sig_va + 64 (single end-of-pass join).
+        const uint64_t saved_s1_put = side_q.put;
+        const size_t saved_side_cap_sz = side_capture_words.size();
+        const uint64_t saved_xq_side = xq_side_val;
         const uint64_t val = ++xq_side_val;
         const uint64_t va  = xq_sig_va + 64u;
         // Flush in-flight side dispatches (CS_PARTIAL_FLUSH + AM_BARRIER_INV + RM_GCR_ALL) before signaling q0.
-        if (side_q.stream_is_open && !barrier_side()) return false;
+        if (side_q.stream_is_open && !barrier_side()) {
+            side_q.put = saved_s1_put;
+            if (side_capturing && side_capture_words.size() > saved_side_cap_sz) {
+                side_capture_words.resize(saved_side_cap_sz);
+            }
+            xq_side_val = saved_xq_side;
+            return false;
+        }
         const uint32_t event = EV_CACHE_FLUSH_AND_INV_TS | (EV_INDEX_END_OF_PIPE << 8) | RM_GCR_ALL;
         const uint32_t s1_off = (side_capturing && !side_capture_failed)
             ? static_cast<uint32_t>(side_capture_words.size() + 5u) : UINT32_MAX;
         const uint32_t sig_w[8] = {pkt3(PKT3_RELEASE_MEM, 6), event, 2u << 29,
                                    static_cast<uint32_t>(va), static_cast<uint32_t>(va >> 32),
                                    static_cast<uint32_t>(val), static_cast<uint32_t>(val >> 32), 0u};
-        if (!emit_side_raw(sig_w, 8)) return false;
-        kick_side();
-        side_q.stream_is_open = false;
-        side_q.state.valid = false;
-        const uint32_t main_gcr = AM_READ_INV | AM_GL2_INV | (code_dirty ? AM_CODE_INV : 0u);
-        code_dirty = false;
+        if (!emit_side_raw(sig_w, 8)) {
+            side_q.put = saved_s1_put;
+            if (side_capturing && side_capture_words.size() > saved_side_cap_sz) {
+                side_capture_words.resize(saved_side_cap_sz);
+            }
+            xq_side_val = saved_xq_side;
+            return false;
+        }
         (void)ro;
         const uint32_t q0_off = (capturing && !capture_overflow)
             ? static_cast<uint32_t>(capture_words.size() + 4u) : UINT32_MAX;
+        bool main_ok = false;
         if (main_gcr) {
             const uint32_t wait_w[15] = {
                 pkt3(PKT3_WAIT_REG_MEM, 5), WRM_GE_MEM_BYP,
@@ -988,15 +1078,27 @@ struct KfdRuntime::Impl {
                 pkt3(PKT3_ACQUIRE_MEM, 6), 0, 0xffffffff, 0xffffff, 0, 0, 0,
                 main_gcr
             };
-            if (!emit_raw(wait_w, 15)) return false;
+            main_ok = emit_raw(wait_w, 15);
         } else {
             const uint32_t wait_w[7] = {
                 pkt3(PKT3_WAIT_REG_MEM, 5), WRM_GE_MEM_BYP,
                 static_cast<uint32_t>(va), static_cast<uint32_t>(va >> 32),
                 static_cast<uint32_t>(val), 0xffffffffu, WRM_POLL_INT
             };
-            if (!emit_raw(wait_w, 7)) return false;
+            main_ok = emit_raw(wait_w, 7);
         }
+        if (!main_ok) {
+            side_q.put = saved_s1_put;
+            if (side_capturing && side_capture_words.size() > saved_side_cap_sz) {
+                side_capture_words.resize(saved_side_cap_sz);
+            }
+            xq_side_val = saved_xq_side;
+            return false;
+        }
+        kick_side();
+        side_q.stream_is_open = false;
+        side_q.state.valid = false;
+        code_dirty = false;
         if (side_capturing && !side_capture_failed) {
             if (q0_off == UINT32_MAX || s1_off == UINT32_MAX) {
                 side_capture_failed = true;
@@ -1020,10 +1122,21 @@ struct KfdRuntime::Impl {
         const KfdKernelInfo* kernel = find_kernel_info(name);
         if (!kernel) return fail(std::string("kernel not found in HSACO: ") + name);
         const bool dispatch_ptr = (kernel->kcp & KCP_DISPATCH_PTR) != 0;
+        if (args_size > SIDE_KARG_BYTES || kernel->kernarg_size > SIDE_KARG_BYTES) {
+            return fail("side kernel arguments exceed karg buffer capacity");
+        }
         const size_t kernel_args_size = std::max<size_t>(kernel->kernarg_size, args_size);
+        const size_t align64 = rup(kernel_args_size, 64);
+        const size_t dp_pad = dispatch_ptr ? 64u : 0u;
+        if (align64 < kernel_args_size || align64 > SIDE_KARG_BYTES - dp_pad) {
+            return fail("side kernel arguments exceed karg buffer capacity");
+        }
+        const size_t allocation_size = rup(align64 + dp_pad, 128);
+        if (allocation_size < align64 + dp_pad || allocation_size > SIDE_KARG_BYTES) {
+            return fail("side kernel arguments exceed karg buffer capacity");
+        }
         open_side_stream();
-        const size_t allocation_size = rup(rup(kernel_args_size, 64) + (dispatch_ptr ? 64 : 0), 128);
-        if (side_q.koff + allocation_size > SIDE_KARG_BYTES) {
+        if (side_q.koff > SIDE_KARG_BYTES - allocation_size) {
             if (side_capturing) side_capture_failed = true;
             if (!wait_side(submit_side())) return false;
             side_q.koff = 0;
@@ -1549,6 +1662,7 @@ struct KfdRuntime::Impl {
                     cached_rptr = *rptr;
                     if ((((put - cached_rptr) & mask) + count) <= capacity - 64) break;
                     if (std::chrono::steady_clock::now() - start > std::chrono::seconds(30)) {
+                        gpu_hung = true;
                         error = "GPU ring buffer stuck";
                         return false;
                     }
@@ -1678,7 +1792,7 @@ struct KfdRuntime::Impl {
     }
 
     bool wait(uint64_t target) {
-        if (!error.empty()) {
+        if (gpu_hung) {
             return false;
         }
         const auto start = std::chrono::steady_clock::now();
@@ -1705,6 +1819,7 @@ struct KfdRuntime::Impl {
             } else {
                 if ((spins & 63u) == 0u &&
                     std::chrono::steady_clock::now() - start > std::chrono::seconds(30)) {
+                    gpu_hung = true;
                     return fail("GPU hang while waiting for fence");
                 }
                 std::this_thread::sleep_for(std::chrono::microseconds(100));
@@ -1961,10 +2076,21 @@ struct KfdRuntime::Impl {
             return true;
         }
         if (__builtin_expect(!error.empty(), 0)) error.clear();
+        if (__builtin_expect(args_size > karg_size || kernel.kernarg_size > karg_size, 0)) {
+            return fail("kernel arguments exceed karg buffer capacity");
+        }
+        const size_t align64 = rup(kernel_args_size, 64);
+        const size_t dp_pad = dispatch_ptr ? 64u : 0u;
+        if (__builtin_expect(align64 < kernel_args_size || align64 > karg_size - dp_pad, 0)) {
+            return fail("kernel arguments exceed karg buffer capacity");
+        }
+        const size_t allocation_size = rup(align64 + dp_pad, 128);
+        if (__builtin_expect(allocation_size < align64 + dp_pad || allocation_size > karg_size, 0)) {
+            return fail("kernel arguments exceed karg buffer capacity");
+        }
         open_stream();
 
-        const size_t allocation_size = rup(rup(kernel_args_size, 64) + (dispatch_ptr ? 64 : 0), 128);
-        if (__builtin_expect(koff + allocation_size > karg_size, 0)) {
+        if (__builtin_expect(koff > karg_size - allocation_size, 0)) {
             if (capturing) capture_overflow = true;
             if (!wait(submit())) {
                 return false;
@@ -2913,6 +3039,13 @@ bool KfdRuntime::replay_patched(const std::vector<uint32_t>& pm4_words,
             return false;
         }
     }
+    if (impl_->side_q.queue_id >= 0 && impl_->side_q.put != impl_->side_q.fence_put) {
+        impl_->side_wait_tag = "replay_patched";
+        if (!impl_->wait_side(impl_->submit_side())) {
+            last_error_ = impl_->error;
+            return false;
+        }
+    }
     const bool delta_only = (expected_karg_gen != 0 && impl_->karg_gen == expected_karg_gen && impl_->koff == 0);
     for (const auto& p : patches) {
         if (p.size > 0) {
@@ -2986,6 +3119,13 @@ bool KfdRuntime::replay(const std::vector<uint32_t>& pm4_words,
     }
     if (impl_->put != impl_->fence_put) {
         if (!impl_->wait(impl_->submit())) {
+            last_error_ = impl_->error;
+            return false;
+        }
+    }
+    if (impl_->side_q.queue_id >= 0 && impl_->side_q.put != impl_->side_q.fence_put) {
+        impl_->side_wait_tag = "replay";
+        if (!impl_->wait_side(impl_->submit_side())) {
             last_error_ = impl_->error;
             return false;
         }

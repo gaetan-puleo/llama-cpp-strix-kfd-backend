@@ -911,7 +911,11 @@ AllocStats IrGraph::allocate_buffers(size_t mall_budget_bytes, size_t align) {
         }
         return a < b;
     });
-    const uint64_t dram_base = align_up(mall_peak, eff_align);
+    uint64_t max_dram_align = eff_align;
+    for (TensorId tid : dram_cands) {
+        max_dram_align = std::max<uint64_t>(max_dram_align, tensors_[tid].align);
+    }
+    const uint64_t dram_base = align_up(mall_peak, max_dram_align);
     for (TensorId tid : dram_cands) {
         IrTensor & t = tensors_[tid];
         const uint64_t sz = aligned_size(t, eff_align);
@@ -947,8 +951,11 @@ AllocStats IrGraph::allocate_buffers(size_t mall_budget_bytes, size_t align) {
                                ? stats.naive_bytes - stats.elided_bytes : 0;
     stats.reused_bytes   = live >= stats.peak_bytes ? live - stats.peak_bytes : 0;
     stats.savings_pct    = stats.naive_bytes > 0
-                               ? 100.0 * static_cast<double>(stats.naive_bytes - stats.peak_bytes) /
-                                     static_cast<double>(stats.naive_bytes)
+                               ? (stats.naive_bytes >= stats.peak_bytes
+                                      ? 100.0 * static_cast<double>(stats.naive_bytes - stats.peak_bytes) /
+                                            static_cast<double>(stats.naive_bytes)
+                                      : -100.0 * static_cast<double>(stats.peak_bytes - stats.naive_bytes) /
+                                            static_cast<double>(stats.naive_bytes))
                                : 0.0;
     last_stats_ = stats;
     return stats;

@@ -57,6 +57,29 @@ def make_symbol_name(spec: dict[str, Any]) -> str:
         f"m{spec.get('masked', 0)}",
         spec.get("stride_mode", "sr").lower().replace("_row", "r"),
     ]
+    for k, tag in (
+        ("tile", "w"),
+        ("unroll", "u"),
+        ("rpw", "r"),
+        ("coop", "c"),
+        ("grp_sz", "g"),
+        ("grp_sz_le2", "gl"),
+        ("k_off_mode", "ko"),
+        ("aux_a", "aa"),
+        ("aux_b", "ab"),
+        ("tt", "tt"),
+        ("slc_mode", "sl"),
+        ("nt_pad_mode", "np"),
+        ("unroll_s", "us"),
+        ("ld_aux", "la"),
+        ("st_mode", "st"),
+        ("sched_b", "sb"),
+        ("batch_m", "bm"),
+    ):
+        val = spec.get(k)
+        if val is not None:
+            sval = str(val).lower().replace("-", "m").replace(".", "p")
+            parts.append(f"{tag}{sval}")
     return "_".join(parts)
 
 
@@ -64,12 +87,17 @@ def generate_model_source(model_spec: dict[str, Any]) -> tuple[str, dict[str, st
     need_iq = any(s.get("quant_fmt") in IQ_TABLE_FMTS for s in model_spec["specs"])
     chunks = ['#include "mem_contract.h"\n', emit_common_quant_helpers(), emit_iq_quant_helpers() if need_iq else ""]
     symbol_map: dict[str, str] = {}
+    used_syms: dict[str, str] = {}
     for spec in model_spec["specs"]:
         op = spec["op"]
         if op not in _EMITTERS:
             raise ValueError(f"Unknown template op: {op}")
         sym = make_symbol_name(spec)
         key = json.dumps(spec, sort_keys=True)
+        prev_key = used_syms.get(sym)
+        if prev_key is not None and prev_key != key:
+            raise ValueError(f"Symbol collision for {sym}: {prev_key} vs {key}")
+        used_syms[sym] = key
         symbol_map[key] = sym
         chunks.append(_EMITTERS[op](sym, spec))
     return "\n".join(chunks), symbol_map

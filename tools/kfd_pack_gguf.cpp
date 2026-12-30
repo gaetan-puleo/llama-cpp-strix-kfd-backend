@@ -77,7 +77,7 @@ inline bool cm64_e2_fits_isosize(uint32_t k) noexcept {
 uint32_t cm64_check_em_slice(const uint8_t* src, uint32_t n, uint32_t k) noexcept {
     const size_t kb = static_cast<size_t>(k >> 5);
     const size_t rb = kb * kMxfp4BlockBytes;
-    bool ok2 = cm64_e2_fits_isosize(k);
+    bool ok2 = (k >= 128u) && cm64_e2_fits_isosize(k);
     bool ok3 = ((k & 255u) == 0u);
     for (uint32_t r = 0u; r < n && (ok2 || ok3); ++r) {
         const uint8_t* sr = src + static_cast<size_t>(r) * rb;
@@ -96,7 +96,7 @@ uint32_t cm64_check_em_slice(const uint8_t* src, uint32_t n, uint32_t k) noexcep
                 }
             }
         }
-        if (!ok2 && ok3) {
+        if (ok3) {
             for (size_t g0 = 0; g0 < kb; g0 += 8u) {
                 const size_t ge = std::min(kb, g0 + 8u);
                 uint8_t mn = 255u, mx = 0u;

@@ -90,6 +90,8 @@ def build_scan_overlay(
         # Use exact real N from model spec when available (real-N cold-ring scanning in kfd_scan_runner!);
         # fall back to >= 128 MiB probe only when spec has N=0.
         real_n = int(base.get("N") or 0)
+        if stride_b <= 0:
+            raise ValueError(f"scanner: invalid row_stride_b={stride_b} for fmt={fmt} K={K}")
         n_dram = ((MIN_PROBE_BYTES + stride_b - 1) // stride_b + 127) & ~127
         probe_n = probe_n_default if probe_n_default > 0 else (real_n if real_n > 0 else max(4096, min(262144, n_dram)))
 

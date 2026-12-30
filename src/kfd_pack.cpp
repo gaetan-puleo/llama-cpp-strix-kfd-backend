@@ -262,8 +262,8 @@ bool KfdPackWriter::add_tensor(std::string_view name,
     }
 
     const size_t pad = static_cast<size_t>(aligned_off - cursor_);
-    if (!write_zeros(pad, err)) return false;
-    if (packed_bytes > 0u && !write_all(data, packed_bytes, err)) return false;
+    if (!write_zeros(pad, err)) { abort(); return false; }
+    if (packed_bytes > 0u && !write_all(data, packed_bytes, err)) { abort(); return false; }
 
     PackTensorDesc desc{};
     std::memcpy(desc.name, name.data(), name.size());

@@ -294,7 +294,7 @@ public:
                   size_t minimum,
                   bool allow_resume = true) const {
         const size_t context = committed.size() + tail_len;
-        const size_t available = (request_start_ == kNoResume)
+        const size_t available = (!allow_resume || request_start_ == kNoResume)
             ? context
             : (context - std::min(context, request_start_));
         const size_t max_match = std::min(kMaxMatch, available);
@@ -614,9 +614,16 @@ bool parse_args(int argc, char** argv, Args& a) {
         else if (arg == "--backend") a.backend = need();
         else if (arg == "-p" || arg == "--prompt") a.prompt = need();
         else if (arg == "-f" || arg == "--file") a.prompt_file = need();
-        else if (arg == "-n") a.n_predict = std::atoi(need());
+        else if (arg == "-n") a.n_predict = std::max(0, std::atoi(need()));
         else if (arg == "-c") a.n_ctx = std::atoi(need());
-        else if (arg == "-b") a.n_batch = std::atoi(need());
+        else if (arg == "-b") {
+            const int v = std::atoi(need());
+            if (v <= 0) {
+                std::fprintf(stderr, "kfd-spec: -b must be > 0 (got %d)\n", v);
+                return false;
+            }
+            a.n_batch = v;
+        }
         else if (arg == "--n-draft") a.n_draft = std::clamp(std::atoi(need()), 1, 7);
         else if (arg == "-t") a.n_threads = std::max(1, std::atoi(need()));
         else if (arg == "--temp") a.temp = static_cast<float>(std::atof(need()));
@@ -731,7 +738,7 @@ int main(int argc, char** argv) {
 
     auto cparams_tgt = llama_context_default_params();
     cparams_tgt.n_ctx = static_cast<uint32_t>(args.n_ctx);
-    const int max_b_req = std::max({args.n_batch, args.n_draft + 1, use_ddtree ? (args.ddtree + 1) : 1});
+    const int max_b_req = std::max({std::max(1, args.n_batch), args.n_draft + 1, use_ddtree ? (args.ddtree + 1) : 1});
     cparams_tgt.n_batch = static_cast<uint32_t>(max_b_req);
     cparams_tgt.n_ubatch = cparams_tgt.n_batch;
     cparams_tgt.n_seq_max = 1;
@@ -885,7 +892,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "kfd-spec: empty prompt\n");
         return 1;
     }
-    if (static_cast<int>(prompt_toks.size()) + args.n_predict + std::max(args.n_draft, args.ddtree) + 4 > args.n_ctx) {
+    if (static_cast<int64_t>(prompt_toks.size()) + static_cast<int64_t>(std::max(0, args.n_predict)) + std::max(args.n_draft, args.ddtree) + 4 > static_cast<int64_t>(args.n_ctx)) {
         std::fprintf(stderr, "kfd-spec: prompt (%zu) + n_predict (%d) exceeds n_ctx (%d)\n",
                      prompt_toks.size(), args.n_predict, args.n_ctx);
         return 1;
@@ -1049,7 +1056,7 @@ int main(int argc, char** argv) {
         } else if (args.use_lookup) {
             lookup.begin_request(prompt_toks.size());
             if (!view_src.empty()) {
-                view_lookup.begin_request(view_src.size());
+                view_lookup.begin_request(0);
                 view_lookup.extend(view_src, false);
             }
         }
@@ -1077,8 +1084,9 @@ int main(int argc, char** argv) {
     // Prefill prompt in chunks <= n_batch.
     const auto t_pf0 = Clock::now();
     const int32_t n_prompt = static_cast<int32_t>(prompt_toks.size());
-    for (int32_t off = 0; off < n_prompt; off += args.n_batch) {
-        const int32_t chunk = std::min(args.n_batch, n_prompt - off);
+    const int32_t prefill_b = std::max(1, args.n_batch);
+    for (int32_t off = 0; off < n_prompt; off += prefill_b) {
+        const int32_t chunk = std::min(prefill_b, n_prompt - off);
         b_tgt.clear();
         for (int32_t i = 0; i < chunk; ++i) {
             const bool need_l = (off + i == n_prompt - 1);
@@ -1109,7 +1117,7 @@ int main(int argc, char** argv) {
 
     std::vector<llama_token> committed = prompt_toks;
     std::vector<llama_token> generated;
-    generated.reserve(static_cast<size_t>(args.n_predict));
+    generated.reserve(static_cast<size_t>(std::max(0, args.n_predict)));
 
     const float* l0 = llama_get_logits_ith(ctx_tgt, -1);
     llama_token id_last = sample_token(l0, n_vocab, args.temp, rng);
@@ -1291,6 +1299,7 @@ int main(int argc, char** argv) {
                             if (!dl) break;
                             if (use_ddtree) {
                                 const int32_t k_top = std::min<int32_t>(4, dn_vocab);
+                                if (dn_vocab <= 0 || k_top <= 0) break;
                                 int32_t top_i[4] = {0, 0, 0, 0};
                                 float top_v[4] = {-std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity(),
                                                   -std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity()};
@@ -1594,12 +1603,18 @@ int main(int argc, char** argv) {
         if (ctx_dft) {
             llama_memory_seq_rm(mem_dft, 0, pos, -1);
             if (mode == DraftMode::DFlash || mode == DraftMode::DFlash2) {
-                inject_dflash_rows(0, n_acc + 1, pos, tree_active_rnd ? tree_path_ids : nullptr);
+                if (!inject_dflash_rows(0, n_acc + 1, pos, tree_active_rnd ? tree_path_ids : nullptr)) {
+                    std::fprintf(stderr, "kfd-spec: dflash row inject failed at pos=%d\n", pos);
+                    return 1;
+                }
             } else if (mode == DraftMode::Mtp) {
                 mtp_sync_toks.clear();
                 mtp_sync_toks.push_back(id_last);
                 for (int j = 0; j < n_acc; ++j) mtp_sync_toks.push_back(draft_toks[static_cast<size_t>(j)]);
-                sync_mtp_rows(mtp_sync_toks, n_acc + 1, pos);
+                if (!sync_mtp_rows(mtp_sync_toks, n_acc + 1, pos)) {
+                    std::fprintf(stderr, "kfd-spec: mtp row sync failed at pos=%d\n", pos);
+                    return 1;
+                }
             }
         }
         const auto t_rb1 = Clock::now();

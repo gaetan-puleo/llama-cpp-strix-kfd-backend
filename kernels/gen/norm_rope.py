@@ -4500,10 +4500,10 @@ static inline u32x2 w12r_pack_glu4_(f32x4 vr, u32 is_bf16) {
     for (u32 i = WG_X() * 256u + LID_X(); i < n_lines; i += step) {
         w12p_cptr_t p = ptr + (u64)i * 64ULL;
         u32 v_;
-        __asm__ volatile("global_load_b32 %0, %1, off" : "=&v"(v_) : "v"(p));
+        __asm__ volatile("global_load_b32 %0, %1, off" : "=&v"(v_) : "v"(p) : "memory");
         acc ^= v_;
     }
-    __asm__ volatile("" :: "v"(acc));
+    __asm__ volatile("s_waitcnt vmcnt(0)" :: "v"(acc) : "memory");
 """, attrs="amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(8, 16)"))
 
     # Dedicated low-VGPR kernel for decode HC-post + HC-down M=1 (modes 8 & 9):
@@ -6125,7 +6125,7 @@ static inline u32x2 w14a_pack_f32x4_(f32x4 v, u32 pack_fmt) {
             xm1 = (f32x4){{r0[2], r1[2], r2[2], r3[2]}};
         }}
         const u32 tend = (t0 + 32u <= u1) ? (t0 + 32u) : u1;
-        const bool use_nt17 = ((u64)u0 * (u64)u1 * 8ull > 31457280ull) && (s2 == (u64)u0 * 4ull) && (s6 == (u64)u0 * 4ull);
+        const bool use_nt17 = ((u64)u0 * (u64)u1 * 8ull > 31457280ull) && (s2 == (u64)u0 * 4ull) && (s6 == (u64)u0 * 4ull) && ((u64)u1 * s2 <= 0x7fffffffULL);
         if (use_nt17) {{
             const __amdgpu_buffer_rsrc_t r_s1 = w12p_hc_buf_rsrc_(s1_seq, (u32)((u64)u1 * s2));
             u32 t = t0;
@@ -6464,7 +6464,7 @@ static inline u32x2 w14a_pack_f32x4_(f32x4 v, u32 pack_fmt) {
         xm1 = (f32x4){r0[2], r1[2], r2[2], r3[2]};
     }
     const u32 tend = (t0 + 32u <= u1) ? (t0 + 32u) : u1;
-    const bool use_nt17 = ((u64)u0 * (u64)u1 * 8ull > 31457280ull) && (s2 == (u64)u0 * 4ull) && (s6 == (u64)u0 * 4ull);
+    const bool use_nt17 = ((u64)u0 * (u64)u1 * 8ull > 31457280ull) && (s2 == (u64)u0 * 4ull) && (s6 == (u64)u0 * 4ull) && ((u64)u1 * s2 <= 0x7fffffffULL);
     if (use_nt17) {
         const __amdgpu_buffer_rsrc_t r_s1 = w12p_hc_buf_rsrc_(s1_seq, (u32)((u64)u1 * s2));
         u32 t = t0;

@@ -136,7 +136,8 @@ struct KfdConfig {
         const char* ms       = std::getenv("GGML_KFD_MOE_SPLITGU");
         c.moe_splitgu        = !(ms && std::strcmp(ms, "0") == 0);
         const char* mgn      = std::getenv("GGML_KFD_MOE_GRP_N");
-        c.moe_grp_n          = mgn ? static_cast<unsigned>(std::atoi(mgn)) : 20u;
+        const int mgn_v      = mgn ? std::atoi(mgn) : 0;
+        c.moe_grp_n          = (mgn_v > 0) ? static_cast<unsigned>(mgn_v) : 20u;
 
         c.hc_pre_tt1         = env_flag("GGML_KFD_HC_PRE_TT1");
         c.no_hc_f16_elide    = env_flag("GGML_KFD_NO_HC_F16_ELIDE");

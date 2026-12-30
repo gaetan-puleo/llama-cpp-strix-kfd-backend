@@ -141,9 +141,19 @@ int main(int argc, char** argv) {
         return 2;
     }
     KfdAllocation ts = rt.alloc(64, true);
-    volatile uint64_t* tsp = static_cast<volatile uint64_t*>(rt.address(ts));
+    volatile uint64_t* tsp = ts.va ? static_cast<volatile uint64_t*>(rt.address(ts)) : nullptr;
+    if (!ts.va || !tsp) {
+        std::fprintf(stderr, "KFD timestamp allocation failed: %s\n", rt.last_error().c_str());
+        if (ts.va) rt.release(ts);
+        return 2;
+    }
 
     std::ofstream out(argv[2], std::ios::trunc);
+    if (!out) {
+        std::fprintf(stderr, "Failed to open output file: %s\n", argv[2]);
+        rt.release(ts);
+        return 2;
+    }
     out << "HEADER " << hw_fp << " " << model_key << " " << hsaco << "\n";
 
     static constexpr uint64_t kMinRingBytes  = 128ULL << 20; // >= 4x 32 MiB MALL for guaranteed cold DRAM
@@ -177,23 +187,50 @@ int main(int argc, char** argv) {
         KfdAllocation aIds = is_moe ? rt.alloc(uint64_t(n_slots) * 4u, false) : KfdAllocation{};
         KfdAllocation aProbs = (sh.kind == K_MOE_DOWN) ? rt.alloc(uint64_t(n_slots) * 4u, false) : KfdAllocation{};
 
-        fill_bytes(static_cast<uint8_t*>(rt.address(aW)), ring_bytes, 17u, 3u);
-        if (is_dual) fill_bytes(static_cast<uint8_t*>(rt.address(aWu)), ring_bytes, 13u, 5u);
-        auto* hx = static_cast<float*>(rt.address(aX));
+        auto release_shape_allocs = [&]() {
+            if (aProbs.va) rt.release(aProbs);
+            if (aIds.va) rt.release(aIds);
+            if (aAdd.va) rt.release(aAdd);
+            if (aY.va) rt.release(aY);
+            if (aX.va) rt.release(aX);
+            if (aWu.va) rt.release(aWu);
+            if (aW.va) rt.release(aW);
+        };
+        auto* pW = aW.va ? static_cast<uint8_t*>(rt.address(aW)) : nullptr;
+        auto* pWu = is_dual ? (aWu.va ? static_cast<uint8_t*>(rt.address(aWu)) : nullptr) : nullptr;
+        auto* hx = aX.va ? static_cast<float*>(rt.address(aX)) : nullptr;
+        auto* hy_init = aY.va ? rt.address(aY) : nullptr;
+        auto* ha = (sh.kind == K_GEMV) ? (aAdd.va ? static_cast<float*>(rt.address(aAdd)) : nullptr) : nullptr;
+        auto* hi = is_moe ? (aIds.va ? static_cast<int32_t*>(rt.address(aIds)) : nullptr) : nullptr;
+        auto* hp = (sh.kind == K_MOE_DOWN) ? (aProbs.va ? static_cast<float*>(rt.address(aProbs)) : nullptr) : nullptr;
+        if (!pW || (is_dual && !pWu) || !hx || !hy_init ||
+            (sh.kind == K_GEMV && !ha) || (is_moe && !hi) || (sh.kind == K_MOE_DOWN && !hp)) {
+            std::fprintf(stderr, "KFD buffer allocation failed for %s: %s\n",
+                         sh.shape_key.c_str(), rt.last_error().c_str());
+            release_shape_allocs();
+            rt.release(ts);
+            return 2;
+        }
+
+        fill_bytes(pW, ring_bytes, 17u, 3u);
+        if (is_dual) fill_bytes(pWu, ring_bytes, 13u, 5u);
         for (uint32_t i = 0; i < sh.K * x_ne1; ++i) hx[i] = float(int((i * 5u + 1u) % 13u) - 6) * 0.25f;
         if (sh.kind == K_GEMV) {
-            auto* ha = static_cast<float*>(rt.address(aAdd));
             for (uint32_t i = 0; i < N; ++i) ha[i] = float(int((i * 3u + 2u) % 11u) - 5) * 0.125f;
         }
         if (is_moe) {
-            auto* hi = static_cast<int32_t*>(rt.address(aIds));
             for (uint32_t s = 0; s < n_slots; ++s) hi[s] = int32_t(s);
         }
         if (sh.kind == K_MOE_DOWN) {
-            auto* hp = static_cast<float*>(rt.address(aProbs));
             for (uint32_t s = 0; s < n_slots; ++s) hp[s] = 1.0f / float(n_slots);
         }
-        rt.mark_host_written();
+        if (!rt.mark_host_written()) {
+            std::fprintf(stderr, "KFD mark_host_written failed for %s: %s\n",
+                         sh.shape_key.c_str(), rt.last_error().c_str());
+            release_shape_allocs();
+            rt.release(ts);
+            return 2;
+        }
 
         struct __attribute__((packed)) GemvArgs { uint64_t w, x, y, add_p; uint32_t n; };
         struct __attribute__((packed)) SwArgs { uint64_t wg, wu, x, y; uint32_t n; };
@@ -211,6 +248,7 @@ int main(int argc, char** argv) {
 
         uint32_t iter_ctr = 0;
         auto encode_launch = [&](KfdRuntime::KernelHandle kh, const Cand& c, uint32_t sl, bool test_add) -> bool {
+            if (c.waves == 0u || c.rpw == 0u) return false;
             const uint64_t off = uint64_t(sl) * slice_bytes;
             const uint64_t w_va = aW.va + off;
             const uint64_t wu_va = aWu.va + off;
@@ -248,20 +286,21 @@ int main(int argc, char** argv) {
             return rt.launch_handle(kh, gx, gy, 1, bx, 1, 1, ap, asz);
         };
         auto launch_timed = [&](const Cand& c, bool use_slice0, bool test_add = false) -> double {
+            if (c.waves == 0u || c.rpw == 0u) return 1e12;
             auto kh = rt.find_kernel(c.symbol.c_str());
             if (!kh) return 1e12;
             const uint32_t reps = use_slice0 ? 1u : burst;
             tsp[0] = 0; tsp[1] = 0;
-            rt.barrier();
+            if (!rt.barrier()) return 1e12;
             rt.record_timestamp(ts.va);
             for (uint32_t b = 0; b < reps; ++b) {
                 const uint32_t sl = use_slice0 ? 0u : (iter_ctr++ % n_slices);
                 if (!encode_launch(kh, c, sl, test_add)) return 1e12;
-                if (reps > 1u && b + 1u < reps) rt.barrier();
+                if (reps > 1u && b + 1u < reps && !rt.barrier()) return 1e12;
             }
-            rt.barrier();
+            if (!rt.barrier()) return 1e12;
             rt.record_timestamp(ts.va + 8);
-            rt.finish();
+            if (!rt.finish()) return 1e12;
             return double(tsp[1] - tsp[0]) * 0.01 / double(reps);
         };
 

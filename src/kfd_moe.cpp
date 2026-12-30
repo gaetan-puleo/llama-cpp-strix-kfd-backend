@@ -506,7 +506,11 @@ bool dispatch_mul_mat_id_op(KfdRuntime& runtime, KfdRegistry* registry, const gg
             args.u64(node->nb[0]); args.u64(node->nb[1]); args.u64(node->nb[2]);
             args.u64(sa ? sa->nb[0] : 0u); args.u64(sa ? sa->nb[1] : 0u);
             args.u32(static_cast<uint32_t>(atype_id));
-            const uint64_t total_waves = static_cast<uint64_t>(n) * n_slots * n_tokens;
+            const uint64_t tw_ns = static_cast<uint64_t>(n) * n_slots;
+            if (n_slots > 0u && tw_ns / n_slots != n) return false;
+            const uint64_t total_waves = tw_ns * n_tokens;
+            if (n_tokens > 0u && total_waves / n_tokens != tw_ns) return false;
+            if (total_waves > 0xffffffffULL) return false;
             const uint32_t gx = grid_for(total_waves, 4);
             if (gx == 0) return true;
             return launch_args_static(runtime, "k_mm_id_generic", gx, 1, 1, 128, 1, 1, args);

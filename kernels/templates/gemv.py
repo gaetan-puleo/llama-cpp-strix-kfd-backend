@@ -175,7 +175,8 @@ void {symbol}(const kfd_u8 * W, const float * x, float * y, const float * add_p,
     const kfd_u32 lane = tid & 31u;
     const kfd_u32 row = (__builtin_amdgcn_workgroup_id_x() * {wg_waves}u + wid) * {rpw}u + (lane >> {row_shift}u);
     const kfd_u32 row_off = row * {stride_b}u;
-    const __amdgpu_buffer_rsrc_t r_w = kfd_mk_rsrc(W, N * {stride_b}u);
+    const kfd_u64 _wb = (kfd_u64)N * {stride_b}ULL;
+    const __amdgpu_buffer_rsrc_t r_w = kfd_mk_rsrc(W, (_wb > 0xffffffffULL) ? 0xffffffffu : (kfd_u32)_wb);
 {sub_decl}
     float acc = 0.0f;
     if (row < N) {{
@@ -224,7 +225,8 @@ void {symbol}(const kfd_u8 * W, const float * x, float * y, const float * add_p,
     if (row >= N) return;
 
     const kfd_u32 row_off = row * {stride_b}u;
-    const __amdgpu_buffer_rsrc_t r_w = kfd_mk_rsrc(W, N * {stride_b}u);
+    const kfd_u64 _wb = (kfd_u64)N * {stride_b}ULL;
+    const __amdgpu_buffer_rsrc_t r_w = kfd_mk_rsrc(W, (_wb > 0xffffffffULL) ? 0xffffffffu : (kfd_u32)_wb);
 {sub_decl}
     float {acc_decls};
     kfd_u32 g = g0;
@@ -269,7 +271,8 @@ void {symbol}(const kfd_u8 * W, const float * x, float * y, const float * add_p,
     if (row >= N) return;
 
     const kfd_u32 row_off = row * {stride_b}u;
-    const __amdgpu_buffer_rsrc_t r_w = kfd_mk_rsrc(W, N * {stride_b}u);
+    const kfd_u64 _wb = (kfd_u64)N * {stride_b}ULL;
+    const __amdgpu_buffer_rsrc_t r_w = kfd_mk_rsrc(W, (_wb > 0xffffffffULL) ? 0xffffffffu : (kfd_u32)_wb);
     float acc = 0.0f;
     kfd_u32 g = lane;
     for (; {tail_guard}; g += {step}u) {{
@@ -319,7 +322,8 @@ void {symbol}(const kfd_u8 * W, const float * x, float * y, const float * add_p,
     const kfd_u32 lane = tid & 31u;
     const kfd_u32 r0 = (__builtin_amdgcn_workgroup_id_x() * {wg_waves}u + wid) * {rpw}u;
     if (r0 >= N) return;
-    const __amdgpu_buffer_rsrc_t r_w = kfd_mk_rsrc(W, N * {stride_b}u);
+    const kfd_u64 _wb = (kfd_u64)N * {stride_b}ULL;
+    const __amdgpu_buffer_rsrc_t r_w = kfd_mk_rsrc(W, (_wb > 0xffffffffULL) ? 0xffffffffu : (kfd_u32)_wb);
     if (r0 + {rpw - 1}u < N) {{
         const kfd_u32 ro = r0 * {stride_b}u;
         float {acc_decls};
@@ -381,7 +385,8 @@ void {symbol}(const kfd_u8 * W, const float * x, float * y, const float * add_p,
     if (row >= N) return;
 
     const kfd_u32 row_off = row * {stride_b}u;
-    const __amdgpu_buffer_rsrc_t r_w = kfd_mk_rsrc(W, N * {stride_b}u);
+    const kfd_u64 _wb = (kfd_u64)N * {stride_b}ULL;
+    const __amdgpu_buffer_rsrc_t r_w = kfd_mk_rsrc(W, (_wb > 0xffffffffULL) ? 0xffffffffu : (kfd_u32)_wb);
 {sub_decl}
     float {acc_decls};
     kfd_u32 g = g0;

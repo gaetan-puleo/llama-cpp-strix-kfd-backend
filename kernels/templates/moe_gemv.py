@@ -63,8 +63,8 @@ void {symbol}(const kfd_u8 * W, const float * x, const int * ids, float * y,
     if (slot >= n_used || row >= N) return;
 
     const kfd_u32 eid = (kfd_u32)ids[slot];
-    const kfd_u32 row_off = eid * expert_stride_b + row * {stride_b}u;
-    const __amdgpu_buffer_rsrc_t r_w = kfd_mk_rsrc(W, (eid + 1u) * expert_stride_b);
+    const kfd_u32 row_off = row * {stride_b}u;
+    const __amdgpu_buffer_rsrc_t r_w = kfd_mk_rsrc(W + (kfd_u64)eid * (kfd_u64)expert_stride_b, expert_stride_b);
     const float * xp = x + slot * x_slot_stride_elems;
 {sub_decl}
     float acc = 0.0f;

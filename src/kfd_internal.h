@@ -635,6 +635,7 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
     KfdAllocation tree_kv_idxs_buf{}; // GPU-ordered I64[32] slot snapshots (prevents gallocr reuse corruption)
     const void* tree_last_mask_src = nullptr;
     size_t tree_last_mask_bytes = 0u;
+    std::vector<uint8_t> tree_last_mask_raw;
     uint64_t tree_synced_gen = 0u;
     uint64_t tree_mask_gen = 0u;
     std::vector<TreeGdnPoolSlot> tree_gdn_pool;
@@ -650,6 +651,7 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
         tree_kv_recs.clear();
         tree_last_mask_src = nullptr;
         tree_last_mask_bytes = 0u;
+        tree_last_mask_raw.clear();
         tree_mask_gen = 0u;
     }
     void release_tree_allocs() {
@@ -3232,7 +3234,7 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
     static uint32_t cm64_check_em_slice(const uint8_t* src, uint32_t n, uint32_t k) {
         const size_t kb = static_cast<size_t>(k >> 5);
         const size_t rb = kb * 17u;
-        bool ok2 = true, ok3 = ((k & 255u) == 0u), ok4 = ok3 && !kfd_config().no_e3s;
+        bool ok2 = (k >= 128u), ok3 = ((k & 255u) == 0u), ok4 = ok3 && !kfd_config().no_e3s;
         for (uint32_t r = 0u; r < n && (ok2 || ok3); ++r) {
             const uint8_t* sr = src + static_cast<size_t>(r) * rb;
             if (ok2) {
@@ -3247,7 +3249,7 @@ struct KfdRegistry : std::enable_shared_from_this<KfdRegistry> {
                     if (static_cast<uint32_t>(mx) - static_cast<uint32_t>(mn) > 3u) { ok2 = false; break; }
                 }
             }
-            if (!ok2 && ok3) {
+            if (ok3) {
                 for (size_t g0 = 0; g0 < kb; g0 += 8u) {
                     const size_t ge = std::min(kb, g0 + 8u);
                     uint8_t mn = 255u, mx = 0u;
@@ -5117,9 +5119,10 @@ bool launch_im2col_op(KfdRuntime& rt, uint32_t gx, uint32_t gy, uint32_t gz, uin
 bool launch_conv_nd_op(KfdRuntime& rt, uint32_t gx, uint32_t gy, uint32_t gz, uint32_t bx, const ConvNdOpArgs& o);
 bool launch_pool_op(KfdRuntime& rt, uint32_t gx, uint32_t gy, uint32_t gz, uint32_t bx, const PoolOpArgs& o);
 bool launch_w12_pack_b_pad(KfdRuntime& runtime, const void* src_ptr, ggml_type src_type, void* dst_ptr, bool dst_bf16, uint32_t m, uint32_t k, uint32_t k_pad, uint32_t batch2, uint32_t batch3, uint64_t s_nb1, uint64_t s_nb2, uint64_t s_nb3, uint64_t d_nb1, uint64_t d_nb2, uint64_t d_nb3, uint64_t pbytes, uint32_t extra_flags = 0u);
-int kfd_pick_pack_victim(KfdRegistry* registry, int exclude_slot);
+int kfd_pick_pack_victim(KfdRegistry* registry, int exclude_slot, int exclude_slot2 = -1);
 bool kfd_will_use_wmma_pack_b(const ggml_tensor* mm, bool* out_need_bf16);
-int kfd_alloc_prepack_slot(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* b_cons, bool is_bf16, int exclude_slot, uint32_t pin_uses, PackBLayout* out_lay, void** out_ptr);
+int kfd_alloc_prepack_slot(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* b_cons, bool is_bf16, int exclude_slot, uint32_t pin_uses, PackBLayout* out_lay, void** out_ptr, int exclude_slot2 = -1);
+void kfd_invalidate_prepack_slot(KfdRegistry* registry, int slot);
 void* w9a_ensure_moe_tasks(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* ids);
 bool w12_launch_moe_group(KfdRuntime& runtime, const ggml_tensor* ids, uint8_t* p_meta, uint8_t* p_pairs, uint8_t* p_tokpos, uint8_t* p_desc, uint32_t n_experts, uint32_t n_slots, uint32_t n_tokens, uint32_t tile_bn);
 bool w12_launch_moe_pack_b(KfdRuntime& runtime, KfdRegistry* registry, const ggml_tensor* b, uint8_t* p_pairs, uint8_t* p_tokpos, uint8_t* p_meta, uint8_t* p_bpad, uint32_t n_tokens, uint32_t n_slots, uint32_t k, uint32_t k_pad, uint64_t d_nb1, uint64_t bpad_sz, bool moe_bf16);

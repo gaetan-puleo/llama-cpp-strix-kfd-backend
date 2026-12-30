@@ -104,9 +104,6 @@ public:
     // Frees all sidecar primary & auxiliary allocations overlapping [lo, hi).
     bool invalidate_range(uintptr_t lo, uintptr_t hi) {
         if (lo >= hi) return false;
-        const uintptr_t mlo = min_lo_a_.load(std::memory_order_acquire);
-        const uintptr_t mhi = max_hi_a_.load(std::memory_order_acquire);
-        if (__builtin_expect(hi <= mlo || lo >= mhi, 1)) return false;
         std::vector<KfdAllocation> to_free;
         {
             std::lock_guard<std::mutex> lk(mu_);

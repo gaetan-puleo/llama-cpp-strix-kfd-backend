@@ -625,7 +625,7 @@ void {symbol}(
             kfd_u32 pair = sorted_pairs[t_start + tid];
             kfd_u32 sl = pair & 0xffffu, tk = pair >> 16;
             lds_tk[tid] = tk;
-            lds_pr[tid] = *(const __attribute__((address_space(1))) float *)(probs + (kfd_u64)sl * p_nb1 + (kfd_u64)tk * p_nb2);
+            lds_pr[tid] = probs ? *(const __attribute__((address_space(1))) float *)(probs + (kfd_u64)sl * p_nb1 + (kfd_u64)tk * p_nb2) : 1.0f;
         }}
         KFD_LDS_BARRIER();
         if (wave_active) {{

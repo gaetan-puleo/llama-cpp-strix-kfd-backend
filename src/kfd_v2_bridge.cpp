@@ -350,10 +350,11 @@ static uint64_t compute_weight_sig(const void* data, uint64_t raw_stride, uint64
 }
 
 static void release_shadow_locked(std::unordered_map<uintptr_t, RepackShadow>::iterator it,
-                                  KfdRuntime& rt) {
+                                  KfdRuntime& rt,
+                                  std::vector<KfdAllocation>& pending_release) {
     const uint64_t old_bytes = it->second.alloc_bytes;
     if (it->second.rt == &rt) {
-        rt.release(it->second.alloc);
+        pending_release.push_back(it->second.alloc);
     }
     g_repack_total_bytes = (g_repack_total_bytes >= old_bytes) ? (g_repack_total_bytes - old_bytes) : 0ULL;
     g_repack_shadows.erase(it);
@@ -371,73 +372,91 @@ static void maybe_repack_alias_weights(kfd_backend::KfdBackend* bctx, const ggml
     if (!bctx->registry->ensure_ready()) return;
     KfdRuntime& rt = bctx->registry->runtime;
 
-    std::lock_guard<std::mutex> lock(g_win_mu);
-    if (st.loaded_winners_path.empty()) return;
+    std::vector<KfdAllocation> pending_release;
     uint32_t added = 0;
-    for (int i = 0; i < cgraph->n_nodes; ++i) {
-        const ggml_tensor* n = cgraph->nodes[i];
-        if (!n || n->op != GGML_OP_MUL_MAT || !n->src[0]) continue;
-        const ggml_tensor* w = n->src[0];
-        if (!w->data || w->ne[2] != 1 || w->ne[3] != 1) continue;
-        const bool is_weight = (w->flags & GGML_TENSOR_FLAG_PARAM) != 0 ||
-                               (w->buffer != nullptr && ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-        if (!is_weight) continue;
-        const uintptr_t va = reinterpret_cast<uintptr_t>(w->data);
-        const char* fmt = ggml_type_to_v2_fmt(static_cast<int>(w->type));
-        const uint64_t raw_s = static_cast<uint64_t>(w->nb[1]);
-        const uint64_t n_rows = static_cast<uint64_t>(w->ne[1]);
-        auto it = g_repack_shadows.find(va);
-        if (fmt[0] == '\0' || w->ne[0] <= 0 || (w->ne[0] % 32 != 0) || w->ne[0] > 16384 ||
-            n_rows < 4 || !st.hw.is_alias_hazard_stride(raw_s)) {
-            if (it != g_repack_shadows.end()) release_shadow_locked(it, rt);
-            continue;
-        }
-        const uint64_t safe_s = st.hw.safe_row_stride(raw_s, 128);
-        if (safe_s <= raw_s || n_rows * safe_s > 0xffffffffULL) {
-            if (it != g_repack_shadows.end()) release_shadow_locked(it, rt);
-            continue;
-        }
-
-        char skey[128];
-        std::snprintf(skey, sizeof(skey), "gemv|%s|K=%u|S=%u",
-                      fmt, static_cast<uint32_t>(w->ne[0]), static_cast<uint32_t>(safe_s));
-        if (g_scanned_winners.find(skey) == g_scanned_winners.end()) {
-            if (it != g_repack_shadows.end()) release_shadow_locked(it, rt);
-            continue;
-        }
-
-        const uint64_t wsig = compute_weight_sig(w->data, raw_s, n_rows);
-        if (it != g_repack_shadows.end()) {
-            if (it->second.rt == &rt &&
-                it->second.raw_stride == raw_s && it->second.n_rows == n_rows &&
-                it->second.type == static_cast<int>(w->type) &&
-                it->second.weight_sig == wsig) {
+    {
+        std::lock_guard<std::mutex> lock(g_win_mu);
+        if (st.loaded_winners_path.empty()) return;
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            const ggml_tensor* n = cgraph->nodes[i];
+            if (!n || n->op != GGML_OP_MUL_MAT || !n->src[0]) continue;
+            const ggml_tensor* w = n->src[0];
+            if (!w->data || w->ne[2] != 1 || w->ne[3] != 1) continue;
+            const bool is_weight = (w->flags & GGML_TENSOR_FLAG_PARAM) != 0 ||
+                                   (w->buffer != nullptr && ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            if (!is_weight) continue;
+            const uintptr_t va = reinterpret_cast<uintptr_t>(w->data);
+            const char* fmt = ggml_type_to_v2_fmt(static_cast<int>(w->type));
+            auto it = g_repack_shadows.find(va);
+            if (fmt[0] == '\0' || w->ne[0] <= 0 || (w->ne[0] % 32 != 0) || w->ne[0] > 16384 ||
+                w->ne[1] < 4 || static_cast<uint64_t>(w->ne[1]) > UINT32_MAX ||
+                w->nb[1] <= 0 || static_cast<uint64_t>(w->nb[1]) > UINT32_MAX) {
+                if (it != g_repack_shadows.end()) release_shadow_locked(it, rt, pending_release);
                 continue;
             }
-            release_shadow_locked(it, rt);
+            const uint64_t raw_s = static_cast<uint64_t>(w->nb[1]);
+            const uint64_t n_rows = static_cast<uint64_t>(w->ne[1]);
+            if (!st.hw.is_alias_hazard_stride(raw_s)) {
+                if (it != g_repack_shadows.end()) release_shadow_locked(it, rt, pending_release);
+                continue;
+            }
+            const uint64_t safe_s = st.hw.safe_row_stride(raw_s, 128);
+            if (safe_s <= raw_s || safe_s > UINT32_MAX || n_rows > (0xffffffffULL / safe_s)) {
+                if (it != g_repack_shadows.end()) release_shadow_locked(it, rt, pending_release);
+                continue;
+            }
+
+            char skey[128];
+            std::snprintf(skey, sizeof(skey), "gemv|%s|K=%u|S=%u",
+                          fmt, static_cast<uint32_t>(w->ne[0]), static_cast<uint32_t>(safe_s));
+            if (g_scanned_winners.find(skey) == g_scanned_winners.end()) {
+                if (it != g_repack_shadows.end()) release_shadow_locked(it, rt, pending_release);
+                continue;
+            }
+
+            const uint64_t wsig = compute_weight_sig(w->data, raw_s, n_rows);
+            if (it != g_repack_shadows.end()) {
+                if (it->second.rt == &rt &&
+                    it->second.raw_stride == raw_s && it->second.n_rows == n_rows &&
+                    it->second.type == static_cast<int>(w->type) &&
+                    it->second.weight_sig == wsig) {
+                    continue;
+                }
+                release_shadow_locked(it, rt, pending_release);
+            }
+            const KfdTensorLayout L = compute_repack_layout(
+                st.hw, raw_s, n_rows, static_cast<uint32_t>(w->type), true, 128);
+            if (!L.is_padded() || L.alloc_bytes > kRepackBudgetBytes ||
+                g_repack_total_bytes > kRepackBudgetBytes - L.alloc_bytes) {
+                continue;
+            }
+            KfdAllocation a = rt.alloc(L.alloc_bytes, false);
+            if (!a.va) continue;
+            auto* dst = static_cast<uint8_t*>(rt.address(a));
+            if (!dst) {
+                rt.release(a);
+                continue;
+            }
+            pack_rows_padded(static_cast<const uint8_t*>(w->data), dst, raw_s, L.padded_row_bytes, n_rows);
+            g_repack_shadows[va] = RepackShadow{&rt, a, L.alloc_bytes, raw_s, L.padded_row_bytes, n_rows,
+                                                static_cast<int>(w->type), wsig};
+            st.layouts.register_layout(va, L);
+            g_repack_total_bytes += L.alloc_bytes;
+            g_has_repack_shadows.store(true, std::memory_order_release);
+            ++added;
         }
-        const KfdTensorLayout L = compute_repack_layout(
-            st.hw, raw_s, n_rows, static_cast<uint32_t>(w->type), true, 128);
-        if (!L.is_padded() || g_repack_total_bytes + L.alloc_bytes > kRepackBudgetBytes) continue;
-        KfdAllocation a = rt.alloc(L.alloc_bytes, false);
-        if (!a.va) continue;
-        auto* dst = static_cast<uint8_t*>(rt.address(a));
-        if (!dst) {
-            rt.release(a);
-            continue;
+    }
+    if (!pending_release.empty()) {
+        rt.finish();
+        for (const auto& al : pending_release) {
+            rt.release(al);
         }
-        pack_rows_padded(static_cast<const uint8_t*>(w->data), dst, raw_s, L.padded_row_bytes, n_rows);
-        g_repack_shadows[va] = RepackShadow{&rt, a, L.alloc_bytes, raw_s, L.padded_row_bytes, n_rows,
-                                            static_cast<int>(w->type), wsig};
-        st.layouts.register_layout(va, L);
-        g_repack_total_bytes += L.alloc_bytes;
-        g_has_repack_shadows.store(true, std::memory_order_release);
-        ++added;
     }
     if (added > 0) {
         rt.mark_host_written();
         static const bool log_on = (std::getenv("GGML_KFD_V2_LOG") != nullptr);
         if (log_on) {
+            std::lock_guard<std::mutex> lock(g_win_mu);
             std::fprintf(stderr, "[kfd-v2] KFD_REPACK padded %u alias_4kb weight tensors (total shadow=%llu MiB)\n",
                          added, static_cast<unsigned long long>(g_repack_total_bytes >> 20));
         }
@@ -451,15 +470,6 @@ static void maybe_load_scanned_winners(kfd_backend::KfdBackend* bctx) {
     std::lock_guard<std::mutex> at_lock(g_at_mu);
     std::lock_guard<std::mutex> lock(g_win_mu);
     if (g_winners_loaded && bridge_state().loaded_winners_path == wpath) return;
-    g_scanned_winners.clear();
-    g_fast_winners.clear();
-    g_swiglu_winners.clear();
-    g_moe_glu_winners.clear();
-    g_moe_down_winners.clear();
-    {
-        std::lock_guard<std::mutex> mm4_lock(g_mm4_mu);
-        g_mm4_handles.clear();
-    }
     std::ifstream f(wpath);
     if (!f) return;
     std::string tag, fp, mk, hsaco;
@@ -473,6 +483,11 @@ static void maybe_load_scanned_winners(kfd_backend::KfdBackend* bctx) {
         std::fprintf(stderr, "[kfd-v2] failed to load scanned hsaco %s\n", hsaco.c_str());
         return;
     }
+    std::unordered_map<std::string, ScannedWinner> tmp_scanned;
+    std::unordered_map<uint64_t, ScannedWinner> tmp_fast;
+    std::unordered_map<uint64_t, ScannedWinner> tmp_swiglu;
+    std::unordered_map<uint64_t, ScannedWinner> tmp_moe_glu;
+    std::unordered_map<uint64_t, ScannedWinner> tmp_moe_down;
     std::string line;
     std::getline(f, line);
     while (std::getline(f, line)) {
@@ -498,7 +513,7 @@ static void maybe_load_scanned_winners(kfd_backend::KfdBackend* bctx) {
         if (sw.waves >= 1 && sw.waves <= 8) {
             sw.kh = bctx->registry->runtime.find_kernel(sw.symbol.c_str());
             const std::string skey = line.substr(0, p1);
-            g_scanned_winners[skey] = sw;
+            tmp_scanned[skey] = sw;
             // Parse "gemv|<fmt>|K=<K>|S=<S>" into packed uint64_t key for zero-alloc dispatch!
             size_t b1 = skey.find('|');
             size_t b2 = (b1 == std::string::npos) ? b1 : skey.find('|', b1 + 1);
@@ -510,13 +525,22 @@ static void maybe_load_scanned_winners(kfd_backend::KfdBackend* bctx) {
                 const uint32_t K = static_cast<uint32_t>(std::strtoul(skey.c_str() + pk + 3, nullptr, 10));
                 const uint32_t S = static_cast<uint32_t>(std::strtoul(skey.c_str() + ps + 3, nullptr, 10));
                 if (fid != 0xffu) {
-                    if (skey.rfind("swiglu|", 0) == 0) g_swiglu_winners[pack_shape_id(fid, K, S)] = sw;
-                    else if (skey.rfind("moe_glu|", 0) == 0) g_moe_glu_winners[pack_shape_id(fid, K, S)] = sw;
-                    else if (skey.rfind("moe_down|", 0) == 0) g_moe_down_winners[pack_shape_id(fid, K, S)] = sw;
-                    else g_fast_winners[pack_shape_id(fid, K, S)] = sw;
+                    if (skey.rfind("swiglu|", 0) == 0) tmp_swiglu[pack_shape_id(fid, K, S)] = sw;
+                    else if (skey.rfind("moe_glu|", 0) == 0) tmp_moe_glu[pack_shape_id(fid, K, S)] = sw;
+                    else if (skey.rfind("moe_down|", 0) == 0) tmp_moe_down[pack_shape_id(fid, K, S)] = sw;
+                    else tmp_fast[pack_shape_id(fid, K, S)] = sw;
                 }
             }
         }
+    }
+    g_scanned_winners.swap(tmp_scanned);
+    g_fast_winners.swap(tmp_fast);
+    g_swiglu_winners.swap(tmp_swiglu);
+    g_moe_glu_winners.swap(tmp_moe_glu);
+    g_moe_down_winners.swap(tmp_moe_down);
+    {
+        std::lock_guard<std::mutex> mm4_lock(g_mm4_mu);
+        g_mm4_handles.clear();
     }
     bridge_state().loaded_overlay_hsaco = hsaco;
     bridge_state().loaded_winners_path = wpath;
@@ -525,6 +549,9 @@ static void maybe_load_scanned_winners(kfd_backend::KfdBackend* bctx) {
     g_at_done.store(false, std::memory_order_release);
     g_at_inited = false;
     g_at_modes.clear();
+    g_at_flips.clear();
+    g_at_live_bytes.clear();
+    g_at_flip_samples.clear();
     g_at_probing.store(false, std::memory_order_release);
     g_swiglu_active.store(std::getenv("GGML_KFD_V2_SWIGLU") != nullptr, std::memory_order_release);
     g_moe_glu_active.store((std::getenv("GGML_KFD_V2_MOE") != nullptr) || (std::getenv("GGML_KFD_V2_MOE_GLU") != nullptr), std::memory_order_release);
@@ -928,9 +955,11 @@ bool bridge_try_dispatch_gemv(void* runtime_ptr,
 
     const char* fmt = ggml_type_to_v2_fmt(static_cast<int>(W->type));
     if (fmt[0] == '\0') return false;
+    if (W->ne[0] <= 0 || W->ne[0] > 16384 || (W->ne[0] % 32) != 0 ||
+        W->ne[1] <= 0 || static_cast<uint64_t>(W->ne[1]) > UINT32_MAX ||
+        W->nb[1] <= 0 || static_cast<uint64_t>(W->nb[1]) > UINT32_MAX) return false;
     const uint32_t K = static_cast<uint32_t>(W->ne[0]);
     const uint32_t N = static_cast<uint32_t>(W->ne[1]);
-    if (K == 0 || N == 0 || (K % 32u) != 0u || K > 16384u) return false;
     uint32_t stride_b = static_cast<uint32_t>(W->nb[1]);
     uint64_t w_va = reinterpret_cast<uint64_t>(W->data);
     auto* rt = static_cast<KfdRuntime*>(runtime_ptr);
@@ -1033,10 +1062,12 @@ bool bridge_try_dispatch_swiglu(void* runtime_ptr,
     auto& st = bridge_state();
     if (Wg->type != Wu->type || X->type != GGML_TYPE_F32 || Y->type != GGML_TYPE_F32) return false;
     if (Wg->nb[1] != Wu->nb[1] || Wg->ne[0] != Wu->ne[0] || Wg->ne[1] != Wu->ne[1]) return false;
+    if (Wg->ne[0] <= 0 || Wg->ne[0] > 16384 || (Wg->ne[0] % 32) != 0 ||
+        Wg->ne[1] <= 0 || static_cast<uint64_t>(Wg->ne[1]) > UINT32_MAX ||
+        Wg->nb[1] <= 0 || static_cast<uint64_t>(Wg->nb[1]) > UINT32_MAX) return false;
     const uint32_t K = static_cast<uint32_t>(Wg->ne[0]);
     const uint32_t N = static_cast<uint32_t>(Wg->ne[1]);
     const uint32_t S = static_cast<uint32_t>(Wg->nb[1]);
-    if (K == 0 || N == 0 || (K % 32u) != 0u || K > 16384u) return false;
     auto* rt = static_cast<KfdRuntime*>(runtime_ptr);
 
     const uint64_t key = pack_shape_id(v2_fmt_id(static_cast<int>(Wg->type)), K, S);
@@ -1084,7 +1115,8 @@ bool bridge_try_dispatch_moe_glu_m1(void* runtime_ptr,
     static const bool env_on = (std::getenv("GGML_KFD_V2_MOE") != nullptr) ||
                                (std::getenv("GGML_KFD_V2_MOE_GLU") != nullptr);
     static const bool prof_on = (std::getenv("GGML_KFD_V2_PROF") != nullptr);
-    if (!(env_on || g_moe_glu_active.load(std::memory_order_acquire)) || !runtime_ptr || !ag || !au || !x || !y || !ids) return false;
+    if (!(env_on || g_moe_glu_active.load(std::memory_order_acquire)) || !runtime_ptr || !ag || !au || !x || !y || !ids ||
+        ag_nb1 > UINT32_MAX) return false;
     KfdRuntime::KernelHandle kh = nullptr;
     uint32_t w = 0, rpw = 1;
     std::string sym_copy;
@@ -1133,7 +1165,8 @@ bool bridge_try_dispatch_moe_down_m1(void* runtime_ptr,
     static const bool env_on = (std::getenv("GGML_KFD_V2_MOE") != nullptr) ||
                                (std::getenv("GGML_KFD_V2_MOE_DOWN") != nullptr);
     static const bool prof_on = (std::getenv("GGML_KFD_V2_PROF") != nullptr);
-    if (!(env_on || g_moe_down_active.load(std::memory_order_acquire)) || !runtime_ptr || !as || !x || !probs || !y || !ids) return false;
+    if (!(env_on || g_moe_down_active.load(std::memory_order_acquire)) || !runtime_ptr || !as || !x || !probs || !y || !ids ||
+        as_nb1 > UINT32_MAX) return false;
     KfdRuntime::KernelHandle kh = nullptr;
     uint32_t w = 0, rpw = 1;
     std::string sym_copy;
@@ -1230,11 +1263,14 @@ bool bridge_try_dispatch_mm(void* runtime_ptr,
     }
     if (X->type != GGML_TYPE_F32 || Y->type != GGML_TYPE_F32) return false;
     if (X->nb[0] != sizeof(float) || Y->nb[0] != sizeof(float)) return false;
+    if (W->ne[0] <= 0 || W->ne[0] > 16384 || (W->ne[0] % 32) != 0 ||
+        W->ne[1] <= 0 || static_cast<uint64_t>(W->ne[1]) > UINT32_MAX ||
+        X->ne[1] < 2 || X->ne[1] > 8 ||
+        W->nb[1] <= 0 || static_cast<uint64_t>(W->nb[1]) > UINT32_MAX) return false;
     const uint32_t K = static_cast<uint32_t>(W->ne[0]);
     const uint32_t N = static_cast<uint32_t>(W->ne[1]);
     const uint32_t M = static_cast<uint32_t>(X->ne[1]);
     const uint32_t S = static_cast<uint32_t>(W->nb[1]);
-    if (K == 0 || N == 0 || M < 2u || M > 8u || (K % 32u) != 0u || K > 16384u) return false;
     if (X->ne[0] != static_cast<int64_t>(K) || Y->ne[0] != static_cast<int64_t>(N) || Y->ne[1] != static_cast<int64_t>(M)) return false;
     if (W->ne[2] != 1 || W->ne[3] != 1 || X->ne[2] != 1 || X->ne[3] != 1) return false;
     const char* fmt = ggml_type_to_v2_fmt(static_cast<int>(W->type));

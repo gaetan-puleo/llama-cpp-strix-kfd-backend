@@ -53,10 +53,10 @@ bool launch_w12_pack_b_pad(
     return launch_args(runtime, "k_pack_b_pad", grid_for(tw, 8u), 1, bz, 256, 1, 1, pargs);
 }
 
-int kfd_pick_pack_victim(KfdRegistry* registry, int exclude_slot) {
+int kfd_pick_pack_victim(KfdRegistry* registry, int exclude_slot, int exclude_slot2) {
     int victim = -1;
     for (int s = 0; s < KfdRegistry::kPackSlots; ++s) {
-        if (s == exclude_slot || registry->pack_slots[s].pin_uses > 0u) continue;
+        if (s == exclude_slot || s == exclude_slot2 || registry->pack_slots[s].pin_uses > 0u) continue;
         if (!registry->pack_slots[s].in_use && !registry->pack_slots[s].cache.valid) return s;
         if (victim < 0) { victim = s; continue; }
         if (!registry->pack_slots[s].in_use && registry->pack_slots[victim].in_use) { victim = s; continue; }
@@ -127,14 +127,15 @@ bool kfd_will_use_wmma_pack_b(const ggml_tensor* mm, bool* out_need_bf16) {
 int kfd_alloc_prepack_slot(KfdRuntime& runtime, KfdRegistry* registry,
                                   const ggml_tensor* b_cons, bool is_bf16,
                                   int exclude_slot, uint32_t pin_uses,
-                                  PackBLayout* out_lay, void** out_ptr) {
+                                  PackBLayout* out_lay, void** out_ptr,
+                                  int exclude_slot2) {
     if (!registry || !b_cons || !b_cons->data) return -1;
     const uint32_t m = static_cast<uint32_t>(b_cons->ne[1]);
     const uint32_t k = static_cast<uint32_t>(b_cons->ne[0]);
     const PackBLayout lay = kfd_compute_pack_b_layout(m, k, 1u, 1u);
     constexpr uint64_t pack_b_cap = (512ULL << 20);
     if (lay.pbytes > pack_b_cap) return -1;
-    const int vic = kfd_pick_pack_victim(registry, exclude_slot);
+    const int vic = kfd_pick_pack_victim(registry, exclude_slot, exclude_slot2);
     if (vic < 0) return -1;
     void* ptr = registry->ensure_pack_slot(vic, static_cast<size_t>(lay.pbytes));
     if (!ptr) return -1;
@@ -152,6 +153,14 @@ int kfd_alloc_prepack_slot(KfdRuntime& runtime, KfdRegistry* registry,
     if (out_lay) *out_lay = lay;
     if (out_ptr) *out_ptr = ptr;
     return vic;
+}
+
+void kfd_invalidate_prepack_slot(KfdRegistry* registry, int slot) {
+    if (!registry || slot < 0 || slot >= KfdRegistry::kPackSlots) return;
+    auto& sl = registry->pack_slots[slot];
+    sl.cache.valid = false;
+    sl.in_use = false;
+    sl.pin_uses = 0u;
 }
 
 bool dispatch_fast_mv_mm(

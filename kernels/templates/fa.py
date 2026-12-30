@@ -36,6 +36,7 @@ def emit_fa_decode(symbol: str, spec: dict[str, Any]) -> str:
     role_macro = ROLE_TO_MACRO[role]
     aux_sfx = role_aux_suffix(role)
     mask_check = "if (mask[t] == 0.0f) continue;" if masked else ""
+    raise NotImplementedError("emit_fa_decode stub is incomplete: V accumulation missing")
 
     return f"""
 /* Specialized FA decode: kv_fmt={fmt} D={D} masked={masked} kv_role={role} */
@@ -47,9 +48,10 @@ void {symbol}(const float * Q, const kfd_u8 * K_cache, const kfd_u8 * V_cache,
     const kfd_u32 lane = __builtin_amdgcn_workitem_id_x();
     const kfd_u32 head = __builtin_amdgcn_workgroup_id_x();
     const float * q_ptr = Q + head * {D}u;
-    const kfd_u32 head_stride = n_kv * {row_b}u;
-    const __amdgpu_buffer_rsrc_t r_k = kfd_mk_rsrc(K_cache + head * head_stride, head_stride);
-    const __amdgpu_buffer_rsrc_t r_v = kfd_mk_rsrc(V_cache + head * head_stride, head_stride);
+    const kfd_u64 head_stride = (kfd_u64)n_kv * (kfd_u64){row_b}u;
+    const kfd_u32 head_stride_u32 = (head_stride > 0xffffffffULL) ? 0xffffffffu : (kfd_u32)head_stride;
+    const __amdgpu_buffer_rsrc_t r_k = kfd_mk_rsrc(K_cache + (kfd_u64)head * head_stride, head_stride_u32);
+    const __amdgpu_buffer_rsrc_t r_v = kfd_mk_rsrc(V_cache + (kfd_u64)head * head_stride, head_stride_u32);
     (void)r_v; (void)mask;
 
     float m_run = -3.4e38f;
